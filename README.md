@@ -75,13 +75,13 @@ OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright \
 | `www/` — готовые бандлы вьюера (49 МБ после чистки) | git, заморожены | `git clone`; пересборка — только через `install-viewer.py` и патч-скрипты |
 | `.venv/`, `backups/` | локально, в `.gitignore` | `python3 -m venv .venv`, сессионные архивы |
 
-`www/` передаётся серверу при запуске через переменную `OHIF_SITE`
-(по умолчанию `~/Work/ohif/www`), поэтому Nix-пакет собирает только код.
+`www/` передаётся серверу при запуске через переменную `KDDV_SITE`
+(по умолчанию `~/Work/kddv/www`), поэтому Nix-пакет собирает только код.
 
 ```bash
-nix build .                       # пакет ohif-local → ./result
+nix build .                       # пакет kddv-local → ./result
 nix run .                         # то же, сразу запуск сервера
-OHIF_SITE=/путь/к/www nix run .    # другой каталог со сборкой вьюера
+KDDV_SITE=/путь/к/www nix run .    # другой каталог со сборкой вьюера
 nix develop                       # python3 + pydicom 3.0.2, node, curl, unzip
 nix flake update                  # обновить nixpkgs; изменения — в git diff flake.lock
 nix flake check
@@ -324,7 +324,7 @@ ZIP-архивы не удаляются. ZIP внутри других папо
 Ручной запуск:
 
 ```bash
-python3 /home/srv/Work/ohif/unpack-downloads.py
+python3 /home/srv/Work/kddv/unpack-downloads.py
 ```
 
 Привязка добавлена в `~/.config/hypr/bindings.lua`, исходная версия этого
@@ -438,7 +438,7 @@ OHIF/dcmjs отклоняет такие файлы с ошибкой
 а переписывать каталог с файловыми смещениями не требуется.
 
 ```bash
-/home/srv/Work/ohif/.venv/bin/python /home/srv/Work/ohif/prepare-for-ohif.py "/home/srv/Downloads/папка исследования"
+/home/srv/Work/kddv/.venv/bin/python /home/srv/Work/kddv/prepare-for-ohif.py "/home/srv/Downloads/папка исследования"
 ```
 
 При использовании этого ручного инструмента выбирайте полученную папку
@@ -454,17 +454,17 @@ OHIF/dcmjs отклоняет такие файлы с ошибкой
 
 ## Запуск и остановка
 
-Ярлык запускает пользовательскую службу `ohif-local.service` и открывает
+Ярлык запускает пользовательскую службу `kddv-local.service` и открывает
 окно браузера Chromium через штатный запуск веб-приложений Omarchy.
 Сервер доступен только на `127.0.0.1:3000`, обслуживает папку `www`
 и не публикует Downloads. После закрытия окна сервер продолжает работать.
 Автозапуск при входе в систему не включён: ярлык запускает службу сам.
 
 ```bash
-bash /home/srv/Work/ohif/open.sh
-systemctl --user status ohif-local.service
-systemctl --user stop ohif-local.service
-journalctl --user -u ohif-local.service -n 30
+bash /home/srv/Work/kddv/open.sh
+systemctl --user status kddv-local.service
+systemctl --user stop kddv-local.service
+journalctl --user -u kddv-local.service -n 30
 ```
 
 `app-config.js` — локальная конфигурация, её рабочая копия находится в
@@ -588,13 +588,13 @@ OHIF_PLAYWRIGHT_PATH=/path/to/playwright node verification/test-mpr-hotkeys.cjs 
 ## Удаление
 
 ```bash
-systemctl --user stop ohif-local.service
-rm ~/.config/systemd/user/ohif-local.service
+systemctl --user stop kddv-local.service
+rm ~/.config/systemd/user/kddv-local.service
 systemctl --user daemon-reload
 omarchy webapp remove OHIF
 ```
 
-После этого можно удалить `/home/srv/Work/ohif` в файловом менеджере.
+После этого можно удалить `/home/srv/Work/kddv` в файловом менеджере.
 Исследования в Downloads находятся отдельно от установки.
 Перед удалением папки установки также удалите строку привязки
 `SUPER + ALT + Z` для распаковки ZIP из `~/.config/hypr/bindings.lua`.
@@ -643,7 +643,7 @@ OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright node verifi
 Локально проверен полный импорт ZIP и папки (4131 файл изображений и 10
 DICOMDIR, без ошибок) и совпадение всех пикселей с независимым чтением pydicom.
 Для применения изменения `local_metadata.py` требуется перезапуск:
-`systemctl --user restart ohif-local.service`, затем повторный выбор исследования.
+`systemctl --user restart kddv-local.service`, затем повторный выбор исследования.
 27 октября пользователь подтвердил успешное открытие архива после применения
 исправления. Локальные проверки импорта и пикселей прошли; браузерное
 отображение подтверждено пользователем. Повторно применять правку не нужно.

@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import kddv_ui
+
 ROOT = Path(__file__).resolve().parent
 PATCH = ROOT / 'compatibility/compact-studies.js'
 DEFAULT_BUNDLE = ROOT / 'www/89.bundle.195151dd43a14c57.js'
@@ -112,7 +114,8 @@ def apply_default_extension():
     backup = ROOT / 'compatibility/default-extension.original.js.gz'
     record = ROOT / 'compatibility/installed-layout-studies.json'
     installed = DEFAULT_BUNDLE.read_bytes()
-    source_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    source_hash = hashlib.sha256(
+        Path(__file__).read_bytes() + Path(kddv_ui.__file__).read_bytes()).hexdigest()
     previous = json.loads(record.read_text()) if record.exists() else {}
     if previous.get('patched_sha256') == hashlib.sha256(installed).hexdigest():
         if previous.get('source_sha256') == source_hash:
@@ -123,13 +126,12 @@ def apply_default_extension():
         original = installed
     if hashlib.sha256(original).hexdigest() != DEFAULT_SHA256:
         raise RuntimeError('Unexpected default extension bundle; refusing unknown build')
-    patched = patch_default_bundle(original.decode()).encode()
+    patched = kddv_ui.patch_default_bundle(patch_default_bundle(original.decode())).encode()
     if not backup.exists():
         backup.write_bytes(gzip.compress(original, mtime=0))
     temporary = DEFAULT_BUNDLE.with_suffix('.js.tmp')
     temporary.write_bytes(patched)
     temporary.replace(DEFAULT_BUNDLE)
-    DEFAULT_BUNDLE.with_suffix('.js.gz').write_bytes(gzip.compress(patched, mtime=0))
     record.write_text(json.dumps({'version':'3.13.12', 'source_sha256':source_hash,
         'original_sha256':DEFAULT_SHA256, 'patched_sha256':hashlib.sha256(patched).hexdigest()}, indent=2) + '\n')
     print('Applied layout and Studies extension fix; original bundle backed up')

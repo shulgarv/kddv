@@ -1,7 +1,7 @@
 {
-  "name": "OHIF Viewer",
-  "short_name": "Viewer",
-  "description": "OHIF Viewer",
+  "name": "KDDV",
+  "short_name": "KDDV",
+  "description": "KDDV — keyboard driven DICOM viewer",
   "dir": "auto",
   "lang": "en-US",
   "orientation": "any",

@@ -69,6 +69,20 @@ HEADER = '''function Header_Header({
 '''
 
 
+# The About dialog hardcodes the upstream product name.
+ABOUT_PRODUCT_OLD = '.VTU.ProductName, null, "OHIF Viewer")'
+ABOUT_PRODUCT_NEW = '.VTU.ProductName, null, "KDDV (OHIF 3.13.12)")'
+
+
+def patch_default_bundle(source):
+    """Rename the product in the About dialog (89.bundle, the default extension)."""
+    if ABOUT_PRODUCT_NEW in source:
+        return source
+    if source.count(ABOUT_PRODUCT_OLD) != 1:
+        raise RuntimeError('Unexpected About dialog product name')
+    return source.replace(ABOUT_PRODUCT_OLD, ABOUT_PRODUCT_NEW)
+
+
 def patch(source):
     """Return the source with the KDDV header and mode registrations."""
     if MARKER in source:

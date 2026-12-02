@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve the installed OHIF viewer on loopback, with SPA and WASM support."""
+"""Serve the installed KDDV viewer on loopback, with SPA and WASM support."""
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -10,9 +10,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from local_metadata import read_metadata
 
-# OHIF_SITE: каталог с собранным вьюером. Нужен, когда код запускается из
+# KDDV_SITE: каталог с собранным вьюером. Нужен, когда код запускается из
 # неизменяемой установки (/nix/store), а сборка www лежит в рабочем каталоге.
-SITE = Path(os.environ.get('OHIF_SITE') or
+# OHIF_SITE читается как запасной вариант — им пользуются старые юниты
+# и скрипты, оставшиеся с прежнего имени.
+SITE = Path(os.environ.get('KDDV_SITE') or os.environ.get('OHIF_SITE') or
             (Path(__file__).resolve().parent / 'www'))
 METADATA_WORKERS = BoundedSemaphore(4)
 
@@ -93,5 +95,5 @@ class Handler(SimpleHTTPRequestHandler):
 
 if __name__ == '__main__':
     server = ThreadingHTTPServer(('127.0.0.1', 3000), partial(Handler, directory=str(SITE)))
-    print('OHIF: http://127.0.0.1:3000/localbasic', flush=True)
+    print('KDDV: http://127.0.0.1:3000/localbasic', flush=True)
     server.serve_forever()

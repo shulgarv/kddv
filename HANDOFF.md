@@ -822,7 +822,7 @@ SHA-256 архива. Исследование не переписывалось
 Точная версия и digest — `installed-version.json`.
 
 Адрес: `http://127.0.0.1:3000/localbasic`. Локальный Python-сервер запускается
-пользовательской службой `ohif-local.service`; ярлык запускает `open.sh`.
+пользовательской службой `kddv-local.service`; ярлык запускает `open.sh`.
 Файлы исследования выбираются заново после обновления страницы.
 
 Уже настроены импорт папок и ZIP, исключение DICOMDIR, резервное чтение
@@ -848,7 +848,7 @@ SHA-256 архива. Исследование не переписывалось
    python3 - <<'PY'
    from pathlib import Path
    import gzip
-   root = Path('/home/srv/Work/ohif')
+   root = Path('/home/srv/Work/kddv')
    content = (root / 'app-config.js').read_bytes()
    (root / 'www/app-config.js').write_bytes(content)
    (root / 'www/app-config.js.gz').write_bytes(gzip.compress(content, mtime=0))
@@ -862,7 +862,7 @@ SHA-256 архива. Исследование не переписывалось
 
 ## Проверки
 
-Команды выполнять из `/home/srv/Work/ohif`. Playwright в завершённой сессии был
+Команды выполнять из `/home/srv/Work/kddv`. Playwright в завершённой сессии был
 установлен в `/tmp/ohif-browser-check/node_modules/playwright`; Chromium —
 `/usr/bin/chromium`. Папка `/tmp` может исчезнуть после перезагрузки. При её
 отсутствии библиотеку можно восстановить во временную папку:

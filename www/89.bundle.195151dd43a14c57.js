@@ -42802,7 +42802,7 @@ function AboutModalDefault() {
   const [main, beta] = versionNumber.split('-');
   return /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal */.VTU, {
     className: "w-[400px]"
-  }, /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.ProductName */.VTU.ProductName, null, "OHIF Viewer"), /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.ProductVersion */.VTU.ProductVersion, null, main), beta && /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.ProductBeta */.VTU.ProductBeta, null, beta), /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.Body */.VTU.Body, null, /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.DetailItem */.VTU.DetailItem, {
+  }, /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.ProductName */.VTU.ProductName, null, "KDDV (OHIF 3.13.12)"), /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.ProductVersion */.VTU.ProductVersion, null, main), beta && /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.ProductBeta */.VTU.ProductBeta, null, beta), /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.Body */.VTU.Body, null, /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.DetailItem */.VTU.DetailItem, {
     label: t('Commit Hash'),
     value: commitHash
   }), /*#__PURE__*/react.createElement(ui_next_src/* .AboutModal.DetailItem */.VTU.DetailItem, {

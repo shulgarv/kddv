@@ -1,5 +1,5 @@
 {
-  description = "OHIF 3.13.12 — локальный DICOM-просмотрщик: Python-сервер и локальные патчи вьюера";
+  description = "KDDV — клавиатурный DICOM-просмотрщик: Python-сервер и локальные патчи сборки OHIF 3.13.12";
 
   # Единственный источник версии пакетов. Ветка пинится в flake.lock —
   # см. `nix flake update` и `git diff flake.lock`.
@@ -15,16 +15,16 @@
     {
       # packages.<system>.default → то, что заберёт NixOS-конфиг.
       packages = forAllSystems (_self: _system: pkgs: {
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.ohif-local;
-        ohif-local = pkgs.callPackage ./nix/ohif-local.nix { };
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-local;
+        kddv-local = pkgs.callPackage ./nix/kddv-local.nix { };
       });
 
       # apps.<system>.default → `nix run` / `nix run .#`
       apps = forAllSystems (_self: _system: pkgs: {
         default = {
           type = "app";
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.ohif-local}/bin/ohif-local";
-          meta.description = "Запустить локальный OHIF на http://127.0.0.1:3000/localbasic";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-local}/bin/kddv-local";
+          meta.description = "Запустить KDDV на http://127.0.0.1:3000/localbasic";
         };
       });
 
@@ -41,9 +41,9 @@
             (pkgs.python3.withPackages (ps: [ ps.pydicom ]))
           ];
           shellHook = ''
-            echo "OHIF dev shell: python $(python3 -V 2>&1 | cut -d' ' -f2), node $(node -v)"
+            echo "KDDV dev shell: python $(python3 -V 2>&1 | cut -d' ' -f2), node $(node -v)"
             echo "  python3 server.py            # поднять локальный сервер"
-            echo "  OHIF_SITE=\$PWD/www nix run .  # запустить пакет из flake"
+            echo "  KDDV_SITE=\$PWD/www nix run .  # запустить пакет из flake"
             echo "  node verification/test-missing-position.cjs"
           '';
         };
