@@ -95,15 +95,19 @@ window.config = {
             const definitions = servicesManager.services.customizationService
               .getCustomization('ohif.hotkeyBindings') || [];
             // j/k scroll through the timer below, not through Mousetrap, so the
-            // arrow rows carry the extra keys instead of duplicated rows.
+            // arrow rows carry the extra keys instead of duplicated rows. The
+            // slab gesture is a held key plus the mouse, not a binding at all.
             const scrollAliases = {'Next Image': '↓ / J', 'Previous Image': '↑ / K'};
-            const bindings = definitions
+            const extraRows = [
+              {label: 'Slab / MIP thickness (hold, drag vertically)', keyText: 'T'},
+            ];
+            const bindings = [...definitions
               .filter(definition => definition?.keys?.length)
               .map(definition => ({
                 label: definition.label || definition.commandName || '',
                 keys: definition.keys,
                 keyText: scrollAliases[definition.label] || formatKeys(definition.keys),
-              }))
+              })), ...extraRows]
               .sort((left, right) => left.label.localeCompare(right.label, 'ru'));
             const overlay = document.createElement('div');
             overlay.dataset.cy = 'kddv-hotkeys';
@@ -122,7 +126,7 @@ window.config = {
             title.textContent = 'Хоткеи';
             title.style.cssText = 'font:600 15px system-ui;flex:1';
             const hint = document.createElement('div');
-            hint.textContent = 'Esc — закрыть';
+            hint.textContent = 'Shift — быстрее · Esc — закрыть';
             hint.style.cssText = 'font:12px system-ui;color:hsl(var(--muted-foreground))';
             head.append(title, hint);
             const search = document.createElement('input');
@@ -328,48 +332,206 @@ window.config = {
           const editableTarget = event => event.target?.closest?.(
             'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"]');
           const scrollKeys = {arrowdown: 1, j: 1, 'о': 1, arrowup: -1, k: -1, 'л': -1};
-          const scrollStep = 200;   // hold longer than this and the repeat starts
-          const scrollEvery = 45;   // repeat period while the key is held
+          // Hold longer than this and the repeat starts; Shift scans faster.
+          const scrollStart = 120;
+          const scrollEvery = 30;
+          const scrollStartFast = 60;
+          const scrollEveryFast = 14;
           let scrollTimer = null;
+          let scrollDirection = 0;
+          let shiftDown = false;
           const stopScroll = () => {
             clearTimeout(scrollTimer);
-            clearInterval(scrollTimer);
             scrollTimer = null;
+            scrollDirection = 0;
           };
-          const scrollOnce = direction => commandsManager.runCommand(
-            direction > 0 ? 'nextImage' : 'previousImage');
+          const resetScroll = () => {
+            stopScroll();
+            shiftDown = false;
+          };
+          const scrollOnce = direction => {
+            // A 3D viewport has no slice index to page through.
+            const state = viewportGridService.getState();
+            const viewport = cornerstoneViewportService.getCornerstoneViewport(state.activeViewportId);
+            if (['volume3d', 'volume3D'].includes(viewport?.type)) return;
+            commandsManager.runCommand(direction > 0 ? 'nextImage' : 'previousImage');
+          };
+          const repeatScroll = () => {
+            scrollOnce(scrollDirection);
+            scrollTimer = setTimeout(repeatScroll, shiftDown ? scrollEveryFast : scrollEvery);
+          };
           const onScrollKeyDown = event => {
+            if (event.key === 'Shift') {
+              shiftDown = true;
+              return;
+            }
             const direction = scrollKeys[event.key?.toLowerCase()];
-            if (!direction || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+            if (!direction || event.ctrlKey || event.altKey || event.metaKey ||
                 event.isComposing || editableTarget(event) || document.querySelector('[role="dialog"]')) return;
             event.preventDefault();
             event.stopImmediatePropagation();
-            // `event.repeat` means the OS already timed this one; the timer owns it.
+            // `event.repeat` would add the OS key repeat on top of our timer.
             if (event.repeat) return;
             stopScroll();
+            scrollDirection = direction;
             scrollOnce(direction);
-            scrollTimer = setTimeout(() => {
-              scrollOnce(direction);
-              scrollTimer = setInterval(() => scrollOnce(direction), scrollEvery);
-            }, scrollStep);
+            scrollTimer = setTimeout(repeatScroll, shiftDown ? scrollStartFast : scrollStart);
           };
           const onScrollKeyUp = event => {
+            if (event.key === 'Shift') {
+              shiftDown = false;
+              return;
+            }
             if (!scrollKeys[event.key?.toLowerCase()]) return;
             stopScroll();
           };
-          const onScrollVisibility = () => {if (document.hidden) stopScroll();};
+          const onScrollVisibility = () => {if (document.hidden) resetScroll();};
           for (const [name, listener] of [['keydown', onScrollKeyDown], ['keyup', onScrollKeyUp]]) {
             document.addEventListener(name, listener, true);
           }
-          window.addEventListener('blur', stopScroll);
+          window.addEventListener('blur', resetScroll);
           document.addEventListener('visibilitychange', onScrollVisibility);
           this._unsubscriptions.push(() => {
-            stopScroll();
+            resetScroll();
             for (const [name, listener] of [['keydown', onScrollKeyDown], ['keyup', onScrollKeyUp]]) {
               document.removeEventListener(name, listener, true);
             }
-            window.removeEventListener('blur', stopScroll);
+            window.removeEventListener('blur', resetScroll);
             document.removeEventListener('visibilitychange', onScrollVisibility);
+          });
+          // Momentary slab control on the physical T key (both layouts).
+          // Capture before Cornerstone so the existing primary tool stays intact.
+          let slabPointer = null;
+          let slabGesture = null;
+          let slabMouseDown = false;
+          const thinSlab = 0.05; // Cornerstone MINIMUM_SLAB_THICKNESS in this pinned build.
+          const slabMillimetresPerPixel = 0.1;
+          // Slab/blend belong to each projection. OHIF's shared LUT snapshot
+          // keeps thickness but omits blend, so carry both with pane position.
+          const getPositionPresentation = cornerstoneViewportService._getPositionPresentation;
+          const setPositionPresentation = cornerstoneViewportService._setPositionPresentation;
+          cornerstoneViewportService._getPositionPresentation = function (viewportId) {
+            const presentation = getPositionPresentation.call(this, viewportId);
+            const viewport = this.getCornerstoneViewport(viewportId);
+            if (presentation && viewport?.type === 'orthographic' &&
+                isMprViewport(viewportGridService.getState().viewports.get(viewportId))) {
+              return {...presentation, localMprSlab: {
+                thickness: viewport.getSlabThickness(), blend: viewport.getBlendMode(),
+              }};
+            }
+            return presentation;
+          };
+          cornerstoneViewportService._setPositionPresentation = function (viewport, presentation) {
+            const result = setPositionPresentation.call(this, viewport, presentation);
+            const slab = presentation?.localMprSlab;
+            if (slab && viewport.type === 'orthographic' &&
+                isMprViewport(viewportGridService.getState().viewports.get(viewport.id))) {
+              const blendChanged = viewport.getBlendMode() !== slab.blend;
+              const thicknessChanged = viewport.getSlabThickness() !== slab.thickness;
+              if (blendChanged) viewport.setBlendMode(slab.blend);
+              if (thicknessChanged) {
+                if (slab.thickness <= thinSlab) viewport.resetSlabThickness();
+                else viewport.setSlabThickness(slab.thickness);
+              }
+              if (blendChanged || thicknessChanged) viewport.render();
+            }
+            return result;
+          };
+          this._unsubscriptions.push(() => {
+            cornerstoneViewportService._getPositionPresentation = getPositionPresentation;
+            cornerstoneViewportService._setPositionPresentation = setPositionPresentation;
+          });
+          const slabKey = event => event.code === 'KeyT' || ['t', 'е'].includes(event.key?.toLowerCase());
+          const slabViewportAt = point => {
+            if (!point || commonLayout) return;
+            for (const [id, entry] of viewportGridService.getState().viewports) {
+              if (!isMprViewport(entry)) continue;
+              const viewport = cornerstoneViewportService.getCornerstoneViewport(id);
+              const rect = viewport?.element.getBoundingClientRect();
+              if (viewport?.type === 'orthographic' && viewport.getImageData() &&
+                  point.x >= rect.left && point.x < rect.right &&
+                  point.y >= rect.top && point.y < rect.bottom) return viewport;
+            }
+          };
+          const finishSlabGesture = () => {
+            const viewport = slabGesture?.viewport;
+            slabGesture = null;
+            if (viewport && cornerstoneViewportService.getCornerstoneViewport(viewport.id) === viewport) {
+              cornerstoneViewportService.storePresentation({viewportId: viewport.id});
+            }
+          };
+          const onSlabKeyDown = event => {
+            if (!slabKey(event) || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+                event.isComposing || editableTarget(event) ||
+                document.querySelector('[role="dialog"]')) return;
+            const viewport = slabViewportAt(slabPointer);
+            if (!slabGesture && (!viewport || slabPointer.buttons)) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            if (slabGesture || event.repeat) return;
+            const {dimensions, spacing} = viewport.getImageData();
+            slabGesture = {viewport, y: slabPointer.y,
+              max: Math.hypot(...dimensions.map((size, i) => size * spacing[i]))};
+            viewportGridService.setActiveViewportId(viewport.id);
+          };
+          const onSlabKeyUp = event => {
+            if (!slabKey(event) || !slabGesture) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            finishSlabGesture();
+          };
+          const onSlabMove = event => {
+            slabPointer = {x: event.clientX, y: event.clientY, buttons: event.buttons};
+            if (!slabGesture) return;
+            const {viewport, max, y} = slabGesture;
+            const state = viewportGridService.getState();
+            if (commonLayout || !isMprViewport(state.viewports.get(viewport.id)) ||
+                cornerstoneViewportService.getCornerstoneViewport(viewport.id) !== viewport ||
+                document.querySelector('[role="dialog"]')) {
+              finishSlabGesture();
+              return;
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            slabGesture.y = event.clientY;
+            const thickness = Math.max(thinSlab, Math.min(max,
+              viewport.getSlabThickness() + (y - event.clientY) * slabMillimetresPerPixel));
+            // BlendModes: COMPOSITE = 0, MAXIMUM_INTENSITY_BLEND = 1.
+            viewport.setBlendMode(thickness <= thinSlab ? 0 : 1);
+            if (thickness <= thinSlab) viewport.resetSlabThickness();
+            else viewport.setSlabThickness(thickness);
+            viewport.render();
+          };
+          const onSlabMouseDown = event => {
+            slabPointer = {x: event.clientX, y: event.clientY, buttons: event.buttons};
+            if (!slabGesture || event.button !== 0) return;
+            slabMouseDown = true;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          };
+          const onSlabMouseUp = event => {
+            slabPointer = {x: event.clientX, y: event.clientY, buttons: event.buttons};
+            if (!slabMouseDown || event.button !== 0) return;
+            slabMouseDown = false;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          };
+          const cancelSlabGesture = () => {
+            finishSlabGesture();
+            slabMouseDown = false;
+            slabPointer = null;
+          };
+          const onSlabVisibility = () => {if (document.hidden) cancelSlabGesture();};
+          const slabListeners = [['keydown', onSlabKeyDown], ['keyup', onSlabKeyUp],
+            ['mousemove', onSlabMove], ['mousedown', onSlabMouseDown], ['mouseup', onSlabMouseUp]];
+          for (const [name, listener] of slabListeners) document.addEventListener(name, listener, true);
+          window.addEventListener('blur', cancelSlabGesture);
+          document.addEventListener('visibilitychange', onSlabVisibility);
+          this._unsubscriptions.push(() => {
+            cancelSlabGesture();
+            for (const [name, listener] of slabListeners) document.removeEventListener(name, listener, true);
+            window.removeEventListener('blur', cancelSlabGesture);
+            document.removeEventListener('visibilitychange', onSlabVisibility);
           });
           // The pinned SidePanel has no action slot. Place a real button beside
           // its panel selectors, and reattach when React switches open/closed UI.
@@ -708,6 +870,27 @@ window.config = {
               });
             },
           });
+          // The volume3d renderer and the only3D protocol ship with the build but
+          // no control reached them after the toolbar was removed. Open a single
+          // 3D viewport for the active series, like localOpenMpr does for MPR.
+          commandsManager.registerCommand('DEFAULT', 'localOpen3D', {
+            commandFn: () => {
+              const state = viewportGridService.getState();
+              if (!commonLayout && hangingProtocolService.getState().protocolId === 'only3D') return;
+              const displaySetInstanceUIDs = state.viewports.get(state.activeViewportId)?.displaySetInstanceUIDs;
+              // only3D matches reconstructable series only; otherwise nothing is shown.
+              if (!displaySetInstanceUIDs?.length) return;
+              commonLayout = false;
+              mprOneUpViewports = null;
+              const {activeStudyUID} = hangingProtocolService.getState();
+              return hangingProtocolService.setProtocol('only3D', {
+                stageIndex: 0,
+                displaySetSelectorMap: {
+                  [`${activeStudyUID}:activeDisplaySet:0`]: [...displaySetInstanceUIDs],
+                },
+              });
+            },
+          });
           commandsManager.registerCommand('DEFAULT', 'localToggleMprCrosshairs', {
             commandFn: () => {
               const state = viewportGridService.getState();
@@ -827,8 +1010,8 @@ window.config = {
           document.addEventListener('keydown', onMprTab, true);
           this._unsubscriptions.push(() => document.removeEventListener('keydown', onMprTab, true));
           this._unsubscriptions.push(() => {
-            for (const name of ['localOpenMpr', 'localToggleMprCrosshairs', 'localNextMprProjection',
-              'localNextCommonProjection']) {
+            for (const name of ['localOpenMpr', 'localOpen3D', 'localToggleMprCrosshairs',
+              'localNextMprProjection', 'localNextCommonProjection']) {
               delete commandsManager.getContext('DEFAULT')[name];
             }
           });
@@ -932,6 +1115,7 @@ window.config = {
             binding.commandOptions?.value === 'Crosshairs' ||
             binding.keys?.some(key => ['f2', 'f3', 'j', 'о', 'd', 'в', 'e', 'у',
               'a', 'n', '[', ']'].includes(key.toLowerCase())))),
+          {commandName: 'localOpen3D', label: 'Open 3D (F4)', keys: ['f4'], isEditable: true},
           {commandName: 'localOpenMpr', label: 'Open MPR (F2)', keys: ['f2'], isEditable: true},
           {commandName: 'localToggleMprCrosshairs', label: 'Toggle MPR Crosshairs (F3)',
             keys: ['f3'], isEditable: true},

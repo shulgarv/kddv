@@ -106,14 +106,22 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       document.dispatchEvent(new KeyboardEvent('keyup', {key: 'л', code: 'KeyK', bubbles: true}));
     });
     await waitForIndex(startIndex);
-    const heldFrom = await imageIndex();
-    await page.keyboard.down('ArrowDown');
-    await page.waitForTimeout(500);
-    await page.keyboard.up('ArrowDown');
-    const heldAdvanced = (await imageIndex()) - heldFrom;
+    const hold = async (milliseconds, keys = ['ArrowDown']) => {
+      await page.keyboard.press('Home');
+      await waitForIndex(0);
+      for (const key of keys) await page.keyboard.down(key);
+      await page.waitForTimeout(milliseconds);
+      for (const key of [...keys].reverse()) await page.keyboard.up(key);
+      return imageIndex();
+    };
+    const heldAdvanced = await hold(500);
     assert.ok(heldAdvanced >= 3, `holding ArrowDown advanced only ${heldAdvanced} images`);
     await page.keyboard.press('ArrowUp');
-    assert.equal(await imageIndex(), heldFrom + heldAdvanced - 1, 'ArrowUp must step back one image');
+    assert.equal(await imageIndex(), heldAdvanced - 1, 'ArrowUp must step back one image');
+    // Shift scans faster: same hold time, clearly more slices.
+    const plain = await hold(400);
+    const fast = await hold(400, ['Shift', 'ArrowDown']);
+    assert.ok(fast > plain, `Shift must accelerate scrolling: ${fast} vs ${plain}`);
 
     const firstSeries = await series();
     // The viewer opens the last series of the study, so "previous" is the
