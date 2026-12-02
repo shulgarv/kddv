@@ -67,10 +67,124 @@ window.config = {
               containerClassName: content.containerClassName ?? fallbackClassName,
             });
           };
+          // The stock Preferences modal lists every binding as an unsorted wall
+          // of text. This overlay reads the same customization the manager is
+          // seeded from (HotkeysManager is not a service, so there is no live
+          // handle) and filters on both the label and the keys.
+          const keyNames = {
+            arrowup: '↑', arrowdown: '↓', arrowleft: '←', arrowright: '→',
+            up: '↑', down: '↓', left: '←', right: '→',
+            pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End',
+            space: 'Space', esc: 'Esc', escape: 'Esc', enter: 'Enter', tab: 'Tab',
+            backspace: 'Backspace', del: 'Del', delete: 'Del', insert: 'Ins',
+            minus: '−', equal: '=', plus: '+', comma: ',', period: '.', slash: '/',
+          };
+          const formatKey = key => keyNames[key] ||
+            (key.length === 1 ? key.toUpperCase() : key[0].toUpperCase() + key.slice(1));
+          // Definitions mix chords in one string ("shift+a") with plain keys;
+          // split first so every part gets the same capitalization. A bare "+"
+          // is a key of its own (zoom in), not a chord separator.
+          const formatKeys = keys => keys.map(key =>
+            key === '+' ? '+' : key.split('+').map(formatKey).join('+')).join('+');
+          const openHotkeyWindow = () => {
+            const open = document.querySelector('[data-cy="kddv-hotkeys"]');
+            if (open) {
+              open.querySelector('input')?.focus();
+              return;
+            }
+            const definitions = servicesManager.services.customizationService
+              .getCustomization('ohif.hotkeyBindings') || [];
+            const bindings = definitions
+              .filter(definition => definition?.keys?.length)
+              .map(definition => ({
+                label: definition.label || definition.commandName || '',
+                keys: definition.keys,
+                keyText: formatKeys(definition.keys),
+              }))
+              .sort((left, right) => left.label.localeCompare(right.label, 'ru'));
+            const overlay = document.createElement('div');
+            overlay.dataset.cy = 'kddv-hotkeys';
+            overlay.setAttribute('role', 'dialog');
+            overlay.setAttribute('aria-modal', 'true');
+            overlay.style.cssText = 'position:fixed;inset:0;z-index:1200;display:flex;' +
+              'align-items:flex-start;justify-content:center;padding:8vh 16px 16px;' +
+              'background:rgba(0,0,0,.55)';
+            const panel = document.createElement('div');
+            panel.style.cssText = 'width:min(680px,100%);max-height:80vh;display:flex;flex-direction:column;' +
+              'background:hsl(var(--popover));color:hsl(var(--popover-foreground));' +
+              'border:1px solid hsl(var(--border));border-radius:8px;box-shadow:0 18px 48px rgba(0,0,0,.5)';
+            const head = document.createElement('div');
+            head.style.cssText = 'display:flex;align-items:center;gap:12px;padding:12px 14px 8px';
+            const title = document.createElement('div');
+            title.textContent = 'Хоткеи';
+            title.style.cssText = 'font:600 15px system-ui;flex:1';
+            const hint = document.createElement('div');
+            hint.textContent = 'Esc — закрыть';
+            hint.style.cssText = 'font:12px system-ui;color:hsl(var(--muted-foreground))';
+            head.append(title, hint);
+            const search = document.createElement('input');
+            search.type = 'search';
+            search.placeholder = 'Поиск по названию или клавише';
+            search.setAttribute('aria-label', 'Поиск хоткея');
+            search.style.cssText = 'margin:0 14px 10px;padding:7px 10px;border-radius:6px;' +
+              'background:hsl(var(--background));color:hsl(var(--foreground));' +
+              'border:1px solid hsl(var(--input));font:13px system-ui;outline:none';
+            const list = document.createElement('div');
+            list.style.cssText = 'overflow:auto;padding:0 14px 14px';
+            const render = query => {
+              const needle = query.trim().toLowerCase();
+              list.textContent = '';
+              const matches = bindings.filter(binding => !needle ||
+                binding.label.toLowerCase().includes(needle) ||
+                binding.keyText.toLowerCase().includes(needle));
+              if (!matches.length) {
+                const empty = document.createElement('div');
+                empty.textContent = 'Ничего не найдено';
+                empty.style.cssText = 'padding:16px 0;font:13px system-ui;' +
+                  'color:hsl(var(--muted-foreground))';
+                list.append(empty);
+                return;
+              }
+              for (const binding of matches) {
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex;align-items:center;gap:12px;padding:5px 0;' +
+                  'border-bottom:1px solid hsl(var(--border) / .5)';
+                const label = document.createElement('span');
+                label.textContent = binding.label;
+                label.style.cssText = 'flex:1;font:13px system-ui';
+                const keys = document.createElement('kbd');
+                keys.textContent = binding.keyText;
+                keys.style.cssText = 'flex-shrink:0;padding:2px 7px;border-radius:4px;' +
+                  'background:hsl(var(--muted));color:hsl(var(--muted-foreground));' +
+                  'border:1px solid hsl(var(--border));font:12px ui-monospace,monospace;white-space:nowrap';
+                row.append(label, keys);
+                list.append(row);
+              }
+            };
+            const close = () => {
+              overlay.remove();
+              document.removeEventListener('keydown', onKeyDown, true);
+            };
+            const onKeyDown = event => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                close();
+              }
+            };
+            search.addEventListener('input', () => render(search.value));
+            overlay.addEventListener('mousedown', event => {
+              if (event.target === overlay) close();
+            });
+            document.addEventListener('keydown', onKeyDown, true);
+            panel.append(head, search, list);
+            overlay.append(panel);
+            document.body.append(overlay);
+            render('');
+            search.focus();
+          };
           let mprOneUpViewports = null;
           let switchingMprProjection = false;
-          let commonLayout = false;
-          const pendingCommonProjections = new Map();
+          let commonLayout = false;          const pendingCommonProjections = new Map();
           this._unsubscriptions.push(() => {
             for (const unsubscribe of pendingCommonProjections.values()) unsubscribe();
             pendingCommonProjections.clear();
@@ -100,8 +214,7 @@ window.config = {
             });
           }
           commandsManager.registerCommand('DEFAULT', 'localOpenPreferences', {
-            commandFn: () => openSettings('ohif.userPreferencesModal', 'Preferences',
-              'flex max-w-4xl p-6 flex-col'),
+            commandFn: () => openHotkeyWindow(),
           });
           this._unsubscriptions.push(() => {
             for (const name of ['localPrevSeries', 'localNextSeries', 'localOpenPreferences']) {
@@ -384,8 +497,8 @@ window.config = {
           const settingsMenu = document.createElement('div');
           settingsMenu.dataset.cy = 'local-settings-menu';
           settingsMenu.style.cssText = 'position:fixed;display:none;z-index:1000;min-width:190px;padding:4px;' +
-            'background:var(--ui-variables-bg-popover,#1f1f1f);color:var(--ui-variables-fg,#eee);' +
-            'border:1px solid rgba(127,127,127,.35);border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,.4)';
+            'background:hsl(var(--popover));color:hsl(var(--popover-foreground));' +
+            'border:1px solid hsl(var(--border));border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,.4)';
           const hideSettingsMenu = () => {
             settingsMenu.style.display = 'none';
             settingsMenu.remove();
@@ -398,21 +511,22 @@ window.config = {
           const onSettingsEscape = event => {
             if (event.key === 'Escape') hideSettingsMenu();
           };
-          for (const [label, id, title, className] of [
-            ['Хоткеи (F1)', 'ohif.userPreferencesModal', 'Preferences', 'flex max-w-4xl p-6 flex-col'],
-            ['Тема', 'ohif.appearanceModal', 'Appearance', 'max-w-md'],
-            ['О программе', 'ohif.aboutModal', 'About', 'max-w-md'],
+          for (const entry of [
+            {label: 'Хоткеи (F1)', open: openHotkeyWindow},
+            {label: 'Тема', id: 'ohif.appearanceModal', title: 'Appearance', className: 'max-w-md'},
+            {label: 'О программе', id: 'ohif.aboutModal', title: 'About', className: 'max-w-md'},
           ]) {
             const item = document.createElement('button');
             item.type = 'button';
-            item.textContent = label;
+            item.textContent = entry.label;
             item.style.cssText = 'display:block;width:100%;padding:7px 10px;text-align:left;border:0;' +
               'border-radius:4px;background:transparent;color:inherit;font:13px system-ui;cursor:pointer';
             item.onmouseenter = () => { item.style.background = 'rgba(127,127,127,.2)'; };
             item.onmouseleave = () => { item.style.background = 'transparent'; };
             item.onclick = () => {
               hideSettingsMenu();
-              openSettings(id, title, className);
+              if (entry.open) entry.open();
+              else openSettings(entry.id, entry.title, entry.className);
             };
             settingsMenu.append(item);
           }
@@ -445,6 +559,7 @@ window.config = {
             clearObserver.disconnect();
             clearInterval(placementTimer);
             hideSettingsMenu();
+            document.querySelector('[data-cy="kddv-hotkeys"]')?.remove();
             clearMeasurementsButton.remove();
             settingsButton.remove();
             for (const {unsubscribe} of clearSubscriptions) unsubscribe();

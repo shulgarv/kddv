@@ -123,11 +123,24 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       return group?.getActivePrimaryMouseButtonTool() === 'StackScroll';
     });
 
-    // F1 opens the hotkey table.
+    // F1 opens the searchable hotkey window.
     await page.keyboard.press('F1');
-    await page.waitForSelector('[role="dialog"]');
-    assert.match(await page.locator('[role="dialog"]').innerText(), /Language/);
+    const hotkeys = page.locator('[data-cy="kddv-hotkeys"]');
+    await hotkeys.waitFor();
+    const allRows = await hotkeys.locator('kbd').count();
+    assert.ok(allRows > 20, `hotkey window lists only ${allRows} bindings`);
+    assert.match(await hotkeys.innerText(), /Open MPR \(F2\)/);
+    const search = hotkeys.locator('input');
+    await search.fill('mpr');
+    const filteredRows = await hotkeys.locator('kbd').count();
+    assert.ok(filteredRows > 0 && filteredRows < allRows, 'search did not filter the list');
+    assert.match(await hotkeys.innerText(), /F2/);
+    await search.fill('shift+.');
+    assert.match(await hotkeys.innerText(), /Next Series/);
+    await search.fill('zzz');
+    assert.match(await hotkeys.innerText(), /Ничего не найдено/);
     await page.keyboard.press('Escape');
+    await hotkeys.waitFor({state: 'detached'});
 
     await page.screenshot({path: 'verification/kddv-ui.png'});
     assert.deepEqual(errors, [], 'page errors');
