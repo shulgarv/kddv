@@ -1138,8 +1138,12 @@ window.config = {
             label: 'Window Level (W)', keys: ['w'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'EllipseROI'},
             label: 'Ellipse (O)', keys: ['o'], isEditable: true},
+          // T belongs to the slab gesture; the rectangle keeps the letter with
+          // Shift, and the Cyrillic alias needs its own hash (see Length below).
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'RectangleROI'},
-            label: 'Rectangle (T)', keys: ['t'], isEditable: true},
+            label: 'Rectangle (Shift+T)', keys: ['shift+t'], isEditable: true},
+          {commandName: 'localMeasureOnce', commandOptions: {toolName: 'RectangleROI', toolGroupId: null},
+            label: 'Rectangle (Shift+Е)', keys: ['shift+е'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'Angle'},
             label: 'Angle (A)', keys: ['a'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'CobbAngle'},
