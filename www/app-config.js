@@ -94,12 +94,15 @@ window.config = {
             }
             const definitions = servicesManager.services.customizationService
               .getCustomization('ohif.hotkeyBindings') || [];
+            // j/k scroll through the timer below, not through Mousetrap, so the
+            // arrow rows carry the extra keys instead of duplicated rows.
+            const scrollAliases = {'Next Image': '↓ / J', 'Previous Image': '↑ / K'};
             const bindings = definitions
               .filter(definition => definition?.keys?.length)
               .map(definition => ({
                 label: definition.label || definition.commandName || '',
                 keys: definition.keys,
-                keyText: formatKeys(definition.keys),
+                keyText: scrollAliases[definition.label] || formatKeys(definition.keys),
               }))
               .sort((left, right) => left.label.localeCompare(right.label, 'ru'));
             const overlay = document.createElement('div');
@@ -318,140 +321,55 @@ window.config = {
             document.removeEventListener('mouseup', onMeasurementMouseUp, true);
             delete commandsManager.getContext('DEFAULT').localMeasureOnce;
           });
-          // Momentary slab control, using the physical J key for both layouts.
-          // Capture before Cornerstone so the existing primary tool stays intact.
-          let slabPointer = null;
-          let slabGesture = null;
-          let slabMouseDown = false;
-          const thinSlab = 0.05; // Cornerstone MINIMUM_SLAB_THICKNESS in this pinned build.
-          // Slab/blend belong to each projection. OHIF's shared LUT snapshot
-          // keeps thickness but omits blend, so carry both with pane position.
-          const getPositionPresentation = cornerstoneViewportService._getPositionPresentation;
-          const setPositionPresentation = cornerstoneViewportService._setPositionPresentation;
-          cornerstoneViewportService._getPositionPresentation = function (viewportId) {
-            const presentation = getPositionPresentation.call(this, viewportId);
-            const viewport = this.getCornerstoneViewport(viewportId);
-            if (presentation && viewport?.type === 'orthographic' &&
-                isMprViewport(viewportGridService.getState().viewports.get(viewportId))) {
-              return {...presentation, localMprSlab: {
-                thickness: viewport.getSlabThickness(), blend: viewport.getBlendMode(),
-              }};
-            }
-            return presentation;
-          };
-          cornerstoneViewportService._setPositionPresentation = function (viewport, presentation) {
-            const result = setPositionPresentation.call(this, viewport, presentation);
-            const slab = presentation?.localMprSlab;
-            if (slab && viewport.type === 'orthographic' &&
-                isMprViewport(viewportGridService.getState().viewports.get(viewport.id))) {
-              const blendChanged = viewport.getBlendMode() !== slab.blend;
-              const thicknessChanged = viewport.getSlabThickness() !== slab.thickness;
-              if (blendChanged) viewport.setBlendMode(slab.blend);
-              if (thicknessChanged) {
-                if (slab.thickness <= thinSlab) viewport.resetSlabThickness();
-                else viewport.setSlabThickness(slab.thickness);
-              }
-              if (blendChanged || thicknessChanged) viewport.render();
-            }
-            return result;
-          };
-          this._unsubscriptions.push(() => {
-            cornerstoneViewportService._getPositionPresentation = getPositionPresentation;
-            cornerstoneViewportService._setPositionPresentation = setPositionPresentation;
-          });
+          // Image scrolling: j/k and the arrows. The OS key repeat waits ~500ms
+          // before the first repeat, which feels like a dead key; scroll once on
+          // keydown and drive the repeat from a timer. Capture phase keeps
+          // Mousetrap's own arrow binding out of the way.
           const editableTarget = event => event.target?.closest?.(
             'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"]');
-          const slabKey = event => event.code === 'KeyJ' || ['j', 'о'].includes(event.key?.toLowerCase());
-          const slabViewportAt = point => {
-            if (!point || commonLayout) return;
-            for (const [id, entry] of viewportGridService.getState().viewports) {
-              if (!isMprViewport(entry)) continue;
-              const viewport = cornerstoneViewportService.getCornerstoneViewport(id);
-              const rect = viewport?.element.getBoundingClientRect();
-              if (viewport?.type === 'orthographic' && viewport.getImageData() &&
-                  point.x >= rect.left && point.x < rect.right &&
-                  point.y >= rect.top && point.y < rect.bottom) return viewport;
-            }
+          const scrollKeys = {arrowdown: 1, j: 1, 'о': 1, arrowup: -1, k: -1, 'л': -1};
+          const scrollStep = 200;   // hold longer than this and the repeat starts
+          const scrollEvery = 45;   // repeat period while the key is held
+          let scrollTimer = null;
+          const stopScroll = () => {
+            clearTimeout(scrollTimer);
+            clearInterval(scrollTimer);
+            scrollTimer = null;
           };
-          const finishSlabGesture = () => {
-            const viewport = slabGesture?.viewport;
-            slabGesture = null;
-            if (viewport && cornerstoneViewportService.getCornerstoneViewport(viewport.id) === viewport) {
-              cornerstoneViewportService.storePresentation({viewportId: viewport.id});
-            }
-          };
-          const onSlabKeyDown = event => {
-            if (!slabKey(event) || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
-                event.isComposing || editableTarget(event) ||
-                document.querySelector('[role="dialog"]')) return;
-            const viewport = slabViewportAt(slabPointer);
-            if (!slabGesture && (!viewport || slabPointer.buttons)) return;
+          const scrollOnce = direction => commandsManager.runCommand(
+            direction > 0 ? 'nextImage' : 'previousImage');
+          const onScrollKeyDown = event => {
+            const direction = scrollKeys[event.key?.toLowerCase()];
+            if (!direction || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+                event.isComposing || editableTarget(event) || document.querySelector('[role="dialog"]')) return;
             event.preventDefault();
             event.stopImmediatePropagation();
-            if (slabGesture || event.repeat) return;
-            const {dimensions, spacing} = viewport.getImageData();
-            slabGesture = {viewport, y: slabPointer.y,
-              max: Math.hypot(...dimensions.map((size, i) => size * spacing[i]))};
-            viewportGridService.setActiveViewportId(viewport.id);
+            // `event.repeat` means the OS already timed this one; the timer owns it.
+            if (event.repeat) return;
+            stopScroll();
+            scrollOnce(direction);
+            scrollTimer = setTimeout(() => {
+              scrollOnce(direction);
+              scrollTimer = setInterval(() => scrollOnce(direction), scrollEvery);
+            }, scrollStep);
           };
-          const onSlabKeyUp = event => {
-            if (!slabKey(event) || !slabGesture) return;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            finishSlabGesture();
+          const onScrollKeyUp = event => {
+            if (!scrollKeys[event.key?.toLowerCase()]) return;
+            stopScroll();
           };
-          const onSlabMove = event => {
-            slabPointer = {x: event.clientX, y: event.clientY, buttons: event.buttons};
-            if (!slabGesture) return;
-            const {viewport, max, y} = slabGesture;
-            const state = viewportGridService.getState();
-            if (commonLayout || !isMprViewport(state.viewports.get(viewport.id)) ||
-                cornerstoneViewportService.getCornerstoneViewport(viewport.id) !== viewport ||
-                document.querySelector('[role="dialog"]')) {
-              finishSlabGesture();
-              return;
-            }
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            slabGesture.y = event.clientY;
-            const thickness = Math.max(thinSlab, Math.min(max,
-              viewport.getSlabThickness() + (y - event.clientY) * 0.25));
-            // BlendModes: COMPOSITE = 0, MAXIMUM_INTENSITY_BLEND = 1.
-            viewport.setBlendMode(thickness <= thinSlab ? 0 : 1);
-            if (thickness <= thinSlab) viewport.resetSlabThickness();
-            else viewport.setSlabThickness(thickness);
-            viewport.render();
-          };
-          const onSlabMouseDown = event => {
-            slabPointer = {x: event.clientX, y: event.clientY, buttons: event.buttons};
-            if (!slabGesture || event.button !== 0) return;
-            slabMouseDown = true;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-          };
-          const onSlabMouseUp = event => {
-            slabPointer = {x: event.clientX, y: event.clientY, buttons: event.buttons};
-            if (!slabMouseDown || event.button !== 0) return;
-            slabMouseDown = false;
-            event.preventDefault();
-            event.stopImmediatePropagation();
-          };
-          const cancelSlabGesture = () => {
-            finishSlabGesture();
-            slabMouseDown = false;
-            slabPointer = null;
-          };
-          const onSlabVisibility = () => {if (document.hidden) cancelSlabGesture();};
-          const slabListeners = [['keydown', onSlabKeyDown], ['keyup', onSlabKeyUp],
-            ['mousemove', onSlabMove], ['mousedown', onSlabMouseDown], ['mouseup', onSlabMouseUp]];
-          for (const [name, listener] of slabListeners) document.addEventListener(name, listener, true);
-          window.addEventListener('blur', cancelSlabGesture);
-          document.addEventListener('visibilitychange', onSlabVisibility);
+          const onScrollVisibility = () => {if (document.hidden) stopScroll();};
+          for (const [name, listener] of [['keydown', onScrollKeyDown], ['keyup', onScrollKeyUp]]) {
+            document.addEventListener(name, listener, true);
+          }
+          window.addEventListener('blur', stopScroll);
+          document.addEventListener('visibilitychange', onScrollVisibility);
           this._unsubscriptions.push(() => {
-            cancelSlabGesture();
-            for (const [name, listener] of slabListeners) document.removeEventListener(name, listener, true);
-            window.removeEventListener('blur', cancelSlabGesture);
-            document.removeEventListener('visibilitychange', onSlabVisibility);
+            stopScroll();
+            for (const [name, listener] of [['keydown', onScrollKeyDown], ['keyup', onScrollKeyUp]]) {
+              document.removeEventListener(name, listener, true);
+            }
+            window.removeEventListener('blur', stopScroll);
+            document.removeEventListener('visibilitychange', onScrollVisibility);
           });
           // The pinned SidePanel has no action slot. Place a real button beside
           // its panel selectors, and reattach when React switches open/closed UI.
@@ -1038,8 +956,6 @@ window.config = {
             label: 'Ellipse (O)', keys: ['o'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'RectangleROI'},
             label: 'Rectangle (T)', keys: ['t'], isEditable: true},
-          {commandName: 'localMeasureOnce', commandOptions: {toolName: 'CircleROI'},
-            label: 'Circle (K)', keys: ['k'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'Angle'},
             label: 'Angle (A)', keys: ['a'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'CobbAngle'},

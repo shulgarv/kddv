@@ -23,48 +23,14 @@ REMOVED_REGISTRATIONS = (
 )
 
 # The stock header renders undo/redo, two dividers, patient info and a settings
-# dropdown. KDDV keeps the patient info only; settings open from the right rail
-# (see app-config.js). Replacing the whole component keeps the remainder of the
-# header layout (centered toolbar slot, sticky nav) intact.
-HEADER = '''function Header_Header({
-  children,
-  isReturnEnabled = true,
-  onClickReturnButton,
-  isSticky = false,
-  WhiteLabeling,
-  PatientInfo,
-  ...props
-}) {
-  // KDDV-UI-PATCH: no undo/redo, no header menu, no dividers.
-  const onClickReturn = () => {
-    if (isReturnEnabled && onClickReturnButton) {
-      onClickReturnButton();
-    }
-  };
-  return /*#__PURE__*/react.createElement(IconPresentationProvider, {
-    size: 'large',
-    IconContainer: ToolButton_ToolButton
-  }, /*#__PURE__*/react.createElement(components_NavBar, Header_extends({
-    isSticky: isSticky
-  }, props), /*#__PURE__*/react.createElement('div', {
-    className: 'relative h-[48px] items-center'
-  }, /*#__PURE__*/react.createElement('div', {
-    className: 'absolute left-0 top-1/2 flex -translate-y-1/2 items-center'
-  }, /*#__PURE__*/react.createElement('div', {
-    className: classnames_default()('mr-3 inline-flex items-center', isReturnEnabled && 'cursor-pointer'),
-    onClick: onClickReturn,
-    'data-cy': 'return-to-work-list'
-  }, isReturnEnabled && /*#__PURE__*/react.createElement(Icons.ArrowLeft, {
-    className: 'text-primary ml-1 h-7 w-7'
-  }), /*#__PURE__*/react.createElement('div', {
-    className: 'ml-1'
-  }, WhiteLabeling?.createLogoComponentFn?.(react, props) || /*#__PURE__*/react.createElement(Icons.OHIFLogo, null)))), /*#__PURE__*/react.createElement('div', {
-    className: 'absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 transform'
-  }, /*#__PURE__*/react.createElement('div', {
-    className: 'flex items-center justify-center space-x-2'
-  }, children)), /*#__PURE__*/react.createElement('div', {
-    className: 'absolute right-0 top-1/2 flex -translate-y-1/2 select-none items-center'
-  }, PatientInfo))));
+# dropdown; KDDV hides all of them (settings open from the right rail, see
+# app-config.js). Without them the bar is an empty 48px strip, so the component
+# renders nothing at all.
+HEADER = '''function Header_Header() {
+  // KDDV-UI-PATCH: the bar carried the logo, undo/redo, patient info and the
+  // settings menu. All of them are gone, so the 48px strip is just empty space;
+  // the viewport grid starts at the top of the window instead.
+  return null;
 }
 '''
 

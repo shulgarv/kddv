@@ -60,9 +60,9 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     // The stock header chrome is gone; settings moved to the right rail.
     assert.equal(await count('[data-cy="undo-btn"]'), 0, 'undo button still present');
     assert.equal(await count('[data-cy="redo-btn"]'), 0, 'redo button still present');
-    const header = page.locator('div.bg-popover.z-20').first();
-    assert.equal(await header.locator('button').count(), 0, 'header still renders buttons');
-    assert.equal((await header.innerText()).trim(), '', 'header still shows content');
+    // The header bar is gone entirely: its content is disabled, so the strip
+    // would only waste 48px above the viewport.
+    assert.equal(await page.locator('div.bg-popover.z-20').count(), 0, 'empty header bar is still there');
     assert.equal(await count('[data-cy="Layout"]'), 0, 'toolbar Layout button still present');
     assert.equal(await count('[data-cy="MoreTools"]'), 0, 'MoreTools still present');
     assert.equal(await count('[data-cy="orientationMenu"]'), 0, 'orientation menu still present');
@@ -84,6 +84,36 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     await page.keyboard.press('Alt+1');
     await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 1);
     assert.equal(await panes(), 1, 'Alt+1 did not restore a single pane');
+
+    // Scrolling: j/k (both layouts) and the arrows. A tap moves one image, a
+    // held key repeats from the timer instead of the ~500ms OS key repeat.
+    const imageIndex = () => page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      return services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId).getCurrentImageIdIndex();
+    });
+    const waitForIndex = expected => page.waitForFunction(expected => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      return services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId).getCurrentImageIdIndex() === expected;
+    }, expected);
+    const startIndex = await imageIndex();
+    await page.keyboard.press('j');
+    await waitForIndex(startIndex + 1);
+    // Cyrillic layout: the same physical key arrives as 'л'.
+    await page.evaluate(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', {key: 'л', code: 'KeyK', bubbles: true}));
+      document.dispatchEvent(new KeyboardEvent('keyup', {key: 'л', code: 'KeyK', bubbles: true}));
+    });
+    await waitForIndex(startIndex);
+    const heldFrom = await imageIndex();
+    await page.keyboard.down('ArrowDown');
+    await page.waitForTimeout(500);
+    await page.keyboard.up('ArrowDown');
+    const heldAdvanced = (await imageIndex()) - heldFrom;
+    assert.ok(heldAdvanced >= 3, `holding ArrowDown advanced only ${heldAdvanced} images`);
+    await page.keyboard.press('ArrowUp');
+    assert.equal(await imageIndex(), heldFrom + heldAdvanced - 1, 'ArrowUp must step back one image');
 
     const firstSeries = await series();
     // The viewer opens the last series of the study, so "previous" is the
