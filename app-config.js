@@ -37,6 +37,12 @@ function localMprVolumeDecimationFactor(imageIds, getMetadata, capabilities,
 window.config = {
   name: 'Local DICOM',
   routerBasename: '/',
+  // KDDV: no product logo — the header carries only patient data and controls.
+  // Returning a Fragment keeps the layout slot empty instead of falling back
+  // to the built-in OHIF wordmark (the header uses `logo || <OHIFLogo/>`).
+  whiteLabeling: {
+    createLogoComponentFn: React => React.createElement(React.Fragment),
+  },
   // Keep one-off measurements temporary without asking to track each series.
   measurementTrackingMode: 'none',
   extensions: [],
@@ -72,6 +78,20 @@ window.config = {
           const isMprViewport = viewport => viewport?.viewportOptions.toolGroupId === 'mpr';
           const isMprOneUp = state => state.layout.numRows === 1 && state.layout.numCols === 1 &&
             isMprViewport(state.viewports.get(state.activeViewportId));
+          // Series switching needs its own command names: HotkeysManager hashes
+          // commandName + commandOptions, so a second binding for
+          // `updateViewportDisplaySet` would replace PageUp/PageDown instead of
+          // adding an alias.
+          for (const [name, direction] of [['localPrevSeries', -1], ['localNextSeries', 1]]) {
+            commandsManager.registerCommand('DEFAULT', name, {
+              commandFn: () => commandsManager.runCommand('updateViewportDisplaySet', {direction}),
+            });
+          }
+          this._unsubscriptions.push(() => {
+            for (const name of ['localPrevSeries', 'localNextSeries']) {
+              delete commandsManager.getContext('DEFAULT')[name];
+            }
+          });
           // D/E arm one measurement. Completion is distinct from annotation
           // creation (mouse down), updates, and restoring measurements with Undo.
           const {cornerstone, cornerstoneTools} = context.extensionManager.getModuleEntry(
@@ -765,14 +785,32 @@ window.config = {
   },
   customizationService: {
     global: {
+      // KDDV: the whole primary toolbar and every viewport corner menu are off.
+      // Toolbar returns null for an empty section, so nothing is left to draw.
+      toolbarSections: {
+        primary: [],
+        'viewportActionMenu.topLeft': [],
+        'viewportActionMenu.topRight': [],
+        'viewportActionMenu.bottomLeft': [],
+        'viewportActionMenu.bottomMiddle': [],
+        AdvancedRenderingControls: [],
+        MeasurementTools: [],
+        MoreTools: [],
+      },
+      // Segmentation is not used; the right rail keeps Measurements (it also
+      // hosts the local "clear all" button).
+      rightPanels: ['@ohif/extension-measurement-tracking.panelModule.trackedMeasurements'],
       'ohif.hotkeyBindings': {
         $apply: bindings => [
           ...bindings.filter(binding => !((binding.commandName === 'setToolActive' &&
-            binding.commandOptions?.toolName === 'CircularBrush') ||
+            ['CircularBrush', 'CircularEraser'].includes(binding.commandOptions?.toolName)) ||
+            ['addNewSegment', 'increaseBrushSize', 'decreaseBrushSize',
+              'interpolateScrollForMarkerLabelmap'].includes(binding.commandName) ||
             binding.commandOptions?.toolName === 'Crosshairs' ||
             binding.commandOptions?.itemId === 'Crosshairs' ||
             binding.commandOptions?.value === 'Crosshairs' ||
-            binding.keys?.some(key => ['f2', 'f3', 'j', 'о', 'd', 'в', 'e', 'у'].includes(key.toLowerCase())))),
+            binding.keys?.some(key => ['f2', 'f3', 'j', 'о', 'd', 'в', 'e', 'у',
+              'a', 'n', '[', ']'].includes(key.toLowerCase())))),
           {commandName: 'localOpenMpr', label: 'Open MPR (F2)', keys: ['f2'], isEditable: true},
           {commandName: 'localToggleMprCrosshairs', label: 'Toggle MPR Crosshairs (F3)',
             keys: ['f3'], isEditable: true},
@@ -790,6 +828,33 @@ window.config = {
             label: 'Freehand ROI (E)', keys: ['e'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'PlanarFreehandROI', toolGroupId: null},
             label: 'Freehand ROI (У)', keys: ['у'], isEditable: true},
+          // Tools that lost their toolbar button keep a keyboard path.
+          {commandName: 'setToolActive', commandOptions: {toolName: 'WindowLevel'},
+            label: 'Window Level (W)', keys: ['w'], isEditable: true},
+          {commandName: 'localMeasureOnce', commandOptions: {toolName: 'EllipseROI'},
+            label: 'Ellipse (O)', keys: ['o'], isEditable: true},
+          {commandName: 'localMeasureOnce', commandOptions: {toolName: 'RectangleROI'},
+            label: 'Rectangle (T)', keys: ['t'], isEditable: true},
+          {commandName: 'localMeasureOnce', commandOptions: {toolName: 'CircleROI'},
+            label: 'Circle (K)', keys: ['k'], isEditable: true},
+          {commandName: 'localMeasureOnce', commandOptions: {toolName: 'Angle'},
+            label: 'Angle (A)', keys: ['a'], isEditable: true},
+          {commandName: 'localMeasureOnce', commandOptions: {toolName: 'CobbAngle'},
+            label: 'Cobb Angle (Shift+A)', keys: ['shift+a'], isEditable: true},
+          // Layout used to be a toolbar button only. Alt+1 leaves MPR: the
+          // command override resets the MPR state to a common layout.
+          {commandName: 'setViewportGridLayout', commandOptions: {numRows: 1, numCols: 1},
+            label: 'Layout 1x1 (Alt+1)', keys: ['alt+1'], isEditable: true},
+          {commandName: 'setViewportGridLayout', commandOptions: {numRows: 1, numCols: 2},
+            label: 'Layout 1x2 (Alt+2)', keys: ['alt+2'], isEditable: true},
+          {commandName: 'setViewportGridLayout', commandOptions: {numRows: 2, numCols: 2},
+            label: 'Layout 2x2 (Alt+3)', keys: ['alt+3'], isEditable: true},
+          // Physical comma/period with Shift: "<" and ">" on a Latin layout,
+          // "Б" and "Ю" on a Cyrillic one, so one binding serves both.
+          {commandName: 'localPrevSeries', label: 'Previous Series (Shift+<)',
+            keys: ['shift+,'], isEditable: true},
+          {commandName: 'localNextSeries', label: 'Next Series (Shift+>)',
+            keys: ['shift+.'], isEditable: true},
         ],
       },
     },
