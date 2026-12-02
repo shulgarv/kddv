@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import split_volume_texture
+import kddv_ui
 from viewer_ui import patch_ui_bundle
 
 ROOT = Path(__file__).resolve().parent
@@ -21,7 +22,7 @@ def apply():
                      PATCH_DIR / 'async-un-sequence.js', ROOT / 'viewer_ui.py',
                      PATCH_DIR / 'compact-studies.js', PATCH_DIR / 'un-numeric-length.js',
                      PATCH_DIR / 'async-group-length.js',
-                     ROOT / 'split_volume_texture.py']
+                     ROOT / 'split_volume_texture.py', ROOT / 'kddv_ui.py']
     patch_sources.extend(sorted((PATCH_DIR / 'vendor').iterdir()))
     source_hash = hashlib.sha256(b''.join(p.read_bytes() for p in patch_sources)).hexdigest()
     record = PATCH_DIR / 'installed-patch.json'
@@ -145,10 +146,10 @@ def apply():
     if not backup.exists():
         backup.write_bytes(gzip.compress(original, mtime=0))
     source = split_volume_texture.patch_bundle(source)
+    source = kddv_ui.patch(source)
     patched = patch_ui_bundle(source).encode('utf-8')
     zip_module = (PATCH_DIR / 'local-zip.js').read_bytes()
     (ROOT / 'www' / 'local-zip.js').write_bytes(zip_module)
-    (ROOT / 'www' / 'local-zip.js.gz').write_bytes(gzip.compress(zip_module, mtime=0))
     vendor = ROOT / 'www' / 'vendor'
     vendor.mkdir(exist_ok=True)
     for asset in (PATCH_DIR / 'vendor').iterdir():
@@ -156,7 +157,6 @@ def apply():
     temporary = BUNDLE.with_suffix('.js.tmp')
     temporary.write_bytes(patched)
     temporary.replace(BUNDLE)
-    BUNDLE.with_suffix('.js.gz').write_bytes(gzip.compress(patched, mtime=0))
     record.write_text(json.dumps({'version': '3.13.12', 'source_sha256': source_hash,
                                   'original_sha256': original_hash,
                                   'patched_sha256': hashlib.sha256(patched).hexdigest()}, indent=2) + '\n')

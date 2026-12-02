@@ -55,6 +55,18 @@ window.config = {
           const {commandsManager, servicesManager} = context;
           const {viewportGridService, cornerstoneViewportService, toolGroupService,
             hangingProtocolService} = servicesManager.services;
+          // The stock header menu is removed by kddv_ui.py. Open the same
+          // modals from the right rail gear and from F1 instead.
+          const openSettings = (customizationId, fallbackTitle, fallbackClassName) => {
+            const {customizationService, uiModalService} = servicesManager.services;
+            const content = customizationService.getCustomization(customizationId);
+            if (!content) return;
+            uiModalService.show({
+              content,
+              title: content.title ?? fallbackTitle,
+              containerClassName: content.containerClassName ?? fallbackClassName,
+            });
+          };
           let mprOneUpViewports = null;
           let switchingMprProjection = false;
           let commonLayout = false;
@@ -87,8 +99,12 @@ window.config = {
               commandFn: () => commandsManager.runCommand('updateViewportDisplaySet', {direction}),
             });
           }
+          commandsManager.registerCommand('DEFAULT', 'localOpenPreferences', {
+            commandFn: () => openSettings('ohif.userPreferencesModal', 'Preferences',
+              'flex max-w-4xl p-6 flex-col'),
+          });
           this._unsubscriptions.push(() => {
-            for (const name of ['localPrevSeries', 'localNextSeries']) {
+            for (const name of ['localPrevSeries', 'localNextSeries', 'localOpenPreferences']) {
               delete commandsManager.getContext('DEFAULT')[name];
             }
           });
@@ -346,19 +362,91 @@ window.config = {
           };
           const placeClearMeasurements = () => {
             const selector = document.querySelector('[data-cy="trackedMeasurements-btn"]');
-            const holder = selector?.closest('button')?.parentElement;
-            if (holder && clearMeasurementsButton.parentElement !== holder) holder.append(clearMeasurementsButton);
+            // The collapsed rail renders the tab as a button, the expanded
+            // panel as a div: fall back to the tab's own parent.
+            const holder = selector?.closest('button')?.parentElement || selector?.parentElement;
+            if (!holder) return;
+            if (clearMeasurementsButton.parentElement !== holder) holder.append(clearMeasurementsButton);
+            if (settingsButton.parentElement !== holder) holder.append(settingsButton);
+          };
+          // Settings live next to the measurements trash: the header menu is
+          // gone, but About/Preferences/Appearance must stay reachable.
+          const settingsButton = document.createElement('button');
+          settingsButton.type = 'button';
+          settingsButton.dataset.cy = 'local-settings-btn';
+          settingsButton.setAttribute('aria-label', 'Настройки');
+          settingsButton.title = 'Настройки: хоткеи, тема, о программе';
+          settingsButton.className = 'text-primary hover:bg-primary/20 rounded flex items-center justify-center';
+          settingsButton.style.cssText = 'width:24px;height:28px;flex-shrink:0';
+          settingsButton.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" ' +
+            'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+            '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>';
+          const settingsMenu = document.createElement('div');
+          settingsMenu.dataset.cy = 'local-settings-menu';
+          settingsMenu.style.cssText = 'position:fixed;display:none;z-index:1000;min-width:190px;padding:4px;' +
+            'background:var(--ui-variables-bg-popover,#1f1f1f);color:var(--ui-variables-fg,#eee);' +
+            'border:1px solid rgba(127,127,127,.35);border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,.4)';
+          const hideSettingsMenu = () => {
+            settingsMenu.style.display = 'none';
+            settingsMenu.remove();
+            document.removeEventListener('mousedown', onSettingsOutside, true);
+            document.removeEventListener('keydown', onSettingsEscape, true);
+          };
+          const onSettingsOutside = event => {
+            if (!settingsMenu.contains(event.target) && event.target !== settingsButton) hideSettingsMenu();
+          };
+          const onSettingsEscape = event => {
+            if (event.key === 'Escape') hideSettingsMenu();
+          };
+          for (const [label, id, title, className] of [
+            ['Хоткеи (F1)', 'ohif.userPreferencesModal', 'Preferences', 'flex max-w-4xl p-6 flex-col'],
+            ['Тема', 'ohif.appearanceModal', 'Appearance', 'max-w-md'],
+            ['О программе', 'ohif.aboutModal', 'About', 'max-w-md'],
+          ]) {
+            const item = document.createElement('button');
+            item.type = 'button';
+            item.textContent = label;
+            item.style.cssText = 'display:block;width:100%;padding:7px 10px;text-align:left;border:0;' +
+              'border-radius:4px;background:transparent;color:inherit;font:13px system-ui;cursor:pointer';
+            item.onmouseenter = () => { item.style.background = 'rgba(127,127,127,.2)'; };
+            item.onmouseleave = () => { item.style.background = 'transparent'; };
+            item.onclick = () => {
+              hideSettingsMenu();
+              openSettings(id, title, className);
+            };
+            settingsMenu.append(item);
+          }
+          settingsButton.onclick = event => {
+            event.stopPropagation();
+            if (settingsMenu.parentElement) {
+              hideSettingsMenu();
+              return;
+            }
+            const rect = settingsButton.getBoundingClientRect();
+            document.body.append(settingsMenu);
+            settingsMenu.style.display = 'block';
+            settingsMenu.style.right = `${document.documentElement.clientWidth - rect.left + 6}px`;
+            settingsMenu.style.top = `${Math.max(8, rect.top - 4)}px`;
+            document.addEventListener('mousedown', onSettingsOutside, true);
+            document.addEventListener('keydown', onSettingsEscape, true);
           };
           const clearObserver = new MutationObserver(placeClearMeasurements);
           clearObserver.observe(document.body, {childList: true, subtree: true});
           placeClearMeasurements();
+          // React replaces the whole tab bar when the panel opens, and the
+          // childList callback can run before the new bar is in the document.
+          // A light periodic retry keeps the buttons attached in both states.
+          const placementTimer = setInterval(placeClearMeasurements, 500);
           refreshClearMeasurements();
           const clearSubscriptions = ['MEASUREMENT_ADDED', 'MEASUREMENT_REMOVED', 'MEASUREMENTS_CLEARED',
             'RAW_MEASUREMENT_ADDED', 'MEASUREMENT_UPDATED'].map(name =>
             measurementService.subscribe(measurementService.EVENTS[name], refreshClearMeasurements));
           this._unsubscriptions.push(() => {
             clearObserver.disconnect();
+            clearInterval(placementTimer);
+            hideSettingsMenu();
             clearMeasurementsButton.remove();
+            settingsButton.remove();
             for (const {unsubscribe} of clearSubscriptions) unsubscribe();
           });
           // Native Crosshairs requires multiple mounted viewports. Keep its
@@ -855,6 +943,8 @@ window.config = {
             keys: ['shift+,'], isEditable: true},
           {commandName: 'localNextSeries', label: 'Next Series (Shift+>)',
             keys: ['shift+.'], isEditable: true},
+          {commandName: 'localOpenPreferences', label: 'Open hotkeys (F1)',
+            keys: ['f1'], isEditable: true},
         ],
       },
     },

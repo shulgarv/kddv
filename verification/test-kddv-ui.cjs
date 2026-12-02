@@ -1,0 +1,140 @@
+// Run: OHIF_PLAYWRIGHT_PATH=/path/to/playwright node verification/test-kddv-ui.cjs <two-series-folder>
+// Guards the KDDV shell: no header buttons, no toolbar, no corner menus,
+// settings on the right rail, and the keyboard-only paths (Alt+1/2/3, Shift+< >, W/B).
+const {chromium} = require(process.env.OHIF_PLAYWRIGHT_PATH || 'playwright');
+const assert = require('node:assert/strict');
+const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
+
+(async () => {
+  const browser = await chromium.launch({executablePath: process.env.OHIF_CHROMIUM_PATH || '/usr/bin/chromium', args: [
+    '--disable-dev-shm-usage', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
+  ]});
+  try {
+    const page = await browser.newPage({viewport: {width: 1400, height: 1000}});
+    page.setDefaultTimeout(20000);
+    const errors = [];
+    const external = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    page.on('request', request => {
+      if (/^https?:/.test(request.url()) && !request.url().startsWith('http://127.0.0.1:3000/')) {
+        external.push(request.url());
+      }
+    });
+    // Expose the live services without touching the shipped config.
+    await page.route('**/app-config.js', async route => {
+      const response = await route.fetch();
+      const source = await response.text();
+      await route.fulfill({response, body: source + `
+        const config = window.config.modesConfiguration['@ohif/mode-longitudinal'].initToolGroups;
+        const apply = config.$apply;
+        config.$apply = initialize => {
+          const configured = apply(initialize);
+          return function (context) {
+            window.__ohifTestContext = context;
+            const service = context.servicesManager.services.cornerstoneViewportService;
+            return configured.call(this, context, service);
+          };
+        };
+      `});
+    });
+    await page.goto('http://127.0.0.1:3000/localbasic', {waitUntil: 'networkidle'});
+    await page.locator('input[webkitdirectory]').setInputFiles(fixture);
+    await page.waitForFunction(() => {
+      const services = window.__ohifTestContext?.servicesManager.services;
+      const viewport = services?.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId);
+      return viewport?.getImageIds?.().length === 64;
+    });
+
+    const count = selector => page.locator(selector).count();
+    const panes = () => count('[data-cy="viewport-pane"]');
+    const series = () => page.evaluate(() => {
+      const {viewportGridService} = window.__ohifTestContext.servicesManager.services;
+      const state = viewportGridService.getState();
+      return state.viewports.get(state.activeViewportId).displaySetInstanceUIDs.join(',');
+    });
+
+    // The stock header chrome is gone; settings moved to the right rail.
+    assert.equal(await count('[data-cy="undo-btn"]'), 0, 'undo button still present');
+    assert.equal(await count('[data-cy="redo-btn"]'), 0, 'redo button still present');
+    assert.equal(await count('header button'), 0, 'header still renders buttons');
+    assert.equal(await count('[data-cy="Layout"]'), 0, 'toolbar Layout button still present');
+    assert.equal(await count('[data-cy="MoreTools"]'), 0, 'MoreTools still present');
+    assert.equal(await count('[data-cy="orientationMenu"]'), 0, 'orientation menu still present');
+    assert.equal(await count('[data-cy="windowLevelMenu"]'), 0, 'window level menu still present');
+    assert.equal(await count('[data-cy="local-settings-btn"]'), 1, 'settings button missing');
+    assert.equal(await count('[data-cy="local-clear-measurements-btn"]'), 1, 'clear button missing');
+
+    // Settings menu keeps the three stock entries reachable.
+    await page.click('[data-cy="local-settings-btn"]');
+    const items = await page.locator('[data-cy="local-settings-menu"] button').allTextContents();
+    assert.deepEqual(items, ['Хоткеи (F1)', 'Тема', 'О программе']);
+    await page.keyboard.press('Escape');
+
+    // Keyboard paths that replaced toolbar controls.
+    await page.keyboard.press('Alt+2');
+    await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 2);
+    await page.keyboard.press('Alt+3');
+    await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 4);
+    await page.keyboard.press('Alt+1');
+    await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 1);
+    assert.equal(await panes(), 1, 'Alt+1 did not restore a single pane');
+
+    const firstSeries = await series();
+    // The viewer opens the last series of the study, so "previous" is the
+    // direction that is guaranteed to move; "next" then returns.
+    await page.keyboard.press('Shift+Comma');
+    await page.waitForFunction(previous => {
+      const {viewportGridService} = window.__ohifTestContext.servicesManager.services;
+      const state = viewportGridService.getState();
+      return state.viewports.get(state.activeViewportId).displaySetInstanceUIDs.join(',') !== previous;
+    }, firstSeries);
+    const secondSeries = await series();
+    assert.notEqual(secondSeries, firstSeries, 'Shift+< did not switch series');
+    await page.keyboard.press('Shift+Period');
+    await page.waitForFunction(previous => {
+      const {viewportGridService} = window.__ohifTestContext.servicesManager.services;
+      const state = viewportGridService.getState();
+      return state.viewports.get(state.activeViewportId).displaySetInstanceUIDs.join(',') !== previous;
+    }, secondSeries);
+    assert.equal(await series(), firstSeries, 'Shift+> did not switch back');
+
+    const activeTool = () => page.evaluate(() => {
+      const {viewportGridService, toolGroupService} = window.__ohifTestContext.servicesManager.services;
+      const group = toolGroupService.getToolGroupForViewport(viewportGridService.getState().activeViewportId);
+      return group?.getActivePrimaryMouseButtonTool();
+    });
+    await page.keyboard.press('w');
+    await page.waitForFunction(() => {
+      const {viewportGridService, toolGroupService} = window.__ohifTestContext.servicesManager.services;
+      const group = toolGroupService.getToolGroupForViewport(viewportGridService.getState().activeViewportId);
+      return group?.getActivePrimaryMouseButtonTool() === 'WindowLevel';
+    });
+    assert.equal(await activeTool(), 'WindowLevel', 'W did not activate Window Level');
+    await page.keyboard.press('b');
+    await page.waitForFunction(() => {
+      const {viewportGridService, toolGroupService} = window.__ohifTestContext.servicesManager.services;
+      const group = toolGroupService.getToolGroupForViewport(viewportGridService.getState().activeViewportId);
+      return group?.getActivePrimaryMouseButtonTool() === 'StackScroll';
+    });
+
+    // F1 opens the hotkey table.
+    await page.keyboard.press('F1');
+    await page.waitForSelector('[role="dialog"]');
+    assert.match(await page.locator('[role="dialog"]').innerText(), /Language/);
+    await page.keyboard.press('Escape');
+
+    await page.screenshot({path: 'verification/kddv-ui.png'});
+    assert.deepEqual(errors, [], 'page errors');
+    assert.deepEqual(external, [], 'external requests');
+    console.log(JSON.stringify({result: 'PASS', panes: await panes(), series: await series()}));
+  } finally {
+    await browser.close();
+  }
+})().catch(error => {
+  console.error(error);
+  process.exit(1);
+});

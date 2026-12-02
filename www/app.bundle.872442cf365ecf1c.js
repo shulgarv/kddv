@@ -50581,14 +50581,8 @@ window.extensions = pluginImports_extensions;
 window.modes = pluginImports_modes;
 pluginImports_extensions.push("@ohif/extension-default");
 pluginImports_extensions.push("@ohif/extension-cornerstone");
-pluginImports_extensions.push("@ohif/extension-ultrasound-pleura-bline");
 pluginImports_modes.push("@ohif/mode-longitudinal");
 pluginImports_modes.push("@ohif/mode-basic");
-pluginImports_modes.push("@ohif/mode-segmentation");
-pluginImports_modes.push("@ohif/mode-tmtv");
-pluginImports_modes.push("@ohif/mode-microscopy");
-pluginImports_modes.push("@ohif/mode-preclinical-4d");
-pluginImports_modes.push("@ohif/mode-ultrasound-pleura-bline");
 
 // Add a dynamic runtime loader
 async function loadModule(module) {
@@ -241412,75 +241406,45 @@ function Header_extends() { return Header_extends = Object.assign ? Object.assig
 
 function Header_Header({
   children,
-  menuOptions,
   isReturnEnabled = true,
   onClickReturnButton,
   isSticky = false,
   WhiteLabeling,
   PatientInfo,
-  UndoRedo,
-  Secondary,
   ...props
 }) {
+  // KDDV-UI-PATCH: no undo/redo, no header menu, no dividers.
   const onClickReturn = () => {
     if (isReturnEnabled && onClickReturnButton) {
       onClickReturnButton();
     }
   };
   return /*#__PURE__*/react.createElement(IconPresentationProvider, {
-    size: "large",
+    size: 'large',
     IconContainer: ToolButton_ToolButton
   }, /*#__PURE__*/react.createElement(components_NavBar, Header_extends({
     isSticky: isSticky
-  }, props), /*#__PURE__*/react.createElement("div", {
-    className: "relative h-[48px] items-center"
-  }, /*#__PURE__*/react.createElement("div", {
-    className: "absolute left-0 top-1/2 flex -translate-y-1/2 items-center"
-  }, /*#__PURE__*/react.createElement("div", {
+  }, props), /*#__PURE__*/react.createElement('div', {
+    className: 'relative h-[48px] items-center'
+  }, /*#__PURE__*/react.createElement('div', {
+    className: 'absolute left-0 top-1/2 flex -translate-y-1/2 items-center'
+  }, /*#__PURE__*/react.createElement('div', {
     className: classnames_default()('mr-3 inline-flex items-center', isReturnEnabled && 'cursor-pointer'),
     onClick: onClickReturn,
-    "data-cy": "return-to-work-list"
+    'data-cy': 'return-to-work-list'
   }, isReturnEnabled && /*#__PURE__*/react.createElement(Icons.ArrowLeft, {
-    className: "text-primary ml-1 h-7 w-7"
-  }), /*#__PURE__*/react.createElement("div", {
-    className: "ml-1"
-  }, WhiteLabeling?.createLogoComponentFn?.(react, props) || /*#__PURE__*/react.createElement(Icons.OHIFLogo, null)))), /*#__PURE__*/react.createElement("div", {
-    className: "absolute top-1/2 left-[250px] h-8 -translate-y-1/2"
-  }, Secondary), /*#__PURE__*/react.createElement("div", {
-    className: "absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 transform"
-  }, /*#__PURE__*/react.createElement("div", {
-    className: "flex items-center justify-center space-x-2"
-  }, children)), /*#__PURE__*/react.createElement("div", {
-    className: "absolute right-0 top-1/2 flex -translate-y-1/2 select-none items-center"
-  }, UndoRedo, /*#__PURE__*/react.createElement("div", {
-    className: "border-muted mx-1.5 h-[25px] border-r"
-  }), PatientInfo, /*#__PURE__*/react.createElement("div", {
-    className: "border-muted mx-1.5 h-[25px] border-r"
-  }), /*#__PURE__*/react.createElement("div", {
-    className: "flex-shrink-0"
-  }, /*#__PURE__*/react.createElement(DropdownMenu_DropdownMenu, null, /*#__PURE__*/react.createElement(DropdownMenu_DropdownMenuTrigger, {
-    asChild: true
-  }, /*#__PURE__*/react.createElement(Button_Button, {
-    variant: "ghost",
-    size: "icon",
-    className: "text-primary hover:bg-muted mt-2 h-full w-full"
-  }, /*#__PURE__*/react.createElement(Icons.GearSettings, null))), /*#__PURE__*/react.createElement(DropdownMenu_DropdownMenuContent, {
-    align: "end"
-  }, menuOptions.map((option, index) => {
-    const IconComponent = option.icon ? Icons[option.icon] : null;
-    return /*#__PURE__*/react.createElement(DropdownMenu_DropdownMenuItem, {
-      key: index,
-      onSelect: option.onClick,
-      className: "flex items-center gap-2 py-2"
-    }, IconComponent && /*#__PURE__*/react.createElement("span", {
-      className: "flex h-4 w-4 items-center justify-center"
-    }, /*#__PURE__*/react.createElement(Icons.ByName, {
-      name: option.icon
-    })), /*#__PURE__*/react.createElement("span", {
-      className: "flex-1"
-    }, option.title));
-  }))))))));
+    className: 'text-primary ml-1 h-7 w-7'
+  }), /*#__PURE__*/react.createElement('div', {
+    className: 'ml-1'
+  }, WhiteLabeling?.createLogoComponentFn?.(react, props) || /*#__PURE__*/react.createElement(Icons.OHIFLogo, null)))), /*#__PURE__*/react.createElement('div', {
+    className: 'absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 transform'
+  }, /*#__PURE__*/react.createElement('div', {
+    className: 'flex items-center justify-center space-x-2'
+  }, children)), /*#__PURE__*/react.createElement('div', {
+    className: 'absolute right-0 top-1/2 flex -translate-y-1/2 select-none items-center'
+  }, PatientInfo))));
 }
+
 /* export default */ const components_Header_Header = (Header_Header);
 ;// CONCATENATED MODULE: ../../ui-next/src/components/Header/index.js
 
