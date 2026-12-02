@@ -60,7 +60,9 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     // The stock header chrome is gone; settings moved to the right rail.
     assert.equal(await count('[data-cy="undo-btn"]'), 0, 'undo button still present');
     assert.equal(await count('[data-cy="redo-btn"]'), 0, 'redo button still present');
-    assert.equal(await count('header button'), 0, 'header still renders buttons');
+    const header = page.locator('div.bg-popover.z-20').first();
+    assert.equal(await header.locator('button').count(), 0, 'header still renders buttons');
+    assert.equal((await header.innerText()).trim(), '', 'header still shows content');
     assert.equal(await count('[data-cy="Layout"]'), 0, 'toolbar Layout button still present');
     assert.equal(await count('[data-cy="MoreTools"]'), 0, 'MoreTools still present');
     assert.equal(await count('[data-cy="orientationMenu"]'), 0, 'orientation menu still present');

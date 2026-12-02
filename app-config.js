@@ -950,6 +950,8 @@ window.config = {
     },
   },
   showStudyList: false,
+  // KDDV: no patient block in the header; identity stays in the DICOM tags.
+  showPatientInfo: 'disabled',
   // Activate another viewport and use the tool with the same mouse press.
   activateViewportBeforeInteraction: false,
   investigationalUseDialog: { option: 'never' },
