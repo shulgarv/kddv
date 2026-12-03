@@ -342,7 +342,13 @@ window.config = {
               --background: 129 48% 30%;
               --muted: 129 48% 30%;
               --popover: 129 48% 30%;
+              /* Gear, trash, Measurements and "Studies →" are text-primary. */
+              --primary: 130 60% 15%;
             }
+            /* Overlay rows sat 34px inside the frame, which read as a second line
+               under the corners; the horizontal offsets stay, they clear the scrollbar. */
+            .viewport-overlay.overlay-top { top: 0.5rem }
+            .viewport-overlay.overlay-bottom { bottom: 0.5rem }
             html[data-kddv-zoom] :has(> div > [data-cy="viewport-pane"][data-is-active="true"]) > div:last-child {
               --highlight: 60 100% 50%;
             }`;
@@ -356,7 +362,9 @@ window.config = {
           const scrollKeys = {arrowdown: 1, j: 1, 'о': 1, arrowup: -1, k: -1, 'л': -1};
           // Ctrl + physical h/j/k/l pans the image: VIM order, layout independent
           // because the code is, while the Cyrillic letters differ per layout.
-          const panKeys = {KeyH: [-1, 0], KeyL: [1, 0], KeyJ: [0, 1], KeyK: [0, -1]};
+          // The signs are inverted on purpose (j pushes the camera down, k up,
+          // h right, l left): that is the direction the user reads as intuitive.
+          const panKeys = {KeyH: [1, 0], KeyL: [-1, 0], KeyJ: [0, -1], KeyK: [0, 1]};
           // Hold longer than this and the repeat starts; Shift scans faster.
           const scrollStart = 120;
           const scrollEvery = 30;
@@ -492,6 +500,28 @@ window.config = {
             }
             window.removeEventListener('blur', resetHold);
             document.removeEventListener('visibilitychange', onHoldVisibility);
+          });
+          // StackViewport.scroll queues an uncached slice change for 40ms (wheel
+          // and drag scrolling still take that path). A layout change inside that
+          // window rebuilds the pane, and the queued callback throws "stack
+          // viewport has been destroyed", which OHIF shows as the "Something went
+          // wrong" banner. Every pane rebuild goes through setLayout, so drop the
+          // queued change there — the layout change supersedes it anyway.
+          const clearQueuedScrolls = () => {
+            for (const viewportId of viewportGridService.getState().viewports.keys()) {
+              const viewport = cornerstoneViewportService.getCornerstoneViewport(viewportId);
+              if (!viewport?.debouncedTimeout) continue;
+              clearTimeout(viewport.debouncedTimeout);
+              viewport.debouncedTimeout = null;
+            }
+          };
+          const setLayout = viewportGridService.setLayout;
+          viewportGridService.setLayout = function (options) {
+            clearQueuedScrolls();
+            return setLayout.call(this, options);
+          };
+          this._unsubscriptions.push(() => {
+            viewportGridService.setLayout = setLayout;
           });
           // Momentary slab control on the physical T key (both layouts).
           // Capture before Cornerstone so the existing primary tool stays intact.

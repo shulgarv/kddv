@@ -184,6 +184,23 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
         `[data-panel-id="viewerLayoutResizable${side === 'left' ? 'Left' : 'Right'}Panel"] > div`))
         .backgroundColor));
     assert.deepEqual(railColours, ['rgb(40, 113, 51)', 'rgb(40, 113, 51)'], 'side rails are not emerald');
+    // Rail icons (gear, trash, "Studies →") follow --primary: dark green.
+    assert.equal(await page.evaluate(() => getComputedStyle(
+      document.querySelector('[data-cy="local-settings-btn"]')).color), 'rgb(15, 61, 23)',
+      'rail icons are not dark green');
+    // Metadata rows sit in the corners: 8px in, not the stock 34px.
+    const overlayOffsets = await page.evaluate(() => {
+      const pane = document.querySelector('[data-cy="viewport-pane"]').getBoundingClientRect();
+      return [...document.querySelectorAll('[data-cy^="viewport-overlay-"]')]
+        .filter(overlay => overlay.innerText.trim())
+        .map(overlay => {
+          const rect = overlay.getBoundingClientRect();
+          return overlay.dataset.cy.includes('top') ? Math.round(rect.top - pane.top) :
+            Math.round(pane.bottom - rect.bottom);
+        });
+    });
+    assert.ok(overlayOffsets.length > 0 && overlayOffsets.every(offset => offset <= 10),
+      `overlay rows are not in the corners: ${overlayOffsets}`);
 
     // Zoom mode: Z repaints the active frame yellow and turns j/k into zoom, B
     // (the scroll tool) leaves it again.
@@ -219,28 +236,35 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     await page.waitForFunction(() => !document.documentElement.hasAttribute('data-kddv-zoom'));
     assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'B did not leave zoom mode');
 
-    // Ctrl+h/j/k/l pans the image in both modes, like dragging with the wheel held.
+    // Ctrl+h/j/k/l pans the image in both modes, like dragging with the wheel
+    // held. One key per axis, and opposite keys must move opposite ways (the
+    // direction itself is a user preference, see HANDOFF).
     const focalPoint = () => page.evaluate(() => {
       const services = window.__ohifTestContext.servicesManager.services;
       return services.cornerstoneViewportService.getCornerstoneViewport(
         services.viewportGridService.getState().activeViewportId).getCamera().focalPoint;
     });
-    const pannedBy = async (keys, before) => {
+    const pannedBy = async keys => {
+      const before = await focalPoint();
       for (const key of keys) await page.keyboard.press(key);
       await page.waitForTimeout(120);
       const after = await focalPoint();
       return after.map((value, index) => value - before[index]);
     };
-    const start = await focalPoint();
-    const panDown = await pannedBy(['Control+j'], start);
+    const panDown = await pannedBy(['Control+j']);
     assert.ok(Math.abs(panDown[1]) > 0.01 && Math.abs(panDown[0]) < 1e-6,
-      `Ctrl+J must pan vertically only: ${panDown}`);
-    const panRight = await pannedBy(['Control+l'], await focalPoint());
+      `Ctrl+J must pan along one axis only: ${panDown}`);
+    const panUp = await pannedBy(['Control+k']);
+    assert.ok(Math.sign(panUp[1]) === -Math.sign(panDown[1]), `Ctrl+K must pan against Ctrl+J: ${panUp}`);
+    const panRight = await pannedBy(['Control+l']);
     assert.ok(Math.abs(panRight[0]) > 0.01 && Math.abs(panRight[1]) < 1e-6,
-      `Ctrl+L must pan horizontally only: ${panRight}`);
+      `Ctrl+L must pan along one axis only: ${panRight}`);
+    const panLeft = await pannedBy(['Control+h']);
+    assert.ok(Math.sign(panLeft[0]) === -Math.sign(panRight[0]),
+      `Ctrl+H must pan against Ctrl+L: ${panLeft}`);
     await page.keyboard.press('z');
-    const zoomPan = await pannedBy(['Control+k'], await focalPoint());
-    assert.ok(Math.abs(zoomPan[1]) > 0.01, 'Ctrl+K must pan while zoom mode is on');
+    const zoomPan = await pannedBy(['Control+j']);
+    assert.ok(Math.abs(zoomPan[1]) > 0.01, 'Ctrl+J must pan while zoom mode is on');
     await page.keyboard.press('z');
     await page.evaluate(() => window.__ohifTestContext.commandsManager.runCommand('resetViewport'));
 
