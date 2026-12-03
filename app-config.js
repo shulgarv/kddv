@@ -100,6 +100,8 @@ window.config = {
             const scrollAliases = {'Next Image': '↓ / J', 'Previous Image': '↑ / K'};
             const extraRows = [
               {label: 'Slab / MIP thickness (hold, drag vertically)', keyText: 'T'},
+              {label: 'Zoom mode: j/k zoom, yellow frame (toggle)', keyText: 'Z'},
+              {label: 'Pan image (both modes)', keyText: 'Ctrl+H/J/K/L'},
             ];
             const bindings = [...definitions
               .filter(definition => definition?.keys?.length)
@@ -325,79 +327,171 @@ window.config = {
             document.removeEventListener('mouseup', onMeasurementMouseUp, true);
             delete commandsManager.getContext('DEFAULT').localMeasureOnce;
           });
-          // Image scrolling: j/k and the arrows. The OS key repeat waits ~500ms
-          // before the first repeat, which feels like a dead key; scroll once on
-          // keydown and drive the repeat from a timer. Capture phase keeps
-          // Mousetrap's own arrow binding out of the way.
+          // KDDV palette: the two side rails carry the emerald accent instead
+          // of the navy panel colour, and zoom mode paints the active viewport
+          // frame yellow. `--highlight` is the colour ViewportPane gives that
+          // frame (class `border-highlight`): the frame is the pane wrapper's last
+          // child while `data-is-active` sits two levels inside it, hence :has().
+          // The overlay text inside the pane keeps the cyan accent.
+          const kddvStyle = document.createElement('style');
+          kddvStyle.dataset.cy = 'kddv-style';
+          kddvStyle.textContent = `
+            /* #287233 = hsl(129 48% 30%) */
+            [data-panel-id="viewerLayoutResizableLeftPanel"],
+            [data-panel-id="viewerLayoutResizableRightPanel"] {
+              --background: 129 48% 30%;
+              --muted: 129 48% 30%;
+              --popover: 129 48% 30%;
+            }
+            html[data-kddv-zoom] :has(> div > [data-cy="viewport-pane"][data-is-active="true"]) > div:last-child {
+              --highlight: 60 100% 50%;
+            }`;
+          document.head.append(kddvStyle);
+          // Held keys: scrolling, zooming and panning share one timer. The OS
+          // key repeat waits ~500ms before the first repeat, which feels like a
+          // dead key; act once on keydown and drive the repeat from a timer.
+          // Capture phase keeps Mousetrap's own bindings out of the way.
           const editableTarget = event => event.target?.closest?.(
             'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"]');
           const scrollKeys = {arrowdown: 1, j: 1, 'о': 1, arrowup: -1, k: -1, 'л': -1};
+          // Ctrl + physical h/j/k/l pans the image: VIM order, layout independent
+          // because the code is, while the Cyrillic letters differ per layout.
+          const panKeys = {KeyH: [-1, 0], KeyL: [1, 0], KeyJ: [0, 1], KeyK: [0, -1]};
           // Hold longer than this and the repeat starts; Shift scans faster.
           const scrollStart = 120;
           const scrollEvery = 30;
           const scrollStartFast = 60;
           const scrollEveryFast = 14;
-          let scrollTimer = null;
-          let scrollDirection = 0;
+          const zoomStep = 0.9; // per press; the factor scaleUpViewport uses
+          const panStep = 24;   // canvas pixels per press
+          let zoomMode = false;
+          let heldRun = null;
+          let holdTimer = null;
           let shiftDown = false;
-          const stopScroll = () => {
-            clearTimeout(scrollTimer);
-            scrollTimer = null;
-            scrollDirection = 0;
+          const activeViewport = () => cornerstoneViewportService.getCornerstoneViewport(
+            viewportGridService.getState().activeViewportId);
+          // A 3D viewport has no slice index to page through and no 2D camera.
+          const flatViewport = () => {
+            const viewport = activeViewport();
+            return ['volume3d', 'volume3D'].includes(viewport?.type) ? null : viewport;
           };
-          const resetScroll = () => {
-            stopScroll();
-            shiftDown = false;
+          const setZoomMode = enabled => {
+            zoomMode = enabled;
+            if (enabled) document.documentElement.dataset.kddvZoom = '';
+            else delete document.documentElement.dataset.kddvZoom;
           };
           const scrollOnce = direction => {
-            // A 3D viewport has no slice index to page through.
-            const state = viewportGridService.getState();
-            const viewport = cornerstoneViewportService.getCornerstoneViewport(state.activeViewportId);
-            if (['volume3d', 'volume3D'].includes(viewport?.type)) return;
-            commandsManager.runCommand(direction > 0 ? 'nextImage' : 'previousImage');
+            if (!flatViewport()) return;
+            // debounceLoading holds an uncached slice back for 40ms, which reads
+            // as a dead key on the first press or after a series switch.
+            commandsManager.runCommand(direction > 0 ? 'nextImage' : 'previousImage',
+              {debounceLoading: false});
           };
-          const repeatScroll = () => {
-            scrollOnce(scrollDirection);
-            scrollTimer = setTimeout(repeatScroll, shiftDown ? scrollEveryFast : scrollEvery);
+          // parallelScale is the planar zoom of both a stack and an MPR viewport;
+          // the camera keeps its focal point, so the image grows around its center.
+          const zoomOnce = direction => {
+            const viewport = flatViewport();
+            const camera = viewport?.getCamera?.();
+            if (typeof camera?.parallelScale !== 'number') return;
+            viewport.setCamera({parallelScale: camera.parallelScale *
+              (direction > 0 ? zoomStep : 1 / zoomStep)});
+            viewport.render();
           };
-          const onScrollKeyDown = event => {
+          // The world-space shift PanTool applies while dragging, in key steps.
+          const panOnce = ([x, y]) => {
+            const viewport = flatViewport();
+            const camera = viewport?.getCamera?.();
+            if (!camera?.focalPoint || !viewport.canvasToWorld) return;
+            const {width, height} = viewport.element.getBoundingClientRect();
+            const from = viewport.canvasToWorld([width / 2, height / 2]);
+            const to = viewport.canvasToWorld([width / 2 + x * panStep, height / 2 + y * panStep]);
+            const delta = to.map((value, index) => value - from[index]);
+            viewport.setCamera({
+              focalPoint: camera.focalPoint.map((value, index) => value - delta[index]),
+              position: camera.position.map((value, index) => value - delta[index]),
+            });
+            viewport.render();
+          };
+          const stopHold = () => {
+            clearTimeout(holdTimer);
+            holdTimer = null;
+            heldRun = null;
+          };
+          const repeatHold = () => {
+            heldRun();
+            holdTimer = setTimeout(repeatHold, shiftDown ? scrollEveryFast : scrollEvery);
+          };
+          const startHold = run => {
+            stopHold();
+            heldRun = run;
+            run();
+            holdTimer = setTimeout(repeatHold, shiftDown ? scrollStartFast : scrollStart);
+          };
+          const resetHold = () => {
+            stopHold();
+            shiftDown = false;
+          };
+          const heldAction = event => {
+            // Ctrl wins over zoom mode: panning is the same gesture in both.
+            const pan = panKeys[event.code];
+            if (event.ctrlKey && pan) return () => panOnce(pan);
+            if (event.ctrlKey || event.altKey || event.metaKey) return null;
+            const direction = scrollKeys[event.key?.toLowerCase()];
+            if (!direction) return null;
+            return zoomMode ? () => zoomOnce(direction) : () => scrollOnce(direction);
+          };
+          const onHoldKeyDown = event => {
             if (event.key === 'Shift') {
               shiftDown = true;
               return;
             }
-            const direction = scrollKeys[event.key?.toLowerCase()];
-            if (!direction || event.ctrlKey || event.altKey || event.metaKey ||
-                event.isComposing || editableTarget(event) || document.querySelector('[role="dialog"]')) return;
+            if (event.isComposing || editableTarget(event) || document.querySelector('[role="dialog"]')) return;
+            // Z switches zoom mode; B already means "scroll tool", so it also
+            // leaves zoom mode. Both keep the event for the hotkey manager.
+            if (event.code === 'KeyZ' || ['z', 'я'].includes(event.key?.toLowerCase())) {
+              if (event.ctrlKey || event.altKey || event.metaKey || event.repeat) return;
+              event.preventDefault();
+              event.stopImmediatePropagation();
+              stopHold();
+              setZoomMode(!zoomMode);
+              return;
+            }
+            if (event.code === 'KeyB' || ['b', 'и'].includes(event.key?.toLowerCase())) {
+              if (event.ctrlKey || event.altKey || event.metaKey) return;
+              setZoomMode(false);
+              return;
+            }
+            const run = heldAction(event);
+            if (!run) return;
             event.preventDefault();
             event.stopImmediatePropagation();
             // `event.repeat` would add the OS key repeat on top of our timer.
             if (event.repeat) return;
-            stopScroll();
-            scrollDirection = direction;
-            scrollOnce(direction);
-            scrollTimer = setTimeout(repeatScroll, shiftDown ? scrollStartFast : scrollStart);
+            startHold(run);
           };
-          const onScrollKeyUp = event => {
+          const onHoldKeyUp = event => {
             if (event.key === 'Shift') {
               shiftDown = false;
               return;
             }
-            if (!scrollKeys[event.key?.toLowerCase()]) return;
-            stopScroll();
+            if (!panKeys[event.code] && !scrollKeys[event.key?.toLowerCase()]) return;
+            stopHold();
           };
-          const onScrollVisibility = () => {if (document.hidden) resetScroll();};
-          for (const [name, listener] of [['keydown', onScrollKeyDown], ['keyup', onScrollKeyUp]]) {
+          const onHoldVisibility = () => {if (document.hidden) resetHold();};
+          for (const [name, listener] of [['keydown', onHoldKeyDown], ['keyup', onHoldKeyUp]]) {
             document.addEventListener(name, listener, true);
           }
-          window.addEventListener('blur', resetScroll);
-          document.addEventListener('visibilitychange', onScrollVisibility);
+          window.addEventListener('blur', resetHold);
+          document.addEventListener('visibilitychange', onHoldVisibility);
           this._unsubscriptions.push(() => {
-            resetScroll();
-            for (const [name, listener] of [['keydown', onScrollKeyDown], ['keyup', onScrollKeyUp]]) {
+            resetHold();
+            setZoomMode(false);
+            kddvStyle.remove();
+            for (const [name, listener] of [['keydown', onHoldKeyDown], ['keyup', onHoldKeyUp]]) {
               document.removeEventListener(name, listener, true);
             }
-            window.removeEventListener('blur', resetScroll);
-            document.removeEventListener('visibilitychange', onScrollVisibility);
+            window.removeEventListener('blur', resetHold);
+            document.removeEventListener('visibilitychange', onHoldVisibility);
           });
           // Momentary slab control on the physical T key (both layouts).
           // Capture before Cornerstone so the existing primary tool stays intact.
@@ -1113,7 +1207,9 @@ window.config = {
             binding.commandOptions?.toolName === 'Crosshairs' ||
             binding.commandOptions?.itemId === 'Crosshairs' ||
             binding.commandOptions?.value === 'Crosshairs' ||
-            binding.keys?.some(key => ['f2', 'f3', 'j', 'о', 'd', 'в', 'e', 'у',
+            // 'z' is the zoom-mode switch now, not the Zoom mouse tool; '+' and
+            // '-' keep the plain zoom bindings.
+            binding.keys?.some(key => ['f2', 'f3', 'j', 'о', 'z', 'я', 'd', 'в', 'e', 'у',
               'a', 'n', '[', ']'].includes(key.toLowerCase())))),
           {commandName: 'localOpen3D', label: 'Open 3D (F4)', keys: ['f4'], isEditable: true},
           {commandName: 'localOpenMpr', label: 'Open MPR (F2)', keys: ['f2'], isEditable: true},

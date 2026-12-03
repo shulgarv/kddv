@@ -120,6 +120,47 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/mpr';
         services.cornerstoneViewportService.getCornerstoneViewport(id)?.type === 'orthographic');
     }, {}, {timeout: 20000});
 
+    // Alt+1 leaves the 3D-only layout too: the grid command reuses the pane in
+    // the active position, so a volume3d pane had to be rebuilt as a 2D stack.
+    await page.keyboard.press('F4');
+    await page.waitForFunction(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      const state = services.viewportGridService.getState();
+      return state.viewports.size === 1 && ['volume3d', 'volume3D'].includes(
+        services.cornerstoneViewportService.getCornerstoneViewport(state.activeViewportId)?.type);
+    }, {}, {timeout: 20000});
+    const beforeAlt = await pixels();
+    await page.keyboard.press('Alt+1');
+    await page.waitForFunction(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      const state = services.viewportGridService.getState();
+      if (state.viewports.size !== 1) return false;
+      const viewport = services.cornerstoneViewportService.getCornerstoneViewport(state.activeViewportId);
+      if (viewport?.type !== 'stack') return false;
+      const canvas = viewport.element.querySelector('canvas');
+      return canvas?.width > 0 && canvas.height > 0;
+    }, {}, {timeout: 20000});
+    const left3d = await viewportTypes();
+    assert.equal(left3d.length, 1, 'Alt+1 must leave a single pane');
+    assert.equal(left3d[0].type, 'stack', 'Alt+1 from 3D must give a 2D stack viewport');
+    assert.equal(left3d[0].toolGroup, 'default', 'the 2D pane must use the common tool group');
+    const flatPixels = await page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      const viewport = services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId);
+      const canvas = viewport.element.querySelector('canvas');
+      const copy = document.createElement('canvas');
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const context = copy.getContext('2d');
+      context.drawImage(canvas, 0, 0);
+      const data = context.getImageData(0, 0, copy.width, copy.height).data;
+      return data.filter((value, index) => index % 4 !== 3 && value > 5).length;
+    });
+    // The 3D renderer painted a volume; the 2D pane must draw the slice instead.
+    assert.ok(flatPixels > 1000, `the pane after Alt+1 is empty (${flatPixels} lit subpixels)`);
+    console.log('alt+1 pane', JSON.stringify(left3d[0]), 'lit subpixels', flatPixels, '3D hash', beforeAlt);
+
     await page.keyboard.press('F4');
     await page.waitForFunction(() => {
       const services = window.__ohifTestContext.servicesManager.services;

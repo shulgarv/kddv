@@ -40415,11 +40415,24 @@ const commandsModule = ({
         });
         const commonViewport = (...args) => {
           const viewport = findOrCreateViewport(...args);
-          if (isHangingProtocolLayout || viewport?.viewportOptions?.toolGroupId !== 'mpr') return viewport;
-          // Common keeps the series and projection, but no MPR tools or VOI sync.
-          return {...viewport, viewportOptions:{...viewport.viewportOptions,
-            toolGroupId:'default', syncGroups:[],
-          }};
+          const options = viewport?.viewportOptions;
+          if (isHangingProtocolLayout || !options) return viewport;
+          if (options.toolGroupId === 'mpr') {
+            // Common keeps the series and projection, but no MPR tools or VOI sync.
+            return {...viewport, viewportOptions:{...options, toolGroupId:'default', syncGroups:[]}};
+          }
+          if (options.viewportType === 'volume3d' || options.toolGroupId === 'volume3d') {
+            // Leaving the 3D-only layout (Alt+1/2/3). The grid command reuses the
+            // pane in the active position, and a volume3d pane has no 2D renderer,
+            // so the viewer used to stay in 3D. Rebuild it as a plain stack of the
+            // same series: the 3D display preset and volume-render props belong to
+            // the 3D layout only.
+            return {...viewport,
+              displaySetOptions: viewport.displaySetInstanceUIDs.map(() => ({})),
+              viewportOptions: {viewportType:'stack', toolGroupId:'default'},
+            };
+          }
+          return viewport;
         };
         viewportGridService.setLayout({
           numRows,

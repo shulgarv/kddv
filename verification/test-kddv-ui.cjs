@@ -122,6 +122,23 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     const plain = await hold(400);
     const fast = await hold(400, ['Shift', 'ArrowDown']);
     assert.ok(fast > plain, `Shift must accelerate scrolling: ${fast} vs ${plain}`);
+    // The 40ms "debounceLoading" hold inside StackViewport.scroll is what made
+    // the first press feel dead on an uncached slice; the scroll command must
+    // reach the viewport with the debounce switched off.
+    await page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      const viewport = services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId);
+      window.__scrollArgs = [];
+      const original = viewport.scroll.bind(viewport);
+      viewport.scroll = (delta, debounce, loop) => {
+        window.__scrollArgs.push(debounce);
+        return original(delta, debounce, loop);
+      };
+    });
+    await page.keyboard.press('j');
+    assert.deepEqual(await page.evaluate(() => window.__scrollArgs), [false],
+      'slice scrolling still debounces the image load');
 
     const firstSeries = await series();
     // The viewer opens the last series of the study, so "previous" is the
@@ -161,6 +178,72 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       return group?.getActivePrimaryMouseButtonTool() === 'StackScroll';
     });
 
+    // KDDV palette: both side rails are emerald (#287233) instead of navy.
+    const railColours = await page.evaluate(() => ['left', 'right'].map(side =>
+      getComputedStyle(document.querySelector(
+        `[data-panel-id="viewerLayoutResizable${side === 'left' ? 'Left' : 'Right'}Panel"] > div`))
+        .backgroundColor));
+    assert.deepEqual(railColours, ['rgb(40, 113, 51)', 'rgb(40, 113, 51)'], 'side rails are not emerald');
+
+    // Zoom mode: Z repaints the active frame yellow and turns j/k into zoom, B
+    // (the scroll tool) leaves it again.
+    const frameColour = () => page.evaluate(() => getComputedStyle(
+      document.querySelector('[data-cy="viewport-pane"][data-is-active="true"]')
+        .parentElement.parentElement.lastElementChild).borderColor);
+    const parallelScale = () => page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      return services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId).getCamera().parallelScale;
+    });
+    assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'idle frame is not the cyan accent');
+    await page.keyboard.press('z');
+    await page.waitForFunction(() => document.documentElement.hasAttribute('data-kddv-zoom'));
+    assert.equal(await frameColour(), 'rgb(255, 255, 0)', 'zoom mode did not repaint the frame');
+    const scaleBefore = await parallelScale();
+    const indexBeforeZoom = await imageIndex();
+    await page.keyboard.press('j');
+    await page.waitForFunction(scale => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      return services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId).getCamera().parallelScale < scale;
+    }, scaleBefore);
+    assert.equal(await imageIndex(), indexBeforeZoom, 'j must zoom, not scroll, in zoom mode');
+    const zoomedIn = await parallelScale();
+    await page.keyboard.press('k');
+    await page.waitForFunction(scale => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      return services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId).getCamera().parallelScale > scale;
+    }, zoomedIn);
+    await page.keyboard.press('b');
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-kddv-zoom'));
+    assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'B did not leave zoom mode');
+
+    // Ctrl+h/j/k/l pans the image in both modes, like dragging with the wheel held.
+    const focalPoint = () => page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      return services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId).getCamera().focalPoint;
+    });
+    const pannedBy = async (keys, before) => {
+      for (const key of keys) await page.keyboard.press(key);
+      await page.waitForTimeout(120);
+      const after = await focalPoint();
+      return after.map((value, index) => value - before[index]);
+    };
+    const start = await focalPoint();
+    const panDown = await pannedBy(['Control+j'], start);
+    assert.ok(Math.abs(panDown[1]) > 0.01 && Math.abs(panDown[0]) < 1e-6,
+      `Ctrl+J must pan vertically only: ${panDown}`);
+    const panRight = await pannedBy(['Control+l'], await focalPoint());
+    assert.ok(Math.abs(panRight[0]) > 0.01 && Math.abs(panRight[1]) < 1e-6,
+      `Ctrl+L must pan horizontally only: ${panRight}`);
+    await page.keyboard.press('z');
+    const zoomPan = await pannedBy(['Control+k'], await focalPoint());
+    assert.ok(Math.abs(zoomPan[1]) > 0.01, 'Ctrl+K must pan while zoom mode is on');
+    await page.keyboard.press('z');
+    await page.evaluate(() => window.__ohifTestContext.commandsManager.runCommand('resetViewport'));
+
     // F1 opens the searchable hotkey window.
     await page.keyboard.press('F1');
     const hotkeys = page.locator('[data-cy="kddv-hotkeys"]');
@@ -168,6 +251,7 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     const allRows = await hotkeys.locator('kbd').count();
     assert.ok(allRows > 20, `hotkey window lists only ${allRows} bindings`);
     assert.match(await hotkeys.innerText(), /Open MPR \(F2\)/);
+    assert.match(await hotkeys.innerText(), /Pan image \(both modes\)/);
     const search = hotkeys.locator('input');
     await search.fill('mpr');
     const filteredRows = await hotkeys.locator('kbd').count();
