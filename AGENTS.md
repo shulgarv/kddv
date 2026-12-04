@@ -111,6 +111,21 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 под Windows и складывает `.exe` в артефакт `kddv-windows`; запуск готового
 `.exe` на настоящей машине ещё не проверялся.
 
+### Журнал падений
+
+`main.js` пишет в `app.getPath('userData')/logs/kddv.log` (Linux:
+`~/.config/KDDV/logs/kddv.log`, Windows: `%APPDATA%\KDDV\logs\kddv.log`,
+одна ротация при 4 МиБ): версии GPU и статус ускорения, `child-process-gone`
+(туда падает GPU-процесс), `render-process-gone`, зависание страницы и её
+сообщения с пометкой `[kddv]`. Ничего не отправляется в сеть; пациентских
+данных в журнале нет.
+
+Строки с этой пометкой добавляет `app-config.js`: лимиты устройства
+(`MAX_TEXTURE_SIZE`, `MAX_3D_TEXTURE_SIZE`, `EXT_texture_norm16`) и каждая
+потеря/восстановление WebGL-контекста. `split_volume_texture.py` пишет туда
+же каждую разбитую аллокацию объёма — по ней видно, где остановился MPR
+на Windows.
+
 ## Проверки
 
 Сервер для браузерных проверок должен слушать `127.0.0.1:3000` и отдавать

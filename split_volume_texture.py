@@ -117,6 +117,14 @@ CREATE_3D_PATCHED = '''		if (rebuildEntireTexture) {
 			if (model.localSplitDepth) {
 				const lowDepth = model.localSplitDepth + 1;
 				const highDepth = model.depth - model.localSplitDepth;
+				// The MPR crash on Windows leaves no trace anywhere else, so record the
+				// allocation that triggered the split. desktop/main.js writes page
+				// console lines prefixed with [kddv] to a log file.
+				try {
+					console.info("[kddv] volume texture " + model.width + "x" + model.height + "x" + model.depth +
+						" split " + model.localSplitDepth + " internalFormat=" + model.internalFormat +
+						" layers=" + lowDepth + "+" + highDepth + " limit=" + LOCAL_TEXTURE_LIMIT_BYTES);
+				} catch (error) {}
 				if (useTexStorage(dataTypeToUse)) {
 					model.context.texStorage3D(model.target, 1, model.internalFormat, model.width, model.height, lowDepth);
 					model.localSplitHandle = localCreateSplitTexture();

@@ -12,7 +12,7 @@
 // а переход на другой документ запрещён обработчиком will-navigate. Заодно
 // исчезает класс поломок «после горячей клавиши вьюер пуст»: перезагрузка
 // документа теряет набор файлов, который живёт в памяти страницы.
-const { app, BrowserWindow, Menu, dialog } = require('electron');
+const { app, BrowserWindow, Menu, dialog, crashReporter } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -27,6 +27,53 @@ const WINDOW_HEIGHT = 1000;
 
 let serverProcess = null;
 let mainWindow = null;
+
+// Диагностика падений. На Windows MPR закрывал окно без следа: отличить
+// падение GPU-процесса от нехватки памяти, от потери WebGL-контекста и от
+// ошибки в странице было нечем. Журнал лежит рядом с профилем окна
+// (app.getPath('userData')/logs/kddv.log) и никуда не отправляется; пациентских
+// данных в нём нет — только версии, лимиты GPU и сообщения движка.
+const LOG_MAX_BYTES = 4 * 1024 * 1024;
+let logFilePath = null;
+
+function logFile() {
+  if (logFilePath) return logFilePath;
+  try {
+    const directory = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(directory, {recursive: true});
+    logFilePath = path.join(directory, 'kddv.log');
+  } catch {
+    return null;
+  }
+  return logFilePath;
+}
+
+function logLine(...parts) {
+  const rendered = parts.map(part => (typeof part === 'string' ? part : JSON.stringify(part)));
+  const line = new Date().toISOString() + ' ' + rendered.join(' ');
+  console.log(line);
+  const file = logFile();
+  if (!file) return;
+  try {
+    // Прошлый запуск не должен занимать место бесконечно: одна ротация.
+    // existsSync обязателен: statSync на ещё не созданном журнале бросает,
+    // и первая же запись терялась бы в catch.
+    if (fs.existsSync(file) && fs.statSync(file).size > LOG_MAX_BYTES) fs.renameSync(file, file + '.1');
+    fs.appendFileSync(file, line + '\n');
+  } catch {}
+}
+
+// Минидампы остаются на диске рядом с журналом: без них падение GPU-процесса
+// не отличить от ошибки драйвера.
+crashReporter.start({uploadToServer: false});
+app.on('child-process-gone', (_event, details) => {
+  // Сюда попадают падения GPU-процесса, утилиты и сети — то, что на Windows
+  // убивает MPR, не задевая саму страницу.
+  logLine('[child-process-gone]', details);
+});
+app.on('render-process-gone', (_event, _contents, details) => {
+  logLine('[render-process-gone]', details);
+});
 
 // NixOS: chrome-sandbox лежит в /nix/store, где бит setuid не выставить, поэтому
 // GPU-процесс не может войти в песочницу и падает с FATAL до первого кадра
@@ -115,9 +162,9 @@ function startServer() {
   });
 }
 
+// Меню снимается целиком: его роли и есть те акселераторы (перезагрузка,
+// devtools, закрытие окна, зум), которые перехватывают клавиши у приложения.
 function createWindow(url) {
-  // Меню снимается целиком: его роли и есть те акселераторы (перезагрузка,
-  // devtools, закрытие окна, зум), которые перехватывают клавиши у приложения.
   Menu.setApplicationMenu(null);
 
   const window = new BrowserWindow({
@@ -144,6 +191,23 @@ function createWindow(url) {
   window.webContents.on('will-redirect', denyForeign);
   window.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
 
+  // Сообщения страницы нужны для отладки GPU: WebGL не бросает исключений,
+  // отказ аллокации текстуры приходит как gl.INVALID_OPERATION или потеря
+  // контекста, а их app-config.js пишет в консоль с пометкой [kddv].
+  window.webContents.on('console-message', (...args) => {
+    const details = args[1] && typeof args[1] === 'object' ? args[1]
+      : {level: args[1], message: args[2], lineNumber: args[3], sourceId: args[4]};
+    const message = String(details.message ?? '');
+    const level = details.level;
+    const reportable = message.startsWith('[kddv]') || level === 'error' || level === 'warning' ||
+      level === 2 || level === 3;
+    if (reportable) logLine('[renderer]', message, details.sourceId ? '(' + details.sourceId + ':' + details.lineNumber + ')' : '');
+  });
+  window.webContents.on('unresponsive', () => logLine('[renderer] unresponsive'));
+  window.webContents.on('responsive', () => logLine('[renderer] responsive'));
+  window.webContents.on('did-fail-load', (_event, code, description, url) =>
+    logLine('[did-fail-load]', code, description, url));
+
   window.webContents.on('did-finish-load', () => {
     console.log('KDDV desktop: loaded ' + url);
     if (process.env.KDDV_DEVTOOLS) window.webContents.openDevTools({mode: 'detach'});
@@ -164,6 +228,13 @@ app.on('before-quit', () => {
 });
 
 app.whenReady().then(async () => {
+  // Версии GPU и драйвера нужны рядом с падением MPR: лимит текстуры, от
+  // которого отталкивается split_volume_texture.py, зависит от них. Запрос
+  // идёт фоном и не задерживает окно.
+  app.getGPUInfo('complete')
+    .then(info => logLine('[gpu-info]', info))
+    .catch(error => logLine('[gpu-info] failed', error.message));
+  try { logLine('[gpu-features]', app.getGPUFeatureStatus()); } catch {}
   try {
     createWindow(await startServer());
   } catch (error) {

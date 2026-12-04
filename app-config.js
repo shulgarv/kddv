@@ -2022,3 +2022,57 @@ window.config = {
     },
   ],
 };
+
+// Диагностика GPU. Отказ аллокации объёма в MPR на Windows не оставляет следа:
+// WebGL не бросает исключений, а `texStorage3D` возвращает ошибку через
+// gl.getError() или теряет контекст, и окно просто закрывается. Поэтому лимиты
+// устройства и каждая потеря контекста пишутся в консоль с пометкой [kddv]:
+// оболочка (desktop/main.js) сохраняет такие строки в журнал рядом с профилем.
+// Решение о разбиении текстуры (split_volume_texture.py) сравнивает объём с
+// константой 900 МиБ — на Windows её надо сверять с этими числами.
+(function localGpuDiagnostics() {
+  const report = message => {
+    try {
+      console.warn('[kddv] ' + message);
+    } catch {
+      // Консоль недоступна — сообщать некуда.
+    }
+  };
+  const rendererName = context => {
+    try {
+      const extension = context.getExtension('WEBGL_debug_renderer_info');
+      if (!extension) return 'renderer hidden';
+      return context.getParameter(extension.UNMASKED_RENDERER_WEBGL) + ' / ' +
+        context.getParameter(extension.UNMASKED_VENDOR_WEBGL);
+    } catch {
+      return 'renderer unknown';
+    }
+  };
+  try {
+    // Отдельный canvas: лимиты нужны один раз, а контекстов у Chromium
+    // ограниченное число, поэтому пробный освобождается сразу.
+    const probe = document.createElement('canvas');
+    const context = probe.getContext('webgl2');
+    if (!context) {
+      report('webgl2 unavailable');
+      return;
+    }
+    report('webgl2 ' + rendererName(context) +
+      ' MAX_TEXTURE_SIZE=' + context.getParameter(context.MAX_TEXTURE_SIZE) +
+      ' MAX_3D_TEXTURE_SIZE=' + context.getParameter(context.MAX_3D_TEXTURE_SIZE) +
+      ' EXT_texture_norm16=' + (context.getExtension('EXT_texture_norm16') ? 'yes' : 'no'));
+    context.getExtension('WEBGL_lose_context')?.loseContext();
+  } catch (error) {
+    report('webgl2 probe failed: ' + error.message);
+  }
+  // Потеря контекста не всплывает, но фаза захвата доходит до предка: слушатель
+  // на window видит её с любого canvas, включая созданные позже.
+  const onLost = event => {
+    const canvas = event.target;
+    report('webglcontextlost ' + (canvas?.width ?? '?') + 'x' + (canvas?.height ?? '?'));
+  };
+  window.addEventListener('webglcontextlost', onLost, true);
+  window.addEventListener('webglcontextrestored', event => {
+    report('webglcontextrestored ' + (event.target?.width ?? '?') + 'x' + (event.target?.height ?? '?'));
+  }, true);
+})();
