@@ -143,6 +143,10 @@ const artifact = expectedCount > 2 ? 'compact-studies-many' : 'compact-studies';
     await command('setViewportGridLayout',{numRows:1,numCols:1});
     await page.waitForFunction(() => window.__ohifTestContext.servicesManager.services.viewportGridService.getState().viewports.size===1);
     if(expectedCount>2) {
+      // Указатель остался там, где его оставил предыдущий drag: без выхода с
+      // плитки hover не даёт нового mouseenter и подсказка не открывается.
+      await page.mouse.move(700,500);
+      await page.waitForTimeout(200);
       await tiles.nth(2).hover();
       await page.waitForFunction(() => document.querySelector('[role="tooltip"]')?.textContent.includes('0.5–1.5 мм'));
       assert.match(await page.getByRole('tooltip').innerText(),/Толщина среза: 0.5–1.5 мм/);

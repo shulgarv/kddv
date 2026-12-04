@@ -50084,7 +50084,7 @@ const getLoadButton = (onDrop, text, isDir, disabled = false) => {
   }, ({
     getRootProps,
     getInputProps
-  }) => /*#__PURE__*/react.createElement("div", getRootProps(), /*#__PURE__*/react.createElement(ui_next_src/* .Button */.$nd, {
+  }) => /*#__PURE__*/react.createElement("div", Local_extends({}, getRootProps(), {"data-kddv-load": isDir ? "folders" : "files"}), /*#__PURE__*/react.createElement(ui_next_src/* .Button */.$nd, {
     variant: "default",
     className: "w-28",
     disabled: disabled,
@@ -50194,7 +50194,7 @@ function Local({
     className: "space-y-2"
   }, /*#__PURE__*/react.createElement("p", {
     className: "text-primary pt-0 text-xl"
-  }, "Drag and drop your DICOM files, ZIP archives & folders here ", /*#__PURE__*/react.createElement("br", null), "to load them locally."), /*#__PURE__*/react.createElement("p", {
+  }, "Drag and drop your DICOM files, ZIP archives & folders here ", /*#__PURE__*/react.createElement("br", null), "to load them locally — or press 1 for files, 2 for folders."), /*#__PURE__*/react.createElement("p", {
     className: "text-muted-foreground text-base"
   }, "Note: Your data remains locally within your browser", /*#__PURE__*/react.createElement("br", null), " and is never uploaded to any server."))), /*#__PURE__*/react.createElement("div", {
     className: "flex justify-center gap-2 pt-4"
@@ -60533,6 +60533,7 @@ class HangingProtocolService extends pubSubServiceInterface/* .PubSubService */.
           matchingScore: totalMatchScore,
           matchDetails: matchDetails,
           sortingInfo: {
+            service: window.__kddvSeriesFilter?.isService(displaySet) ? 1 : 0,
             score: totalMatchScore,
             study: study.StudyInstanceUID,
             ...this._getSeriesSortInfoForDisplaySetSort(displaySet)
@@ -60548,6 +60549,9 @@ class HangingProtocolService extends pubSubServiceInterface/* .PubSubService */.
 
     // Sort the matchingScores
     const sortingFunction = (0,sortBy/* ["default"] */.A)({
+      name: 'service',
+      reverse: false
+    }, {
       name: 'score',
       reverse: true
     }, {
@@ -226732,10 +226736,24 @@ function LocalCompactSeries({item, active, servicesManager, onDoubleClickThumbna
 }
 
 function LocalCompactStudies({tabs, activeTabName, activeDisplaySetInstanceUIDs = [], servicesManager, onDoubleClickThumbnail}) {
+  // Служебные серии (топограмма, отчёт о дозе, SR) прячутся по умолчанию, F6
+  // переключает — поэтому панель подписана на фильтр и перерисовывается сама.
+  const filter = window.__kddvSeriesFilter;
+  const [, setFilterVersion] = react.useState(0);
+  react.useEffect(() => filter?.subscribe(() => setFilterVersion(version => version + 1)), []);
+  const displaySetService = servicesManager.services.displaySetService;
   const studies = (tabs.find(tab => tab.name === activeTabName) || tabs[0])?.studies || [];
+  // Если служебные серии — единственное, что есть в исследовании, показываем их:
+  // пустая панель спрятала бы от пользователя всё исследование.
+  const visibleStudies = studies.map(study => {
+    const displaySets = study.displaySets || [];
+    const visible = displaySets.filter(item => !filter?.hidden(
+      displaySetService.getDisplaySetByUID(item.displaySetInstanceUID)));
+    return {...study, displaySets:visible.length ? visible : displaySets};
+  });
   return react.createElement(ScrollArea_ScrollArea, {style:{flex:1,minHeight:0,width:'100%'}},
     react.createElement('div', {'data-cy':'local-studies-rail',style:{display:'flex',flexDirection:'column',alignItems:'center',gap:4,padding:'6px 0'}},
-      studies.map(study => react.createElement('div', {key:study.studyInstanceUid,
+      visibleStudies.map(study => react.createElement('div', {key:study.studyInstanceUid,
         role:'group', 'aria-label':study.description || 'Исследование',
         style:{display:'flex',flexDirection:'column',gap:4,paddingBottom:4,borderBottom:'1px solid hsl(var(--border))'},
       }, (study.displaySets || []).map(item => react.createElement(LocalCompactSeries, {

@@ -58,6 +58,16 @@ def patch_ui_bundle(source):
 
 
 def patch_default_bundle(source):
+    # Shift+< / Shift+> must not land on a service series (topogram, dose report,
+    # SR). The rail hides the same ones, and the predicate lives in app-config.js
+    # (window.__kddvSeriesFilter) so both sides always agree.
+    marker = '''        if (nextDisplaySet.madeInClient) {
+          continue;
+        }'''
+    source = replace_once(source, marker, marker + '''
+        if (window.__kddvSeriesFilter?.hidden(nextDisplaySet)) {
+          continue;
+        }''')
     # Secondary Capture series can mix scouts with report pages without patient
     # coordinates. Report the missing geometry before any positional validation.
     marker = '''    messages.addMessage(src/* .DisplaySetMessage.CODES.NO_POSITION_INFORMATION */.Ob.CODES.NO_POSITION_INFORMATION);

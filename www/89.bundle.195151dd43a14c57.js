@@ -40639,6 +40639,9 @@ const commandsModule = ({
         if (nextDisplaySet.madeInClient) {
           continue;
         }
+        if (window.__kddvSeriesFilter?.hidden(nextDisplaySet)) {
+          continue;
+        }
         if (!excludeNonImageModalities || !nonImageModalities.includes(nextDisplaySet.Modality)) {
           break;
         }

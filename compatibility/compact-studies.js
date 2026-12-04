@@ -51,10 +51,24 @@ function LocalCompactSeries({item, active, servicesManager, onDoubleClickThumbna
 }
 
 function LocalCompactStudies({tabs, activeTabName, activeDisplaySetInstanceUIDs = [], servicesManager, onDoubleClickThumbnail}) {
+  // Служебные серии (топограмма, отчёт о дозе, SR) прячутся по умолчанию, F6
+  // переключает — поэтому панель подписана на фильтр и перерисовывается сама.
+  const filter = window.__kddvSeriesFilter;
+  const [, setFilterVersion] = react.useState(0);
+  react.useEffect(() => filter?.subscribe(() => setFilterVersion(version => version + 1)), []);
+  const displaySetService = servicesManager.services.displaySetService;
   const studies = (tabs.find(tab => tab.name === activeTabName) || tabs[0])?.studies || [];
+  // Если служебные серии — единственное, что есть в исследовании, показываем их:
+  // пустая панель спрятала бы от пользователя всё исследование.
+  const visibleStudies = studies.map(study => {
+    const displaySets = study.displaySets || [];
+    const visible = displaySets.filter(item => !filter?.hidden(
+      displaySetService.getDisplaySetByUID(item.displaySetInstanceUID)));
+    return {...study, displaySets:visible.length ? visible : displaySets};
+  });
   return react.createElement(ScrollArea_ScrollArea, {style:{flex:1,minHeight:0,width:'100%'}},
     react.createElement('div', {'data-cy':'local-studies-rail',style:{display:'flex',flexDirection:'column',alignItems:'center',gap:4,padding:'6px 0'}},
-      studies.map(study => react.createElement('div', {key:study.studyInstanceUid,
+      visibleStudies.map(study => react.createElement('div', {key:study.studyInstanceUid,
         role:'group', 'aria-label':study.description || 'Исследование',
         style:{display:'flex',flexDirection:'column',gap:4,paddingBottom:4,borderBottom:'1px solid hsl(var(--border))'},
       }, (study.displaySets || []).map(item => react.createElement(LocalCompactSeries, {

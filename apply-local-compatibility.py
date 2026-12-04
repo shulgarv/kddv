@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import split_volume_texture
 import kddv_ui
-from viewer_ui import patch_ui_bundle
+from viewer_ui import patch_ui_bundle, replace_once
 
 ROOT = Path(__file__).resolve().parent
 BUNDLE = ROOT / 'www' / 'app.bundle.872442cf365ecf1c.js'
@@ -148,13 +148,52 @@ def apply():
     button = source[start:end].replace('(onDrop, text, isDir)', '(onDrop, text, isDir, disabled = false)')
     button = button.replace('noDrag: true', 'noDrag: true,\n    disabled: disabled')
     button = button.replace('disabled: false', 'disabled: disabled')
+    # Экран загрузки отвечает на 1 и 2 (обработчик в app-config.js): атрибут
+    # помечает контейнер, в котором лежит скрытый <input type=file>, — нажатие
+    # клавиши открывает тот же диалог, что и клик по кнопке.
+    button = button.replace('"div", getRootProps(),',
+                            '"div", Local_extends({}, getRootProps(), '
+                            '{"data-kddv-load": isDir ? "folders" : "files"}),')
     source = source[:start] + button + source[end:]
+    # The hanging protocol sorts the matching display sets by score and then by
+    # series number, so it opens series 1 — the scout, which the Studies rail
+    # hides. A "service" criterion in front keeps the readable series first, and
+    # matches inside a stage (matchedDisplaySetsIndex) follow the same order.
+    source = replace_once(
+        source,
+        """          sortingInfo: {
+            score: totalMatchScore,
+            study: study.StudyInstanceUID,
+            ...this._getSeriesSortInfoForDisplaySetSort(displaySet)
+          }""",
+        """          sortingInfo: {
+            service: window.__kddvSeriesFilter?.isService(displaySet) ? 1 : 0,
+            score: totalMatchScore,
+            study: study.StudyInstanceUID,
+            ...this._getSeriesSortInfoForDisplaySetSort(displaySet)
+          }""")
+    source = replace_once(
+        source,
+        """    const sortingFunction = (0,sortBy/* ["default"] */.A)({
+      name: 'score',
+      reverse: true
+    }, {""",
+        """    const sortingFunction = (0,sortBy/* ["default"] */.A)({
+      name: 'service',
+      reverse: false
+    }, {
+      name: 'score',
+      reverse: true
+    }, {""")
     source = source.replace('    ref: dropzoneRef,\n    onDrop:',
                             '    ref: dropzoneRef,\n    disabled: dropInitiated,\n    onDrop:')
     source = source.replace("getLoadButton(onDrop, 'Load files', false)", "getLoadButton(onDrop, 'Load files / ZIP', false, dropInitiated)")
     source = source.replace("getLoadButton(onDrop, 'Load folders', true)", "getLoadButton(onDrop, 'Load folders', true, dropInitiated)")
     source = source.replace('Drag and drop your DICOM files & folders here ',
                             'Drag and drop your DICOM files, ZIP archives & folders here ')
+    # Subtitle names the keys, so the shortcuts are visible without F1.
+    source = source.replace('"to load them locally."',
+                            '"to load them locally — or press 1 for files, 2 for folders."')
     if not backup.exists():
         backup.write_bytes(gzip.compress(original, mtime=0))
     source = split_volume_texture.patch_bundle(source)

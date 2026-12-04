@@ -10,10 +10,12 @@ import sys
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 spec = importlib.util.spec_from_file_location('fixtures', root / 'test-local-metadata.py')
+assert spec and spec.loader
 fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 target = Path(sys.argv[1])
-for name in ('directory', 'charset', 'mixed', 'invalid', 'directory-only', 'mpr', 'mpr-slab', 'two-series'):
+for name in ('directory', 'charset', 'mixed', 'invalid', 'directory-only', 'mpr', 'mpr-slab', 'two-series',
+            'service-series'):
     (target / name).mkdir(parents=True, exist_ok=True)
 for instance in range(1, 4):
     (target / 'directory' / f'ct-{instance}.dcm').write_bytes(fixtures.image_bytes(instance=instance))
@@ -41,6 +43,30 @@ for instance in range(1, 65):
 (target / 'invalid' / 'invalid.dcm').write_bytes(b'not DICOM')
 (target / 'mixed' / 'ct.dcm').write_bytes(fixtures.image_bytes())
 (target / 'mixed' / 'invalid.dcm').write_bytes(b'not DICOM')
+# Service series next to one readable series: a topogram, a dose report and four
+# images. The rail hides the first two by default (F6 shows them) and Shift+< /
+# Shift+> must skip them, which is what the browser test checks.
+service = target / 'service-series'
+for instance in range(1, 5):
+    readable = pydicom.dcmread(io.BytesIO(fixtures.image_bytes(instance=instance)))
+    readable.SeriesInstanceUID += '.3'
+    readable.SOPInstanceUID += '.3'
+    readable.file_meta.MediaStorageSOPInstanceUID = readable.SOPInstanceUID
+    readable.SeriesNumber = 3
+    readable.SeriesDescription = 'Synthetic readable series'
+    readable.save_as(service / f'ct-{instance}.dcm')
+for name, series, number, description, image_type, instances in [
+        ('scout', 2, 2, 'surview', ['ORIGINAL', 'PRIMARY', 'LOCALIZER'], 2),
+        ('dose', 4, 10001, 'Dose Info', ['DERIVED', 'SECONDARY', 'DOSE_INFO'], 1)]:
+    for instance in range(1, instances + 1):
+        image = pydicom.dcmread(io.BytesIO(fixtures.image_bytes(instance=instance)))
+        image.SeriesInstanceUID += f'.{series}'
+        image.SOPInstanceUID += f'.{series}.{instance}'
+        image.file_meta.MediaStorageSOPInstanceUID = image.SOPInstanceUID
+        image.SeriesNumber = number
+        image.SeriesDescription = description
+        image.ImageType = image_type
+        image.save_as(service / f'{name}-{instance}.dcm')
 # Export sidecars must not produce incomplete-study alerts. Damaged images must.
 for name, extra in [('companion', {}), ('companion-damaged', {'damaged.dcm': bytes(256)}),
                     ('companion-unknown', {'other.famed': b'not DICOM'})]:

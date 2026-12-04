@@ -54,7 +54,7 @@ window.config = {
           enter.call(this, context);
           const {commandsManager, servicesManager} = context;
           const {viewportGridService, cornerstoneViewportService, toolGroupService,
-            hangingProtocolService} = servicesManager.services;
+            hangingProtocolService, displaySetService} = servicesManager.services;
           // The stock header menu is removed by kddv_ui.py. Open the same
           // modals from the right rail gear and from F1 instead.
           const openSettings = (customizationId, fallbackTitle, fallbackClassName) => {
@@ -200,6 +200,8 @@ window.config = {
             // slab gesture is a held key plus the mouse, not a binding at all.
             const scrollAliases = {'Next Image': '↓ / J', 'Previous Image': '↑ / K'};
             const extraRows = [
+              {label: 'Открыть свежее исследование (перезагрузка)', keyText: 'F5 · Ctrl+Shift+R'},
+              {label: 'Экран загрузки: файлы / ZIP или папки', keyText: '1 / 2'},
               {label: 'Slab / MIP thickness (hold T: drag or press J/K)', keyText: 'T'},
               {label: 'Zoom: hold Z with J/K (yellow frame)', keyText: 'Z + J/K'},
               {label: 'Pan image (both modes)', keyText: 'Ctrl+H/J/K/L'},
@@ -556,9 +558,15 @@ window.config = {
           commandsManager.registerCommand('DEFAULT', 'localOpenSettings', {
             commandFn: () => openSettingsWindow(),
           });
+          // Служебные серии скрыты по умолчанию; F6 возвращает их в панель
+          // Studies и в навигацию. Состояние живёт в window.__kddvSeriesFilter
+          // (конец файла): его же читают панель Studies и прокрутка j/k.
+          commandsManager.registerCommand('DEFAULT', 'localToggleSeriesFilter', {
+            commandFn: () => window.__kddvSeriesFilter?.toggle(),
+          });
           this._unsubscriptions.push(() => {
-            for (const name of ['localPrevSeries', 'localNextSeries', 'localOpenPreferences',
-              'localOpenSettings']) {
+            for (const name of ['localPrevSeries', 'localNextSeries', 'localToggleSeriesFilter',
+              'localOpenPreferences', 'localOpenSettings']) {
               delete commandsManager.getContext('DEFAULT')[name];
             }
           });
@@ -736,8 +744,18 @@ window.config = {
             if (held) document.documentElement.dataset.kddvZoom = '';
             else delete document.documentElement.dataset.kddvZoom;
           };
+          // Служебная серия (топограмма, отчёт о дозе, SR) — не стек, и прокрутка
+          // на ней бросает из viewport: OHIF показывает это как «Something went
+          // wrong». В панели такие серии скрыты, но активной может остаться
+          // серия, открытая до нажатия F6, поэтому j/k здесь молчит.
+          const activeSeriesHidden = () => {
+            const state = viewportGridService.getState();
+            const uid = state.viewports.get(state.activeViewportId)?.displaySetInstanceUIDs?.[0];
+            return Boolean(uid && window.__kddvSeriesFilter?.hidden(
+              displaySetService.getDisplaySetByUID(uid)));
+          };
           const scrollOnce = direction => {
-            if (!flatViewport()) return;
+            if (!flatViewport() || activeSeriesHidden()) return;
             // debounceLoading holds an uncached slice back for 40ms, which reads
             // as a dead key on the first press or after a series switch.
             commandsManager.runCommand(direction > 0 ? 'nextImage' : 'previousImage',
@@ -2033,6 +2051,10 @@ window.config = {
             keys: ['f1'], isEditable: true},
           {commandName: 'localOpenSettings', label: 'Настройки (F12)',
             keys: ['f12'], isEditable: true},
+          // Топограмма, отчёт о дозе и SR не листаются как стек: по умолчанию
+          // они не занимают место в панели Studies, F6 показывает их снова.
+          {commandName: 'localToggleSeriesFilter', label: 'Служебные серии (F6)',
+            keys: ['f6'], isEditable: true},
         ],
       },
     },
@@ -2197,6 +2219,7 @@ window.config = {
   const prepare = host => {
     if (host.dataset.kddvLoader) return;
     host.dataset.kddvLoader = 'ready';
+    // pi-lens-ignore: no-inner-html-js — статичная SVG-иконка, внешних данных в разметке нет
     host.insertAdjacentHTML('beforeend', markup);
     animate(host);
   };
@@ -2213,4 +2236,121 @@ window.config = {
       }
     }
   }).observe(document.documentElement, {childList: true, subtree: true});
+})();
+
+// Служебные серии: топограмма (ImageType LOCALIZER), отчёт о дозе (DOSE_INFO)
+// и не-изображения (SR/PR/KO). Листать их как стек нечего, поэтому по умолчанию
+// они не занимают место в панели Studies и их пропускает Shift+< / Shift+>.
+// Признаки описаны один раз здесь, и `isService` спрашивают: панель Studies
+// (compatibility/compact-studies.js), навигация (патч updateViewportDisplaySet
+// в viewer_ui.py), прокрутка j/k ниже и сортировка разметки (патч `_matchImages`
+// в apply-local-compatibility.py — она решает, какая серия откроется). Список
+// признаков нельзя повторять в этих местах: разойдутся. Ключ F6 переключает
+// фильтр, выбор остаётся в localStorage.
+//
+// Файл исполняется раньше сборки (app.bundle грузится с defer), поэтому объект
+// существует к моменту, когда бандл создаёт первые display set.
+(function localSeriesFilter() {
+  // Отдельно от kddv.settings.v1: там объект про F12 (скорости и окна W/C),
+  // и его разбирает своя проверка полей.
+  const storageKey = 'kddv.seriesFilter.v1';
+  const serviceModalities = new Set(['SR', 'PR', 'KO', 'DOC', 'AU']);
+  const serviceImageTypes = new Set(['LOCALIZER', 'DOSE_INFO']);
+  const listeners = new Set();
+  let enabled = true;
+  try {
+    const stored = JSON.parse(localStorage.getItem(storageKey) || 'null');
+    if (typeof stored?.hideService === 'boolean') enabled = stored.hideService;
+  } catch {
+    // Битое значение — остаться на умолчании: фильтр не должен ломать вьюер.
+  }
+  const firstInstance = displaySet => displaySet?.instances?.[0] ?? displaySet?.instance ?? displaySet;
+  // ImageType есть только у изображений; у SR вместо него пусто. Проверка
+  // идёт до первого совпадения: у серии из сотен срезов тип один и тот же.
+  const isService = displaySet => {
+    if (!displaySet) return false;
+    if (serviceModalities.has(String(firstInstance(displaySet)?.Modality ?? '').toUpperCase())) {
+      return true;
+    }
+    const instances = displaySet.instances?.length ? displaySet.instances
+      : [displaySet.instance ?? displaySet];
+    return instances.some(instance => (Array.isArray(instance?.ImageType) ? instance.ImageType : [])
+      .some(type => serviceImageTypes.has(String(type).trim().toUpperCase())));
+  };
+  const hidden = displaySet => enabled && isService(displaySet);
+  const notify = () => {
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch (error) {
+        console.warn('KDDV: подписчик фильтра серий упал', error);
+      }
+    }
+  };
+  window.__kddvSeriesFilter = {
+    hidden,
+    isService,
+    enabled: () => enabled,
+    setEnabled: value => {
+      enabled = Boolean(value);
+      try {
+        localStorage.setItem(storageKey, JSON.stringify({hideService: enabled}));
+      } catch (error) {
+        console.warn('KDDV: фильтр серий не сохранён', error);
+      }
+      notify();
+    },
+    toggle: () => window.__kddvSeriesFilter.setEnabled(!enabled),
+    subscribe: listener => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+})();
+
+// Клавиши, которые принадлежат окну, а не вьюеру: свежий старт (F5 или
+// Ctrl+Shift+R — как перезагрузка страницы в браузере) и выбор файлов на
+// экране загрузки (1 — files/ZIP, 2 — папки). Меню Electron снято целиком
+// (desktop/main.js), акселераторов в окне нет, поэтому обработчик на документе
+// здесь единственный. Оба обработчика живут вне onModeEnter: до открытия
+// исследования режима вьюера ещё нет.
+(function localWindowKeys() {
+  const reloadToLoadScreen = () => {
+    // Адрес '/' — это экран загрузки. Перезагружается тот же документ, поэтому
+    // набор файлов в памяти страницы пропадает: со вьюера уходим на '/', а не
+    // повторяем текущий адрес, иначе /viewer без данных показал бы пустое окно.
+    if (/^\/+$/.test(window.location.pathname) && !window.location.search) {
+      window.location.reload();
+    } else {
+      window.location.assign('/');
+    }
+  };
+  const loadTargets = {'1': 'files', '2': 'folders'};
+  // Поля ввода не перебиваем, но сам файловый input — не поле ввода: после
+  // пикера фокус остаётся на нём, и вторая клавиша иначе бы не дошла.
+  const typing = target => Boolean(target?.closest?.(
+    'input:not([type="file"]), textarea, select, [contenteditable]:not([contenteditable="false"])'));
+  const onKeyDown = event => {
+    if (event.isComposing) return;
+    const reloadChord = (event.ctrlKey || event.metaKey) && event.shiftKey &&
+      event.code === 'KeyR' && !event.altKey;
+    if (event.key === 'F5' || reloadChord) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) reloadToLoadScreen();
+      return;
+    }
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.repeat) return;
+    const target = loadTargets[event.key];
+    if (!target || typing(event.target)) return;
+    // Кнопки импортёра (патч getLoadButton в apply-local-compatibility.py)
+    // несут data-kddv-load, а пикер файлов открывает скрытый input: keydown —
+    // это и есть жест пользователя, которого требует диалог.
+    const input = document.querySelector(`[data-kddv-load="${target}"] input[type="file"]`);
+    if (!input) return; // вьюер открыт, экрана загрузки нет
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    input.click();
+  };
+  document.addEventListener('keydown', onKeyDown, true);
 })();

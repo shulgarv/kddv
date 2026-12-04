@@ -41,6 +41,15 @@
   `localStorage` принадлежит origin (`http://127.0.0.1:<порт>`), поэтому порт
   окна постоянный — см. лестницу портов в разделе «Оболочка»: со случайным
   портом настройки пропадали при каждом перезапуске.
+- Служебные серии (топограмма, отчёт о дозе, SR) определяет один предикат —
+  `window.__kddvSeriesFilter` в конце `app-config.js`. Его спрашивают три
+  места: колонка Studies (`compatibility/compact-studies.js`), пропуск серий в
+  `updateViewportDisplaySet` (`viewer_ui.py`) и прокрутка `j`/`k` в
+  `onModeEnter`; разметку открывает первая «настоящая» серия — за это
+  отвечает критерий `service` в сортировке совпадений (`_matchImages` в
+  `apply-local-compatibility.py`). Признаки не дублировать в других файлах:
+  иначе панель, навигация и прокрутка разойдутся. `F6` пишет выбор в
+  `localStorage` под ключ `kddv.seriesFilter.v1` (отдельно от `kddv.settings.v1`).
 - Патчи бандлов идемпотентны: скрипт перегенерирует бандл из `.gz`-оригинала,
   сверяет SHA-256 и на повторном запуске сообщает «already applied». Признак
   успеха — `git status`, в котором меняются только ожидаемые файлы.
@@ -204,6 +213,7 @@ node verification/test-kddv-ui.cjs /tmp/kddv-fixtures/two-series
 | `/tmp/kddv-fixtures/mpr` | одна серия, 64 среза | `test-mpr-*`, `test-3d-hotkey`, `test-common-tab` |
 | `/tmp/kddv-fixtures/mpr-slab` | серия для slab/MIP | `test-mpr-slab` |
 | `/tmp/kddv-fixtures/two-series` | две серии по 64 среза | `test-kddv-ui`, `test-compact-studies`, `test-desktop-shell` |
+| `/tmp/kddv-fixtures/service-series` | читаемая серия, скаут `LOCALIZER` и отчёт о дозе `DOSE_INFO` | `test-series-filter` |
 | `/tmp/kddv-fixtures` (корень) | подкаталог `directory` | `test-default-scroll` (тест сам добавляет `directory`) |
 
 Оболочка проверяется отдельно, без сервера на 3000:
@@ -230,6 +240,20 @@ node verification/test-settings.cjs /tmp/kddv-fixtures/mpr
 в окне `F12`, сохранение в `localStorage` и чтение его же после перезагрузки,
 направление `Ctrl+H`, удержание центра линейки при зуме в режиме `D` и
 скрытие курсора по бездействию.
+
+Служебные серии и клавиши экрана загрузки:
+
+```bash
+OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright \
+OHIF_CHROMIUM_PATH=/run/current-system/sw/bin/brave \
+node verification/test-series-filter.cjs /tmp/kddv-fixtures/service-series
+```
+
+Проверяет `1`/`2` на экране выбора (каждая открывает свой `<input type=file>`),
+что скаут и dose report скрыты, `F6` показывает их и снова прячет,
+`Shift+.` не уходит на скрытую серию (её же пропускает и `j`/`k`), а `F5`
+возвращает на экран выбора. Каждая клавиша получает свою страницу: второй
+диалог выбора файла на той же странице Chromium не открывает.
 
 ### Замер импорта
 
