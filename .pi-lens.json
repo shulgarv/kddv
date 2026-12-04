@@ -1,0 +1,30 @@
+{
+  "ignore": [
+    "www/**",
+    "compatibility/vendor/**",
+    "backups/**"
+  ],
+  "format": {
+    "enabled": false
+  },
+  "rules": {
+    "unchecked-throwing-call-python": {
+      "disable": ["unchecked-throwing-call-python"]
+    },
+    "rust-2024-let-chain-candidate": {
+      "disable": ["rust-2024-let-chain-candidate"]
+    },
+    "no-global-eval-js": {
+      "ignorePaths": ["verification/**"]
+    },
+    "no-console-except-error-js": {
+      "ignorePaths": ["verification/**"]
+    },
+    "no-await-expression-member-js": {
+      "ignorePaths": ["verification/**"]
+    },
+    "prefer-dom-node-text-content-js": {
+      "ignorePaths": ["verification/**"]
+    }
+  }
+}
