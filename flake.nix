@@ -14,9 +14,13 @@
     in
     {
       # packages.<system>.default → то, что заберёт NixOS-конфиг.
+      # default пока остаётся браузерной дорогой (kddv-local): на неё ссылается
+      # kddv-open в /etc/nixos/home.nix. Окно Electron — отдельный output,
+      # пока оно не проверено на настоящем исследовании.
       packages = forAllSystems (_self: _system: pkgs: {
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-local;
         kddv-local = pkgs.callPackage ./nix/kddv-local.nix { };
+        kddv-desktop = pkgs.callPackage ./nix/kddv-desktop.nix { };
       });
 
       # apps.<system>.default → `nix run` / `nix run .#`
@@ -25,6 +29,11 @@
           type = "app";
           program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-local}/bin/kddv-local";
           meta.description = "Запустить KDDV на http://127.0.0.1:3000/localbasic";
+        };
+        kddv-desktop = {
+          type = "app";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-desktop}/bin/kddv-desktop";
+          meta.description = "Открыть KDDV в отдельном окне (Electron)";
         };
       });
 

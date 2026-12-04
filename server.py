@@ -16,6 +16,9 @@ from local_metadata import read_metadata
 # и скрипты, оставшиеся с прежнего имени.
 SITE = Path(os.environ.get('KDDV_SITE') or os.environ.get('OHIF_SITE') or
             (Path(__file__).resolve().parent / 'www'))
+# KDDV_PORT=0 отдаёт выбор свободного порта операционной системе: так оболочка
+# Electron может держать рядом второе окно и не спорить с юнитом, занявшим 3000.
+PORT = int(os.environ.get('KDDV_PORT', '3000'))
 METADATA_WORKERS = BoundedSemaphore(4)
 
 
@@ -29,7 +32,9 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         # Only the locally served viewer can invoke this endpoint from a browser.
-        if self.headers.get('Origin') != 'http://127.0.0.1:3000':
+        # Порт берётся у самого сервера: он может быть выбран ОС, а не 3000.
+        origin = 'http://127.0.0.1:%d' % self.server.server_address[1]
+        if self.headers.get('Origin') != origin:
             self.send_error(403)
             return
         try:
@@ -94,6 +99,8 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    server = ThreadingHTTPServer(('127.0.0.1', 3000), partial(Handler, directory=str(SITE)))
-    print('KDDV: http://127.0.0.1:3000/localbasic', flush=True)
+    server = ThreadingHTTPServer(('127.0.0.1', PORT), partial(Handler, directory=str(SITE)))
+    # Строка печатается после bind и содержит фактический порт: оболочка читает
+    # адрес отсюда, поэтому не угадывает его и не проверяет занятость сама.
+    print('KDDV: http://127.0.0.1:%d/localbasic' % server.server_address[1], flush=True)
     server.serve_forever()

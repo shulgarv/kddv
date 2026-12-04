@@ -24,3 +24,9 @@ __pycache__/
 *.dcm
 *.DCM
 *.zip
+
+# Оболочка Electron: зависимости ставятся в CI, сборка — в dist/
+/desktop/node_modules/
+/desktop/dist/
+# Замороженный сервер для Windows-сборки (PyInstaller на windows-раннере)
+/server-dist/

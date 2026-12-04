@@ -53,6 +53,40 @@ node verification/test-kddv-ui.cjs /tmp/kddv-fixtures/two-series
 рабочего каталога (см. `KDDV_SITE`): правки `www/app-config.js` и бандлов видны
 после `Ctrl+Shift+R`, перезапуск службы не нужен.
 
+## Окно Electron (`desktop/`)
+
+`desktop/main.js` — оболочка: запускает `server.py` дочерним процессом и
+показывает его адрес в окне без браузерной оболочки. Меню снято целиком
+(`Menu.setApplicationMenu(null)`), поэтому браузерных акселераторов
+(`Ctrl+R/W/L/H`, `Ctrl+Shift+I`) в окне нет вовсе, а `will-navigate` запрещает
+уход с адреса вьюера — перезагрузка документа теряла бы набор файлов,
+который живёт в памяти страницы (см. `send_head` в `server.py`).
+
+Запуск и проверка:
+
+```bash
+nix run .#kddv-desktop                            # пакет из flake (www/ внутрь включён)
+nix shell nixpkgs#electron -c electron desktop    # из рабочего каталога
+OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright \
+KDDV_ELECTRON_PATH=/nix/store/2sq…/bin/electron \
+node verification/test-desktop-shell.cjs /tmp/kddv-fixtures/two-series
+```
+
+Контракт оболочки с сервером: `KDDV_PORT=0` (порт выбирает ОС, чтобы второе окно
+не спорило с юнитом за 3000), адрес оболочка читает из строки
+`KDDV: http://…`, которую печатает `server.py` после bind. `KDDV_SERVER_BIN` —
+исполняемый сервер (Nix-обёртка `kddv-server` или `server-dist/kddv-server.exe`
+от PyInstaller), `KDDV_SITE` — каталог сборки вьюера. Правишь формат строки —
+правь `SERVER_URL_PATTERN` в `desktop/main.js`.
+
+NixOS: GPU-процесс Electron не входит в песочницу из `/nix/store` (бит setuid не
+выставить), поэтому на Linux в `main.js` включён `disable-gpu-sandbox`; WebGL2 и
+`EXT_texture_norm16` при этом доступны, Cornerstone пишет «using GPU rendering».
+
+Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe`
+(PyInstaller, pydicom 3.0.2) и окно (electron-builder, NSIS + portable).
+Локально этот путь не проверен — первый прогон на windows-раннере и есть проверка.
+
 Устаревшие проверки — не тратить время на их «починку», не связанную с правкой:
 `verification/test-common-drop-orientation.cjs` и
 `verification/test-layout-transition.cjs` кликают кнопку «Change layout»,

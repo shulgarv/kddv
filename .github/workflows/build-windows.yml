@@ -1,0 +1,50 @@
+# Windows-сборка KDDV: сервер (PyInstaller) + окно (electron-builder).
+#
+# Собирается на windows-latest, потому что и PyInstaller, и electron-builder
+# работают только на своей платформе. Сборка из NixOS дала бы FHS-окружение,
+# wine и patchelf — отдельный проект ради того же артефакта.
+#
+# Артефакты: desktop/dist/KDDV Setup <версия>.exe (установщик) и
+# KDDV <версия>.exe (portable). Подписи кода нет, поэтому SmartScreen покажет
+# предупреждение при первом запуске — это ожидаемо.
+name: build-windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Версия pydicom должна совпадать с requirements-conversion.txt:
+      # именно ею проверены множественные кодировки в HANDOFF.md.
+      - name: Собрать сервер
+        run: |
+          python -m pip install --disable-pip-version-check "pydicom==3.0.2" pyinstaller
+          pyinstaller --clean --noconfirm --distpath ../server-dist --workpath ../build/pyinstaller build/kddv-server.spec
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Собрать окно
+        run: |
+          npm install
+          npx electron-builder --win --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kddv-windows
+          path: desktop/dist/*.exe
+          if-no-files-found: error

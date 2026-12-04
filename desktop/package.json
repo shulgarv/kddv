@@ -1,0 +1,45 @@
+{
+  "name": "kddv-desktop",
+  "productName": "KDDV",
+  "version": "0.1.0",
+  "description": "KDDV — клавиатурный DICOM-просмотрщик: окно Electron поверх локального сервера",
+  "main": "main.js",
+  "private": true,
+  "license": "MIT",
+  "author": "shulgarv",
+  "scripts": {
+    "start": "electron ."
+  },
+  "comment-version": "version дублирует файл VERSION из корня: electron-builder читает только package.json",
+  "devDependencies": {
+    "electron": "^43.8.11",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "org.kddv.viewer",
+    "productName": "KDDV",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../www",
+        "to": "www"
+      },
+      {
+        "from": "../server-dist",
+        "to": "server"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    }
+  }
+}
