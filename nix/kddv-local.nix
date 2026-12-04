@@ -15,11 +15,18 @@ stdenv.mkDerivation {
   pname = "kddv";
   version = lib.removeSuffix "\n" (builtins.readFile ./../VERSION);
 
-  # src указывает на корень flake: в сборку попадают только файлы из git.
-  # Фильтр отбрасывает каталог www (готовую сборку вьюера).
+  # src указывает на корень flake. Фильтр отбрасывает каталог www (готовая
+  # сборка вьюера) и мусор рабочего дерева: вход flake в /etc/nixos — это path:,
+  # поэтому Nix копирует в /nix/store каталог целиком, а не только
+  # версионированные файлы, и без фильтра туда поедет server/target.
   src = lib.cleanSourceWith {
     src = lib.cleanSource ./..;
-    filter = path: _type: builtins.baseNameOf (toString path) != "www";
+    filter = path: _type:
+      let name = builtins.baseNameOf (toString path);
+      in name != "www"
+         && !(builtins.elem name [ "target" "node_modules" "dist" "server-dist"
+                                    "backups" ".venv" "__pycache__" ".image-cache" ])
+         && !(lib.hasPrefix "result" name);
   };
 
   # Компиляции нет: здесь только обёртка и документы. Сервер собран отдельно.

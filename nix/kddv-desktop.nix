@@ -19,8 +19,19 @@ stdenv.mkDerivation {
   pname = "kddv-desktop";
   version = lib.removeSuffix "\n" (builtins.readFile ./../VERSION);
 
-  # src — корень flake. Фильтра нет: нужны и www, и desktop/.
-  src = lib.cleanSource ./..;
+  # src — корень flake: нужны и www, и desktop/. Фильтр отбрасывает то, что
+  # лежит в рабочем дереве, но в сборку не идёт: вход flake в /etc/nixos — это
+  # path:, поэтому Nix видит каталог целиком, а не только версионированные
+  # файлы. Без фильтра в /nix/store поехали бы server/target (сотни МБ после
+  # cargo build), node_modules после npm install и backups/.
+  src = lib.cleanSourceWith {
+    src = lib.cleanSource ./..;
+    filter = path: _type:
+      let name = builtins.baseNameOf (toString path);
+      in !(builtins.elem name [ "target" "node_modules" "dist" "server-dist"
+                                 "backups" ".venv" "__pycache__" ".image-cache" ])
+         && !(lib.hasPrefix "result" name);
+  };
 
   dontBuild = true;
   doCheck = false; # проверки требуют фикстур и браузера, гоняются в devShell
