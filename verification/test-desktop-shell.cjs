@@ -45,7 +45,10 @@ const appDir = path.join(__dirname, '..', 'desktop');
     await page.waitForSelector('[data-cy="kddv-ruler"]', {timeout: 120000, state: 'attached'});
     assert.match(await page.evaluate(() => location.pathname), /\/viewer\/dicomlocal/,
       'после импорта не открылся вьюер локальных файлов');
-    assert.ok((await page.locator('canvas').count()) > 0, 'нет канваса вьюпорта');
+    // Линейка появляется вместе с тулбаром, канвас — когда вьюпорт соберётся:
+    // на быстром сервере порядок обратный, поэтому ждём канвас, а не считаем
+    // его в этот же кадр.
+    await page.locator('canvas').first().waitFor({timeout: 60000, state: 'attached'});
 
     // D включает режим измерения, B возвращает прокрутку: если клавиши до страницы
     // не доходят, атрибут на <html> не появится.

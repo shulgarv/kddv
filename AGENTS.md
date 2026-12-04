@@ -53,6 +53,43 @@ node verification/test-kddv-ui.cjs /tmp/kddv-fixtures/two-series
 рабочего каталога (см. `KDDV_SITE`): правки `www/app-config.js` и бандлов видны
 после `Ctrl+Shift+R`, перезапуск службы не нужен.
 
+## Сервер на Rust (`server/`)
+
+Второй сервер с тем же контрактом, что `server.py`: раздаёт `www`, отдаёт
+`POST /api/local-dicom-metadata` и печатает `KDDV: http://…` после bind. Окно
+выбирает сервер переменной `KDDV_SERVER_BIN`, поэтому переключение не требует
+правок в `desktop/main.js`. Формат ответа и заголовки — общий контракт двух
+серверов: меняешь один, меняй второй и `test-local-metadata.py` (он эталон).
+
+```bash
+cd server && cargo test                 # тесты крейта (charset, разбор)
+cargo build                             # target/debug/kddv-server
+KDDV_PORT=0 KDDV_SITE=$PWD/www ./target/debug/kddv-server
+nix build .#kddv-server                 # пакет (в нём только бинарь, www через KDDV_SITE)
+```
+
+Паритет с pydicom проверяется скриптом, который сам поднимает сервер на
+свободном порту, проверяет контракт (302, COOP/COEP/CSP, MIME, 403/413/404) и
+сравнивает JSON на каждом файле:
+
+```bash
+nix develop -c python3 verification/compare-metadata.py ~/Downloads/study
+KDDV_SERVER_BIN=$PWD/result/bin/kddv-server nix develop -c \
+  python3 verification/compare-metadata.py /tmp/kddv-fixtures/mpr
+```
+
+Расхождения с pydicom (приватные теги, пустые числовые значения, `UN` с
+неопределённой длиной) перечислены в HANDOFF.md, раздел «Сервер на Rust»: они
+ожидаемы и в сводке скрипта попадают в отдельную строку, а не в `differs`.
+
+### Декодирование текста
+
+Значения (0008,0005) — ISO 2022: `encoding_rs` декодирует один набор, а DICOM
+переключает наборы escape-последовательностями внутри значения. Поэтому
+`charset.rs` повторяет pydicom (`decode_bytes` + `_decode_fragment`), а не
+берёт «похожий» набор: на файлах с `ISO 2022 IR 6` + `IR 87`/`IR 144` разница
+видна сразу. Ошибка кодировки — отказ 422, как у питоновского сервера.
+
 ## Окно Electron (`desktop/`)
 
 `desktop/main.js` — оболочка: запускает `server.py` дочерним процессом и

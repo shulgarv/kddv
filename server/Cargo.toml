@@ -1,0 +1,23 @@
+[package]
+name = "kddv-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "KDDV: loopback server for the patched OHIF viewer and DICOM metadata fallback"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+dicom-core = "0.10"
+dicom-dictionary-std = "0.10"
+encoding_rs = "0.8"
+flate2 = "1"
+mime_guess = "2"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

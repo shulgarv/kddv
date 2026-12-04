@@ -1,5 +1,79 @@
 # OHIF: состояние на 26 ноября 2026
 
+## Сервер на Rust — 4 декабря
+
+Перенесён первый шаг из плана ниже: сервер живёт в `server/` (крейт
+`kddv-server`) и отвечает по тому же контракту, что `server.py`. Питоновский
+сервер не тронут, окно выбирает сервер через `KDDV_SERVER_BIN` — то есть
+переключение установки на Rust делается переменной окружения, без правок кода.
+
+### Что внутри
+
+| Файл | Что делает |
+|-|-|
+| `server/src/main.rs` | `KDDV_PORT` / `KDDV_SITE`, bind на 127.0.0.1, строка `KDDV: http://…` после bind |
+| `server/src/http.rs` | раздача `www`, SPA-переход на `index.html`, COOP/COEP/CORP и CSP на каждом ответе, `POST /api/local-dicom-metadata` с проверкой `Origin` по фактическому порту |
+| `server/src/dicom/parse.rs` | разбор файла: file meta, implicit/explicit VR, big endian, deflated, последовательности, инкапсулированные пиксельные данные |
+| `server/src/dicom/charset.rs` | (0008,0005) и текст: ISO 2022 как state machine, UTF-8, однобайтовые наборы; неизвестный код и битые байты — ошибка, а не замена символов |
+| `server/src/dicom/json.rs` | DICOM JSON как у pydicom: `Value`/`InlineBinary`, PN-компоненты, числа, неоднозначные VR |
+| `server/src/dicom/dict.rs` | VR для implicit VR по словарю `dicom-dictionary-std` |
+
+Зависимости: `axum`/`tokio` (HTTP), `dicom-core` + `dicom-dictionary-std`
+(теги, VR, словарь), `encoding_rs` (наборы), `flate2` (deflated), `serde_json`.
+Своего парсера не избежать: `dicom-rs` берёт только первое значение
+(0008,0005) и молча подставляет символы вместо ошибки, а паритет с pydicom —
+это ровно поведение при ошибках.
+
+В flake добавлен output `packages.<system>.kddv-server` (`nix build .#kddv-server`,
+в пакете только бинарь, `www` по-прежнему передаётся через `KDDV_SITE`) и
+`cargo`/`rustc` в devShell. Остальные outputs не менялись: `default` и
+`kddv-desktop` пока собираются с Python.
+
+### Отличия от pydicom (намеренные)
+
+- Приватные теги (нечётная группа) без словаря: VR `UN` и base64 вместо
+  числа/строки — словаря частных VR у pydicom в Rust нет, а Cornerstone эти
+  теги не читает.
+- Пустые числовые значения (`DS`/`IS` из одних пробелов) пропускаются, а не
+  роняют весь набор; `US or SS` разрешается по Pixel Representation, а не
+  ошибкой сериализации (у pydicom на этом падает `to_json_dict`).
+- Элемент с неопределённой длиной и VR `UN` отдаётся как `SQ` — так его видит
+  dcmjs; pydicom на нём тоже падает.
+- Наборы `ISO 2022 IR 159` (JIS X 0212) и тайский вне диапазона 0xA1–0xFB
+  декодируются ближайшим доступным набором или отвергаются — в `encoding_rs`
+  их нет.
+
+### Проверки
+
+- `cd server && cargo test` — 7 тестов charset (в т.ч. кириллица из 6873553),
+  PASS; их же прогоняет `nix build .#kddv-server` (`doCheck = true`).
+- `verification/compare-metadata.py` — новый эталон паритета: скрипт сам
+  поднимает сервер на свободном порту, проверяет контракт (302 на `/` и
+  `/viewer/dicomlocal`, COOP/COEP, CSP, MIME для `.js`/`.wasm`, 403 на чужой
+  `Origin`, 413 на пустое тело, 404 на отсутствующий файл) и сравнивает ответ
+  с `local_metadata.read_metadata` на каждом файле.
+  - синтетика `/tmp/ohif-import-fixtures` + фикстуры из `test-local-metadata.py`:
+    `equal=452`, `both rejected=3`;
+  - реальные исследования из `~/Downloads` (7239083 — 3144 файла, 7248829 —
+    1117, 7238958 — 1243, 7242133 — 872): `equal` на всех;
+  - 7239926 (377 файлов): совпадает всё, кроме приватной группы 7005 —
+    ожидаемое отличие из списка выше.
+- `verification/test-desktop-shell.cjs` с `KDDV_SERVER_BIN=result/bin/kddv-server`
+  — PASS: окно поднимает Rust-сервер, вьюер открывается, `D`/`B` работают.
+  В самом тесте поправлена гонка: канвас появляется после линейки, и на быстром
+  сервере проверка «канвас уже есть» срабатывала слишком рано — теперь тест
+  ждёт канвас, а не считает его в тот же кадр.
+
+### Не сделано
+
+- Windows: `kddv-server.exe` всё ещё собирается PyInstaller'ом
+  (`.github/workflows/build-windows.yml`); нужен `cargo build --target
+  x86_64-pc-windows-msvc` и замена шага.
+- `kddv-desktop` и `kddv-local` не переведены на Rust: сначала нужно решить,
+  что `www` едет внутрь пакета окна (сейчас сервер берёт его через `KDDV_SITE`).
+- PyInstaller и pydicom остаются в дереве, пока не переключены ни Windows, ни
+  `home.nix`.
+
 ## LOD вращения 3D — 4 декабря
 
 ### Что выяснилось
@@ -71,6 +145,10 @@ fallback и существует: в Rust это state machine ISO 2022 (ящи�
 поддерживают один контракт, окно выбирает через `KDDV_SERVER_BIN`), затем
 удаление Python из Windows-сборки, потом — если паритет подтверждён — из
 NixOS-пакета.
+
+Первый шаг сделан — см. «Сервер на Rust — 4 декабря» выше. Паритет подтверждён
+на синтетике и на четырёх исследованиях; следующий шаг — Windows-сборка и
+перевод пакетов.
 
 ## Оболочка Electron вместо браузера — 4 декабря
 

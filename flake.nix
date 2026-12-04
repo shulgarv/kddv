@@ -1,5 +1,5 @@
 {
-  description = "KDDV — клавиатурный DICOM-просмотрщик: Python-сервер и локальные патчи сборки OHIF 3.13.12";
+  description = "KDDV — клавиатурный DICOM-просмотрщик: локальный сервер (Python и Rust) и патчи сборки OHIF 3.13.12";
 
   # Единственный источник версии пакетов. Ветка пинится в flake.lock —
   # см. `nix flake update` и `git diff flake.lock`.
@@ -20,6 +20,7 @@
       packages = forAllSystems (_self: _system: pkgs: {
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-local;
         kddv-local = pkgs.callPackage ./nix/kddv-local.nix { };
+        kddv-server = pkgs.callPackage ./nix/kddv-server.nix { };
         kddv-desktop = pkgs.callPackage ./nix/kddv-desktop.nix { };
       });
 
@@ -48,12 +49,18 @@
           ]) ++ [
             # pydicom той же версии, что в requirements-conversion.txt
             (pkgs.python3.withPackages (ps: [ ps.pydicom ]))
+            # Rust-сервер (server/): cargo build и cargo test.
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.stdenv.cc
           ];
           shellHook = ''
             echo "KDDV dev shell: python $(python3 -V 2>&1 | cut -d' ' -f2), node $(node -v)"
             echo "  python3 server.py            # поднять локальный сервер"
             echo "  KDDV_SITE=\$PWD/www nix run .  # запустить пакет из flake"
             echo "  node verification/test-missing-position.cjs"
+            echo "  cd server && cargo test     # Rust-сервер: тесты разбора"
+            echo "  python3 verification/compare-metadata.py DIR  # паритет с pydicom"
           '';
         };
       });

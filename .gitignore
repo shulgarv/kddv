@@ -30,3 +30,8 @@ __pycache__/
 /desktop/dist/
 # Замороженный сервер для Windows-сборки (PyInstaller на windows-раннере)
 /server-dist/
+# Сборка Rust-сервера
+/server/target/
+
+# Симлинк на результат nix build
+/result
