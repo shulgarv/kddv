@@ -1,7 +1,7 @@
 //! Локальный HTTP-сервер: раздача собранного вьюера и приём файлов на разбор.
 //!
-//! Контракт перенесён из `server.py` один в один, потому что его знает окно
-//! (`KDDV: http://…`), бандл (`POST /api/local-dicom-metadata`) и браузер
+//! Контракт перенесён один в один из прежнего сервера на pydicom: его знают
+//! окно (`KDDV: http://…`), бандл (`POST /api/local-dicom-metadata`) и браузер
 //! (COOP/COEP, без них нет `SharedArrayBuffer` и wasm-воркеров Cornerstone).
 
 use std::net::SocketAddr;
@@ -19,7 +19,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::dicom;
 
-/// Как в server.py: тело больше 512 МБ не принимается вовсе.
+/// Тело больше 512 МБ не принимается вовсе.
 const MAX_BODY: usize = 512 * 1024 * 1024;
 /// Одновременных разборов, как `METADATA_WORKERS = 4` питоновской версии:
 /// каждый держит файл в памяти, поэтому число ограничено.
@@ -64,7 +64,7 @@ async fn handle(State(config): State<Arc<Config>>, request: Request<Body>) -> Re
             if path == "/api/local-dicom-metadata" {
                 metadata(&config, request).await
             } else {
-                // Как server.py: любой другой POST — 404.
+                // Любой другой POST — 404.
                 plain(StatusCode::NOT_FOUND)
             }
         }
@@ -99,7 +99,7 @@ async fn metadata(config: &Config, request: Request<Body>) -> Response {
         return plain(StatusCode::PAYLOAD_TOO_LARGE);
     }
 
-    // Разрешение на разбор берётся до чтения тела, как в server.py: иначе
+    // Разрешение на разбор берётся до чтения тела: иначе
     // десяток одновременных запросов положит в память десяток файлов.
     let Ok(_permit) = config.workers.acquire().await else {
         return plain(StatusCode::SERVICE_UNAVAILABLE);
@@ -139,7 +139,7 @@ fn json_response(body: Vec<u8>) -> Response {
 async fn static_file(config: &Config, path: &str, request: Request<Body>, head: bool) -> Response {
     // Навигация внутри клиента после импорта сохраняет файлы в памяти страницы.
     // Перезагрузка или адрес в строке браузера их теряет, поэтому и `/`, и
-    // локальный вьюер ведут на `/localbasic` (см. `send_head` в server.py).
+    // локальный вьюер ведут на `/localbasic`.
     let query = request.uri().query().unwrap_or("");
     let local_viewer = path == "/viewer/dicomlocal" || query_datasources_local(query);
     if path == "/" || local_viewer {
@@ -284,7 +284,7 @@ fn plain(status: StatusCode) -> Response {
         .expect("valid response")
 }
 
-/// Заголовки, которые server.py добавлял к каждому ответу, включая ошибки:
+/// Заголовки, которые добавляются к каждому ответу, включая ошибки:
 /// COOP/COEP нужны для `SharedArrayBuffer`, CSP — вторая половина той же
 /// изоляции.
 fn with_common_headers(mut response: Response) -> Response {

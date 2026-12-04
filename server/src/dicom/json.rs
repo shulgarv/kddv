@@ -443,7 +443,7 @@ fn float_values(vr: Vr, bytes: &[u8], little_endian: bool) -> Result<Vec<Value>,
 }
 
 fn json_number(value: f64) -> Result<Value, Error> {
-    // server.py пишет JSON с allow_nan=False: NaN и бесконечность — отказ.
+    // JSON пишется с allow_nan=False: NaN и бесконечность — отказ.
     serde_json::Number::from_f64(value)
         .map(Value::Number)
         .ok_or_else(|| Error::new("non-finite number"))

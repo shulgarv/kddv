@@ -34,7 +34,7 @@ def start_server():
     env = {**os.environ, 'KDDV_PORT': '0', 'KDDV_SITE': str(ROOT / 'www')}
     process = subprocess.Popen(
         [binary], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-    line = process.stdout.readline()
+    line = process.stdout.readline() if process.stdout else ''
     if 'KDDV: ' not in line:
         process.kill()
         raise SystemExit(f'server did not report its address: {line!r}')
@@ -85,6 +85,12 @@ def contract_checks(base, origin):
     check('COOP', headers.get('cross-origin-opener-policy') == 'same-origin', str(headers.get('cross-origin-opener-policy')))
     check('COEP', headers.get('cross-origin-embedder-policy') == 'require-corp', str(headers.get('cross-origin-embedder-policy')))
     check('CSP', 'wasm-unsafe-eval' in headers.get('content-security-policy', ''))
+    # Изоляция origin держится на всех четырёх заголовках: COOP/COEP дают
+    # SharedArrayBuffer, CORP запрещает чужой странице читать эти ответы,
+    # nosniff не даёт браузеру переопределить тип.
+    check('CORP', headers.get('cross-origin-resource-policy') == 'same-origin', str(headers.get('cross-origin-resource-policy')))
+    check('nosniff', headers.get('x-content-type-options') == 'nosniff', str(headers.get('x-content-type-options')))
+    check('no-cache', headers.get('cache-control') == 'no-cache', str(headers.get('cache-control')))
 
     status, headers, _ = request(base + '/', follow=False)
     check('GET / redirects', status == 302 and headers.get('location') == '/localbasic', str(status))
@@ -92,6 +98,21 @@ def contract_checks(base, origin):
     status, headers, _ = request(base + '/viewer/dicomlocal', follow=False)
     check('GET /viewer/dicomlocal redirects',
           status == 302 and headers.get('location') == '/localbasic', str(status))
+
+    # Тот же локальный набор можно принести параметром, а не путём.
+    status, headers, _ = request(base + '/viewer?datasources=dicomlocal', follow=False)
+    check('datasources=dicomlocal redirects',
+          status == 302 and headers.get('location') == '/localbasic', str(status))
+
+    # Путь без расширения — маршрут вьюера, а не забытый файл: отдаётся index.html.
+    status, _, body = request(base + '/localbasic/study/1.2.840/series')
+    check('SPA route serves index.html', status == 200 and b'<html' in body.lower(), str(status))
+
+    # А каталог не листается: путь без расширения забирает SPA-фолбэк выше,
+    # а путь с расширением — 404 на отсутствующем файле ниже.
+    status, headers, _ = request(base + '/manifest.json')
+    check('json type', status == 200 and headers.get('content-type') == 'application/json',
+          str(headers.get('content-type')))
 
     status, headers, _ = request(base + '/0ddf166f7a343eda.wasm')
     check('wasm type', status == 200 and headers.get('content-type') == 'application/wasm',
@@ -107,6 +128,11 @@ def contract_checks(base, origin):
 
     status, _, _ = request(base + '/api/local-dicom-metadata', origin=origin, method='POST', body=b'')
     check('empty body is refused', status == 413, str(status))
+
+    # Нечитаемое тело — 422, а не 500: текст ошибки и имя файла наружу не уходят.
+    status, _, _ = request(base + '/api/local-dicom-metadata', origin=origin,
+                           method='POST', body=b'not a dicom file')
+    check('unreadable body is refused', status == 422, str(status))
 
     status, _, _ = request(base + '/missing.file')
     check('missing file is 404', status == 404, str(status))

@@ -19,7 +19,7 @@ KDDV открывает локальные исследования DICOM без
 | `compatibility/` | патчи бандлов вьюера, оригиналы и записи применения |
 | `verification/` | браузерные и python-проверки, генераторы искусственных серий |
 | `nix/`, `flake.nix` | пакеты `kddv-desktop`, `kddv-local`, `kddv-server` |
-| `server.py`, `local_metadata.py` | прежний сервер на pydicom; остался эталоном поведения |
+| `local_metadata.py` | эталон чтения метаданных на pydicom |
 
 ## Установка
 
@@ -189,21 +189,22 @@ python3 unpack-downloads.py
 `/viewer/dicomlocal` отвечают 302 на `/localbasic`, на каждом ответе
 COOP/COEP/CORP и CSP (без них нет `SharedArrayBuffer` и wasm-воркеров
 Cornerstone), `.wasm` отдаётся как `application/wasm`, `.js` как
-`text/javascript`. `POST /api/local-dicom-metadata` принимает
-`{"dict": …, "meta": …}` в формате DICOM JSON pydicom, проверяет `Origin`
+`text/javascript`. `POST /api/local-dicom-metadata` принимает тело
+`application/dicom` с сырыми байтами файла, проверяет `Origin`
 по фактическому порту (иначе 403), отклоняет пустое и слишком большое тело
-(413, предел 512 MiB) и вырезает пиксельные теги `7FE00010/8/9` из ответа.
+(413, предел 512 MiB) и отвечает той же структурой `{"dict": …, "meta": …}`
+в формате DICOM JSON pydicom, вырезая пиксельные теги `7FE00010/8/9`.
 
 Текст декодируется по `(0008,0005)` как ISO 2022: наборы переключаются
 escape-последовательностями внутри значения, поэтому `charset.rs` повторяет
 `pydicom.charset.decode_bytes`. Битая кодировка — отказ 422, а не замена
 символов на `U+FFFD`.
 
-`server.py` + `local_metadata.py` остались в дереве как эталон: паритет
-проверяется `verification/compare-metadata.py`, а `test-local-metadata.py`
-описывает контракт в виде тестов. Осознанные расхождения с pydicom —
-приватные теги отдаются как `UN` + base64, пустые числовые значения
-пропускаются, `US or SS` разрешается по Pixel Representation.
+`local_metadata.py` остался в дереве как эталон чтения: паритет проверяется
+`verification/compare-metadata.py` (включая HTTP-контракт), а
+`test-local-metadata.py` описывает правила чтения тестами. Осознанные
+расхождения с pydicom — приватные теги отдаются как `UN` + base64, пустые
+числовые значения пропускаются, `US or SS` разрешается по Pixel Representation.
 
 ## Разработка
 

@@ -15,7 +15,7 @@
 | `www/` | замороженная сборка OHIF 3.13.12 |
 | `verification/` | проверки и генераторы искусственных серий |
 | `nix/`, `flake.nix` | пакеты `kddv-desktop`, `kddv-local`, `kddv-server` |
-| `server.py`, `local_metadata.py` | прежний сервер на pydicom; эталон для паритета |
+| `local_metadata.py` | эталон чтения метаданных на pydicom для `verification/compare-metadata.py` |
 
 ## Правила
 
@@ -53,10 +53,12 @@
 
 ## Сервер (`server/`)
 
-Рабочий сервер обоих пакетов. `server.py` + `local_metadata.py` оставлены
-эталоном: их читает `verification/compare-metadata.py`, а
-`test-local-metadata.py` описывает контракт в виде тестов. Правишь формат
-ответа или заголовки — правь оба и прогоняй паритет.
+Рабочий сервер обоих пакетов. Эталон — `local_metadata.py`: паритет
+сверяет `verification/compare-metadata.py` (JSON на каждом файле против
+pydicom), а `test-local-metadata.py` описывает правила чтения тестами.
+HTTP-контракт — `contract_checks` в том же скрипте: редиректы,
+COOP/COEP/CSP/CORP, MIME, 403/413/422/404, SPA-фолбэк. Правишь формат ответа
+или заголовки — прогоняй паритет: другого эталона нет.
 
 ```bash
 cargo test --manifest-path server/Cargo.toml   # charset, UID, US-or-SS
