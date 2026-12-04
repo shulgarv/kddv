@@ -18,6 +18,7 @@ def apply():
     installed = BUNDLE.read_bytes()
     installed_hash = hashlib.sha256(installed).hexdigest()
     patch_sources = [Path(__file__), PATCH_DIR / 'dicom-loader.js',
+                     PATCH_DIR / 'dicom-prefix.js',
                      PATCH_DIR / 'files-to-studies.js', PATCH_DIR / 'local-zip.js',
                      PATCH_DIR / 'async-un-sequence.js', ROOT / 'viewer_ui.py',
                      PATCH_DIR / 'compact-studies.js', PATCH_DIR / 'un-numeric-length.js',
@@ -121,6 +122,17 @@ def apply():
     start = source.index('const processFile = async file => {')
     end = source.index(';// CONCATENATED MODULE: ./routes/Local/Local.tsx', start)
     source = source[:start] + (PATCH_DIR / 'files-to-studies.js').read_text() + source[end:]
+    # Zip entries stay compressed until a slice is shown, so the registered
+    # "file" is not a Blob: the loader asks the entry for the bytes instead of
+    # handing it to FileReader. Folders and every other input are unchanged.
+    old = '''    const file = fileManager.get(fileIndex);
+    return new Promise((resolve, reject) => {'''
+    new = '''    const file = fileManager.get(fileIndex);
+    if (file && typeof file.localReadArrayBuffer === 'function') return file.localReadArrayBuffer();
+    return new Promise((resolve, reject) => {'''
+    if source.count(old) != 1:
+        raise RuntimeError('Expected exactly one local file loader read')
+    source = source.replace(old, new)
     old = '    const studies = await filesToStudies(acceptedFiles, dataSource);\n    const query = new URLSearchParams();'
     new = ('    const studies = await filesToStudies(acceptedFiles, dataSource);\n'
            '    if (!studies.length) { setDropInitiated(false); return; }\n'
@@ -150,6 +162,7 @@ def apply():
     patched = patch_ui_bundle(source).encode('utf-8')
     zip_module = (PATCH_DIR / 'local-zip.js').read_bytes()
     (ROOT / 'www' / 'local-zip.js').write_bytes(zip_module)
+    (ROOT / 'www' / 'dicom-prefix.js').write_bytes((PATCH_DIR / 'dicom-prefix.js').read_bytes())
     vendor = ROOT / 'www' / 'vendor'
     vendor.mkdir(exist_ok=True)
     for asset in (PATCH_DIR / 'vendor').iterdir():

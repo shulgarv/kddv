@@ -48,6 +48,9 @@
 | `www/6749.bundle.*.js` | `apply-kddv-modes.py` — SEG/PMAP/RT/video | `python3 apply-kddv-modes.py` |
 | tracking bundle | `compatibility/delete-measurements.js`, `clear-measurements-command.js` | `python3 apply-viewer-fixes.py` |
 
+`www/local-zip.js` и `www/dicom-prefix.js` — не бандлы, а отдельные модули:
+их копирует `apply-local-compatibility.py`, а бандл импортирует их динамически.
+
 ## Сервер (`server/`)
 
 Рабочий сервер обоих пакетов. `server.py` + `local_metadata.py` оставлены
@@ -163,6 +166,38 @@ node verification/test-settings.cjs /tmp/kddv-fixtures/mpr
 в окне `F12`, сохранение в `localStorage` и чтение его же после перезагрузки,
 направление `Ctrl+H`, удержание центра линейки при зуме в режиме `D` и
 скрытие курсора по бездействию.
+
+### Замер импорта
+
+```bash
+OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright \
+OHIF_CHROMIUM_PATH=/run/current-system/sw/bin/brave \
+node verification/measure-import.cjs ~/Downloads/dicoms_7248829.zip /tmp/report.json
+```
+
+Печатает `selectToFirstImageMs` (выбор файлов → первый отрисованный срез),
+время барьера импорта и разбивку по фазам из `window.__ohifLocalImportTiming`
+(`compatibility/files-to-studies.js`), кучу JS и объём прочитанных байт.
+Суммы фаз — по файлам, а не по времени: чтения перекрываются восемью задачами,
+а разбор синхронный, то есть `parseMs` — это ещё и время, которое разбор держит
+поток рендерера. Для настоящего GPU добавь `OHIF_BROWSER_GL=1`.
+
+Замеры 04.12.2026 (Linux, Brave, SwiftShader), до и после чтения префикса
+метаданных (`compatibility/dicom-prefix.js`):
+
+| ZIP | до первой картинки | барьер импорта |
+|-|-|-|
+| 81 МБ / 377 файлов | 3,08 → 2,59 с | 2,55 → 1,88 с |
+| 368 МБ / 1117 файлов | 8,65 → 5,98 с | 8,04 → 5,41 с |
+
+Метаданные занимают 0,5% файла: тег PixelData стоит на ~2430 из 526726 байт.
+Поэтому импорт читает только начало записи и убирает второй полный проход
+(`loadFile` — 9,4 с суммы — стал нулём), а пиксели Cornerstone читает из той же
+записи при показе среза (патч `loadFileRequest` в `apply-local-compatibility.py`).
+Остаток барьера — собственно распаковка записей в zip.js: она не зависит от
+того, сколько байт нужно (сжатый и несжатый архивы из одних файлов дают
+одинаковое время), поэтому следующий шаг — не этот путь, а перенос импорта
+за открытие вьюера.
 
 Устаревшие проверки — не тратить время на их «починку», не связанную с правкой:
 `verification/test-common-drop-orientation.cjs` и `test-layout-transition.cjs`
