@@ -8,12 +8,22 @@
 # Артефакты: desktop/dist/KDDV Setup <версия>.exe (установщик) и
 # KDDV <версия>.exe (portable). Подписи кода нет, поэтому SmartScreen покажет
 # предупреждение при первом запуске — это ожидаемо.
+#
+# Собирается на каждый push в main и на теги v*: артефакт нужен после любой
+# правки сервера или окна, а версия в нём берётся из checkout, не из тега.
 name: build-windows
 
 on:
   workflow_dispatch:
   push:
+    branches: ['main']
     tags: ['v*']
+
+# Быстрые подряд пуши не должны собирать два .exe одновременно: новый прогон
+# отменяет предыдущий на той же ветке.
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   windows:
