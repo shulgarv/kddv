@@ -8,6 +8,7 @@
 | Путь | Роль |
 |-|-|
 | `app-config.js` | основная конфигурация: хоткеи, команды, стили. Рабочая копия — `www/app-config.js` |
+| `kddv-theme.css` | палитра и правки вида поверх `app.bundle.css`. Рабочая копия — `www/kddv-theme.css` |
 | `compatibility/` | патчи бандлов, их оригиналы (`*.original.js.gz`) и записи применения |
 | `viewer_ui.py`, `kddv_ui.py`, `apply-*.py`, `split_volume_texture.py` | скрипты, которые пересобирают бандлы из оригиналов и патчей |
 | `server/` | Rust-сервер: раздача `www`, метаданные для импортёра |
@@ -21,11 +22,17 @@
 
 - Исследования пользователя не изменять. Для проверок — искусственные серии
   из `verification/make-import-fixtures.py` и `make-large-volume-fixture.py`.
-- После правки `app-config.js` скопировать его в `www/app-config.js`; расхождение
-  копий ловит `node verification/test-config-sync.cjs`.
+- После правки `app-config.js` скопировать его в `www/app-config.js`; то же для
+  `kddv-theme.css`. Расхождение копий ловит `node verification/test-config-sync.cjs`.
   Перезапуск службы не нужен: сервер отдаёт файл с диска, в окне достаточно
   `Ctrl+Shift+R`. `.gz`-дубли не нужны — сервер не отдаёт gzip по
   `Accept-Encoding`.
+- Ссылку на `kddv-theme.css` ставит `apply-viewer-fixes.py` в `www/index.html`
+  (сразу после `app.bundle.css`). Из `app-config.js` так делать нельзя: он
+  исполняется, пока `<head>` ещё разбирается, и `<link>` окажется перед
+  `app.bundle.css` — выиграют цвета сборки. Токены живут только в
+  `kddv-theme.css`; правила вида «жёлтая рамка при удержании Z» — в
+  `kddvStyle` внутри `app-config.js`.
 - Настройки пользователя (`F12`: скорости, окна W/C и их клавиши) живут в
   `localStorage` под ключом `kddv.settings.v1`, а не в файле: `www/` в пакете
   только для чтения. Значения по умолчанию — `defaultSettings` в
@@ -51,6 +58,25 @@
 
 `www/local-zip.js` и `www/dicom-prefix.js` — не бандлы, а отдельные модули:
 их копирует `apply-local-compatibility.py`, а бандл импортирует их динамически.
+
+## Знак и тема
+
+| Файл | Роль |
+|-|-|
+| `www/assets/kddv-mark.svg` | знак на модалке выбора исследования; надпись рядом — текст из `kddv-theme.css` |
+| `www/assets/kddv-icon.svg` | иконка вкладки браузера |
+| `desktop/build/icon.ico` | ярлык и окно Windows (из него electron-builder берёт иконку `.exe`) |
+| `desktop/build/icon.png` | окно под Linux (`icon:` в `desktop/main.js`, файл кладёт `nix/kddv-desktop.nix`) |
+
+Иконки получаются из `kddv-icon.svg` одной командой (рецепт — в README,
+раздел «Внешний вид»). Меняешь `kddv-icon.svg` — перегенерируй оба файла в
+`desktop/build/`, иначе ярлык останется старым.
+
+Знак на модалке подменяет собой svg OHIF селекторами по классам бандла
+(`div.bg-muted.border-dashed > div.flex.items-center.justify-center`) — это
+единственный хук, который сборка оставляет. Версия OHIF прибита дайджестом
+образа в `install-viewer.py`, поэтому цепочка не поедет незаметно; при смене
+версии смотри, что знак остался на месте.
 
 ## Сервер (`server/`)
 

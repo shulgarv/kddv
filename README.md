@@ -135,9 +135,10 @@ python3 unpack-downloads.py
 **Интерфейс.** Верхний тулбар и шапка сняты целиком (`kddv_ui.py` возвращает
 `null`: все её элементы уже скрыты, оставалась пустая полоса 48 px). Слева —
 компактная колонка Studies (72 px, превью при наведении), справа — рейка
-с настройками, Measurements и 3D. Рейки изумрудные, оверлеи в углах прижаты
-к рамке. Из режима `basic` вырезаны SEG, PMAP, RT и video вместе с их
-расширениями; SR и PDF остались — архивы с отчётами открываются без UI.
+с настройками, Measurements и 3D. Рейки окрашены в цвет панели, акцент — только
+в иконках и рамках. Оверлеи в углах прижаты к рамке. Из режима `basic` вырезаны
+SEG, PMAP, RT и video вместе с их расширениями; SR и PDF остались — архивы с
+отчётами открываются без UI.
 
 **Импорт.** Патчи в `compatibility/`:
 
@@ -171,6 +172,49 @@ python3 unpack-downloads.py
 оригинал в `compatibility/*.original.js.gz` и при повторном запуске сообщает
 «already applied». Правки `app-config.js` в пересборке бандлов не нуждаются —
 достаточно скопировать файл в `www/app-config.js`.
+
+## Внешний вид
+
+Гамма тёмно-зелёная, взятая с логотипа: фон `#08120f`, панели на полтона
+светлее, акцент — мятный `#7fd6a4`. Цвета живут в `kddv-theme.css`
+HSL-триплетами shadcn (`--primary: 150 52% 67%`; интерфейс подставляет их
+через `hsl(var(--primary))`). Правится файл в корне, сервер отдаёт копию:
+
+```bash
+cp kddv-theme.css www/kddv-theme.css   # расхождение ловит verification/test-config-sync.cjs
+```
+
+Ссылку на таблицу стилей дописывает в `www/index.html`
+`apply-viewer-fixes.py`, сразу после `app.bundle.css`. Порядок существенен:
+токены `:root` объявлены и в сборке, при равной специфичности выигрывает
+последнее правило. `index.html` распаковывается из образа OHIF, поэтому патч
+идемпотентен и повторяется после переустановки. Вживить ту же ссылку из
+`app-config.js` нельзя: этот файл исполняется, пока `<head>` ещё разбирается,
+и его `<link>` оказался бы перед `app.bundle.css` — выигрывали бы цвета сборки.
+
+Окна срезов остаются чёрными: серые шкалы КТ на цветном фоне читаются хуже,
+поэтому тема касается обрамления, а не области с изображением.
+
+Знак и иконка:
+
+| файл | где виден |
+|-|-|
+| `www/assets/kddv-mark.svg` | модалка выбора исследования; надпись рядом — текст из темы, а не вектор, чтобы набиралась Inter |
+| `www/assets/kddv-icon.svg` | вкладка браузера |
+| `desktop/build/icon.ico` | ярлык и окно Windows (его берёт electron-builder) |
+| `desktop/build/icon.png` | окно под Linux (`icon:` в `desktop/main.js`) |
+
+`icon.ico` собирается из `kddv-icon.svg`, в дев-шелле конвертеров нет:
+
+```bash
+nix run nixpkgs#resvg -- --width 512 --height 512 \
+  www/assets/kddv-icon.svg desktop/build/icon.png
+for size in 16 24 32 48 64 128 256; do
+  nix run nixpkgs#resvg -- --width $size --height $size \
+    www/assets/kddv-icon.svg /tmp/kddv-icon-$size.png
+done
+nix run nixpkgs#imagemagick -- /tmp/kddv-icon-*.png desktop/build/icon.ico
+```
 
 ## Сервер
 
