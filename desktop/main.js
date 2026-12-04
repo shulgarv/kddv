@@ -15,6 +15,7 @@
 const { app, BrowserWindow, Menu, dialog, crashReporter } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 
 // Корень репозитория при запуске из исходников; в упакованном виде www и
@@ -22,6 +23,12 @@ const path = require('node:path');
 const APP_ROOT = path.join(__dirname, '..');
 const SERVER_START_TIMEOUT = 30000;
 const SERVER_URL_PATTERN = /KDDV: (http:\/\/\S+)/;
+// Порт постоянный, а не выбранный ОС (KDDV_PORT=0), потому что localStorage
+// привязан к origin: со случайным портом каждый запуск был новым профилем, и
+// настройки F12 (kddv.settings.v1) выглядели потерянными. Лестница оставляет
+// постоянный origin и второму окну — первому достаётся 3128, второму 3129.
+// 3000 не берём: там живёт kddv-local, браузерная дорога.
+const PORT_CANDIDATES = [3128, 3129, 3130, 3131];
 const WINDOW_WIDTH = 1600;
 const WINDOW_HEIGHT = 1000;
 
@@ -112,14 +119,40 @@ function fail(message) {
   app.quit();
 }
 
-// Порт 0 отдаёт выбор операционной системе: два окна KDDV не конфликтуют
-// за 3000. Фактический адрес сервер печатает сам, поэтому оболочка его читает,
-// а не вычисляет.
-function startServer() {
+// Свободен ли порт: сервер не умеет отступать на следующий, а bind-конфликт
+// он встречает паникой. Проба держит сокет миллисекунды.
+function portIsFree(port) {
+  return new Promise(resolve => {
+    const probe = net.createServer();
+    probe.once('error', () => resolve(false));
+    probe.once('listening', () => probe.close(() => resolve(true)));
+    probe.listen(port, '127.0.0.1');
+  });
+}
+
+// Явный KDDV_PORT важнее лестницы (KDDV_PORT=0 вернёт выбор ОС). Занятые подряд
+// порты — это несколько окон KDDV на одной машине: последнее берёт случайный
+// порт и живёт с отдельными настройками, о чём пишет в журнал.
+async function choosePort() {
+  if (process.env.KDDV_PORT) return process.env.KDDV_PORT;
+  for (const port of PORT_CANDIDATES) {
+    if (await portIsFree(port)) return String(port);
+  }
+  logLine('[kddv] ports ' + PORT_CANDIDATES.join(', ') + ' are busy: settings will not persist for this window');
+  return '0';
+}
+
+// Фактический адрес сервер печатает сам после bind, поэтому оболочка его
+// читает, а не вычисляет.
+async function startServer() {
   const {command, args} = serverCommand();
+  return spawnServer(command, args, await choosePort());
+}
+
+function spawnServer(command, args, port) {
   const child = spawn(command, args, {
     cwd: APP_ROOT,
-    env: {...process.env, KDDV_PORT: '0', KDDV_SITE: siteDirectory()},
+    env: {...process.env, KDDV_PORT: port, KDDV_SITE: siteDirectory()},
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   serverProcess = child;
