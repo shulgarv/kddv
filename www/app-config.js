@@ -1940,6 +1940,13 @@ window.config = {
   },
   customizationService: {
     global: {
+      // KDDV: OHIF's loading mark (four squares) is replaced by the project's
+      // keyboard, whose keys fill up with the import progress. The value is a
+      // tag name, not a component: the service passes it straight to
+      // React.createElement, and this file runs before React exists, so a
+      // custom element is the one shape of markup it can supply. The element
+      // is filled and animated by localLoadingMark() at the end of the file.
+      'ui.loadingIndicatorProgress': 'kddv-loading',
       // KDDV: the whole primary toolbar and every viewport corner menu are off.
       // Toolbar returns null for an empty section, so nothing is left to draw.
       toolbarSections: {
@@ -2106,4 +2113,104 @@ window.config = {
   window.addEventListener('webglcontextrestored', event => {
     report('webglcontextrestored ' + (event.target?.width ?? '?') + 'x' + (event.target?.height ?? '?'));
   }, true);
+})();
+
+// Индикатор загрузки: знак сборки OHIF (четыре квадрата) заменён знаком KDDV —
+// клавиатурой, клавиши которой заполняются по мере импорта. Компонент OHIF
+// подменяется через customizationService ('ui.loadingIndicatorProgress' выше),
+// поэтому в DOM приходит пустой элемент <kddv-loading>: своё содержимое он
+// получает здесь, потому что app-config.js исполняется раньше React и другого
+// способа отдать разметку у него нет. Вид элемента — в kddv-theme.css.
+//
+// Прогресс берётся из window.__ohifLocalImport (compatibility/files-to-studies.js:
+// сколько файлов прочитано из скольких). Пока его нет или импорт уже кончился
+// (открывается вьюер), показывается волна без чисел.
+(function localLoadingMark() {
+  // Раскладка клавиш — та же, что в www/assets/kddv-mark.svg: три ряда по 11
+  // клавиш и нижний ряд с пробелом. Порядок важен: по нему идёт заполнение,
+  // и он слева направо, сверху вниз, как читается клавиатура.
+  const marks = [];
+  const key = (x, y, width) => `x="${x}" y="${y}" width="${width}" height="6" rx="2"`;
+  for (const y of [33, 43, 53]) {
+    for (let column = 0; column < 11; column++) marks.push(key(36 + column * 12, y, 8));
+  }
+  for (const x of [36, 48, 60, 72]) marks.push(key(x, 63, 8));
+  marks.push(key(84, 63, 32)); // пробел
+  for (const x of [120, 132, 144, 156]) marks.push(key(x, 63, 8));
+  const markup = [
+    '<svg class="kddv-loader-mark" viewBox="0 0 200 100" aria-hidden="true">',
+    '<rect class="kddv-loader-frame" x="14" y="24" width="172" height="54" rx="14"/>',
+    ...marks.map((shape, index) =>
+      `<rect class="kddv-loader-key" style="--key:${index}" ${shape}/>`),
+    '</svg>',
+    '<div class="kddv-loader-bar"><div class="kddv-loader-fill"></div></div>',
+    '<div class="kddv-loader-label"></div>',
+  ].join('');
+
+  // Доля прочитанных файлов или null, когда числа ничего не значат.
+  const progress = () => {
+    const report = window.__ohifLocalImport;
+    if (!report?.total || report.finishedAt) return null;
+    return Math.min(1, report.done / report.total);
+  };
+
+  const animate = host => {
+    const keys = [...host.querySelectorAll('.kddv-loader-key')];
+    const fill = host.querySelector('.kddv-loader-fill');
+    const label = host.querySelector('.kddv-loader-label');
+    let lit = -1;
+    // Кадр идёт непрерывно, пока элемент на экране: DOM трогаем только когда
+    // значение изменилось, иначе браузер каждый кадр пересчитывает стили.
+    const setState = state => {
+      if (host.dataset.state !== state) host.dataset.state = state;
+    };
+    const setLabel = text => {
+      if (label.textContent !== text) label.textContent = text;
+    };
+    const frame = () => {
+      if (!host.isConnected) return; // элемент снят вместе с экраном
+      const value = progress();
+      if (value === null) {
+        setState('loading');
+        if (fill.style.width) fill.style.width = '';
+        setLabel('Загрузка…');
+        lit = -1;
+      } else {
+        setState('progress');
+        fill.style.width = (value * 100).toFixed(1) + '%';
+        setLabel(`Импорт ${Math.round(value * 100)}%`);
+        // Клавиши горят до текущей доли; переписываем атрибуты только при
+        // переходе через клавишу, а не в каждом кадре.
+        const upTo = Math.round(value * keys.length);
+        if (upTo !== lit) {
+          keys.forEach((node, index) => {
+            node.dataset.lit = index < upTo ? '1' : '0';
+          });
+          lit = upTo;
+        }
+      }
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  };
+
+  const prepare = host => {
+    if (host.dataset.kddvLoader) return;
+    host.dataset.kddvLoader = 'ready';
+    host.insertAdjacentHTML('beforeend', markup);
+    animate(host);
+  };
+
+  // Подписываемся на добавления, а не опрашиваем документ: разметку React
+  // вставляет один раз, и поиск внутри добавленного поддерева дешевле полного
+  // обхода DOM на каждой его перерисовке.
+  new MutationObserver(records => {
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        const host = node.matches('kddv-loading') ? node : node.querySelector('kddv-loading');
+        if (host) prepare(host);
+      }
+    }
+  }).observe(document.documentElement, {childList: true, subtree: true});
 })();

@@ -78,6 +78,17 @@
 образа в `install-viewer.py`, поэтому цепочка не поедет незаметно; при смене
 версии смотри, что знак остался на месте.
 
+Индикатор загрузки — другая подмена, уже через сервис, а не селекторы:
+`customizationService.global['ui.loadingIndicatorProgress']` в `app-config.js`
+равен строке `'kddv-loading'`. Строка попадает прямо в `React.createElement`,
+поэтому в DOM оказывается одноимённый кастомный элемент; `localLoadingMark()`
+в конце `app-config.js` кладёт в него разметку клавиатуры, а вид и анимация —
+в `kddv-theme.css`. Прогресс — `window.__ohifLocalImport` из
+`compatibility/files-to-studies.js` (`done`/`total`, `finishedAt`); пока чисел
+нет, идёт волна по клавишам. Класс `h-full w-full` от сборки до элемента не
+доходит (React ставит неизвестному тегу `classname`, а не `class`), поэтому
+размер и подложку задаёт только `kddv-theme.css`.
+
 ## Сервер (`server/`)
 
 Рабочий сервер обоих пакетов. Эталон — `local_metadata.py`: паритет
@@ -221,7 +232,10 @@ node verification/measure-import.cjs ~/Downloads/dicoms_7248829.zip /tmp/report.
 
 Печатает `selectToFirstImageMs` (выбор файлов → первый отрисованный срез),
 время барьера импорта и разбивку по фазам из `window.__ohifLocalImportTiming`
-(`compatibility/files-to-studies.js`), кучу JS и объём прочитанных байт.
+(`compatibility/files-to-studies.js`), кучу JS и объём прочитанных байт. Там же
+`window.__ohifLocalImport` — `done`/`total`/`finishedAt` для индикатора загрузки;
+первым он получает разметку (`kddv-theme.css`), поэтому правишь его — сверься
+с `localLoadingMark()` в `app-config.js`.
 Суммы фаз — по файлам, а не по времени: чтения перекрываются восемью задачами,
 а разбор синхронный, то есть `parseMs` — это ещё и время, которое разбор держит
 поток рендерера. Для настоящего GPU добавь `OHIF_BROWSER_GL=1`.

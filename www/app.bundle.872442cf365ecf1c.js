@@ -49999,6 +49999,12 @@ async function filesToStudies(files) {
     }
   }
   let cursor = 0;
+  let finished = 0;
+  // Counted as each file is done, not as it is picked up: the last eight files
+  // of a large archive are the slow ones, and the loader must not sit at 99%
+  // while they are still parsing. The loader reads this object every frame.
+  const progress = {done: 0, total: inputs.length, finishedAt: null};
+  window.__ohifLocalImport = progress;
   const processNext = async () => {
     while (cursor < inputs.length) {
       const input = inputs[cursor++];
@@ -50040,11 +50046,14 @@ async function filesToStudies(files) {
       } catch (error) {
         summary.failed++;
         console.warn('Local DICOM import: one file could not be read.');
+      } finally {
+        progress.done = ++finished;
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(8, inputs.length) }, processNext));
-  timing.finishedAt = performance.now();
+  progress.finishedAt = performance.now();
+  timing.finishedAt = progress.finishedAt;
   timing.totalMs = timing.finishedAt - timing.startedAt;
   window.__ohifLocalImportTiming = timing;
   const studies = core_src/* .DicomMetadataStore.getStudyInstanceUIDs */.H8.getStudyInstanceUIDs().filter(id => typeof id === 'string' && id.length > 0);
