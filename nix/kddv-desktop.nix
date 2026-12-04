@@ -34,6 +34,9 @@ stdenv.mkDerivation {
     # Раскладка повторяет репозиторий: main.js считает корнем каталог выше себя
     # и ищет рядом www/ и собранный сервер (в упакованном окне — resources/).
     install -m 0644 desktop/main.js desktop/package.json "$out/share/kddv/desktop/"
+    # Значок окна: main.js берёт его по пути относительно себя.
+    install -d "$out/share/kddv/desktop/build"
+    install -m 0644 desktop/build/icon.png "$out/share/kddv/desktop/build/"
     cp -r www "$out/share/kddv/www"
 
     # KDDV_SERVER_BIN — исполняемый файл сервера, запускается без аргументов.

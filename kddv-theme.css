@@ -1,0 +1,146 @@
+/* KDDV: палитра и правки вида поверх app.bundle.css.
+ *
+ * Подключается из app-config.js, поэтому оказывается в <head> после
+ * app.bundle.css: при равной специфичности выигрывают правила этого файла, и
+ * !important почти нигде не нужен. Копия лежит в www/kddv-theme.css — её
+ * сверяет verification/test-config-sync.cjs, потому что сервер отдаёт www/.
+ *
+ * Цвета заданы в формате shadcn: триплет HSL без hsl(), например
+ * `--primary: 150 52% 67%` — интерфейс подставляет их через hsl(var(--primary)).
+ * Менять оттенок нужно во всех трёх числах сразу, иначе правило сломается.
+ *
+ * Гамма взята с логотипа: тёмно-зелёный фон и мятные клавиши (#7fd6a4).
+ * Один тон (150–162°) на весь интерфейс: фон, панели, поля, границы. Яркость
+ * растёт слой за слоем — фон 6%, панель 11%, поле 15%, граница 20%; акцент
+ * один и самый светлый. Раньше фон был чистым чёрным, панели — синими
+ * (234°), акцент — голубым (214°), а рейлы принудительно зелёными: три разных
+ * тона в одном окне и были тем, что резало глаз.
+ */
+
+:root,
+.dark {
+  --background: 160 25% 6%; /* #08120f */
+  --foreground: 150 20% 90%;
+
+  --card: 160 20% 9%;
+  --card-foreground: 150 20% 90%;
+  --popover: 160 22% 11%;
+  --popover-foreground: 150 20% 92%;
+
+  /* Мятный акцент логотипа. Насыщенность держится около 50%: выше — цвет
+     начинает светиться на тёмном фоне, ниже — серéет рядом с зелёным. */
+  --primary: 150 52% 67%;
+  --primary-foreground: 162 32% 8%;
+
+  --secondary: 158 18% 15%;
+  --secondary-foreground: 150 20% 88%;
+  --muted: 160 18% 12%;
+  --muted-foreground: 155 10% 62%;
+  --accent: 158 22% 19%;
+  --accent-foreground: 150 20% 92%;
+
+  /* Ошибка и удаление остаются красными: зелёный в этой роли читался бы как
+     подтверждение. Светлее штатного 0 62.8% 30.6% — иначе на тёмном фоне
+     кнопка выглядит отключённой. */
+  --destructive: 4 48% 55%;
+  --destructive-foreground: 0 0% 98%;
+
+  --border: 158 14% 20%;
+  --input: 158 14% 22%;
+  --ring: 150 52% 62%;
+
+  --highlight: 150 52% 67%;
+  --neutral: 158 10% 48%;
+  --neutral-light: 158 14% 76%;
+  --neutral-dark: 158 14% 24%;
+
+  /* Графики: зелёная лестница плюс один тёплый тон, чтобы соседние линии
+     различались не только яркостью. */
+  --chart-1: 150 52% 62%;
+  --chart-2: 168 40% 45%;
+  --chart-3: 120 30% 50%;
+  --chart-4: 45 70% 60%;
+  --chart-5: 190 45% 55%;
+}
+
+/* Модалка выбора исследования: OHIF рисует здесь свой знак и слоган.
+ * Второй child карточки — обёртка `flex items-center justify-center`, в ней
+ * лежит svg OHIF. Знак убираем, вместо него ставим клавиатуру из логотипа;
+ * надпись идёт текстом, а не вектором, чтобы набиралась шрифтом интерфейса
+ * (Inter) и оставалась обычным текстом для выделения и поиска.
+ * Селекторы держатся за классы из бандла OHIF 3.13.12: версия прибита дайджестом
+ * образа в install-viewer.py, поэтому цепочка классов не поедет незаметно. */
+div.bg-muted.border-dashed > div.flex.items-center.justify-center {
+  gap: 0.85rem;
+  /* Обёртка держится за высоту svg, а он скрыт — высоту задаём сами. */
+  min-height: 3.25rem;
+}
+
+div.bg-muted.border-dashed > div.flex.items-center.justify-center > svg {
+  display: none;
+}
+
+div.bg-muted.border-dashed > div.flex.items-center.justify-center::before {
+  content: '';
+  width: 6.5rem;
+  height: 3.25rem;
+  background: url('/assets/kddv-mark.svg') center / contain no-repeat;
+}
+
+div.bg-muted.border-dashed > div.flex.items-center.justify-center::after {
+  content: 'Keyboard Driven Dicom Viewer';
+  color: hsl(var(--primary));
+  font-size: 1.0625rem;
+  font-weight: 300;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+/* Карточка модалки: пунктирная рамка остаётся (это обозначение зоны
+ * перетаскивания), но мягче, чем border-primary/60, и с тенью-подложкой. */
+div.bg-muted.border-dashed {
+  border-color: hsl(var(--primary) / 0.35);
+  box-shadow: 0 1.5rem 4rem -2rem hsl(160 40% 2% / 0.9);
+}
+
+/* Наследие OHIF: <select> из react-select красит пункты и полосы прокрутки
+ * жёстко зашитыми синими (#0944b3), мимо переменных. Встречается в диалогах
+ * выбора протокола и палитры. */
+.customSelect__option--is-focused,
+.customSelect__menu-portal .customSelect__option:hover {
+  background-color: hsl(var(--primary) / 0.16) !important;
+}
+
+.customSelect__menu-portal .customSelect__menu-list::-webkit-scrollbar-thumb {
+  background-color: hsl(var(--border));
+  border-radius: 10px;
+}
+
+.stroke-secondary-light {
+  stroke: hsl(var(--secondary-foreground));
+}
+
+/* Полосы прокрутки: тон границы, при наведении — акцент. Ширина 10px, чтобы
+ * полоса не исчезала в тёмной панели совсем. */
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: hsl(var(--border));
+  border-radius: 8px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--primary) / 0.55);
+}
+
+::selection {
+  background: hsl(var(--primary) / 0.3);
+  color: hsl(var(--foreground));
+}

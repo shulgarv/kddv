@@ -170,7 +170,12 @@ function createWindow(url) {
   const window = new BrowserWindow({
     width: WINDOW_WIDTH,
     height: WINDOW_HEIGHT,
-    backgroundColor: '#000000',
+    // Цвет окна до первой отрисовки — фон темы KDDV (kddv-theme.css),
+    // иначе между запуском и загрузкой вьюера видна чёрная вспышка.
+    backgroundColor: '#08120f',
+    // Значок окна под Linux; под Windows иконку вшивает electron-builder из
+    // build/icon.ico. В dev-режиме файл лежит рядом, в пакете — в app.asar.
+    icon: path.join(__dirname, 'build/icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
       // Страница общается с сервером по HTTP, Node ей не нужен.

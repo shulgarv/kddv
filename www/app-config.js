@@ -659,31 +659,24 @@ window.config = {
             document.removeEventListener('mouseup', onMeasurementMouseUp, true);
             delete commandsManager.getContext('DEFAULT').localMeasureOnce;
           });
-          // KDDV palette: the two side rails carry the emerald accent instead
-          // of the navy panel colour; held Z paints the active viewport frame
-          // yellow and measure mode paints it purple. `--highlight` is the
-          // colour ViewportPane gives that frame (class `border-highlight`):
-          // the frame is the pane wrapper's last child while `data-is-active`
-          // sits two levels inside it, hence :has().
-          // The overlay text inside the pane keeps the cyan accent.
+          // KDDV palette lives in kddv-theme.css, which covers both the worklist
+          // and the viewer. Here only the state that is specific to the viewer:
+          // held Z paints the active viewport frame amber and measure mode purple.
+          // `--highlight` is the colour ViewportPane gives that frame (class
+          // `border-highlight`): the frame is the pane wrapper's last child while
+          // `data-is-active` sits two levels inside it, hence :has().
+          // Amber instead of the stock pure yellow, which glares on the dark green
+          // chrome. Measure mode stays purple: the ruler KDDV draws next to it is
+          // purple too (#c77dff), so frame and instrument read as one thing.
           const kddvStyle = document.createElement('style');
           kddvStyle.dataset.cy = 'kddv-style';
           kddvStyle.textContent = `
-            /* #287233 = hsl(129 48% 30%) */
-            [data-panel-id="viewerLayoutResizableLeftPanel"],
-            [data-panel-id="viewerLayoutResizableRightPanel"] {
-              --background: 129 48% 30%;
-              --muted: 129 48% 30%;
-              --popover: 129 48% 30%;
-              /* Gear, trash, Measurements and "Studies →" are text-primary. */
-              --primary: 130 60% 15%;
-            }
             /* Overlay rows sat 34px inside the frame, which read as a second line
                under the corners; the horizontal offsets stay, they clear the scrollbar. */
             .viewport-overlay.overlay-top { top: 0.5rem }
             .viewport-overlay.overlay-bottom { bottom: 0.5rem }
             html[data-kddv-zoom] :has(> div > [data-cy="viewport-pane"][data-is-active="true"]) > div:last-child {
-              --highlight: 60 100% 50%;
+              --highlight: 42 95% 60%;
             }
             html[data-kddv-measure] :has(> div > [data-cy="viewport-pane"][data-is-active="true"]) > div:last-child {
               --highlight: 280 70% 55%;

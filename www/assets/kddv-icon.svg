@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>KDDV</title>
+  <!-- Иконка приложения: знак KDDV на тёмно-зелёной плитке. Клавиши крупнее,
+       чем в /assets/kddv-mark.svg: на 16×16 сетка 11×4 сливается в полосу, а
+       пять клавиш в ряд и пробел читаются как клавиатура. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14382d"/>
+      <stop offset="1" stop-color="#0a1f19"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#tile)"/>
+  <rect x="96" y="144" width="320" height="224" rx="48" fill="none"
+        stroke="#7fd6a4" stroke-width="30" stroke-linejoin="round"/>
+  <g fill="#7fd6a4">
+    <g>
+      <rect x="116" y="181" width="40" height="24" rx="8"/>
+      <rect x="176" y="181" width="40" height="24" rx="8"/>
+      <rect x="236" y="181" width="40" height="24" rx="8"/>
+      <rect x="296" y="181" width="40" height="24" rx="8"/>
+      <rect x="356" y="181" width="40" height="24" rx="8"/>
+    </g>
+    <g>
+      <rect x="116" y="225" width="40" height="24" rx="8"/>
+      <rect x="176" y="225" width="40" height="24" rx="8"/>
+      <rect x="236" y="225" width="40" height="24" rx="8"/>
+      <rect x="296" y="225" width="40" height="24" rx="8"/>
+      <rect x="356" y="225" width="40" height="24" rx="8"/>
+    </g>
+    <g>
+      <rect x="116" y="269" width="40" height="24" rx="8"/>
+      <rect x="176" y="269" width="40" height="24" rx="8"/>
+      <rect x="236" y="269" width="40" height="24" rx="8"/>
+      <rect x="296" y="269" width="40" height="24" rx="8"/>
+      <rect x="356" y="269" width="40" height="24" rx="8"/>
+    </g>
+    <rect x="166" y="309" width="180" height="22" rx="8"/>
+  </g>
+</svg>

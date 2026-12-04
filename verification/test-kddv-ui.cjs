@@ -226,16 +226,27 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       return group?.getActivePrimaryMouseButtonTool() === 'StackScroll';
     });
 
-    // KDDV palette: both side rails are emerald (#287233) instead of navy.
-    const railColours = await page.evaluate(() => ['left', 'right'].map(side =>
-      getComputedStyle(document.querySelector(
-        `[data-panel-id="viewerLayoutResizable${side === 'left' ? 'Left' : 'Right'}Panel"] > div`))
-        .backgroundColor));
-    assert.deepEqual(railColours, ['rgb(40, 113, 51)', 'rgb(40, 113, 51)'], 'side rails are not emerald');
-    // Rail icons (gear, trash, "Studies →") follow --primary: dark green.
-    assert.equal(await page.evaluate(() => getComputedStyle(
-      document.querySelector('[data-cy="local-settings-btn"]')).color), 'rgb(15, 61, 23)',
-      'rail icons are not dark green');
+    // KDDV palette: the theme sheet has to beat the bundle's own tokens, and the
+    // rails are panel surfaces now — the stock build paints them navy, the old
+    // KDDV build painted them a saturated emerald; both competed with the accent.
+    const palette = await page.evaluate(() => {
+      const style = getComputedStyle(document.documentElement);
+      return {
+        background: style.getPropertyValue('--background').trim(),
+        primary: style.getPropertyValue('--primary').trim(),
+        railColours: ['left', 'right'].map(side => getComputedStyle(document.querySelector(
+          `[data-panel-id="viewerLayoutResizable${side === 'left' ? 'Left' : 'Right'}Panel"] > div`))
+          .backgroundColor),
+        gearColour: getComputedStyle(document.querySelector('[data-cy="local-settings-btn"]')).color,
+      };
+    });
+    assert.equal(palette.background, '160 25% 6%', 'KDDV theme did not replace --background');
+    assert.equal(palette.primary, '150 52% 67%', 'KDDV theme did not replace --primary');
+    // Left rail is the muted surface, right rail the page colour; neither is navy.
+    assert.deepEqual(palette.railColours, ['rgb(25, 36, 32)', 'rgb(11, 19, 17)'],
+      'side rails are not the panel colours');
+    // Rail icons (gear, trash, "Studies →") follow --primary: mint.
+    assert.equal(palette.gearColour, 'rgb(127, 215, 171)', 'rail icons are not the mint accent');
     // Metadata rows sit in the corners: 8px in, not the stock 34px.
     const overlayOffsets = await page.evaluate(() => {
       const pane = document.querySelector('[data-cy="viewport-pane"]').getBoundingClientRect();
@@ -251,7 +262,7 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       `overlay rows are not in the corners: ${overlayOffsets}`);
 
     // Zoom is a held modifier: while Z is down j/k zoom and the frame is
-    // yellow; releasing Z hands j/k back to slice scrolling.
+    // amber; releasing Z hands j/k back to slice scrolling.
     const frameColour = () => page.evaluate(() => getComputedStyle(
       document.querySelector('[data-cy="viewport-pane"][data-is-active="true"]')
         .parentElement.parentElement.lastElementChild).borderColor);
@@ -260,10 +271,10 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       return services.cornerstoneViewportService.getCornerstoneViewport(
         services.viewportGridService.getState().activeViewportId).getCamera().parallelScale;
     });
-    assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'idle frame is not the cyan accent');
+    assert.equal(await frameColour(), 'rgb(127, 215, 171)', 'idle frame is not the mint accent');
     await page.keyboard.down('z');
     await page.waitForFunction(() => document.documentElement.hasAttribute('data-kddv-zoom'));
-    assert.equal(await frameColour(), 'rgb(255, 255, 0)', 'held Z did not repaint the frame');
+    assert.equal(await frameColour(), 'rgb(250, 192, 56)', 'held Z did not repaint the frame');
     const scaleBefore = await parallelScale();
     const indexBeforeZoom = await imageIndex();
     await page.keyboard.press('j');
@@ -282,7 +293,7 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     }, zoomedIn);
     await page.keyboard.up('z');
     await page.waitForFunction(() => !document.documentElement.hasAttribute('data-kddv-zoom'));
-    assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'releasing Z did not restore the frame');
+    assert.equal(await frameColour(), 'rgb(127, 215, 171)', 'releasing Z did not restore the frame');
     // The key is a modifier again, not a disabled tool: j scrolls once more.
     const indexAfterZoom = await imageIndex();
     await page.keyboard.press('j');
@@ -413,7 +424,7 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       'ruler element must stay for the next mode entry');
     assert.equal(await page.evaluate(() => getComputedStyle(
       document.querySelector('[data-cy="kddv-ruler"]')).display), 'none', 'ruler is still visible');
-    assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'B did not restore the frame colour');
+    assert.equal(await frameColour(), 'rgb(127, 215, 171)', 'B did not restore the frame colour');
     // Held Z zooms inside measure mode without moving the ruler or leaving the
     // mode: the two gestures share j/k, the modifier decides.
     await page.keyboard.press('d');

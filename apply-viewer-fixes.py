@@ -1,4 +1,4 @@
-"""Version-checked Measurements panel fix for the pinned OHIF 3.13.12."""
+"""Version-checked Measurements panel fix plus KDDV theme links for the pinned OHIF 3.13.12."""
 import gzip
 import hashlib
 import json
@@ -8,6 +8,33 @@ from viewer_ui import apply_default_extension
 ROOT = Path(__file__).resolve().parent
 BUNDLE = ROOT / 'www/3760.bundle.bc58ee8705a94523.js'
 PRISTINE_SHA256 = 'af0b258d8a220383b7e55d62a3d4a96777a127935e3c5a71134f8f3d2c0877f8'
+
+
+THEME_LINK = '<link href="/kddv-theme.css" rel="stylesheet">'
+ICON_LINK = '<link href="/assets/kddv-icon.svg" rel="icon" type="image/svg+xml" sizes="any">'
+STYLESHEET_MARKER = '<link href="/app.bundle.css" rel="stylesheet">'
+
+
+def apply_theme_links():
+    """Link the KDDV style sheet and app icon from the viewer's index.html.
+
+    index.html is extracted from the OHIF image on every reinstall, so the same
+    repair runs each time. Both links go right after app.bundle.css: the theme
+    restates the colour tokens the bundle declares on `:root`, and at equal
+    specificity the later rule wins. Doing this here rather than from
+    app-config.js keeps a stylesheet in <head> where the browser can apply it
+    before the first paint instead of after the bundle is parsed.
+    """
+    index = ROOT / 'www/index.html'
+    html = index.read_text()
+    if THEME_LINK in html and ICON_LINK in html:
+        print('KDDV theme links already applied')
+        return
+    if html.count(STYLESHEET_MARKER) != 1:
+        raise RuntimeError('Unexpected index.html: no single app.bundle.css link')
+    html = html.replace(STYLESHEET_MARKER, STYLESHEET_MARKER + THEME_LINK + ICON_LINK)
+    index.write_text(html)
+    print('Linked KDDV theme and icon from index.html')
 
 
 def apply():
@@ -56,3 +83,4 @@ def apply():
 if __name__ == '__main__':
     apply()
     apply_default_extension()
+    apply_theme_links()
