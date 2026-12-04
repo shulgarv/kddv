@@ -36,3 +36,7 @@ __pycache__/
 # Симлинки на результаты nix build (result, result-local, …)
 /result
 /result-*
+
+# `nix build .` создаёт ./result -> /nix/store/... (локальный GC-корень)
+/result
+/result-*
