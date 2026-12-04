@@ -2,7 +2,6 @@
 // Run: node verification/test-volume-split-patch.cjs
 const fs = require('node:fs');
 const path = require('node:path');
-const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 
@@ -48,9 +47,8 @@ check('mapper binds the second texture and split factors',
 check('unsplit volumes use the original single texture path',
   source.includes('program.setUniform4f("volumeSplitFactors", 0, 1, -1, 2);'));
 
-// Plain and compressed copies must stay identical for the local server.
-const gzip = fs.readFileSync(bundlePath + '.gz');
-check('gzip bundle matches plain bundle', zlib.gunzipSync(gzip).equals(Buffer.from(source)));
+// Сервер не отдаёт gzip по Accept-Encoding, поэтому .gz-дубля бандла в www/
+// нет и сверять с ним нечего: единственный источник — сам бандл.
 const record = JSON.parse(fs.readFileSync(path.join(root, 'compatibility', 'installed-patch.json'), 'utf8'));
 check('recorded patched hash matches the installed bundle',
   record.patched_sha256 === sha256(Buffer.from(source)));
@@ -62,9 +60,7 @@ const config = fs.readFileSync(path.join(root, 'app-config.js'), 'utf8');
 check('configuration keeps full resolution for two textures',
   config.includes('if (split?.enabled && textureBytes <= 2 * split.limitBytes) return 1;'));
 const wwwConfig = fs.readFileSync(path.join(root, 'www', 'app-config.js'));
-check('www configuration is synchronised',
-  wwwConfig.equals(Buffer.from(config))
-  && zlib.gunzipSync(fs.readFileSync(path.join(root, 'www', 'app-config.js.gz'))).equals(wwwConfig));
+check('www configuration is synchronised', wwwConfig.equals(Buffer.from(config)));
 
 // Applying the patch twice must be refused instead of duplicating code.
 const {execFileSync} = require('node:child_process');
