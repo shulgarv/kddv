@@ -144,6 +144,30 @@ const fixture = process.argv[2] || '/tmp/ohif-import-fixtures/mpr-slab';
       checks.push({key, viewport: v.id, gradualMIP: true, renderedPixelsChanged: true,
         thinSliceRestored: true, mouseButton: index === 2});
     }
+    // Held T: J/K change the thickness instead of scrolling slices.
+    const keyed = (await state()).panes[0];
+    await page.mouse.move(keyed.x, keyed.y);
+    await hold('t', true);
+    await page.keyboard.press('k');
+    await page.keyboard.press('k');
+    await frames();
+    const thicker = (await state()).panes[0];
+    assert.ok(thicker.slab > keyed.slab + 0.5, 'K must thicken the slab while T is held');
+    assert.equal(thicker.blend, 1, 'Thicker slab from keys must use MIP');
+    assert.equal(thicker.slice, keyed.slice, 'J/K must not scroll slices while T is held');
+    await page.keyboard.press('j');
+    await frames();
+    const thinner = (await state()).panes[0];
+    assert.ok(thinner.slab < thicker.slab, 'J must thin the slab');
+    assert.equal(thinner.slice, keyed.slice, 'J must not scroll slices either');
+    // J reaches the same floor the pointer does: thin slice, composite blend.
+    for (let i = 0; i < 12; i++) await page.keyboard.press('j');
+    await frames();
+    assert.equal((await state()).panes[0].slab, keyed.slab, 'J must stop at the thin slice');
+    assert.equal((await state()).panes[0].blend, keyed.blend, 'Thin slice must leave MIP');
+    await hold('t', false);
+    checks.push({keys: 'j/k', thickenedTo: thicker.slab, thinSliceRestored: true});
+
     // A lost focus must release the momentary gesture even without keyup.
     const blurPane = (await state()).panes[0];
     await page.mouse.move(blurPane.x, blurPane.y); await hold('t', true);

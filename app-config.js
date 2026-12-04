@@ -200,7 +200,7 @@ window.config = {
             // slab gesture is a held key plus the mouse, not a binding at all.
             const scrollAliases = {'Next Image': '↓ / J', 'Previous Image': '↑ / K'};
             const extraRows = [
-              {label: 'Slab / MIP thickness (hold, drag vertically)', keyText: 'T'},
+              {label: 'Slab / MIP thickness (hold T: drag or press J/K)', keyText: 'T'},
               {label: 'Zoom: hold Z with J/K (yellow frame)', keyText: 'Z + J/K'},
               {label: 'Pan image (both modes)', keyText: 'Ctrl+H/J/K/L'},
               {label: 'Next / previous pane (focus)', keyText: 'L / H'},
@@ -1041,6 +1041,17 @@ window.config = {
               return;
             }
             if (event.isComposing || editableTarget(event) || document.querySelector('[role="dialog"]')) return;
+            // While T is held the slab gesture owns J/K: they change the
+            // thickness instead of scrolling. K thickens, J thins.
+            if (slabGesture) {
+              const direction = slabThicknessKeys[event.key?.toLowerCase()];
+              if (direction) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                adjustSlabThickness(direction);
+                return;
+              }
+            }
             // Held Z turns J/K into zoom, in measure mode too. B (the scroll
             // tool) drops both. The events stay out of the hotkey manager.
             if (event.code === 'KeyZ' || ['z', 'я'].includes(event.key?.toLowerCase())) {
@@ -1210,6 +1221,9 @@ window.config = {
           let slabMouseDown = false;
           const thinSlab = 0.05; // Cornerstone MINIMUM_SLAB_THICKNESS in this pinned build.
           const slabMillimetresPerPixel = 0.1;
+          // One J/K press moves the thickness as far as 5 px of mouse travel:
+          // fine enough for thin-slab work, coarse enough to cross a volume.
+          const slabMillimetresPerKey = 0.5;
           // Slab/blend belong to each projection. OHIF's shared LUT snapshot
           // keeps thickness but omits blend, so carry both with pane position.
           const getPositionPresentation = cornerstoneViewportService._getPositionPresentation;
@@ -1246,6 +1260,9 @@ window.config = {
             cornerstoneViewportService._setPositionPresentation = setPositionPresentation;
           });
           const slabKey = event => event.code === 'KeyT' || ['t', 'е'].includes(event.key?.toLowerCase());
+          // While T is held the keys adjust the same thickness the pointer does:
+          // K thicker, J thinner (the request, not the scroll direction).
+          const slabThicknessKeys = {j: -1, 'о': -1, k: 1, 'л': 1};
           const slabViewportAt = point => {
             if (!point || commonLayout) return;
             for (const [id, entry] of viewportGridService.getState().viewports) {
@@ -1256,6 +1273,20 @@ window.config = {
                   point.x >= rect.left && point.x < rect.right &&
                   point.y >= rect.top && point.y < rect.bottom) return viewport;
             }
+          };
+          const applySlabThickness = (viewport, thickness) => {
+            // BlendModes: COMPOSITE = 0, MAXIMUM_INTENSITY_BLEND = 1.
+            viewport.setBlendMode(thickness <= thinSlab ? 0 : 1);
+            if (thickness <= thinSlab) viewport.resetSlabThickness();
+            else viewport.setSlabThickness(thickness);
+            viewport.render();
+          };
+          // Shared by the pointer gesture and the held J/K keys, so both stop
+          // at the same limits and return to the thin slice the same way.
+          const adjustSlabThickness = direction => {
+            const {viewport, max} = slabGesture;
+            applySlabThickness(viewport, Math.max(thinSlab, Math.min(max,
+              viewport.getSlabThickness() + direction * slabMillimetresPerKey)));
           };
           const finishSlabGesture = () => {
             const viewport = slabGesture?.viewport;
@@ -1298,13 +1329,8 @@ window.config = {
             event.preventDefault();
             event.stopImmediatePropagation();
             slabGesture.y = event.clientY;
-            const thickness = Math.max(thinSlab, Math.min(max,
-              viewport.getSlabThickness() + (y - event.clientY) * slabMillimetresPerPixel));
-            // BlendModes: COMPOSITE = 0, MAXIMUM_INTENSITY_BLEND = 1.
-            viewport.setBlendMode(thickness <= thinSlab ? 0 : 1);
-            if (thickness <= thinSlab) viewport.resetSlabThickness();
-            else viewport.setSlabThickness(thickness);
-            viewport.render();
+            applySlabThickness(viewport, Math.max(thinSlab, Math.min(max,
+              viewport.getSlabThickness() + (y - event.clientY) * slabMillimetresPerPixel)));
           };
           const onSlabMouseDown = event => {
             slabPointer = {x: event.clientX, y: event.clientY, buttons: event.buttons};
