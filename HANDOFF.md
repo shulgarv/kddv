@@ -1,5 +1,53 @@
 # OHIF: состояние на 26 ноября 2026
 
+## Rust в пакетах и в Windows-сборке — 4 декабря
+
+Продолжение перевода на Rust: Python больше не нужен ни одному пакету и не
+попадает в Windows-артефакт.
+
+### Изменено
+
+- `nix/kddv-desktop.nix` и `nix/kddv-local.nix` берут сервер из
+  `packages.<system>.kddv-server` (flake передаёт его явно: `callPackage` ищет
+  аргументы в nixpkgs, а этот output принадлежит флейку). `python3`/`pydicom`
+  из пакетов ушли, `kddv-local.sh` подставляет `@server@` вместо
+  `@python@ @site@/server.py`. В `kddv-local` перестали ставиться `server.py`,
+  `local_metadata.py` и `viewer_ui.py` — это инструменты разработки, а не
+  runtime.
+- `desktop/main.js`: `serverCommand()` теперь всегда исполняемый файл сервера —
+  `KDDV_SERVER_BIN`, в упаковке `resources/server/kddv-server[.exe]`, из
+  исходников `server/target/{release,debug}/kddv-server`. Питоновского
+  фолбэка нет: без `cargo build` окно падает с сообщением, в котором виден
+  ожидаемый путь.
+- `.github/workflows/build-windows.yml`: `dtolnay/rust-toolchain` + `cargo test
+  --release` + `cargo build --release`, `.exe` копируется в `server-dist/`,
+  откуда его забирает `extraResources` в `desktop/package.json`.
+  `desktop/build/kddv-server.spec` (PyInstaller) удалён.
+
+### Проверки
+
+- `nix build .#kddv-server .#kddv-local .#kddv-desktop` — собираются; в обёртках
+  виден только путь к `kddv-server`, слова `python` в них нет.
+- `result-local/bin/kddv-local` с `KDDV_PORT=0`: печатает адрес, `/localbasic`
+  отвечает 200, `/` — 302 (вьюер берётся из `KDDV_SITE`).
+- `verification/test-desktop-shell.cjs` — PASS в двух конфигурациях:
+  - пакет из flake (`KDDV_ELECTRON_PATH=result-desktop/bin/kddv-desktop`):
+    окно поднимает сервер из `/nix/store`, `www` тоже из `/nix/store`;
+  - из исходников без `KDDV_SERVER_BIN`: окно само находит
+    `server/target/debug/kddv-server`.
+- Windows-сборка локально не проверена: `pkgsCross.mingwW64` не собирает rust
+  под windows-хост, а ставить второй тулчейн ради `cargo check` не стал.
+  `#[cfg]`-веток под платформы в сервере нет; первый прогон на windows-раннере
+  и есть проверка.
+
+### Что нужно, чтобы это попало в систему
+
+`/etc/nixos/flake.nix` берёт `kddv` как отдельный input с зафиксированной
+ревизией. Порядок: закоммитить и запушить этот репозиторий, затем
+`nix flake update kddv` в `/etc/nixos` и `sudo nixos-rebuild switch --flake
+/etc/nixos#nixos`. Без обновления input система продолжит собирать старый
+PyInstaller/pydicom-вариант.
+
 ## Сервер на Rust — 4 декабря
 
 Перенесён первый шаг из плана ниже: сервер живёт в `server/` (крейт
@@ -64,15 +112,12 @@
   сервере проверка «канвас уже есть» срабатывала слишком рано — теперь тест
   ждёт канвас, а не считает его в тот же кадр.
 
-### Не сделано
+### Не сделано на этом шаге
 
-- Windows: `kddv-server.exe` всё ещё собирается PyInstaller'ом
-  (`.github/workflows/build-windows.yml`); нужен `cargo build --target
-  x86_64-pc-windows-msvc` и замена шага.
-- `kddv-desktop` и `kddv-local` не переведены на Rust: сначала нужно решить,
-  что `www` едет внутрь пакета окна (сейчас сервер берёт его через `KDDV_SITE`).
-- PyInstaller и pydicom остаются в дереве, пока не переключены ни Windows, ни
-  `home.nix`.
+- Windows-сборка и перенос `kddv-desktop`/`kddv-local` на Rust — сделаны
+  следующим шагом, см. «Rust в пакетах и в Windows-сборке» выше.
+- pydicom остался в дереве только как эталон для `test-local-metadata.py` и
+  `verification/compare-metadata.py`; в дистрибутив он не входит.
 
 ## LOD вращения 3D — 4 декабря
 

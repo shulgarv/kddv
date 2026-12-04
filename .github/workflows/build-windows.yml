@@ -1,8 +1,9 @@
-# Windows-сборка KDDV: сервер (PyInstaller) + окно (electron-builder).
+# Windows-сборка KDDV: сервер (cargo) + окно (electron-builder).
 #
-# Собирается на windows-latest, потому что и PyInstaller, и electron-builder
-# работают только на своей платформе. Сборка из NixOS дала бы FHS-окружение,
-# wine и patchelf — отдельный проект ради того же артефакта.
+# Сервер — Rust-крейт server/, поэтому отдельного интерпретатора в дистрибутиве
+# нет: cargo собирает один kddv-server.exe. Окно собирается electron-builder,
+# которому нужна своя платформа, отсюда windows-latest. Сборка из NixOS дала бы
+# FHS-окружение, wine и patchelf — отдельный проект ради того же артефакта.
 #
 # Артефакты: desktop/dist/KDDV Setup <версия>.exe (установщик) и
 # KDDV <версия>.exe (portable). Подписи кода нет, поэтому SmartScreen покажет
@@ -23,16 +24,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
 
-      # Версия pydicom должна совпадать с requirements-conversion.txt:
-      # именно ею проверены множественные кодировки в HANDOFF.md.
+      # Тесты крейта идут перед упаковкой: на windows-раннере это первая
+      # проверка того, что сервер вообще собирается и работает под Windows.
       - name: Собрать сервер
         run: |
-          python -m pip install --disable-pip-version-check "pydicom==3.0.2" pyinstaller
-          pyinstaller --clean --noconfirm --distpath ../server-dist --workpath ../build/pyinstaller build/kddv-server.spec
+          cargo test --release --manifest-path ../server/Cargo.toml
+          cargo build --release --manifest-path ../server/Cargo.toml
+          New-Item -ItemType Directory -Force ../server-dist | Out-Null
+          Copy-Item ../server/target/release/kddv-server.exe ../server-dist/
 
       - uses: actions/setup-node@v4
         with:

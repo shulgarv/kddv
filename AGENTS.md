@@ -55,11 +55,12 @@ node verification/test-kddv-ui.cjs /tmp/kddv-fixtures/two-series
 
 ## Сервер на Rust (`server/`)
 
-Второй сервер с тем же контрактом, что `server.py`: раздаёт `www`, отдаёт
-`POST /api/local-dicom-metadata` и печатает `KDDV: http://…` после bind. Окно
-выбирает сервер переменной `KDDV_SERVER_BIN`, поэтому переключение не требует
-правок в `desktop/main.js`. Формат ответа и заголовки — общий контракт двух
-серверов: меняешь один, меняй второй и `test-local-metadata.py` (он эталон).
+Рабочий сервер обоих пакетов (`kddv-local`, `kddv-desktop`): раздаёт `www`,
+отдаёт `POST /api/local-dicom-metadata` и печатает `KDDV: http://…` после bind.
+`server.py` + `local_metadata.py` остались в дереве как **эталон поведения**:
+их читает `verification/compare-metadata.py`, и `test-local-metadata.py` —
+контракт в виде тестов. Правишь формат ответа или заголовки — правь оба и
+прогоняй паритет.
 
 ```bash
 cd server && cargo test                 # тесты крейта (charset, разбор)
@@ -92,17 +93,19 @@ KDDV_SERVER_BIN=$PWD/result/bin/kddv-server nix develop -c \
 
 ## Окно Electron (`desktop/`)
 
-`desktop/main.js` — оболочка: запускает `server.py` дочерним процессом и
-показывает его адрес в окне без браузерной оболочки. Меню снято целиком
-(`Menu.setApplicationMenu(null)`), поэтому браузерных акселераторов
+`desktop/main.js` — оболочка: запускает `kddv-server` из `server/` дочерним
+процессом и показывает его адрес в окне без браузерной оболочки. Меню снято
+целиком (`Menu.setApplicationMenu(null)`), поэтому браузерных акселераторов
 (`Ctrl+R/W/L/H`, `Ctrl+Shift+I`) в окне нет вовсе, а `will-navigate` запрещает
 уход с адреса вьюера — перезагрузка документа теряла бы набор файлов,
-который живёт в памяти страницы (см. `send_head` в `server.py`).
+который живёт в памяти страницы (так отвечает сервер на `/` и
+`/viewer/dicomlocal`).
 
 Запуск и проверка:
 
 ```bash
-nix run .#kddv-desktop                            # пакет из flake (www/ внутрь включён)
+nix run .#kddv-desktop                            # пакет из flake (www/ и сервер внутри)
+cargo build --manifest-path server/Cargo.toml      # иначе окну нечего запускать
 nix shell nixpkgs#electron -c electron desktop    # из рабочего каталога
 OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright \
 KDDV_ELECTRON_PATH=/nix/store/2sq…/bin/electron \
@@ -116,18 +119,21 @@ LOD вращения 3D проверяется отдельно (нужен се
 
 Контракт оболочки с сервером: `KDDV_PORT=0` (порт выбирает ОС, чтобы второе окно
 не спорило с юнитом за 3000), адрес оболочка читает из строки
-`KDDV: http://…`, которую печатает `server.py` после bind. `KDDV_SERVER_BIN` —
-исполняемый сервер (Nix-обёртка `kddv-server` или `server-dist/kddv-server.exe`
-от PyInstaller), `KDDV_SITE` — каталог сборки вьюера. Правишь формат строки —
-правь `SERVER_URL_PATTERN` в `desktop/main.js`.
+`KDDV: http://…`, которую сервер печатает после bind. `KDDV_SERVER_BIN` —
+исполняемый сервер; без него окно берёт `server/target/{release,debug}/kddv-server`
+(из исходников) или `resources/server/kddv-server[.exe]` (в упаковке).
+`KDDV_SITE` — каталог сборки вьюера. Правишь формат строки — правь
+`SERVER_URL_PATTERN` в `desktop/main.js`.
 
 NixOS: GPU-процесс Electron не входит в песочницу из `/nix/store` (бит setuid не
 выставить), поэтому на Linux в `main.js` включён `disable-gpu-sandbox`; WebGL2 и
 `EXT_texture_norm16` при этом доступны, Cornerstone пишет «using GPU rendering».
 
 Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe`
-(PyInstaller, pydicom 3.0.2) и окно (electron-builder, NSIS + portable).
-Локально этот путь не проверен — первый прогон на windows-раннере и есть проверка.
+(cargo, без интерпретатора) и окно (electron-builder, NSIS + portable).
+Локально этот путь не проверен — первый прогон на windows-раннере и есть
+проверка; в коде сервера нет `#[cfg]`-веток под платформы, поэтому риск
+невелик, но утверждать «работает» без прогона нельзя.
 
 Устаревшие проверки — не тратить время на их «починку», не связанную с правкой:
 `verification/test-common-drop-orientation.cjs` и

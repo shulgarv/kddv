@@ -1,18 +1,16 @@
-# Пакет приложения: Python-сервер, который отдаёт собранный вьюер KDDV.
+# Пакет приложения: сервер, который отдаёт собранный вьюер KDDV.
 #
 # В пакет попадает только код: собранный вьюер (www/, ~49 МБ бандлов) лежит
 # в git рядом и передаётся серверу во время запуска через переменную KDDV_SITE.
 # Поэтому каталог www исключён из src: незачем копировать 49 МБ в /nix/store
-# ради нескольких скриптов.
+# ради одного исполняемого файла.
+#
+# Сервер — kddv-server (server/, Rust): интерпретатора в установке нет.
 { lib
 , stdenv
-, python3
+, kddv-server
 }:
 
-let
-  # pydicom — единственная внешняя зависимость Python (см. requirements-conversion.txt)
-  pythonEnv = python3.withPackages (ps: [ ps.pydicom ]);
-in
 stdenv.mkDerivation {
   pname = "kddv";
   version = lib.removeSuffix "\n" (builtins.readFile ./../VERSION);
@@ -24,19 +22,17 @@ stdenv.mkDerivation {
     filter = path: _type: builtins.baseNameOf (toString path) != "www";
   };
 
-  # Компиляции нет: это скрипты. Сборка = раскладка файлов по $out.
+  # Компиляции нет: здесь только обёртка и документы. Сервер собран отдельно.
   dontBuild = true;
-  doCheck = false; # test-*.py требуют фикстур и внешних файлов, гоняются в devShell
+  doCheck = false; # проверки требуют фикстур и браузера, гоняются в devShell
 
   installPhase = ''
     runHook preInstall
     install -d "$out/share/kddv" "$out/bin"
-    install -m 0644 server.py local_metadata.py viewer_ui.py installed-version.json \
-      "$out/share/kddv/"
+    install -m 0644 installed-version.json "$out/share/kddv/"
     install -m 0644 README.md HANDOFF.md LICENSE "$out/share/kddv/"
 
-    sed -e "s|@python@|${pythonEnv.interpreter}|" \
-        -e "s|@site@|$out/share/kddv|" \
+    sed -e "s|@server@|${kddv-server}/bin/kddv-server|" \
         ${./kddv-local.sh} > "$out/bin/kddv-local"
     chmod 0755 "$out/bin/kddv-local"
 

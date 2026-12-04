@@ -13,15 +13,16 @@
         (system: f self system nixpkgs.legacyPackages.${system});
     in
     {
-      # packages.<system>.default → то, что заберёт NixOS-конфиг.
-      # default пока остаётся браузерной дорогой (kddv-local): на неё ссылается
-      # kddv-open в /etc/nixos/home.nix. Окно Electron — отдельный output,
-      # пока оно не проверено на настоящем исследовании.
-      packages = forAllSystems (_self: _system: pkgs: {
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-local;
-        kddv-local = pkgs.callPackage ./nix/kddv-local.nix { };
+      # packages.<system>.default → браузерная дорога (kddv-local); окно
+      # Electron — отдельный output kddv-desktop, его и запускает kddv-open
+      # в /etc/nixos/home.nix. Оба собираются с Rust-сервером kddv-server.
+      packages = forAllSystems (self: system: pkgs: {
+        default = self.packages.${system}.kddv-local;
+        # Rust-сервер — общая часть обоих пакетов, поэтому передаётся явно:
+        # callPackage ищет аргументы в nixpkgs, а этот output принадлежит флейку.
         kddv-server = pkgs.callPackage ./nix/kddv-server.nix { };
-        kddv-desktop = pkgs.callPackage ./nix/kddv-desktop.nix { };
+        kddv-local = pkgs.callPackage ./nix/kddv-local.nix { inherit (self.packages.${system}) kddv-server; };
+        kddv-desktop = pkgs.callPackage ./nix/kddv-desktop.nix { inherit (self.packages.${system}) kddv-server; };
       });
 
       # apps.<system>.default → `nix run` / `nix run .#`
@@ -56,7 +57,7 @@
           ];
           shellHook = ''
             echo "KDDV dev shell: python $(python3 -V 2>&1 | cut -d' ' -f2), node $(node -v)"
-            echo "  python3 server.py            # поднять локальный сервер"
+            echo "  KDDV_SITE=\$PWD/www cargo run --manifest-path server/Cargo.toml  # сервер"
             echo "  KDDV_SITE=\$PWD/www nix run .  # запустить пакет из flake"
             echo "  node verification/test-missing-position.cjs"
             echo "  cd server && cargo test     # Rust-сервер: тесты разбора"

@@ -1,9 +1,9 @@
 // Оболочка KDDV: окно Electron поверх локального сервера.
 //
 // Сервер остаётся отдельным процессом на loopback: он же выставляет COOP/COEP
-// (без них нет SharedArrayBuffer и wasm-воркеров Cornerstone) и держит резервное
-// чтение метаданных через pydicom. Оболочка запускает его, ждёт напечатанный
-// адрес и показывает его в окне без браузерной оболочки.
+// (без них нет SharedArrayBuffer и wasm-воркеров Cornerstone) и разбирает
+// метаданные DICOM, которые не осилил dcmjs. Оболочка запускает его, ждёт
+// напечатанный адрес и показывает его в окне без браузерной оболочки.
 //
 // Почему это чинит конфликт хоткеев: акселераторы браузера (Ctrl+L — адресная
 // строка, Ctrl+H — история, Ctrl+R/F5 — перезагрузка) живут в browser process
@@ -14,6 +14,7 @@
 // документа теряет набор файлов, который живёт в памяти страницы.
 const { app, BrowserWindow, Menu, dialog } = require('electron');
 const { spawn } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 
 // Корень репозитория при запуске из исходников; в упакованном виде www и
@@ -32,18 +33,24 @@ let mainWindow = null;
 // (WebGL2 при этом остаётся живым). Флаг снимает песочницу только с GPU-процесса.
 if (process.platform === 'linux') app.commandLine.appendSwitch('disable-gpu-sandbox');
 
-// Команда сервера зависит от того, как KDDV установлен:
-//   KDDV_SERVER_BIN — готовый исполняемый файл (Nix-обёртка, Windows-сборка);
-//   иначе — python3 + server.py из корня репозитория (запуск из исходников).
+// Команда сервера: всегда исполняемый файл Rust-сервера (server/).
+//   KDDV_SERVER_BIN — готовый файл (обёртка Nix, упакованное окно, свой бинарь);
+//   в упаковке — resources/server/kddv-server[.exe];
+//   из исходников — server/target/{release,debug}/kddv-server после cargo build.
 function serverCommand() {
   if (process.env.KDDV_SERVER_BIN) {
     return {command: process.env.KDDV_SERVER_BIN, args: []};
   }
-  const frozen = path.join(process.resourcesPath || '', 'server', 'kddv-server.exe');
-  if (app.isPackaged && process.platform === 'win32') {
-    return {command: frozen, args: []};
+  const name = process.platform === 'win32' ? 'kddv-server.exe' : 'kddv-server';
+  if (app.isPackaged) {
+    return {command: path.join(process.resourcesPath || '', 'server', name), args: []};
   }
-  return {command: process.env.KDDV_PYTHON || 'python3', args: [path.join(APP_ROOT, 'server.py')]};
+  for (const profile of ['release', 'debug']) {
+    const candidate = path.join(APP_ROOT, 'server', 'target', profile, name);
+    if (fs.existsSync(candidate)) return {command: candidate, args: []};
+  }
+  // Не собрано: пусть spawn упадёт с ENOENT, адрес в сообщении покажет, где искать.
+  return {command: path.join(APP_ROOT, 'server', 'target', 'debug', name), args: []};
 }
 
 // Каталог со сборкой вьюера. В упаковке он рядом с сервером, в исходниках —
@@ -128,7 +135,7 @@ function createWindow(url) {
 
   // Единственный документ, который окну разрешено показывать, — экран вьюера.
   // Уход с него теряет набор файлов в памяти: сервер не может восстановить его
-  // по запросу документа (см. send_head в server.py).
+  // по запросу документа (так устроен ответ на / и /viewer/dicomlocal).
   const origin = new URL(url).origin;
   const denyForeign = (event, target) => {
     if (new URL(target).origin !== origin) event.preventDefault();

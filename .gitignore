@@ -33,5 +33,6 @@ __pycache__/
 # Сборка Rust-сервера
 /server/target/
 
-# Симлинк на результат nix build
+# Симлинки на результаты nix build (result, result-local, …)
 /result
+/result-*
