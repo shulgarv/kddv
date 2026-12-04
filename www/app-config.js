@@ -1274,6 +1274,18 @@ window.config = {
                   point.y >= rect.top && point.y < rect.bottom) return viewport;
             }
           };
+          // Keyboard only: slabPointer is filled by pointer events, so pressing T
+          // and J without ever moving the mouse had no target and fell through to
+          // scrolling. The active pane is the target in that case.
+          const activeMprViewport = () => {
+            if (commonLayout) return;
+            const state = viewportGridService.getState();
+            const id = state.activeViewportId;
+            if (!isMprViewport(state.viewports.get(id))) return;
+            const viewport = cornerstoneViewportService.getCornerstoneViewport(id);
+            if (viewport?.type !== 'orthographic' || !viewport.getImageData()) return;
+            return viewport;
+          };
           const applySlabThickness = (viewport, thickness) => {
             // BlendModes: COMPOSITE = 0, MAXIMUM_INTENSITY_BLEND = 1.
             viewport.setBlendMode(thickness <= thinSlab ? 0 : 1);
@@ -1299,13 +1311,13 @@ window.config = {
             if (!slabKey(event) || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
                 event.isComposing || editableTarget(event) ||
                 document.querySelector('[role="dialog"]')) return;
-            const viewport = slabViewportAt(slabPointer);
-            if (!slabGesture && (!viewport || slabPointer.buttons)) return;
+            const viewport = slabViewportAt(slabPointer) || activeMprViewport();
+            if (!slabGesture && (!viewport || slabPointer?.buttons)) return;
             event.preventDefault();
             event.stopImmediatePropagation();
             if (slabGesture || event.repeat) return;
             const {dimensions, spacing} = viewport.getImageData();
-            slabGesture = {viewport, y: slabPointer.y,
+            slabGesture = {viewport, y: slabPointer?.y ?? 0,
               max: Math.hypot(...dimensions.map((size, i) => size * spacing[i]))};
             viewportGridService.setActiveViewportId(viewport.id);
           };

@@ -110,6 +110,20 @@ const fixture = process.argv[2] || '/tmp/ohif-import-fixtures/mpr-slab';
         s.cornerstoneViewportService.getCornerstoneViewport(id)?.getNumberOfSlices?.() === 64);
     });
     await frames();
+    // Keys must not depend on the pointer: slabPointer is filled by pointer
+    // events, so T and K pressed before any mousemove used to fall through to
+    // slice scrolling with no thickness change at all.
+    const idle = (await state()).panes[0];
+    await hold('t', true);
+    await page.keyboard.press('k');
+    await frames();
+    const fromKeys = (await state()).panes[0];
+    assert.ok(fromKeys.slab >= idle.slab + 0.5, 'K must thicken a slab that the pointer never touched');
+    assert.equal(fromKeys.slice, idle.slice, 'J/K must not scroll slices while T is held');
+    for (const direction of ['j', 'j']) await page.keyboard.press(direction);
+    await frames();
+    await hold('t', false);
+    assert.equal((await state()).panes[0].slab, idle.slab, 'J must return the keyboard path to the floor');
     for (const [index, key] of ['t', 'е', 't'].entries()) {
       const before = await state(), v = before.panes[index];
       const thinPixels = await pixels(v.id);
