@@ -2,7 +2,7 @@
 //!
 //! Это перенос `local_metadata.py`: тот же контракт (DICOM JSON из `dict` и
 //! `meta`, без пиксельных данных), те же отказы на битом тексте и неверных
-//! UID. Отличия от pydicom намеренные и перечислены в HANDOFF.md.
+//! UID. Отличия от pydicom намеренные и перечислены в README.md.
 
 pub mod charset;
 pub mod dict;

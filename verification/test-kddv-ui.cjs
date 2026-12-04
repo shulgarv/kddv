@@ -438,7 +438,7 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
 
     // Ctrl+h/j/k/l pans the image in both modes, like dragging with the wheel
     // held. One key per axis, and opposite keys must move opposite ways (the
-    // direction itself is a user preference, see HANDOFF).
+    // direction itself is a user preference, see README.md).
     const focalPoint = () => page.evaluate(() => {
       const services = window.__ohifTestContext.servicesManager.services;
       return services.cornerstoneViewportService.getCornerstoneViewport(

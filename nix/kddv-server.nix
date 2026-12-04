@@ -30,7 +30,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "KDDV: loopback server for the patched OHIF viewer and DICOM metadata fallback";
-    homepage = "https://github.com/shulgarv/ohif";
+    homepage = "https://github.com/shulgarv/kddv";
     mainProgram = "kddv-server";
     license = lib.licenses.mit;
     platforms = lib.platforms.unix;

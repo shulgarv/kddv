@@ -30,7 +30,7 @@ stdenv.mkDerivation {
     runHook preInstall
     install -d "$out/share/kddv" "$out/bin"
     install -m 0644 installed-version.json "$out/share/kddv/"
-    install -m 0644 README.md HANDOFF.md LICENSE "$out/share/kddv/"
+    install -m 0644 README.md AGENTS.md LICENSE "$out/share/kddv/"
 
     sed -e "s|@server@|${kddv-server}/bin/kddv-server|" \
         ${./kddv-local.sh} > "$out/bin/kddv-local"
@@ -41,7 +41,7 @@ stdenv.mkDerivation {
 
   meta = {
     description = "KDDV: keyboard-driven DICOM viewer, loopback server for the patched OHIF 3.13.12 build";
-    homepage = "https://github.com/shulgarv/ohif";
+    homepage = "https://github.com/shulgarv/kddv";
     mainProgram = "kddv-local";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;

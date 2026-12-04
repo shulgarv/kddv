@@ -48,7 +48,7 @@ stdenv.mkDerivation {
 
   meta = {
     description = "KDDV: keyboard-driven DICOM viewer, Electron window over the loopback server";
-    homepage = "https://github.com/shulgarv/ohif";
+    homepage = "https://github.com/shulgarv/kddv";
     mainProgram = "kddv-desktop";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;
