@@ -84,7 +84,7 @@ def unpack(archive, downloads):
     finally:
         if staging.exists():
             shutil.rmtree(staging)
-        if reserved and not published:
+        if reserved and not published and destination is not None:
             try:
                 destination.rmdir()
             except OSError:

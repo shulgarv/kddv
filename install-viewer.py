@@ -75,7 +75,12 @@ def main():
                     destination.mkdir(parents=True, exist_ok=True)
                 elif member.isfile():
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    with tar.extractfile(member) as source, destination.open('wb') as target:
+                    # isfile() does not promise a payload: a member without content
+                    # yields None here, and the copy below would fail on it.
+                    source = tar.extractfile(member)
+                    if source is None:
+                        raise RuntimeError('Archive member has no content: ' + member.name)
+                    with source, destination.open('wb') as target:
                         shutil.copyfileobj(source, target)
                     extracted += 1
         archive.unlink()

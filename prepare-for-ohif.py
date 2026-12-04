@@ -4,11 +4,13 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import tempfile
+from pathlib import Path
 
 import pydicom
+import pydicom.dataset
+import pydicom.sequence
 from pydicom import config
 from pydicom.multival import MultiValue
 
@@ -131,7 +133,7 @@ def prepare(source, output=None):
     finally:
         if staging.exists():
             shutil.rmtree(staging)
-        if reserved and not published:
+        if reserved and not published and output is not None:
             output.rmdir()
 
 

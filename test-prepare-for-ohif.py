@@ -1,15 +1,21 @@
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false
+# pydicom 3.0 stubs are stricter than pydicom at runtime: UID attributes are
+# typed as `UID`, not `str`, and FileDataset(None, ...) is rejected although it
+# is the documented way to build an empty dataset. These fixtures construct
+# metadata on purpose, so the stub pedantry is turned off here only.
 """Verify UTF-8 conversion without patient data."""
 import hashlib
 import importlib.util
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 import pydicom
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.sequence import Sequence
 
 spec = importlib.util.spec_from_file_location('prepare', Path(__file__).with_name('prepare-for-ohif.py'))
+assert spec is not None and spec.loader is not None, 'cannot load prepare-for-ohif.py'
 prepare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prepare)
 

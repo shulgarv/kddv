@@ -1,15 +1,22 @@
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false
+# pydicom 3.0 stubs are stricter than pydicom at runtime: UID attributes are
+# typed as `UID`, not `str`, and FileDataset(None, ...) is rejected although it
+# is the documented way to build an empty dataset. These synthetic fixtures
+# construct metadata on purpose, so the stub pedantry is turned off here only.
 """Metadata compatibility checks use only synthetic DICOM data."""
-from io import BytesIO
 import struct
 import unittest
+from io import BytesIO
 
-from local_metadata import read_metadata
 import pydicom
+import pydicom.errors
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.sequence import Sequence
 
+from local_metadata import read_metadata
 
-def image_bytes(charsets='ISO_IR 100', instance=1):
+
+def image_bytes(charsets: str | list[str] = 'ISO_IR 100', instance: int = 1):
     meta = FileMetaDataset()
     meta.MediaStorageSOPClassUID = '1.2.840.10008.5.1.4.1.1.2'
     meta.MediaStorageSOPInstanceUID = f'1.2.826.0.1.3680043.10.543.9.1.{instance}'
