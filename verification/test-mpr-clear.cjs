@@ -87,7 +87,7 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/mpr';
       window.__ohifTestContext.servicesManager.services.measurementService.getMeasurements().length);
     const drawLength = async () => {
       const v = await center();
-      await page.keyboard.press('d');
+      await page.keyboard.press('Shift+d');
       await page.mouse.move(v.x - 40, v.y + 50);
       await page.mouse.down();
       await page.mouse.move(v.x + 40, v.y + 50, {steps: 8});

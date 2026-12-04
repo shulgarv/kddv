@@ -64,10 +64,14 @@ const fixture = process.argv[2] || '/tmp/ohif-import-fixtures/two-series';
         rect:{x:r.x,y:r.y,w:r.width,h:r.height}};
     });
     const press = async key => {
-      if(/^[a-z]$/.test(key))await page.keyboard.press(key);
+      if(/^(Shift\+)?[a-z]$/.test(key))await page.keyboard.press(key);
       else await page.evaluate(key => {
+        // Uppercase here means the shifted Cyrillic key (В = Shift+D): the
+        // hotkey manager reads `which`, the D-toggles-measure handler reads
+        // `code` and must ignore the shifted form.
+        const shifted = key !== key.toLowerCase();
         for(const type of ['keydown','keypress','keyup'])document.body.dispatchEvent(
-          new KeyboardEvent(type,{key,keyCode:key.charCodeAt(0),which:key.charCodeAt(0),bubbles:true}));
+          new KeyboardEvent(type,{key,shiftKey:shifted,keyCode:key.charCodeAt(0),which:key.charCodeAt(0),bubbles:true}));
       },key);
     };
     const waitTool = tool => page.waitForFunction(tool => {
@@ -121,7 +125,7 @@ const fixture = process.argv[2] || '/tmp/ohif-import-fixtures/two-series';
         s.cornerstoneViewportService.getCornerstoneViewport(p.viewportId)?.getImageData?.());
     },count);
     const run = async label => {
-      for(const [key,tool] of [['d','Length'],['e','PlanarFreehandROI'],['в','Length'],['у','PlanarFreehandROI']])
+      for(const [key,tool] of [['Shift+d','Length'],['e','PlanarFreehandROI'],['В','Length'],['у','PlanarFreehandROI']])
         await measure(label,key,tool);
     };
     await run('Common stack');
@@ -134,7 +138,7 @@ const fixture = process.argv[2] || '/tmp/ohif-import-fixtures/two-series';
 
     // Direct selection through the normal tool command remains persistent.
     await command('clearMeasurements');
-    await press('d');
+    await press('Shift+d');
     await command('setToolActive',{toolName:'WindowLevel'});await waitTool('WindowLevel');
     await command('setToolActiveToolbar',{toolName:'Length'});await waitTool('Length');
     const r=(await state()).rect;

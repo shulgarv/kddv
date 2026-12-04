@@ -85,6 +85,54 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 1);
     assert.equal(await panes(), 1, 'Alt+1 did not restore a single pane');
 
+    // Plain h/l move the active pane through the layout order and wrap at the
+    // ends. Four panes keep the direction unambiguous.
+    const activeViewportId = () => page.evaluate(() => window.__ohifTestContext
+      .servicesManager.services.viewportGridService.getState().activeViewportId);
+    await page.keyboard.press('Alt+3');
+    await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 4);
+    const gridIds = await page.evaluate(() => [...window.__ohifTestContext.servicesManager
+      .services.viewportGridService.getState().viewports.keys()]);
+    assert.equal(gridIds.length, 4, '2x2 layout did not mount four panes');
+    const startActive = await activeViewportId();
+    const startPaneIndex = gridIds.indexOf(startActive);
+    await page.keyboard.press('l');
+    await page.waitForFunction(next => window.__ohifTestContext.servicesManager.services
+      .viewportGridService.getState().activeViewportId === next,
+      gridIds[(startPaneIndex + 1) % 4]);
+    await page.keyboard.press('h');
+    await page.waitForFunction(previous => window.__ohifTestContext.servicesManager.services
+      .viewportGridService.getState().activeViewportId === previous, startActive);
+    // Wrapping: H from the first pane lands on the last one.
+    await page.evaluate(id => window.__ohifTestContext.servicesManager.services
+      .viewportGridService.setActiveViewportId(id), gridIds[0]);
+    await page.keyboard.press('h');
+    await page.waitForFunction(last => window.__ohifTestContext.servicesManager.services
+      .viewportGridService.getState().activeViewportId === last, gridIds[3]);
+    // Enter expands the active pane to one-up and brings the same grid back.
+    await page.keyboard.press('l');
+    const expandedId = await activeViewportId();
+    const gridSeries = await page.evaluate(() => [...window.__ohifTestContext.servicesManager
+      .services.viewportGridService.getState().viewports.values()]
+      .map(viewport => viewport.displaySetInstanceUIDs.join(',')));
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 1);
+    assert.equal(await activeViewportId(), expandedId, 'Enter must expand the active pane');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 4);
+    assert.equal(await activeViewportId(), expandedId, 'Enter must restore the same active pane');
+    assert.deepEqual(await page.evaluate(() => [...window.__ohifTestContext.servicesManager
+      .services.viewportGridService.getState().viewports.values()]
+      .map(viewport => viewport.displaySetInstanceUIDs.join(','))), gridSeries,
+      'Enter must restore the previous series assignment');
+    // A single pane has nowhere to go: h/l must be inert, not an error.
+    await page.keyboard.press('Alt+1');
+    await page.waitForFunction(() => document.querySelectorAll('[data-cy="viewport-pane"]').length === 1);
+    const singleActive = await activeViewportId();
+    await page.keyboard.press('l');
+    await page.waitForTimeout(80);
+    assert.equal(await activeViewportId(), singleActive, 'h/l must not change the pane in a 1x1 layout');
+
     // Scrolling: j/k (both layouts) and the arrows. A tap moves one image, a
     // held key repeats from the timer instead of the ~500ms OS key repeat.
     const imageIndex = () => page.evaluate(() => {
@@ -202,8 +250,8 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     assert.ok(overlayOffsets.length > 0 && overlayOffsets.every(offset => offset <= 10),
       `overlay rows are not in the corners: ${overlayOffsets}`);
 
-    // Zoom mode: Z repaints the active frame yellow and turns j/k into zoom, B
-    // (the scroll tool) leaves it again.
+    // Zoom is a held modifier: while Z is down j/k zoom and the frame is
+    // yellow; releasing Z hands j/k back to slice scrolling.
     const frameColour = () => page.evaluate(() => getComputedStyle(
       document.querySelector('[data-cy="viewport-pane"][data-is-active="true"]')
         .parentElement.parentElement.lastElementChild).borderColor);
@@ -213,9 +261,9 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
         services.viewportGridService.getState().activeViewportId).getCamera().parallelScale;
     });
     assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'idle frame is not the cyan accent');
-    await page.keyboard.press('z');
+    await page.keyboard.down('z');
     await page.waitForFunction(() => document.documentElement.hasAttribute('data-kddv-zoom'));
-    assert.equal(await frameColour(), 'rgb(255, 255, 0)', 'zoom mode did not repaint the frame');
+    assert.equal(await frameColour(), 'rgb(255, 255, 0)', 'held Z did not repaint the frame');
     const scaleBefore = await parallelScale();
     const indexBeforeZoom = await imageIndex();
     await page.keyboard.press('j');
@@ -224,7 +272,7 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       return services.cornerstoneViewportService.getCornerstoneViewport(
         services.viewportGridService.getState().activeViewportId).getCamera().parallelScale < scale;
     }, scaleBefore);
-    assert.equal(await imageIndex(), indexBeforeZoom, 'j must zoom, not scroll, in zoom mode');
+    assert.equal(await imageIndex(), indexBeforeZoom, 'j must zoom, not scroll, while Z is held');
     const zoomedIn = await parallelScale();
     await page.keyboard.press('k');
     await page.waitForFunction(scale => {
@@ -232,9 +280,161 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
       return services.cornerstoneViewportService.getCornerstoneViewport(
         services.viewportGridService.getState().activeViewportId).getCamera().parallelScale > scale;
     }, zoomedIn);
-    await page.keyboard.press('b');
+    await page.keyboard.up('z');
     await page.waitForFunction(() => !document.documentElement.hasAttribute('data-kddv-zoom'));
-    assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'B did not leave zoom mode');
+    assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'releasing Z did not restore the frame');
+    // The key is a modifier again, not a disabled tool: j scrolls once more.
+    const indexAfterZoom = await imageIndex();
+    await page.keyboard.press('j');
+    await waitForIndex(indexAfterZoom + 1);
+
+    // D: keyboard ruler. The millimetre values must follow the viewport's own
+    // world scale (what the Length tool reports for that span), the ruler moves
+    // and turns by keys, and Shift+J/K still pages slices.
+    const rulerCircle = () => page.evaluate(() => {
+      const circle = document.querySelector('[data-cy="kddv-ruler"] circle');
+      return circle ? [Math.round(Number(circle.getAttribute('cx'))),
+        Math.round(Number(circle.getAttribute('cy')))] : null;
+    });
+    const waitForCircle = (x, y) => page.waitForFunction(([cx, cy]) => {
+      const circle = document.querySelector('[data-cy="kddv-ruler"] circle');
+      return circle && Math.round(Number(circle.getAttribute('cx'))) === cx &&
+        Math.round(Number(circle.getAttribute('cy'))) === cy;
+    }, [x, y]);
+    await page.keyboard.press('d');
+    await page.waitForFunction(() => document.documentElement.hasAttribute('data-kddv-measure'));
+    await page.locator('[data-cy="kddv-ruler"]').waitFor();
+    const purple = await page.evaluate(() => {
+      const probe = document.createElement('div');
+      probe.style.color = 'hsl(280 70% 55%)';
+      document.body.append(probe);
+      const colour = getComputedStyle(probe).color;
+      probe.remove();
+      return colour;
+    });
+    assert.equal(await frameColour(), purple, 'measure mode did not repaint the frame purple');
+    // The overlay must cover exactly the active canvas and swallow no input.
+    const overlayFit = await page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      const viewport = services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId);
+      const canvas = viewport.canvas.getBoundingClientRect();
+      const ruler = document.querySelector('[data-cy="kddv-ruler"]');
+      const svg = ruler.getBoundingClientRect();
+      return {pointer: getComputedStyle(ruler).pointerEvents,
+        offsets: [Math.abs(svg.left - canvas.left), Math.abs(svg.top - canvas.top),
+          Math.abs(svg.width - canvas.width), Math.abs(svg.height - canvas.height)]};
+    });
+    assert.equal(overlayFit.pointer, 'none', 'ruler overlay must not take mouse input');
+    assert.ok(overlayFit.offsets.every(offset => offset < 2),
+      `ruler overlay misses the canvas: ${overlayFit.offsets}`);
+    // Accuracy: every labelled tick must sit at the millimetre distance its
+    // text claims. Labels of one axis differ only along that axis, so the pixel
+    // gap between neighbours can be converted with the viewport's own scale.
+    const mmPerPixel = await page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      const viewport = services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId);
+      const rect = viewport.canvas.getBoundingClientRect();
+      const centre = [rect.width / 2, rect.height / 2];
+      const from = viewport.canvasToWorld(centre);
+      const to = viewport.canvasToWorld([centre[0] + 100, centre[1]]);
+      return Math.hypot(...to.map((value, index) => value - from[index])) / 100;
+    });
+    const rulerLabels = await page.evaluate(() => [...document
+      .querySelectorAll('[data-cy="kddv-ruler"] text')]
+      .filter(node => node.dataset.cy !== 'kddv-ruler-caption')
+      .map(node => ({value: Number(node.textContent), x: Number(node.getAttribute('x')),
+        y: Number(node.getAttribute('y'))}))
+      .filter(label => Number.isFinite(label.value) && label.value > 0));
+    // Labels of one axis share a row (horizontal) or a column (vertical), and
+    // the axis line itself is the row/column holding the most of them.
+    const biggestGroup = keyOf => {
+      const groups = new Map();
+      for (const label of rulerLabels) {
+        const key = keyOf(label);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(label);
+      }
+      return [...groups.values()].sort((left, right) => right.length - left.length)[0] || [];
+    };
+    const labelledAxes = [
+      {group: biggestGroup(label => label.y.toFixed(1)), along: 'x'},
+      {group: biggestGroup(label => label.x.toFixed(1)), along: 'y'},
+    ];
+    assert.ok(labelledAxes.every(axis => axis.group.length >= 3),
+      `ruler did not label ticks on both axes: ${labelledAxes.map(axis => axis.group.length)}`);
+    for (const {group, along} of labelledAxes) {
+      const sorted = [...group].sort((left, right) => left[along] - right[along]);
+      for (let index = 1; index < sorted.length; index++) {
+        if (sorted[index].value === sorted[index - 1].value) continue;
+        const pixels = Math.abs(sorted[index][along] - sorted[index - 1][along]);
+        const claimed = Math.abs(sorted[index].value - sorted[index - 1].value);
+        const measured = pixels * mmPerPixel;
+        assert.ok(Math.abs(measured - claimed) <= Math.max(0.3, claimed * 0.02),
+          `tick gap ${claimed} mm spans ${measured.toFixed(2)} mm in world space`);
+      }
+    }
+    // Movement: one 8px step per press, one key per direction.
+    const [startX, startY] = await rulerCircle();
+    await page.keyboard.press('l');
+    await waitForCircle(startX + 8, startY);
+    await page.keyboard.press('h');
+    await waitForCircle(startX, startY);
+    await page.keyboard.press('j');
+    await waitForCircle(startX, startY + 8);
+    await page.keyboard.press('k');
+    await waitForCircle(startX, startY);
+    // Rotation: Shift+L clockwise, Shift+H counter-clockwise, 5° per press.
+    const caption = () => page.evaluate(() =>
+      document.querySelector('[data-cy="kddv-ruler-caption"]')?.textContent || '');
+    await page.keyboard.press('Shift+L');
+    await page.waitForFunction(() => /·\s*5°/.test(
+      document.querySelector('[data-cy="kddv-ruler-caption"]')?.textContent || ''));
+    assert.match(await caption(), /5°/);
+    await page.keyboard.press('Shift+H');
+    await page.keyboard.press('Shift+H');
+    await page.waitForFunction(() => /·\s*-5°/.test(
+      document.querySelector('[data-cy="kddv-ruler-caption"]')?.textContent || ''));
+    assert.deepEqual(await rulerCircle(), [startX, startY], 'rotation must not move the ruler');
+    // Slices: j/k belong to the ruler here, Shift+J/K still page.
+    const indexInMeasure = await imageIndex();
+    await page.keyboard.press('j');
+    await page.waitForTimeout(80);
+    assert.equal(await imageIndex(), indexInMeasure, 'j must move the ruler, not the slice');
+    assert.deepEqual(await rulerCircle(), [startX, startY + 8], 'j did not move the ruler down');
+    await page.keyboard.press('Shift+J');
+    await waitForIndex(indexInMeasure + 1);
+    assert.deepEqual(await rulerCircle(), [startX, startY + 8], 'Shift+J must not move the ruler');
+    // B leaves measure mode and the ruler goes away until the next entry.
+    await page.keyboard.press('b');
+    await page.waitForFunction(() => !document.documentElement.hasAttribute('data-kddv-measure'));
+    assert.equal(await page.locator('[data-cy="kddv-ruler"]').count(), 1,
+      'ruler element must stay for the next mode entry');
+    assert.equal(await page.evaluate(() => getComputedStyle(
+      document.querySelector('[data-cy="kddv-ruler"]')).display), 'none', 'ruler is still visible');
+    assert.equal(await frameColour(), 'rgb(91, 205, 230)', 'B did not restore the frame colour');
+    // Held Z zooms inside measure mode without moving the ruler or leaving the
+    // mode: the two gestures share j/k, the modifier decides.
+    await page.keyboard.press('d');
+    await page.waitForFunction(() => document.documentElement.hasAttribute('data-kddv-measure') &&
+      document.querySelector('[data-cy="kddv-ruler"] circle'));
+    const rulerBeforeZoom = await rulerCircle();
+    const measureScale = await parallelScale();
+    await page.keyboard.down('z');
+    await page.keyboard.press('j');
+    await page.waitForFunction(scale => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      return services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId).getCamera().parallelScale < scale;
+    }, measureScale);
+    assert.equal(await page.evaluate(() =>
+      document.documentElement.hasAttribute('data-kddv-measure')), true,
+      'Z must not leave measure mode');
+    assert.deepEqual(await rulerCircle(), rulerBeforeZoom, 'Z+J must zoom, not move the ruler');
+    await page.keyboard.up('z');
+    await page.keyboard.press('b');
+
 
     // Ctrl+h/j/k/l pans the image in both modes, like dragging with the wheel
     // held. One key per axis, and opposite keys must move opposite ways (the
@@ -262,10 +462,10 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     const panLeft = await pannedBy(['Control+h']);
     assert.ok(Math.sign(panLeft[0]) === -Math.sign(panRight[0]),
       `Ctrl+H must pan against Ctrl+L: ${panLeft}`);
-    await page.keyboard.press('z');
+    await page.keyboard.down('z');
     const zoomPan = await pannedBy(['Control+j']);
-    assert.ok(Math.abs(zoomPan[1]) > 0.01, 'Ctrl+J must pan while zoom mode is on');
-    await page.keyboard.press('z');
+    assert.ok(Math.abs(zoomPan[1]) > 0.01, 'Ctrl+J must pan while Z is held');
+    await page.keyboard.up('z');
     await page.evaluate(() => window.__ohifTestContext.commandsManager.runCommand('resetViewport'));
 
     // F1 opens the searchable hotkey window.
@@ -276,6 +476,11 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     assert.ok(allRows > 20, `hotkey window lists only ${allRows} bindings`);
     assert.match(await hotkeys.innerText(), /Open MPR \(F2\)/);
     assert.match(await hotkeys.innerText(), /Pan image \(both modes\)/);
+    assert.match(await hotkeys.innerText(), /Measure mode \(toggle, purple frame\)/);
+    assert.match(await hotkeys.innerText(), /Zoom: hold Z with J\/K/);
+    assert.match(await hotkeys.innerText(), /Length \(Shift\+D\)/);
+    assert.match(await hotkeys.innerText(), /Expand pane/);
+    assert.match(await hotkeys.innerText(), /Next \/ previous pane/);
     const search = hotkeys.locator('input');
     await search.fill('mpr');
     const filteredRows = await hotkeys.locator('kbd').count();

@@ -135,7 +135,7 @@ const fixture = process.argv[2];
         ?.getImageIds?.().length === 64);
     });
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.keyboard.press('d');
+    await page.keyboard.press('Shift+d');
     await cycle('Common 2x2 selected');
     await command('toggleOneUp');
     await page.waitForFunction(() => window.__ohifTestContext.servicesManager.services.viewportGridService

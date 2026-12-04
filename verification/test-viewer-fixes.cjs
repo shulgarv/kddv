@@ -112,7 +112,7 @@ const fixture = process.argv[2] || '/tmp/ohif-import-fixtures/two-series';
     await page.mouse.up();
     await page.waitForFunction(() => window.__ohifTestContext.servicesManager.services.measurementService
       .getMeasurements().some(m => m.toolName === 'PlanarFreehandROI'));
-    await page.keyboard.press('d');
+    await page.keyboard.press('Shift+d');
     await page.mouse.move(cx - 45, cy + 90); await page.mouse.down();
     await page.mouse.move(cx + 45, cy + 90, {steps: 10}); await page.mouse.up();
     await page.waitForFunction(() => window.__ohifTestContext.servicesManager.services.measurementService

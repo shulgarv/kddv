@@ -100,8 +100,13 @@ window.config = {
             const scrollAliases = {'Next Image': '↓ / J', 'Previous Image': '↑ / K'};
             const extraRows = [
               {label: 'Slab / MIP thickness (hold, drag vertically)', keyText: 'T'},
-              {label: 'Zoom mode: j/k zoom, yellow frame (toggle)', keyText: 'Z'},
+              {label: 'Zoom: hold Z with J/K (yellow frame)', keyText: 'Z + J/K'},
               {label: 'Pan image (both modes)', keyText: 'Ctrl+H/J/K/L'},
+              {label: 'Next / previous pane (focus)', keyText: 'L / H'},
+              {label: 'Expand pane / restore (Enter)', keyText: 'Enter'},
+              {label: 'Measure mode (toggle, purple frame)', keyText: 'D'},
+              {label: 'Ruler: move / rotate (measure mode)', keyText: 'J/K/H/L · Shift+H/L'},
+              {label: 'Scroll slices in measure mode', keyText: 'Shift+J/K'},
             ];
             const bindings = [...definitions
               .filter(definition => definition?.keys?.length)
@@ -328,10 +333,11 @@ window.config = {
             delete commandsManager.getContext('DEFAULT').localMeasureOnce;
           });
           // KDDV palette: the two side rails carry the emerald accent instead
-          // of the navy panel colour, and zoom mode paints the active viewport
-          // frame yellow. `--highlight` is the colour ViewportPane gives that
-          // frame (class `border-highlight`): the frame is the pane wrapper's last
-          // child while `data-is-active` sits two levels inside it, hence :has().
+          // of the navy panel colour; held Z paints the active viewport frame
+          // yellow and measure mode paints it purple. `--highlight` is the
+          // colour ViewportPane gives that frame (class `border-highlight`):
+          // the frame is the pane wrapper's last child while `data-is-active`
+          // sits two levels inside it, hence :has().
           // The overlay text inside the pane keeps the cyan accent.
           const kddvStyle = document.createElement('style');
           kddvStyle.dataset.cy = 'kddv-style';
@@ -351,6 +357,9 @@ window.config = {
             .viewport-overlay.overlay-bottom { bottom: 0.5rem }
             html[data-kddv-zoom] :has(> div > [data-cy="viewport-pane"][data-is-active="true"]) > div:last-child {
               --highlight: 60 100% 50%;
+            }
+            html[data-kddv-measure] :has(> div > [data-cy="viewport-pane"][data-is-active="true"]) > div:last-child {
+              --highlight: 280 70% 55%;
             }`;
           document.head.append(kddvStyle);
           // Held keys: scrolling, zooming and panning share one timer. The OS
@@ -365,6 +374,8 @@ window.config = {
           // The signs are inverted on purpose (j pushes the camera down, k up,
           // h right, l left): that is the direction the user reads as intuitive.
           const panKeys = {KeyH: [1, 0], KeyL: [-1, 0], KeyJ: [0, -1], KeyK: [0, 1]};
+          // Plain h/l walk the panes in layout order, wrapping at both ends.
+          const focusKeys = {KeyH: -1, KeyL: 1};
           // Hold longer than this and the repeat starts; Shift scans faster.
           const scrollStart = 120;
           const scrollEvery = 30;
@@ -372,7 +383,7 @@ window.config = {
           const scrollEveryFast = 14;
           const zoomStep = 0.9; // per press; the factor scaleUpViewport uses
           const panStep = 24;   // canvas pixels per press
-          let zoomMode = false;
+          let zoomHeld = false;
           let heldRun = null;
           let holdTimer = null;
           let shiftDown = false;
@@ -383,9 +394,12 @@ window.config = {
             const viewport = activeViewport();
             return ['volume3d', 'volume3D'].includes(viewport?.type) ? null : viewport;
           };
-          const setZoomMode = enabled => {
-            zoomMode = enabled;
-            if (enabled) document.documentElement.dataset.kddvZoom = '';
+          // Z is a held modifier, not a mode: while it is down J/K zoom, and
+          // letting go returns J/K to slice scrolling. The yellow frame only
+          // marks the held state.
+          const setZoomHeld = held => {
+            zoomHeld = held;
+            if (held) document.documentElement.dataset.kddvZoom = '';
             else delete document.documentElement.dataset.kddvZoom;
           };
           const scrollOnce = direction => {
@@ -438,15 +452,209 @@ window.config = {
           const resetHold = () => {
             stopHold();
             shiftDown = false;
+            setZoomHeld(false);
           };
           const heldAction = event => {
-            // Ctrl wins over zoom mode: panning is the same gesture in both.
+            // Ctrl wins over zoom: panning is the same gesture in both.
             const pan = panKeys[event.code];
             if (event.ctrlKey && pan) return () => panOnce(pan);
             if (event.ctrlKey || event.altKey || event.metaKey) return null;
             const direction = scrollKeys[event.key?.toLowerCase()];
             if (!direction) return null;
-            return zoomMode ? () => zoomOnce(direction) : () => scrollOnce(direction);
+            return zoomHeld ? () => zoomOnce(direction) : () => scrollOnce(direction);
+          };
+          // Active pane moves in layout order: the order of the viewports map is
+          // the order the grid mounts them, so h/l walk it left-to-right, then
+          // top-to-bottom, and wrap at the ends.
+          const switchViewport = direction => {
+            const state = viewportGridService.getState();
+            const ids = [...state.viewports.keys()];
+            if (ids.length < 2) return;
+            const index = ids.indexOf(state.activeViewportId);
+            const next = ids[(index + direction + ids.length) % ids.length];
+            if (next !== state.activeViewportId) viewportGridService.setActiveViewportId(next);
+          };
+          // KDDV measure mode (D): a graduated ruler over the active pane.
+          // Tick values are millimetres taken from the viewport's own world
+          // geometry, so they stay exact at any zoom and read the same distance
+          // the Length tool would report for that span. j/k/h/l move the ruler,
+          // Shift+H/L turn it, Shift+J/K (and the arrows) still page slices.
+          const rulerTickSteps = [0.5, 1, 2, 5, 10, 20, 50, 100];
+          const rulerMoveKeys = {KeyH: [-1, 0], KeyL: [1, 0], KeyK: [0, -1], KeyJ: [0, 1]};
+          const rulerMoveStep = 8;            // canvas pixels per press
+          const rulerTurnStep = Math.PI / 36; // 5° per press
+          const rulerMinTickGap = 8;          // pixels between minor ticks
+          const rulerMinLabelGap = 48;        // pixels between value labels
+          const rulerColour = '#c77dff';
+          const rulerTextColour = '#e0aaff';
+          let measureMode = false;
+          let rulerOffset = {x: 0, y: 0};
+          let rulerAngle = 0;                 // radians, clockwise on screen
+          let rulerFrame = null;
+          let rulerSignature = '';
+          const rulerSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+          rulerSvg.dataset.cy = 'kddv-ruler';
+          rulerSvg.setAttribute('aria-hidden', 'true');
+          rulerSvg.style.cssText = 'position:fixed;display:none;pointer-events:none;z-index:1100;' +
+            'overflow:hidden;filter:drop-shadow(0 0 1px rgba(0,0,0,.9))';
+          document.body.append(rulerSvg);
+          const rulerNumber = value => Number.isInteger(value) ? String(value) : value.toFixed(1);
+          // 1/2/5 steps keep the labels countable at any zoom: take the smallest
+          // step whose on-screen spacing is still wide enough for a tick.
+          const rulerStepFor = mmPerPixel => rulerTickSteps.find(
+            step => step / mmPerPixel >= rulerMinTickGap) ?? rulerTickSteps[rulerTickSteps.length - 1];
+          const svgNode = (name, attributes) => {
+            const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+            for (const [attribute, value] of Object.entries(attributes)) node.setAttribute(attribute, value);
+            return node;
+          };
+          const renderRuler = () => {
+            rulerFrame = measureMode ? requestAnimationFrame(renderRuler) : null;
+            const hide = () => {
+              rulerSignature = '';
+              rulerSvg.style.display = 'none';
+            };
+            const viewport = flatViewport();
+            const canvas = viewport?.canvas || viewport?.element?.querySelector('canvas');
+            if (!canvas || !viewport.canvasToWorld) return hide();
+            const rect = canvas.getBoundingClientRect();
+            const center = [rect.width / 2 + rulerOffset.x, rect.height / 2 + rulerOffset.y];
+            const cos = Math.cos(rulerAngle);
+            const sin = Math.sin(rulerAngle);
+            let horizontalScale;
+            let verticalScale;
+            try {
+              // Millimetres per canvas pixel along each axis. The two axes are
+              // measured separately: row and column pixel spacing may differ,
+              // and a turned ruler must not read one of them unevenly.
+              const origin = viewport.canvasToWorld([center[0], center[1]]);
+              const mmPerPixel = (dx, dy) => {
+                const point = viewport.canvasToWorld([center[0] + dx, center[1] + dy]);
+                return Math.hypot(...point.map((value, index) => value - origin[index])) /
+                  Math.hypot(dx, dy);
+              };
+              horizontalScale = mmPerPixel(cos * 100, sin * 100);
+              verticalScale = mmPerPixel(-sin * 100, cos * 100);
+            } catch (error) {
+              return hide(); // the pane is being rebuilt under us
+            }
+            if (!(horizontalScale > 0) || !(verticalScale > 0)) return hide();
+            const signature = [rect.left, rect.top, rect.width, rect.height,
+              horizontalScale, verticalScale, rulerOffset.x, rulerOffset.y, rulerAngle].join(',');
+            if (signature === rulerSignature) return;
+            rulerSignature = signature;
+            rulerSvg.style.display = 'block';
+            rulerSvg.style.left = `${rect.left}px`;
+            rulerSvg.style.top = `${rect.top}px`;
+            rulerSvg.style.width = `${rect.width}px`;
+            rulerSvg.style.height = `${rect.height}px`;
+            rulerSvg.textContent = '';
+            const reach = Math.hypot(rect.width, rect.height) / 2;
+            const horizontalStep = rulerStepFor(horizontalScale);
+            const verticalStep = rulerStepFor(verticalScale);
+            const ticks = svgNode('path', {stroke: rulerColour, 'stroke-width': '1.5',
+              fill: 'none', d: ''});
+            const labels = [];
+            const drawAxis = (angle, step, scale) => {
+              const ux = Math.cos(angle);
+              const uy = Math.sin(angle);
+              const nx = -uy;
+              const ny = ux;
+              rulerSvg.append(svgNode('line', {
+                x1: center[0] - ux * reach, y1: center[1] - uy * reach,
+                x2: center[0] + ux * reach, y2: center[1] + uy * reach,
+                stroke: rulerColour, 'stroke-width': '1.5', 'stroke-linecap': 'round'}));
+              const spacing = step / scale;
+              const count = Math.floor(reach / spacing);
+              const every = Math.max(1, Math.ceil(rulerMinLabelGap / spacing));
+              let path = ticks.getAttribute('d');
+              for (let index = -count; index <= count; index++) {
+                if (index === 0) continue;
+                const distance = index * spacing;
+                const x = center[0] + ux * distance;
+                const y = center[1] + uy * distance;
+                const half = index % every === 0 ? 7 : 3.5;
+                path += `M${(x - nx * half).toFixed(1)} ${(y - ny * half).toFixed(1)}` +
+                  `L${(x + nx * half).toFixed(1)} ${(y + ny * half).toFixed(1)}`;
+                if (index % every === 0) {
+                  labels.push({x: x + nx * (half + 6), y: y + ny * (half + 6),
+                    text: rulerNumber(Math.abs(index) * step)});
+                }
+              }
+              ticks.setAttribute('d', path);
+            };
+            drawAxis(rulerAngle, horizontalStep, horizontalScale);
+            drawAxis(rulerAngle + Math.PI / 2, verticalStep, verticalScale);
+            rulerSvg.append(ticks);
+            for (const label of labels) {
+              if (label.x < 14 || label.x > rect.width - 14 ||
+                  label.y < 14 || label.y > rect.height - 64) continue;
+              const node = svgNode('text', {x: label.x.toFixed(1), y: label.y.toFixed(1),
+                fill: rulerTextColour, 'font-size': '10px', 'font-family': 'system-ui',
+                'text-anchor': 'middle', 'dominant-baseline': 'middle',
+                'paint-order': 'stroke', stroke: 'rgba(0,0,0,.85)', 'stroke-width': '2.5',
+                'stroke-linejoin': 'round'});
+              node.textContent = label.text;
+              rulerSvg.append(node);
+            }
+            rulerSvg.append(svgNode('circle', {cx: center[0], cy: center[1], r: 2.5,
+              fill: rulerColour}));
+            // Bottom centre is the one spot the metadata overlays never sit in;
+            // the pill keeps the text readable over the image and above the
+            // window-level row.
+            const stepText = horizontalStep === verticalStep ? `${horizontalStep} мм` :
+              `${horizontalStep}×${verticalStep} мм`;
+            const caption = svgNode('text', {x: (rect.width / 2).toFixed(1),
+              y: (rect.height - 52).toFixed(1), fill: rulerTextColour, 'font-size': '12px',
+              'font-family': 'system-ui', 'text-anchor': 'middle'});
+            caption.textContent = `${stepText} · 0 в центре · ` +
+              `${Math.round(rulerAngle * 180 / Math.PI)}° · j/k/h/l двигать · ` +
+              'Shift+H/L поворот · Z+J/K зум';
+            caption.dataset.cy = 'kddv-ruler-caption';
+            rulerSvg.append(caption);
+            const captionBox = caption.getBBox();
+            rulerSvg.insertBefore(svgNode('rect', {x: captionBox.x - 6, y: captionBox.y - 3,
+              width: captionBox.width + 12, height: captionBox.height + 6, rx: 4,
+              fill: 'rgba(0,0,0,.65)'}), caption);
+          };
+          const setMeasureMode = enabled => {
+            if (enabled === measureMode) return;
+            if (enabled && !flatViewport()) return;
+            measureMode = enabled;
+            stopHold();
+            if (enabled) {
+              setZoomHeld(false);
+              rulerOffset = {x: 0, y: 0};
+              rulerAngle = 0;
+              document.documentElement.dataset.kddvMeasure = '';
+              if (rulerFrame === null) rulerFrame = requestAnimationFrame(renderRuler);
+            } else {
+              delete document.documentElement.dataset.kddvMeasure;
+              if (rulerFrame !== null) cancelAnimationFrame(rulerFrame);
+              rulerFrame = null;
+              rulerSignature = '';
+              rulerSvg.style.display = 'none';
+              rulerSvg.textContent = '';
+            }
+          };
+          const moveRuler = ([x, y]) => {
+            rulerOffset = {x: rulerOffset.x + x * rulerMoveStep, y: rulerOffset.y + y * rulerMoveStep};
+          };
+          // Screen y grows downwards, so a growing angle turns clockwise.
+          const turnRuler = direction => {rulerAngle += direction * rulerTurnStep;};
+          const measureAction = event => {
+            if (event.ctrlKey || event.altKey || event.metaKey) return null;
+            const direction = scrollKeys[event.key?.toLowerCase()];
+            // Held Z zooms here as well; every other key keeps its meaning.
+            if (zoomHeld && direction) return () => zoomOnce(direction);
+            if (event.shiftKey) {
+              if (event.code === 'KeyH') return () => turnRuler(-1);
+              if (event.code === 'KeyL') return () => turnRuler(1);
+              return direction ? () => scrollOnce(direction) : null;
+            }
+            const move = rulerMoveKeys[event.code];
+            if (move) return () => moveRuler(move);
+            return direction ? () => scrollOnce(direction) : null;
           };
           const onHoldKeyDown = event => {
             if (event.key === 'Shift') {
@@ -454,19 +662,53 @@ window.config = {
               return;
             }
             if (event.isComposing || editableTarget(event) || document.querySelector('[role="dialog"]')) return;
-            // Z switches zoom mode; B already means "scroll tool", so it also
-            // leaves zoom mode. Both keep the event for the hotkey manager.
+            // Held Z turns J/K into zoom, in measure mode too. B (the scroll
+            // tool) drops both. The events stay out of the hotkey manager.
             if (event.code === 'KeyZ' || ['z', 'я'].includes(event.key?.toLowerCase())) {
-              if (event.ctrlKey || event.altKey || event.metaKey || event.repeat) return;
+              if (event.ctrlKey || event.altKey || event.metaKey) return;
               event.preventDefault();
               event.stopImmediatePropagation();
+              if (event.repeat) return;
+              // A running scroll repeat would keep scrolling under the new
+              // modifier; the next J/K press starts the zoom instead.
               stopHold();
-              setZoomMode(!zoomMode);
+              setZoomHeld(true);
               return;
             }
             if (event.code === 'KeyB' || ['b', 'и'].includes(event.key?.toLowerCase())) {
               if (event.ctrlKey || event.altKey || event.metaKey) return;
-              setZoomMode(false);
+              setZoomHeld(false);
+              setMeasureMode(false);
+              return;
+            }
+            // D enters and leaves measure mode; Shift+D is left alone for the
+            // single-shot Length tool from the hotkey manager. The Cyrillic
+            // layout puts the same letter on KeyD, so the physical code decides.
+            if (event.code === 'KeyD' && !event.shiftKey &&
+                !event.ctrlKey && !event.altKey && !event.metaKey) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+              if (event.repeat) return;
+              setMeasureMode(!measureMode);
+              return;
+            }
+            if (measureMode) {
+              const run = measureAction(event);
+              if (!run) return;
+              event.preventDefault();
+              event.stopImmediatePropagation();
+              if (event.repeat) return;
+              startHold(run);
+              return;
+            }
+            // Plain h/l activate the next/previous pane, one step per press:
+            // holding the key must not flip through the grid.
+            const focus = !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+              focusKeys[event.code];
+            if (focus) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+              if (!event.repeat) switchViewport(focus);
               return;
             }
             const run = heldAction(event);
@@ -482,6 +724,11 @@ window.config = {
               shiftDown = false;
               return;
             }
+            if (event.code === 'KeyZ') {
+              stopHold();
+              setZoomHeld(false);
+              return;
+            }
             if (!panKeys[event.code] && !scrollKeys[event.key?.toLowerCase()]) return;
             stopHold();
           };
@@ -493,7 +740,9 @@ window.config = {
           document.addEventListener('visibilitychange', onHoldVisibility);
           this._unsubscriptions.push(() => {
             resetHold();
-            setZoomMode(false);
+            setZoomHeld(false);
+            setMeasureMode(false);
+            rulerSvg.remove();
             kddvStyle.remove();
             for (const [name, listener] of [['keydown', onHoldKeyDown], ['keyup', onHoldKeyUp]]) {
               document.removeEventListener(name, listener, true);
@@ -1251,10 +1500,12 @@ window.config = {
           // a distinct command hash; this manager joins keys as chords, not aliases.
           {commandName: 'setToolActive', commandOptions: {toolName: 'StackScroll', toolGroupId: null},
             label: 'Stack Scroll (И)', keys: ['и'], isEditable: true},
+          // D is the measure mode now, so the single-shot Length tool moved to
+          // Shift+D; the Cyrillic alias keeps its own command hash.
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'Length'},
-            label: 'Length (D)', keys: ['d'], isEditable: true},
+            label: 'Length (Shift+D)', keys: ['shift+d'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'Length', toolGroupId: null},
-            label: 'Length (В)', keys: ['в'], isEditable: true},
+            label: 'Length (Shift+В)', keys: ['shift+в'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'PlanarFreehandROI'},
             label: 'Freehand ROI (E)', keys: ['e'], isEditable: true},
           {commandName: 'localMeasureOnce', commandOptions: {toolName: 'PlanarFreehandROI', toolGroupId: null},
@@ -1282,6 +1533,9 @@ window.config = {
             label: 'Layout 1x2 (Alt+2)', keys: ['alt+2'], isEditable: true},
           {commandName: 'setViewportGridLayout', commandOptions: {numRows: 2, numCols: 2},
             label: 'Layout 2x2 (Alt+3)', keys: ['alt+3'], isEditable: true},
+          // One-up for the active pane and back, in any layout.
+          {commandName: 'toggleOneUp', label: 'Expand pane (Enter)',
+            keys: ['enter'], isEditable: true},
           // Physical comma/period with Shift: "<" and ">" on a Latin layout,
           // "Б" and "Ю" on a Cyrillic one, so one binding serves both.
           {commandName: 'localPrevSeries', label: 'Previous Series (Shift+<)',

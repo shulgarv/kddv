@@ -56,10 +56,12 @@ const fixtureRoot = process.argv[2] || '/tmp/ohif-import-fixtures';
   },initial.slice,{timeout:5000});
   const dragged=await state();
   assert.deepEqual(dragged.voi,initial.voi);
-  for(const [key,tool] of [['d','Length'],['b','StackScroll'],['в','Length'],['и','StackScroll']]) {
-   if (/^[a-z]$/.test(key)) await page.keyboard.press(key);
+  for(const [key,tool] of [['Shift+d','Length'],['b','StackScroll'],['В','Length'],['и','StackScroll']]) {
+   if (/^(Shift\+)?[a-z]$/.test(key)) await page.keyboard.press(key);
    else await page.evaluate(key => {
-    for (const type of ['keydown','keypress','keyup']) document.body.dispatchEvent(new KeyboardEvent(type, {key, keyCode:key.charCodeAt(0), which:key.charCodeAt(0), bubbles:true}));
+    // Uppercase means the shifted Cyrillic key (В = Shift+D).
+    const shiftKey = key !== key.toLowerCase();
+    for (const type of ['keydown','keypress','keyup']) document.body.dispatchEvent(new KeyboardEvent(type, {key, shiftKey, keyCode:key.charCodeAt(0), which:key.charCodeAt(0), bubbles:true}));
    }, key);
    assert.equal((await state()).active,tool,key);
   }
@@ -70,7 +72,7 @@ const fixtureRoot = process.argv[2] || '/tmp/ohif-import-fixtures';
   await page.waitForFunction(()=>document.querySelector('canvas')?.width && window.__ohifTestContext,{}, {timeout:30000});
   assert.equal((await state()).active,'StackScroll');
   assert.deepEqual(errors,[]);
-  const result={result:'PASS',defaultTool:'StackScroll',dragChangedSlice:{before:initial.slice,after:dragged.slice},windowUnchanged:true,hotkeys:['b','и','d','в'],windowLevelSelectable:true,reimportDefault:'StackScroll',javascriptErrors:errors.length};
+  const result={result:'PASS',defaultTool:'StackScroll',dragChangedSlice:{before:initial.slice,after:dragged.slice},windowUnchanged:true,hotkeys:['b','и','Shift+d','В'],windowLevelSelectable:true,reimportDefault:'StackScroll',javascriptErrors:errors.length};
   fs.writeFileSync(path.join(__dirname, 'default-scroll-tool.json'),JSON.stringify(result,null,2)+'\n');
   console.log(JSON.stringify(result));
  } finally {await browser.close();}
