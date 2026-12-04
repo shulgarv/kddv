@@ -21,7 +21,8 @@
 
 - Исследования пользователя не изменять. Для проверок — искусственные серии
   из `verification/make-import-fixtures.py` и `make-large-volume-fixture.py`.
-- После правки `app-config.js` скопировать его в `www/app-config.js`.
+- После правки `app-config.js` скопировать его в `www/app-config.js`; расхождение
+  копий ловит `node verification/test-config-sync.cjs`.
   Перезапуск службы не нужен: сервер отдаёт файл с диска, в окне достаточно
   `Ctrl+Shift+R`. `.gz`-дубли не нужны — сервер не отдаёт gzip по
   `Accept-Encoding`.

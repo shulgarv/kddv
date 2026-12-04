@@ -212,6 +212,7 @@ escape-последовательностями внутри значения, �
 cargo test --manifest-path server/Cargo.toml          # charset и разбор
 nix build .#kddv-server .#kddv-desktop .#kddv-local   # пакеты
 nix develop -c python3 test-local-metadata.py          # эталонные тесты
+node verification/test-config-sync.cjs                 # копии app-config.js совпадают
 KDDV_SERVER_BIN=$PWD/result/bin/kddv-server \
   nix develop -c python3 verification/compare-metadata.py ~/Downloads/study
 ```
