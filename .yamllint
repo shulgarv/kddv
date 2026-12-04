@@ -1,0 +1,17 @@
+---
+# Экшены в workflow запинены на коммиты: строка `uses: owner/action@<40 hex>`
+# вместе с комментарием-тегом не влезает в 80 символов, а разорвать её нельзя —
+# YAML не переносит скаляр внутри строки без изменения значения. Поэтому предел
+# здесь 100, всё остальное — правила yamllint по умолчанию.
+extends: default
+
+rules:
+  line-length:
+    max: 100
+    allow-non-breakable-words: true
+  # Workflow начинается с блока комментариев, а не с `---`.
+  document-start: disable
+  # `on:` — ключ GitHub Actions; по правилам YAML 1.1 это булево `true`,
+  # и без исключения правило ругается на каждом workflow в репозитории.
+  truthy:
+    allowed-values: ['true', 'false', 'on']
