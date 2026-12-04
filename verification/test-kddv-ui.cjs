@@ -70,10 +70,10 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
     assert.equal(await count('[data-cy="local-settings-btn"]'), 1, 'settings button missing');
     assert.equal(await count('[data-cy="local-clear-measurements-btn"]'), 1, 'clear button missing');
 
-    // Settings menu keeps the three stock entries reachable.
+    // Settings menu keeps the stock entries reachable, plus the local dialog.
     await page.click('[data-cy="local-settings-btn"]');
     const items = await page.locator('[data-cy="local-settings-menu"] button').allTextContents();
-    assert.deepEqual(items, ['Хоткеи (F1)', 'Тема', 'О программе']);
+    assert.deepEqual(items, ['Настройки (F12)', 'Хоткеи (F1)', 'Тема', 'О программе']);
     await page.keyboard.press('Escape');
 
     // Keyboard paths that replaced toolbar controls.

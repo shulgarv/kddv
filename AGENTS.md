@@ -25,6 +25,11 @@
   Перезапуск службы не нужен: сервер отдаёт файл с диска, в окне достаточно
   `Ctrl+Shift+R`. `.gz`-дубли не нужны — сервер не отдаёт gzip по
   `Accept-Encoding`.
+- Настройки пользователя (`F12`: скорости, окна W/C и их клавиши) живут в
+  `localStorage` под ключом `kddv.settings.v1`, а не в файле: `www/` в пакете
+  только для чтения. Значения по умолчанию — `defaultSettings` в
+  `app-config.js`; штатные привязки `1`–`4` к CT-пресетам из сборки сняты
+  фильтром в `ohif.hotkeyBindings`, иначе одна клавиша делала бы две вещи.
 - Патчи бандлов идемпотентны: скрипт перегенерирует бандл из `.gz`-оригинала,
   сверяет SHA-256 и на повторном запуске сообщает «already applied». Признак
   успеха — `git status`, в котором меняются только ожидаемые файлы.
@@ -145,6 +150,19 @@ node verification/test-desktop-shell.cjs /tmp/kddv-fixtures/two-series
 LOD вращения 3D: `node verification/test-3d-drag-quality.cjs /tmp/kddv-fixtures/mpr`.
 Падает, если `volumeRotateSampleFactor` в `app-config.js` и `expectedFactor`
 в тесте разошлись.
+
+Настройки и всё, что от них зависит:
+
+```bash
+OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright \
+OHIF_CHROMIUM_PATH=/run/current-system/sw/bin/brave \
+node verification/test-settings.cjs /tmp/kddv-fixtures/mpr
+```
+
+Проверяет окна W/C из настроек (и что штатные `1`–`4` сняты), захват клавиши
+в окне `F12`, сохранение в `localStorage` и чтение его же после перезагрузки,
+направление `Ctrl+H`, удержание центра линейки при зуме в режиме `D` и
+скрытие курсора по бездействию.
 
 Устаревшие проверки — не тратить время на их «починку», не связанную с правкой:
 `verification/test-common-drop-orientation.cjs` и `test-layout-transition.cjs`

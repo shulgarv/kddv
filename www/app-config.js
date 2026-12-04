@@ -86,6 +86,107 @@ window.config = {
           // is a key of its own (zoom in), not a chord separator.
           const formatKeys = keys => keys.map(key =>
             key === '+' ? '+' : key.split('+').map(formatKey).join('+')).join('+');
+          // KDDV settings (F12): hold timings, ruler and pan steps, the cursor
+          // hide delay and the window/level presets with their keys. They live
+          // in localStorage: www/ is read-only inside the Nix store and in the
+          // packaged window, while the browser profile keeps the values across
+          // restarts and reloads.
+          const settingsKey = 'kddv.settings.v1';
+          // The stock 1/2/3/4 bindings point at CT presets from the bundle; this
+          // list replaces them and is what those keys act on.
+          const defaultSettings = () => ({
+            speeds: {
+              scrollStart: 120, // ms of holding before the repeat starts
+              scrollRepeat: 30, // ms between two repeats
+              rulerMove: 8,     // canvas pixels per ruler press
+              rulerTurn: 5,     // degrees per ruler turn
+              panStep: 24,      // canvas pixels per pan press
+              cursorHide: 2000, // ms of pointer stillness before it disappears
+            },
+            windowLevels: [
+              {name: 'Мягкие ткани', window: 400, center: 40, key: '1'},
+              {name: 'Лёгкие', window: 1500, center: -600, key: '2'},
+              {name: 'Кости', window: 2500, center: 480, key: '3'},
+              {name: 'Ангио', window: 600, center: 300, key: '4'},
+            ],
+          });
+          // [min, max, step] per speed. The dialog edits inside these and the
+          // stored value is clamped on load, so a wrong number cannot freeze a key.
+          const speedLimits = {
+            scrollStart: [0, 2000, 10],
+            scrollRepeat: [4, 200, 1],
+            rulerMove: [1, 64, 1],
+            rulerTurn: [1, 45, 1],
+            panStep: [1, 200, 1],
+            cursorHide: [0, 60000, 100],
+          };
+          const speedLabels = {
+            scrollStart: 'Прокрутка: пауза до повтора, мс',
+            scrollRepeat: 'Прокрутка: интервал повтора, мс',
+            rulerMove: 'Линейка: шаг, px',
+            rulerTurn: 'Линейка: поворот, °',
+            panStep: 'Панорамирование: шаг, px',
+            cursorHide: 'Курсор: скрыть через, мс (0 — не скрывать)',
+          };
+          const numberIn = (value, min, max, fallback) => {
+            const number = Number(value);
+            return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
+          };
+          const readSettings = () => {
+            const base = defaultSettings();
+            let stored = null;
+            try {
+              stored = JSON.parse(localStorage.getItem(settingsKey) || 'null');
+            } catch {
+              stored = null; // a broken value must not keep the viewer from opening
+            }
+            const speeds = {...base.speeds};
+            for (const [name, [min, max]] of Object.entries(speedLimits)) {
+              speeds[name] = numberIn(stored?.speeds?.[name], min, max, base.speeds[name]);
+            }
+            const storedLevels = Array.isArray(stored?.windowLevels) ? stored.windowLevels : [];
+            const levels = storedLevels.length ? storedLevels.slice(0, 12) : base.windowLevels;
+            return {
+              speeds,
+              windowLevels: levels.map((preset, index) => ({
+                name: String(preset?.name ?? base.windowLevels[index]?.name ?? `Окно ${index + 1}`).slice(0, 40),
+                window: numberIn(preset?.window, -32000, 32000, base.windowLevels[index]?.window ?? 400),
+                center: numberIn(preset?.center, -32000, 32000, base.windowLevels[index]?.center ?? 40),
+                key: typeof preset?.key === 'string' ? preset.key : '',
+              })),
+            };
+          };
+          let kddvSettings = readSettings();
+          const speeds = () => kddvSettings.speeds;
+          const saveSettings = () => {
+            try {
+              localStorage.setItem(settingsKey, JSON.stringify(kddvSettings));
+            } catch (error) {
+              console.warn('KDDV: настройки не сохранены', error);
+            }
+          };
+          // A binding is one string in one shape: modifiers in a fixed order,
+          // then the key. The settings dialog records keys and the listeners
+          // match them with the same function, so both sides always agree.
+          const specNames = {' ': 'space', escape: 'esc', arrowup: 'up', arrowdown: 'down',
+            arrowleft: 'left', arrowright: 'right'};
+          const specModifiers = ['control', 'alt', 'shift', 'meta'];
+          const keySpec = event => {
+            if (specModifiers.includes(event.key.toLowerCase())) return null;
+            const parts = [];
+            if (event.ctrlKey) parts.push('ctrl');
+            if (event.altKey) parts.push('alt');
+            if (event.shiftKey) parts.push('shift');
+            parts.push(specNames[event.key.toLowerCase()] ?? event.key.toLowerCase());
+            return parts.join('+');
+          };
+          // "ctrl+shift+h" reads as "Ctrl+Shift+H".
+          const specText = spec => {
+            if (!spec) return '—';
+            if (spec === '+') return '+';
+            return spec.split('+').map(part =>
+              part.length === 1 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)).join('+');
+          };
           const openHotkeyWindow = () => {
             const open = document.querySelector('[data-cy="kddv-hotkeys"]');
             if (open) {
@@ -107,6 +208,8 @@ window.config = {
               {label: 'Measure mode (toggle, purple frame)', keyText: 'D'},
               {label: 'Ruler: move / rotate (measure mode)', keyText: 'J/K/H/L · Shift+H/L'},
               {label: 'Scroll slices in measure mode', keyText: 'Shift+J/K'},
+              ...kddvSettings.windowLevels.filter(preset => preset.key)
+                .map(preset => ({label: `W/C: ${preset.name}`, keyText: specText(preset.key)})),
             ];
             const bindings = [...definitions
               .filter(definition => definition?.keys?.length)
@@ -196,6 +299,226 @@ window.config = {
             render('');
             search.focus();
           };
+          // KDDV settings window (F12): the speeds from the list above, then the
+          // window/level presets with their keys. Every edit is stored and live
+          // at once — there is no OK/Cancel split, because the numbers are tuned
+          // by looking at the image.
+          let closeSettingsWindow = null;
+          const openSettingsWindow = () => {
+            if (closeSettingsWindow) {
+              closeSettingsWindow();
+              return;
+            }
+            let capturing = null;
+            const overlay = document.createElement('div');
+            overlay.dataset.cy = 'kddv-settings';
+            overlay.setAttribute('role', 'dialog');
+            overlay.setAttribute('aria-modal', 'true');
+            overlay.style.cssText = 'position:fixed;inset:0;z-index:1200;display:flex;' +
+              'align-items:flex-start;justify-content:center;padding:6vh 16px 16px;background:rgba(0,0,0,.55)';
+            const panel = document.createElement('div');
+            panel.style.cssText = 'width:min(720px,100%);max-height:84vh;display:flex;flex-direction:column;' +
+              'background:hsl(var(--popover));color:hsl(var(--popover-foreground));' +
+              'border:1px solid hsl(var(--border));border-radius:8px;box-shadow:0 18px 48px rgba(0,0,0,.5)';
+            const head = document.createElement('div');
+            head.style.cssText = 'display:flex;align-items:center;gap:12px;padding:12px 14px 8px';
+            const title = document.createElement('div');
+            title.textContent = 'Настройки';
+            title.style.cssText = 'font:600 15px system-ui;flex:1';
+            const hint = document.createElement('div');
+            hint.textContent = 'Сохраняется сразу · Esc — закрыть';
+            hint.style.cssText = 'font:12px system-ui;color:hsl(var(--muted-foreground))';
+            head.append(title, hint);
+            const body = document.createElement('div');
+            body.style.cssText = 'overflow:auto;padding:0 14px 14px;display:flex;flex-direction:column;gap:16px';
+            const section = heading => {
+              const wrap = document.createElement('div');
+              const caption = document.createElement('div');
+              caption.textContent = heading;
+              caption.style.cssText = 'font:600 13px system-ui;margin:0 0 6px';
+              wrap.append(caption);
+              return wrap;
+            };
+            const row = () => {
+              const node = document.createElement('div');
+              node.style.cssText = 'display:flex;align-items:center;gap:8px;padding:3px 0';
+              return node;
+            };
+            const field = (type, value, attributes = {}) => {
+              const input = document.createElement('input');
+              input.type = type;
+              input.value = String(value);
+              input.style.cssText = 'padding:5px 8px;border-radius:5px;background:hsl(var(--background));' +
+                'color:hsl(var(--foreground));border:1px solid hsl(var(--input));font:13px system-ui';
+              for (const [name, attributeValue] of Object.entries(attributes)) {
+                input.setAttribute(name, attributeValue);
+              }
+              return input;
+            };
+            const smallButton = (label, onClick) => {
+              const button = document.createElement('button');
+              button.type = 'button';
+              button.textContent = label;
+              button.style.cssText = 'padding:4px 9px;border-radius:5px;border:1px solid hsl(var(--border));' +
+                'background:hsl(var(--muted));color:inherit;font:12px system-ui;cursor:pointer;white-space:nowrap';
+              button.onclick = onClick;
+              return button;
+            };
+            // Speeds. The field keeps what was typed, the stored value is clamped,
+            // and `change` writes the clamp back so the number on screen is the
+            // number in force.
+            const speedSection = section('Скорость');
+            const speedInputs = {};
+            for (const [name, label] of Object.entries(speedLabels)) {
+              const [min, max, step] = speedLimits[name];
+              const line = row();
+              const caption = document.createElement('span');
+              caption.textContent = label;
+              caption.style.cssText = 'flex:1;font:13px system-ui';
+              const input = field('number', kddvSettings.speeds[name], {min, max, step, 'aria-label': label});
+              input.style.width = '110px';
+              input.addEventListener('input', () => {
+                kddvSettings.speeds[name] = numberIn(input.value, min, max, kddvSettings.speeds[name]);
+                saveSettings();
+              });
+              input.addEventListener('change', () => {input.value = String(kddvSettings.speeds[name]);});
+              speedInputs[name] = input;
+              line.append(caption, input);
+              speedSection.append(line);
+            }
+            // Window/level presets: name, W, C, key. One key addresses one preset,
+            // which is why taking a key releases it everywhere else.
+            const levelSection = section('Окна (W/C)');
+            const levelTable = document.createElement('div');
+            const levelHead = row();
+            const headCell = (text, cssText) => {
+              const cell = document.createElement('span');
+              cell.textContent = text;
+              cell.style.cssText = `font:11px system-ui;color:hsl(var(--muted-foreground));${cssText}`;
+              return cell;
+            };
+            levelHead.append(headCell('Название', 'flex:1'), headCell('W', 'width:76px'),
+              headCell('C', 'width:76px'), headCell('Клавиша', 'width:104px'), headCell('', 'width:76px'));
+            const stopCapture = () => {
+              capturing = null;
+              document.removeEventListener('keydown', onCaptureKey, true);
+            };
+            const onCaptureKey = event => {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+              const spec = keySpec(event);
+              if (!spec) return; // a bare modifier only: keep waiting
+              const index = capturing?.index ?? -1;
+              stopCapture();
+              if (index >= 0 && spec !== 'esc') {
+                kddvSettings.windowLevels.forEach((other, otherIndex) => {
+                  if (otherIndex !== index && other.key === spec) other.key = '';
+                });
+                kddvSettings.windowLevels[index].key = spec;
+                saveSettings();
+              }
+              renderLevels();
+            };
+            const renderLevels = () => {
+              levelTable.textContent = '';
+              levelTable.append(levelHead);
+              kddvSettings.windowLevels.forEach((preset, index) => {
+                const line = row();
+                const name = field('text', preset.name, {'aria-label': `Название окна ${index + 1}`});
+                name.style.flex = '1';
+                name.addEventListener('input', () => {
+                  preset.name = name.value.slice(0, 40);
+                  saveSettings();
+                });
+                const numeric = (value, position) => {
+                  const input = field('number', value, {min: -32000, max: 32000, step: 1,
+                    'aria-label': `${position} окна ${index + 1}`});
+                  input.style.width = '76px';
+                  input.addEventListener('input', () => {
+                    preset[position === 'Ширина' ? 'window' : 'center'] =
+                      numberIn(input.value, -32000, 32000, value);
+                    saveSettings();
+                  });
+                  input.addEventListener('change', () => {
+                    input.value = String(preset[position === 'Ширина' ? 'window' : 'center']);
+                  });
+                  return input;
+                };
+                const keyButton = smallButton(specText(preset.key), () => {
+                  stopCapture();
+                  capturing = {index};
+                  keyButton.textContent = 'Нажмите клавишу…';
+                  document.addEventListener('keydown', onCaptureKey, true);
+                });
+                keyButton.style.width = '104px';
+                keyButton.title = 'Клавиша этого окна; нажмите и затем нужную комбинацию';
+                const applyButton = smallButton('▶', () => applyWindowLevel(preset));
+                applyButton.title = 'Применить к активной панели';
+                const removeButton = smallButton('×', () => {
+                  kddvSettings.windowLevels.splice(index, 1);
+                  saveSettings();
+                  renderLevels();
+                });
+                removeButton.title = 'Удалить окно';
+                line.append(name, numeric(preset.window, 'Ширина'),
+                  numeric(preset.center, 'Центр'), keyButton, applyButton, removeButton);
+                levelTable.append(line);
+              });
+            };
+            levelSection.append(levelTable);
+            const addLevel = smallButton('Добавить окно', () => {
+              if (kddvSettings.windowLevels.length >= 12) return;
+              kddvSettings.windowLevels.push({name: `Окно ${kddvSettings.windowLevels.length + 1}`,
+                window: 400, center: 40, key: ''});
+              saveSettings();
+              renderLevels();
+            });
+            const resetLevels = smallButton('Стандартные окна', () => {
+              kddvSettings.windowLevels = defaultSettings().windowLevels;
+              saveSettings();
+              renderLevels();
+            });
+            const levelActions = row();
+            levelActions.style.marginTop = '6px';
+            levelActions.append(addLevel, resetLevels);
+            levelSection.append(levelActions);
+            body.append(speedSection, levelSection);
+            const resetAll = smallButton('Сбросить всё', () => {
+              kddvSettings = defaultSettings();
+              saveSettings();
+              for (const [name, input] of Object.entries(speedInputs)) {
+                input.value = String(kddvSettings.speeds[name]);
+              }
+              renderLevels();
+            });
+            const closeButton = smallButton('Готово', () => close());
+            const footer = document.createElement('div');
+            footer.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;padding:0 14px 14px';
+            footer.append(resetAll, closeButton);
+            const onDialogKeyDown = event => {
+              if (capturing) return; // the capture listener owns Esc while it waits
+              if (event.key !== 'Escape') return;
+              event.preventDefault();
+              close();
+            };
+            const close = () => {
+              stopCapture();
+              document.removeEventListener('keydown', onDialogKeyDown, true);
+              overlay.remove();
+              closeSettingsWindow = null;
+            };
+            overlay.addEventListener('mousedown', event => {
+              if (event.target === overlay && !capturing) close();
+            });
+            document.addEventListener('keydown', onDialogKeyDown, true);
+            panel.append(head, body, footer);
+            overlay.append(panel);
+            document.body.append(overlay);
+            // A pointer hidden for idleness must come back for the controls.
+            delete document.documentElement.dataset.kddvCursor;
+            renderLevels();
+            closeSettingsWindow = close;
+          };
           let mprOneUpViewports = null;
           let switchingMprProjection = false;
           let commonLayout = false;          const pendingCommonProjections = new Map();
@@ -230,8 +553,12 @@ window.config = {
           commandsManager.registerCommand('DEFAULT', 'localOpenPreferences', {
             commandFn: () => openHotkeyWindow(),
           });
+          commandsManager.registerCommand('DEFAULT', 'localOpenSettings', {
+            commandFn: () => openSettingsWindow(),
+          });
           this._unsubscriptions.push(() => {
-            for (const name of ['localPrevSeries', 'localNextSeries', 'localOpenPreferences']) {
+            for (const name of ['localPrevSeries', 'localNextSeries', 'localOpenPreferences',
+              'localOpenSettings']) {
               delete commandsManager.getContext('DEFAULT')[name];
             }
           });
@@ -360,6 +687,12 @@ window.config = {
             }
             html[data-kddv-measure] :has(> div > [data-cy="viewport-pane"][data-is-active="true"]) > div:last-child {
               --highlight: 280 70% 55%;
+            }
+            /* Idle pointer: the window hides the cursor the way a terminal does.
+               The rule needs !important to beat the crosshair cursor Cornerstone
+               sets on the canvas inline. */
+            html[data-kddv-cursor="idle"], html[data-kddv-cursor="idle"] * {
+              cursor: none !important;
             }`;
           document.head.append(kddvStyle);
           // Held keys: scrolling, zooming and panning share one timer. The OS
@@ -369,20 +702,28 @@ window.config = {
           const editableTarget = event => event.target?.closest?.(
             'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"]');
           const scrollKeys = {arrowdown: 1, j: 1, 'о': 1, arrowup: -1, k: -1, 'л': -1};
+          // Plain +/- zoom the way the bundle binds them; measure mode takes them
+          // over so the ruler centre, not the pane centre, stays put. `=` is the
+          // unshifted key, so pressing "+" without Shift works as well.
+          const zoomKeys = {'+': 1, '=': 1, '-': -1, '_': -1};
           // Ctrl + physical h/j/k/l pans the image: VIM order, layout independent
           // because the code is, while the Cyrillic letters differ per layout.
-          // The signs are inverted on purpose (j pushes the camera down, k up,
-          // h right, l left): that is the direction the user reads as intuitive.
-          const panKeys = {KeyH: [1, 0], KeyL: [-1, 0], KeyJ: [0, -1], KeyK: [0, 1]};
+          // The sign is the direction the image travels, so h puts it further
+          // left and l further right — the first version of this table had it
+          // inverted and the image ran against the key.
+          const panKeys = {KeyH: [-1, 0], KeyL: [1, 0], KeyJ: [0, 1], KeyK: [0, -1]};
           // Plain h/l walk the panes in layout order, wrapping at both ends.
           const focusKeys = {KeyH: -1, KeyL: 1};
-          // Hold longer than this and the repeat starts; Shift scans faster.
-          const scrollStart = 120;
-          const scrollEvery = 30;
-          const scrollStartFast = 60;
-          const scrollEveryFast = 14;
+          // Hold timings come from the settings (F12); Shift halves them on top
+          // of the configured values, so one dial covers both speeds.
           const zoomStep = 0.9; // per press; the factor scaleUpViewport uses
-          const panStep = 24;   // canvas pixels per press
+          const holdTiming = () => {
+            const factor = shiftDown ? 0.5 : 1;
+            return {
+              start: Math.max(0, Math.round(speeds().scrollStart * factor)),
+              every: Math.max(4, Math.round(speeds().scrollRepeat * factor)),
+            };
+          };
           let zoomHeld = false;
           let heldRun = null;
           let holdTimer = null;
@@ -409,14 +750,46 @@ window.config = {
             commandsManager.runCommand(direction > 0 ? 'nextImage' : 'previousImage',
               {debounceLoading: false});
           };
-          // parallelScale is the planar zoom of both a stack and an MPR viewport;
-          // the camera keeps its focal point, so the image grows around its center.
+          // parallelScale is the planar zoom of both a stack and an MPR viewport.
+          // Outside measure mode the camera keeps its focal point, so the image
+          // grows around its centre. In measure mode the ruler is the reference:
+          // the voxel under it must stay on the same pixel, otherwise a finding
+          // slides away exactly when the scale is raised to read it.
+          const zoomAboutRuler = (viewport, camera, parallelScale) => {
+            const canvas = viewport.canvas || viewport.element?.querySelector('canvas');
+            if (!canvas || !camera.focalPoint || !camera.position ||
+                typeof viewport.canvasToWorld !== 'function') return false;
+            const rect = canvas.getBoundingClientRect();
+            const centre = [rect.width / 2, rect.height / 2];
+            let anchor;
+            let centreWorld;
+            try {
+              anchor = viewport.canvasToWorld([centre[0] + rulerOffset.x, centre[1] + rulerOffset.y]);
+              centreWorld = viewport.canvasToWorld(centre);
+            } catch {
+              return false; // the pane is being rebuilt under us
+            }
+            // A parallel projection is affine: the scale divides the world span
+            // by the factor, so a world offset from the canvas centre keeps its
+            // direction and grows by that factor. The camera shift that pins the
+            // ruler centre to its voxel is therefore (anchor - centre) * (1 - factor).
+            const ratio = 1 - parallelScale / camera.parallelScale;
+            const shift = anchor.map((value, index) => (value - centreWorld[index]) * ratio);
+            viewport.setCamera({
+              parallelScale,
+              focalPoint: camera.focalPoint.map((value, index) => value + shift[index]),
+              position: camera.position.map((value, index) => value + shift[index]),
+            });
+            return true;
+          };
           const zoomOnce = direction => {
             const viewport = flatViewport();
             const camera = viewport?.getCamera?.();
             if (typeof camera?.parallelScale !== 'number') return;
-            viewport.setCamera({parallelScale: camera.parallelScale *
-              (direction > 0 ? zoomStep : 1 / zoomStep)});
+            const parallelScale = camera.parallelScale * (direction > 0 ? zoomStep : 1 / zoomStep);
+            if (!(measureMode && zoomAboutRuler(viewport, camera, parallelScale))) {
+              viewport.setCamera({parallelScale});
+            }
             viewport.render();
           };
           // The world-space shift PanTool applies while dragging, in key steps.
@@ -424,9 +797,10 @@ window.config = {
             const viewport = flatViewport();
             const camera = viewport?.getCamera?.();
             if (!camera?.focalPoint || !viewport.canvasToWorld) return;
+            const step = speeds().panStep;
             const {width, height} = viewport.element.getBoundingClientRect();
             const from = viewport.canvasToWorld([width / 2, height / 2]);
-            const to = viewport.canvasToWorld([width / 2 + x * panStep, height / 2 + y * panStep]);
+            const to = viewport.canvasToWorld([width / 2 + x * step, height / 2 + y * step]);
             const delta = to.map((value, index) => value - from[index]);
             viewport.setCamera({
               focalPoint: camera.focalPoint.map((value, index) => value - delta[index]),
@@ -441,13 +815,13 @@ window.config = {
           };
           const repeatHold = () => {
             heldRun();
-            holdTimer = setTimeout(repeatHold, shiftDown ? scrollEveryFast : scrollEvery);
+            holdTimer = setTimeout(repeatHold, holdTiming().every);
           };
           const startHold = run => {
             stopHold();
             heldRun = run;
             run();
-            holdTimer = setTimeout(repeatHold, shiftDown ? scrollStartFast : scrollStart);
+            holdTimer = setTimeout(repeatHold, holdTiming().start);
           };
           const resetHold = () => {
             stopHold();
@@ -481,8 +855,6 @@ window.config = {
           // Shift+H/L turn it, Shift+J/K (and the arrows) still page slices.
           const rulerTickSteps = [0.5, 1, 2, 5, 10, 20, 50, 100];
           const rulerMoveKeys = {KeyH: [-1, 0], KeyL: [1, 0], KeyK: [0, -1], KeyJ: [0, 1]};
-          const rulerMoveStep = 8;            // canvas pixels per press
-          const rulerTurnStep = Math.PI / 36; // 5° per press
           const rulerMinTickGap = 8;          // pixels between minor ticks
           const rulerMinLabelGap = 48;        // pixels between value labels
           const rulerColour = '#c77dff';
@@ -535,7 +907,7 @@ window.config = {
               };
               horizontalScale = mmPerPixel(cos * 100, sin * 100);
               verticalScale = mmPerPixel(-sin * 100, cos * 100);
-            } catch (error) {
+            } catch {
               return hide(); // the pane is being rebuilt under us
             }
             if (!(horizontalScale > 0) || !(verticalScale > 0)) return hide();
@@ -638,15 +1010,22 @@ window.config = {
             }
           };
           const moveRuler = ([x, y]) => {
-            rulerOffset = {x: rulerOffset.x + x * rulerMoveStep, y: rulerOffset.y + y * rulerMoveStep};
+            const step = speeds().rulerMove;
+            rulerOffset = {x: rulerOffset.x + x * step, y: rulerOffset.y + y * step};
           };
           // Screen y grows downwards, so a growing angle turns clockwise.
-          const turnRuler = direction => {rulerAngle += direction * rulerTurnStep;};
+          const turnRuler = direction => {
+            rulerAngle += direction * speeds().rulerTurn * Math.PI / 180;
+          };
           const measureAction = event => {
             if (event.ctrlKey || event.altKey || event.metaKey) return null;
             const direction = scrollKeys[event.key?.toLowerCase()];
             // Held Z zooms here as well; every other key keeps its meaning.
             if (zoomHeld && direction) return () => zoomOnce(direction);
+            // The stock +/- zoom keeps the pane centre, which would carry the
+            // ruler away from what it measures, so measure mode owns them too.
+            const zoomKey = zoomKeys[event.key];
+            if (zoomKey) return () => zoomOnce(zoomKey);
             if (event.shiftKey) {
               if (event.code === 'KeyH') return () => turnRuler(-1);
               if (event.code === 'KeyL') return () => turnRuler(1);
@@ -750,6 +1129,58 @@ window.config = {
             window.removeEventListener('blur', resetHold);
             document.removeEventListener('visibilitychange', onHoldVisibility);
           });
+          // Window/level presets answer to their own keys. The stock 1/2/3/4
+          // bindings are filtered out of the hotkey manager, so a preset that is
+          // renamed or re-keyed in F12 works without a reload.
+          const applyWindowLevel = preset => {
+            const viewportId = viewportGridService.getState().activeViewportId;
+            if (!flatViewport()) return;
+            commandsManager.runCommand('setViewportWindowLevel',
+              {viewportId, windowWidth: preset.window, windowCenter: preset.center});
+          };
+          const onWindowLevelKeyDown = event => {
+            if (event.isComposing || editableTarget(event) ||
+                document.querySelector('[role="dialog"]')) return;
+            const spec = keySpec(event);
+            const preset = spec && kddvSettings.windowLevels.find(entry => entry.key && entry.key === spec);
+            if (!preset) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            if (event.repeat) return;
+            applyWindowLevel(preset);
+          };
+          document.addEventListener('keydown', onWindowLevelKeyDown, true);
+          // The pointer disappears after a pause like it does in the terminal:
+          // any mouse activity brings it back, and a dialog keeps it visible.
+          let cursorTimer = null;
+          const hideCursor = () => {
+            cursorTimer = null;
+            if (document.hidden || !document.hasFocus()) return;
+            if (document.querySelector('[role="dialog"]')) return;
+            document.documentElement.dataset.kddvCursor = 'idle';
+          };
+          const wakeCursor = () => {
+            clearTimeout(cursorTimer);
+            delete document.documentElement.dataset.kddvCursor;
+            const delay = speeds().cursorHide;
+            cursorTimer = delay > 0 ? setTimeout(hideCursor, delay) : null;
+          };
+          const cursorListeners = [['mousemove', wakeCursor], ['mousedown', wakeCursor],
+            ['wheel', wakeCursor], ['visibilitychange', wakeCursor]];
+          for (const [name, listener] of cursorListeners) {
+            document.addEventListener(name, listener, {capture: true, passive: true});
+          }
+          window.addEventListener('focus', wakeCursor);
+          this._unsubscriptions.push(() => {
+            clearTimeout(cursorTimer);
+            delete document.documentElement.dataset.kddvCursor;
+            document.removeEventListener('keydown', onWindowLevelKeyDown, true);
+            for (const [name, listener] of cursorListeners) {
+              document.removeEventListener(name, listener, {capture: true});
+            }
+            window.removeEventListener('focus', wakeCursor);
+          });
+          wakeCursor();
           // StackViewport.scroll queues an uncached slice change for 40ms (wheel
           // and drag scrolling still take that path). A layout change inside that
           // window rebuilds the pane, and the queued callback throws "stack
@@ -916,6 +1347,7 @@ window.config = {
           clearMeasurementsButton.title = 'Удалить все измерения (можно отменить через Undo)';
           clearMeasurementsButton.className = 'text-primary hover:bg-primary/20 rounded flex items-center justify-center';
           clearMeasurementsButton.style.cssText = 'width:24px;height:28px;flex-shrink:0';
+          // pi-lens-ignore: no-inner-html-js — статичная SVG-иконка, внешних данных в разметке нет
           clearMeasurementsButton.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" ' +
             'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
             '<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>';
@@ -944,6 +1376,7 @@ window.config = {
           settingsButton.title = 'Настройки: хоткеи, тема, о программе';
           settingsButton.className = 'text-primary hover:bg-primary/20 rounded flex items-center justify-center';
           settingsButton.style.cssText = 'width:24px;height:28px;flex-shrink:0';
+          // pi-lens-ignore: no-inner-html-js — статичная SVG-иконка, внешних данных в разметке нет
           settingsButton.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" ' +
             'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
             '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>';
@@ -965,6 +1398,7 @@ window.config = {
             if (event.key === 'Escape') hideSettingsMenu();
           };
           for (const entry of [
+            {label: 'Настройки (F12)', open: openSettingsWindow},
             {label: 'Хоткеи (F1)', open: openHotkeyWindow},
             {label: 'Тема', id: 'ohif.appearanceModal', title: 'Appearance', className: 'max-w-md'},
             {label: 'О программе', id: 'ohif.aboutModal', title: 'About', className: 'max-w-md'},
@@ -1495,7 +1929,9 @@ window.config = {
           ...bindings.filter(binding => !((binding.commandName === 'setToolActive' &&
             ['CircularBrush', 'CircularEraser'].includes(binding.commandOptions?.toolName)) ||
             ['addNewSegment', 'increaseBrushSize', 'decreaseBrushSize',
-              'interpolateScrollForMarkerLabelmap'].includes(binding.commandName) ||
+              'interpolateScrollForMarkerLabelmap',
+              // W/C presets come from the settings now, with their own keys.
+              'setWindowLevelPreset'].includes(binding.commandName) ||
             binding.commandOptions?.toolName === 'Crosshairs' ||
             binding.commandOptions?.itemId === 'Crosshairs' ||
             binding.commandOptions?.value === 'Crosshairs' ||
@@ -1557,6 +1993,8 @@ window.config = {
             keys: ['shift+.'], isEditable: true},
           {commandName: 'localOpenPreferences', label: 'Open hotkeys (F1)',
             keys: ['f1'], isEditable: true},
+          {commandName: 'localOpenSettings', label: 'Настройки (F12)',
+            keys: ['f12'], isEditable: true},
         ],
       },
     },
