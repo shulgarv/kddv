@@ -72,6 +72,11 @@ KDDV_ELECTRON_PATH=/nix/store/2sq…/bin/electron \
 node verification/test-desktop-shell.cjs /tmp/kddv-fixtures/two-series
 ```
 
+LOD вращения 3D проверяется отдельно (нужен сервер на 3000, как и для остальных
+браузерных проверок): `node verification/test-3d-drag-quality.cjs /tmp/kddv-fixtures/mpr`.
+Он падает, если `volumeRotateSampleFactor` в `app-config.js` и `expectedFactor`
+в самом тесте разошлись.
+
 Контракт оболочки с сервером: `KDDV_PORT=0` (порт выбирает ОС, чтобы второе окно
 не спорило с юнитом за 3000), адрес оболочка читает из строки
 `KDDV: http://…`, которую печатает `server.py` после bind. `KDDV_SERVER_BIN` —

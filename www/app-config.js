@@ -1246,6 +1246,15 @@ window.config = {
           // The volume3d renderer and the only3D protocol ship with the build but
           // no control reached them after the toolbar was removed. Open a single
           // 3D viewport for the active series, like localOpenMpr does for MPR.
+          //
+          // Cornerstone already lowers 3D quality while rotating: the
+          // TrackballRotateTool multiplies the mapper's sample distance by
+          // rotateSampleDistanceFactor on mousedown and restores the original
+          // value on mouseup. The stock factor is 2, which on a full-size volume
+          // still leaves long frames, so KDDV raises it before entering 3D. Only
+          // the ray-marching step changes: camera, geometry and the final image
+          // after release stay exact.
+          const volumeRotateSampleFactor = 4;
           commandsManager.registerCommand('DEFAULT', 'localOpen3D', {
             commandFn: () => {
               const state = viewportGridService.getState();
@@ -1255,6 +1264,10 @@ window.config = {
               if (!displaySetInstanceUIDs?.length) return;
               commonLayout = false;
               mprOneUpViewports = null;
+              // The volume3d tool group is created with the mode, not with the
+              // protocol, so the instance is already there on the first F4.
+              const rotate = toolGroupService.getToolGroup('volume3d')?.getToolInstance('TrackballRotate');
+              if (rotate) rotate.configuration.rotateSampleDistanceFactor = volumeRotateSampleFactor;
               const {activeStudyUID} = hangingProtocolService.getState();
               return hangingProtocolService.setProtocol('only3D', {
                 stageIndex: 0,
