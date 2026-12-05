@@ -12,7 +12,9 @@ Patches applied to the installed OHIF app bundle:
   * vtkOpenGLTexture.activate/release: bind and release the second texture;
   * vtkStreamingOpenGLTexture slice uploads: route slices to the right texture;
   * vtkVolumeFS shader: sample either texture from normalized coordinates;
-  * vtkOpenGLVolumeMapper uniforms: bind the second texture and split factors.
+  * vtkOpenGLVolumeMapper uniforms: bind the second texture and split factors;
+  * diagnostics: every volume allocation, its GL error and the geometry behind a
+    non-finite sample count (see desktop/main.js: [kddv] lines go to the log).
 """
 
 LIMIT_BYTES = 900 * 1024 * 1024  # below ANGLE's hard 1 GiB per allocation
@@ -88,6 +90,31 @@ HELPERS = '''	publicAPI.localHasSplitTexture = () => !!model.localSplitHandle;
 		if (bytes <= LOCAL_TEXTURE_LIMIT_BYTES) return 0;
 		return Math.ceil(model.depth / 2);
 	};
+	const localReportVolumeAllocation = (dataType, texStorage) => {
+		// The MPR freeze on Windows leaves no trace anywhere else, so the size of
+		// the allocation is written before it happens: desktop/main.js copies page
+		// lines prefixed with [kddv] into the log next to the window profile.
+		try {
+			const bytes = model.width * model.height * model.depth * Math.max(1, model.components) *
+				model._openGLRenderWindow.getDefaultTextureByteSize(dataType, getNorm16Ext(), publicAPI.useHalfFloat());
+			console.info("[kddv] volume texture " + model.width + "x" + model.height + "x" + model.depth +
+				" MiB=" + Math.round(bytes / 1048576) + " internalFormat=" + model.internalFormat +
+				" split=" + (model.localSplitDepth || 0) + " texStorage=" + texStorage +
+				" limitMiB=" + Math.round(LOCAL_TEXTURE_LIMIT_BYTES / 1048576));
+		} catch (error) {}
+	};
+	const localReportAllocationError = () => {
+		// A refused allocation comes back as a GL error, not as an exception. The
+		// flag is consumed here on purpose: nothing else checks it for this texture.
+		try {
+			if (model.context.isContextLost()) {
+				console.error("[kddv] volume texture upload lost the context");
+				return;
+			}
+			const code = model.context.getError();
+			if (code) console.error("[kddv] volume texture upload glError=0x" + code.toString(16));
+		} catch (error) {}
+	};
 	const localReleaseSplit = () => {
 		if (!model.localSplitHandle) return;
 		if (model.context) model.context.deleteTexture(model.localSplitHandle);
@@ -114,17 +141,12 @@ CREATE_3D_ORIGINAL = '''		if (rebuildEntireTexture) {
 
 CREATE_3D_PATCHED = '''		if (rebuildEntireTexture) {
 			model.localSplitDepth = localSplitDepthFor(dataTypeToUse);
+			// Before the allocation, not after: a driver stall inside texStorage3D
+			// never returns, and the log has to hold the attempt itself.
+			localReportVolumeAllocation(dataTypeToUse, useTexStorage(dataTypeToUse));
 			if (model.localSplitDepth) {
 				const lowDepth = model.localSplitDepth + 1;
 				const highDepth = model.depth - model.localSplitDepth;
-				// The MPR crash on Windows leaves no trace anywhere else, so record the
-				// allocation that triggered the split. desktop/main.js writes page
-				// console lines prefixed with [kddv] to a log file.
-				try {
-					console.info("[kddv] volume texture " + model.width + "x" + model.height + "x" + model.depth +
-						" split " + model.localSplitDepth + " internalFormat=" + model.internalFormat +
-						" layers=" + lowDepth + "+" + highDepth + " limit=" + LOCAL_TEXTURE_LIMIT_BYTES);
-				} catch (error) {}
 				if (useTexStorage(dataTypeToUse)) {
 					model.context.texStorage3D(model.target, 1, model.internalFormat, model.width, model.height, lowDepth);
 					model.localSplitHandle = localCreateSplitTexture();
@@ -150,6 +172,7 @@ CREATE_3D_PATCHED = '''		if (rebuildEntireTexture) {
 				model.context.texStorage3D(model.target, 1, model.internalFormat, model.width, model.height, model.depth);
 				if (scaledData[0] != null) model.context.texSubImage3D(model.target, 0, 0, 0, 0, model.width, model.height, model.depth, model.format, model.openGLDataType, scaledData[0]);
 			} else model.context.texImage3D(model.target, 0, model.internalFormat, model.width, model.height, model.depth, 0, model.format, model.openGLDataType, scaledData[0]);
+			localReportAllocationError();
 			model._prevTexParams = getTexParams();
 		} else if (hasUpdatedExtents) {'''
 
@@ -242,6 +265,31 @@ UNIFORM_PATCHED = '''		const volumeShadowSampleDistance = sampleDistance * model
 		}'''
 
 
+# A non-finite sample count is substituted into the fragment shader as
+# `#define vtkMaximumNumberOfSamples NaN`, which is not valid GLSL: the program
+# fails to compile and the mapper then dereferences a null program. The value is
+# Math.ceil(maximumRayLength / sampleDistance), so the geometry it was computed
+# from is the only thing that explains it.
+NAN_SAMPLES_ORIGINAL = '\t\tFSSource = ShaderProgram/* ["default"].substitute */.A.substitute(FSSource, "//VTK::MaximumNumberOfSamples", `${model.previousState.maximumNumberOfSamples}`).result;'
+NAN_SAMPLES_PATCHED = '''\t\tif (!Number.isFinite(model.previousState.maximumNumberOfSamples)) {
+\t\t\ttry {
+\t\t\t\tconst localVolumeInput = model.currentValidInputs && model.currentValidInputs[0];
+\t\t\t\tconst localImageData = localVolumeInput && localVolumeInput.imageData;
+\t\t\t\tconst localRead = (name) => {
+\t\t\t\t\ttry {
+\t\t\t\t\t\treturn "[" + localImageData[name]().join(",") + "]";
+\t\t\t\t\t} catch (error) {
+\t\t\t\t\t\treturn "?";
+\t\t\t\t\t}
+\t\t\t\t};
+\t\t\t\tconsole.error("[kddv] volume mapper samples " + model.previousState.maximumNumberOfSamples +
+\t\t\t\t\t" sampleDistance=" + publicAPI.getCurrentSampleDistance(ren) +
+\t\t\t\t\t" dimensions=" + localRead("getDimensions") + " spacing=" + localRead("getSpacing") +
+\t\t\t\t\t" origin=" + localRead("getOrigin") + " bounds=" + localRead("getBounds"));
+\t\t\t} catch (error) {}
+\t\t}
+''' + NAN_SAMPLES_ORIGINAL
+
 MODULE_FLAG_ORIGINAL = 'function vtkOpenGLTexture(publicAPI, model) {'
 MODULE_FLAG_PATCHED = """// Local: advertise the split volume upload before any volume is created, so
 // app-config.js can keep the full in-plane resolution instead of downsampling.
@@ -286,4 +334,6 @@ def patch_bundle(source):
                            'vtkVolumeFS volume sampling')
     source = _replace_once(source, UNIFORM_ORIGINAL, UNIFORM_PATCHED,
                            'vtkOpenGLVolumeMapper volume texture uniforms')
+    source = _replace_once(source, NAN_SAMPLES_ORIGINAL, NAN_SAMPLES_PATCHED,
+                           'vtkOpenGLVolumeMapper sample count substitution')
     return source

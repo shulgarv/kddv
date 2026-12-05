@@ -34,6 +34,17 @@ function localMprVolumeDecimationFactor(imageIds, getMetadata, capabilities,
   return Math.max(1, Math.ceil(Math.sqrt(textureBytes / budget)));
 }
 
+// Строки с этой пометкой оболочка (desktop/main.js) копирует в журнал рядом с
+// профилем окна: на Windows MPR зависает, не оставляя ни ошибки, ни следа в
+// консоли, поэтому отметки о входе в MPR и о кадрах пишутся всегда.
+function kddvLog(message) {
+  try {
+    console.warn('[kddv] ' + message);
+  } catch {
+    // Консоль недоступна — сообщать некуда.
+  }
+}
+
 window.config = {
   name: 'Local DICOM',
   routerBasename: '/',
@@ -1701,6 +1712,39 @@ window.config = {
               commandsManager.runCommand('setToolActive', {toolName, toolGroupId: 'mpr'});
             }
           };
+          // На Windows F2 иногда заканчивается зависанием окна без единой
+          // строки в консоли. Три отметки отвечают, где именно оно встало:
+          // «mpr open» — нажатие дошло до смены протокола, «first frame» — сцена
+          // отрисована, «frames N in 20000 ms» — счётчик кадров за окно
+          // наблюдения. Нет третьей строки — заблокирован цикл событий страницы;
+          // есть, но N равно нулю — цикл жив, а кадры не доходят до экрана
+          // (завис GPU-процесс или композитор).
+          const mprFrameWindowMs = 20000;
+          const reportMprStart = displaySetInstanceUIDs => {
+            const imageIds = displaySetService.getDisplaySetByUID(displaySetInstanceUIDs[0])?.imageIds ?? [];
+            const getMetadata = (type, imageId) => cornerstone.metaData.get(type, imageId);
+            const capabilities = cornerstone.getRenderingCapabilities?.();
+            const bytes = localMprVolumeTextureBytes(imageIds, getMetadata, capabilities);
+            const plane = imageIds.length ? getMetadata('imagePlaneModule', imageIds[0]) : null;
+            const splitLimit = window.__ohifLocalVolumeTextureSplit?.limitBytes ?? 0;
+            kddvLog(`mpr open imageIds=${imageIds.length} rows=${plane?.rows} columns=${plane?.columns}` +
+              // Геометрия важнее всего: NaN в PixelSpacing или ImagePositionPatient
+              // даёт NaN в spacing объёма, а он в шейдере — невалидный GLSL.
+              ` pixelSpacing=${JSON.stringify(plane?.pixelSpacing)}` +
+              ` position=${JSON.stringify(plane?.imagePositionPatient)}` +
+              ` textureMiB=${Math.round(bytes / 1048576)}` +
+              ` factor=${localMprVolumeDecimationFactor(imageIds, getMetadata, capabilities)}` +
+              ` splitLimitMiB=${Math.round(splitLimit / 1048576)}`);
+            const started = performance.now();
+            let frames = 0;
+            const countFrame = () => {
+              frames += 1;
+              if (frames === 1) kddvLog(`mpr frame 1 after ${Math.round(performance.now() - started)} ms`);
+              if (performance.now() - started < mprFrameWindowMs) requestAnimationFrame(countFrame);
+            };
+            requestAnimationFrame(countFrame);
+            setTimeout(() => kddvLog(`mpr frames ${frames} in ${mprFrameWindowMs} ms`), mprFrameWindowMs);
+          };
           commandsManager.registerCommand('DEFAULT', 'localOpenMpr', {
             commandFn: () => {
               const state = viewportGridService.getState();
@@ -1711,6 +1755,7 @@ window.config = {
                   isMprViewport(state.viewports.get(state.activeViewportId))) return;
               const displaySetInstanceUIDs = state.viewports.get(state.activeViewportId)?.displaySetInstanceUIDs;
               if (!displaySetInstanceUIDs?.length) return;
+              reportMprStart(displaySetInstanceUIDs);
               preserveMprTool();
               resetCrosshairLayout();
               commonLayout = false;
@@ -1718,11 +1763,15 @@ window.config = {
               // Apply a fresh triptych to the selected series, without restoring
               // a cached Common/one-up layout or rematching the first series.
               const {activeStudyUID} = hangingProtocolService.getState();
-              return hangingProtocolService.setProtocol('mpr', {
+              const opened = hangingProtocolService.setProtocol('mpr', {
                 stageIndex: 0,
                 displaySetSelectorMap: {
                   [`${activeStudyUID}:activeDisplaySet:0`]: [...displaySetInstanceUIDs],
                 },
+              });
+              return Promise.resolve(opened).catch(error => {
+                kddvLog('mpr failed: ' + error.message);
+                throw error;
               });
             },
           });
@@ -2091,13 +2140,7 @@ window.config = {
 // Решение о разбиении текстуры (split_volume_texture.py) сравнивает объём с
 // константой 900 МиБ — на Windows её надо сверять с этими числами.
 (function localGpuDiagnostics() {
-  const report = message => {
-    try {
-      console.warn('[kddv] ' + message);
-    } catch {
-      // Консоль недоступна — сообщать некуда.
-    }
-  };
+  const report = kddvLog;
   const rendererName = context => {
     try {
       const extension = context.getExtension('WEBGL_debug_renderer_info');

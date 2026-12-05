@@ -436232,6 +436232,31 @@ function vtkOpenGLTexture(publicAPI, model) {
 		if (bytes <= LOCAL_TEXTURE_LIMIT_BYTES) return 0;
 		return Math.ceil(model.depth / 2);
 	};
+	const localReportVolumeAllocation = (dataType, texStorage) => {
+		// The MPR freeze on Windows leaves no trace anywhere else, so the size of
+		// the allocation is written before it happens: desktop/main.js copies page
+		// lines prefixed with [kddv] into the log next to the window profile.
+		try {
+			const bytes = model.width * model.height * model.depth * Math.max(1, model.components) *
+				model._openGLRenderWindow.getDefaultTextureByteSize(dataType, getNorm16Ext(), publicAPI.useHalfFloat());
+			console.info("[kddv] volume texture " + model.width + "x" + model.height + "x" + model.depth +
+				" MiB=" + Math.round(bytes / 1048576) + " internalFormat=" + model.internalFormat +
+				" split=" + (model.localSplitDepth || 0) + " texStorage=" + texStorage +
+				" limitMiB=" + Math.round(LOCAL_TEXTURE_LIMIT_BYTES / 1048576));
+		} catch (error) {}
+	};
+	const localReportAllocationError = () => {
+		// A refused allocation comes back as a GL error, not as an exception. The
+		// flag is consumed here on purpose: nothing else checks it for this texture.
+		try {
+			if (model.context.isContextLost()) {
+				console.error("[kddv] volume texture upload lost the context");
+				return;
+			}
+			const code = model.context.getError();
+			if (code) console.error("[kddv] volume texture upload glError=0x" + code.toString(16));
+		} catch (error) {}
+	};
 	const localReleaseSplit = () => {
 		if (!model.localSplitHandle) return;
 		if (model.context) model.context.deleteTexture(model.localSplitHandle);
@@ -436287,17 +436312,12 @@ function vtkOpenGLTexture(publicAPI, model) {
 		model.context.pixelStorei(model.context.UNPACK_ALIGNMENT, 1);
 		if (rebuildEntireTexture) {
 			model.localSplitDepth = localSplitDepthFor(dataTypeToUse);
+			// Before the allocation, not after: a driver stall inside texStorage3D
+			// never returns, and the log has to hold the attempt itself.
+			localReportVolumeAllocation(dataTypeToUse, useTexStorage(dataTypeToUse));
 			if (model.localSplitDepth) {
 				const lowDepth = model.localSplitDepth + 1;
 				const highDepth = model.depth - model.localSplitDepth;
-				// The MPR crash on Windows leaves no trace anywhere else, so record the
-				// allocation that triggered the split. desktop/main.js writes page
-				// console lines prefixed with [kddv] to a log file.
-				try {
-					console.info("[kddv] volume texture " + model.width + "x" + model.height + "x" + model.depth +
-						" split " + model.localSplitDepth + " internalFormat=" + model.internalFormat +
-						" layers=" + lowDepth + "+" + highDepth + " limit=" + LOCAL_TEXTURE_LIMIT_BYTES);
-				} catch (error) {}
 				if (useTexStorage(dataTypeToUse)) {
 					model.context.texStorage3D(model.target, 1, model.internalFormat, model.width, model.height, lowDepth);
 					model.localSplitHandle = localCreateSplitTexture();
@@ -436323,6 +436343,7 @@ function vtkOpenGLTexture(publicAPI, model) {
 				model.context.texStorage3D(model.target, 1, model.internalFormat, model.width, model.height, model.depth);
 				if (scaledData[0] != null) model.context.texSubImage3D(model.target, 0, 0, 0, 0, model.width, model.height, model.depth, model.format, model.openGLDataType, scaledData[0]);
 			} else model.context.texImage3D(model.target, 0, model.internalFormat, model.width, model.height, model.depth, 0, model.format, model.openGLDataType, scaledData[0]);
+			localReportAllocationError();
 			model._prevTexParams = getTexParams();
 		} else if (hasUpdatedExtents) {
 			const extentPixels = scaledData[0];
@@ -437094,6 +437115,23 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
 		FSSource = ShaderProgram/* ["default"].substitute */.A.substitute(FSSource, "//VTK::NumberOfLights", `${model.previousState.numberOfLights}`).result;
 		FSSource = ShaderProgram/* ["default"].substitute */.A.substitute(FSSource, "//VTK::MaxLaoKernelSize", `${model.previousState.maxLaoKernelSize}`).result;
 		FSSource = ShaderProgram/* ["default"].substitute */.A.substitute(FSSource, "//VTK::NumberOfComponents", `${model.previousState.numberOfComponents}`).result;
+		if (!Number.isFinite(model.previousState.maximumNumberOfSamples)) {
+			try {
+				const localVolumeInput = model.currentValidInputs && model.currentValidInputs[0];
+				const localImageData = localVolumeInput && localVolumeInput.imageData;
+				const localRead = (name) => {
+					try {
+						return "[" + localImageData[name]().join(",") + "]";
+					} catch (error) {
+						return "?";
+					}
+				};
+				console.error("[kddv] volume mapper samples " + model.previousState.maximumNumberOfSamples +
+					" sampleDistance=" + publicAPI.getCurrentSampleDistance(ren) +
+					" dimensions=" + localRead("getDimensions") + " spacing=" + localRead("getSpacing") +
+					" origin=" + localRead("getOrigin") + " bounds=" + localRead("getBounds"));
+			} catch (error) {}
+		}
 		FSSource = ShaderProgram/* ["default"].substitute */.A.substitute(FSSource, "//VTK::MaximumNumberOfSamples", `${model.previousState.maximumNumberOfSamples}`).result;
 		shaders.Fragment = FSSource;
 		const numberOfClippingPlanes = model.previousState.numberOfClippingPlanes;
