@@ -386,6 +386,20 @@ const fixture = process.argv[2] || '/tmp/kddv-fixtures/two-series';
           `tick gap ${claimed} mm spans ${measured.toFixed(2)} mm in world space`);
       }
     }
+    // Labels are evenly spaced and the step comes from the 1/2/5 series: the
+    // older rule labelled every N-th minor tick, which produced values like 12
+    // and 24 that are slow to count.
+    const roundSteps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500];
+    for (const {group} of labelledAxes) {
+      const values = [...new Set(group.map(label => label.value))]
+        .sort((left, right) => left - right);
+      const gaps = values.slice(1).map((value, index) => value - values[index]);
+      assert.ok(gaps.length >= 1, 'the ruler must label at least two ticks');
+      assert.ok(gaps.every(gap => Math.abs(gap - gaps[0]) < 1e-6),
+        `ruler labels must be evenly spaced, got steps ${gaps}`);
+      assert.ok(roundSteps.some(step => Math.abs(step - gaps[0]) < 1e-6),
+        `ruler label step ${gaps[0]} must be a round 1/2/5 value`);
+    }
     // Movement: one 8px step per press, one key per direction.
     const [startX, startY] = await rulerCircle();
     await page.keyboard.press('l');

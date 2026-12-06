@@ -212,11 +212,69 @@ const fixture = process.argv[2];
     await assertCenter(center);
     await restore();
     await assertCenter(center);
+    // Keyboard: with crosshairs on, H/J/K/L move the centre by `crosshairStep`
+    // screen pixels, and Shift+J/K page slices instead of moving it.
+    await expand('mpr-axial');
+    const step = 8;
+    const canvasCenter = () => page.evaluate(() => {
+      const s = window.__ohifTestContext.servicesManager.services;
+      const grid = s.viewportGridService.getState();
+      const viewport = s.cornerstoneViewportService.getCornerstoneViewport(grid.activeViewportId);
+      const tool = s.toolGroupService.getToolGroup('mpr').getToolInstance('Crosshairs');
+      return {point: viewport.worldToCanvas(tool.toolCenter), slice: viewport.getSliceIndex?.()};
+    });
+    const origin = await canvasCenter();
+    let previous = origin;
+    const walked = [];
+    for (const [key, direction] of [['j', [0, 1]], ['l', [1, 0]], ['k', [0, -1]], ['h', [-1, 0]]]) {
+      await page.keyboard.press(key);
+      await page.waitForTimeout(80);
+      const moved = await canvasCenter();
+      const delta = [moved.point[0] - previous.point[0], moved.point[1] - previous.point[1]];
+      assert.ok(Math.abs(delta[0] - direction[0] * step) < 0.6 &&
+        Math.abs(delta[1] - direction[1] * step) < 0.6,
+      `${key} must move the crosshair by ${direction[0] * step},${direction[1] * step} px, ` +
+        `moved ${delta.map(value => value.toFixed(2))}`);
+      walked.push({key, point: moved.point});
+      previous = moved;
+    }
+    assert.ok(Math.hypot(previous.point[0] - origin.point[0], previous.point[1] - origin.point[1]) < 1,
+      `J/L/K/H must walk back to the start, drifted ${previous.point}`);
+    checks.push({scenario: 'keyboard moves the crosshair by one screen step', walked});
+    await page.keyboard.press('Shift+J');
+    await page.waitForTimeout(200);
+    const paged = await canvasCenter();
+    assert.notEqual(paged.slice, origin.slice, 'Shift+J must page slices while crosshairs are on');
+    assert.ok(Math.hypot(paged.point[0] - previous.point[0], paged.point[1] - previous.point[1]) < 1,
+      'paging must not move the crosshair inside the pane');
+    center = (await snapshot()).center;
+    await assertCenter(center);
+    // D and F3 are exclusive: the ruler takes the pane and hides the crosshair,
+    // F3 brings the crosshair back and drops the ruler, keeping its point.
+    const crosshairState = () => page.evaluate(() => ({
+      ruler: document.documentElement.dataset.kddvMeasure !== undefined,
+      mode: window.__ohifTestContext.servicesManager.services.toolGroupService
+        .getToolGroup('mpr').getToolOptions('Crosshairs').mode,
+    }));
+    await page.keyboard.press('d');
+    await page.waitForTimeout(200);
+    const measuring = await crosshairState();
+    assert.ok(measuring.ruler, 'D must enter measure mode');
+    assert.equal(measuring.mode, 'Disabled', 'D must switch the crosshairs off');
+    assert.equal((await snapshot()).views[0].lines.length, 0, 'D must hide the crosshair lines');
+    await page.keyboard.press('F3');
+    await page.waitForTimeout(200);
+    const crosshairBack = await crosshairState();
+    assert.ok(!crosshairBack.ruler, 'F3 must leave measure mode');
+    assert.notEqual(crosshairBack.mode, 'Disabled', 'F3 must bring the crosshairs back');
+    await assertCenter(center);
+    checks.push({scenario: 'D and F3 exclude each other', center});
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
     const result = {result: 'PASS', checks, firstF3InExpandedView: true,
       realLinesAndWorldPointVerified: true, leftAndShiftDragging: true,
       scrollAndTabPreserveSharedPoint: true, toggleVisibilityPreservesPoint: true,
+      keyboardMovesCrosshair: true, crosshairAndRulerExclusive: true,
       primaryToolPreserved: true, javascriptErrors: errors.length, externalRequests: external.length};
     fs.writeFileSync(path.join(__dirname, 'mpr-crosshairs.json'), JSON.stringify(result, null, 2) + '\n');
     console.log(JSON.stringify(result));

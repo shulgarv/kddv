@@ -170,6 +170,20 @@ const SEEDED = {
       return row?.querySelectorAll('button')[0]?.textContent ?? null;
     }, index);
     assert.equal(await keyButton(5), '5', 'the seeded preset must be listed with its key');
+
+    // Speeds: the slider and the number field are two faces of one value, so a
+    // drag has to reach localStorage and a typed number outside the range has
+    // to be clamped back to it.
+    const panSlider = '[data-cy="kddv-settings"] input[aria-label="Панорамирование: Шаг сдвига, ползунок"]';
+    const panField = '[data-cy="kddv-settings"] input[aria-label="Панорамирование: Шаг сдвига, px"]';
+    await page.locator(panSlider).fill('60');
+    await page.locator(panSlider).dispatchEvent('input');
+    assert.equal(await page.locator(panField).inputValue(), '60', 'the field must follow the slider');
+    assert.equal((await storedSettings()).speeds.panStep, 60, 'a slider drag must be stored');
+    await page.locator(panField).fill('999');
+    await page.locator(panField).dispatchEvent('change');
+    assert.equal(await page.locator(panField).inputValue(), '120', 'a typed number must be clamped');
+    assert.equal((await storedSettings()).speeds.panStep, 120, 'the clamped value must be stored');
     await page.click('[data-cy="kddv-settings"] input[aria-label="Ширина окна 3"]');
     await page.evaluate(() => {
       const row = [...document.querySelectorAll('[data-cy="kddv-settings"] input[aria-label]')]

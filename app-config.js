@@ -112,6 +112,7 @@ window.config = {
               rulerMove: 8,     // canvas pixels per ruler press
               rulerTurn: 5,     // degrees per ruler turn
               panStep: 24,      // canvas pixels per pan press
+              crosshairStep: 8, // canvas pixels per MPR crosshair press
               cursorHide: 2000, // ms of pointer stillness before it disappears
             },
             windowLevels: [
@@ -123,21 +124,68 @@ window.config = {
           });
           // [min, max, step] per speed. The dialog edits inside these and the
           // stored value is clamped on load, so a wrong number cannot freeze a key.
+          // The maxima are 3–5× the defaults on purpose: a linear slider over an
+          // extreme range squeezes every usable value into the first tenth of the
+          // track, and these dials exist to be dragged.
           const speedLimits = {
-            scrollStart: [0, 2000, 10],
-            scrollRepeat: [4, 200, 1],
-            rulerMove: [1, 64, 1],
-            rulerTurn: [1, 45, 1],
-            panStep: [1, 200, 1],
-            cursorHide: [0, 60000, 100],
+            scrollStart: [0, 600, 10],
+            scrollRepeat: [4, 120, 1],
+            rulerMove: [1, 40, 1],
+            rulerTurn: [1, 30, 1],
+            panStep: [1, 120, 1],
+            crosshairStep: [1, 40, 1],
+            cursorHide: [0, 10000, 100],
           };
-          const speedLabels = {
-            scrollStart: 'Прокрутка: пауза до повтора, мс',
-            scrollRepeat: 'Прокрутка: интервал повтора, мс',
-            rulerMove: 'Линейка: шаг, px',
-            rulerTurn: 'Линейка: поворот, °',
-            panStep: 'Панорамирование: шаг, px',
-            cursorHide: 'Курсор: скрыть через, мс (0 — не скрывать)',
+          // What each number does to the image. A bare "ms" does not tell the
+          // difference between the two scroll dials, and the difference is the
+          // whole question: `scrollStart` is the pause between the first slice
+          // and the acceleration, `scrollRepeat` is the gap between two slices
+          // once it runs. The hint under each slider carries that split.
+          const speedFields = {
+            scrollStart: {
+              group: 'Прокрутка срезов',
+              label: 'Пауза перед разгоном',
+              unit: 'мс',
+              hint: 'сколько держать клавишу, прежде чем срез начнёт листаться сам; ' +
+                'первое нажатие срабатывает сразу, 0 — разгон без паузы',
+            },
+            scrollRepeat: {
+              group: 'Прокрутка срезов',
+              label: 'Интервал между срезами',
+              unit: 'мс',
+              hint: 'пауза между двумя сменами среза при удержании; ' +
+                'меньше значение — быстрее листает',
+            },
+            rulerMove: {
+              group: 'Линейка (режим D)',
+              label: 'Шаг перемещения',
+              unit: 'px',
+              hint: 'на сколько пикселей экрана сдвигается линейка за J/K и H/L',
+            },
+            rulerTurn: {
+              group: 'Линейка (режим D)',
+              label: 'Шаг поворота',
+              unit: '°',
+              hint: 'на сколько градусов поворачивается линейка за Shift+H/L',
+            },
+            panStep: {
+              group: 'Панорамирование',
+              label: 'Шаг сдвига',
+              unit: 'px',
+              hint: 'на сколько пикселей уезжает изображение за Ctrl+H/J/K/L',
+            },
+            crosshairStep: {
+              group: 'Перекрестье (MPR, F3)',
+              label: 'Шаг сдвига',
+              unit: 'px',
+              hint: 'на сколько пикселей сдвигается центр перекрестья за H/J/K/L',
+            },
+            cursorHide: {
+              group: 'Курсор',
+              label: 'Скрыть после простоя',
+              unit: 'мс',
+              hint: 'через сколько бездействия мыши курсор исчезает; 0 — не скрывать',
+            },
           };
           const numberIn = (value, min, max, fallback) => {
             const number = Number(value);
@@ -220,7 +268,8 @@ window.config = {
               {label: 'Expand pane / restore (Enter)', keyText: 'Enter'},
               {label: 'Measure mode (toggle, purple frame)', keyText: 'D'},
               {label: 'Ruler: move / rotate (measure mode)', keyText: 'J/K/H/L · Shift+H/L'},
-              {label: 'Scroll slices in measure mode', keyText: 'Shift+J/K'},
+              {label: 'Crosshair: move centre (MPR, crosshairs on)', keyText: 'J/K/H/L'},
+              {label: 'Scroll slices in measure / crosshair mode', keyText: 'Shift+J/K'},
               ...kddvSettings.windowLevels.filter(preset => preset.key)
                 .map(preset => ({label: `W/C: ${preset.name}`, keyText: specText(preset.key)})),
             ];
@@ -360,12 +409,14 @@ window.config = {
             const field = (type, value, attributes = {}) => {
               const input = document.createElement('input');
               input.type = type;
-              input.value = String(value);
               input.style.cssText = 'padding:5px 8px;border-radius:5px;background:hsl(var(--background));' +
                 'color:hsl(var(--foreground));border:1px solid hsl(var(--input));font:13px system-ui';
               for (const [name, attributeValue] of Object.entries(attributes)) {
                 input.setAttribute(name, attributeValue);
               }
+              // Value last: a range input clamps to its max, and until the
+              // attributes are set that max is the default 100.
+              input.value = String(value);
               return input;
             };
             const smallButton = (label, onClick) => {
@@ -377,27 +428,83 @@ window.config = {
               button.onclick = onClick;
               return button;
             };
-            // Speeds. The field keeps what was typed, the stored value is clamped,
-            // and `change` writes the clamp back so the number on screen is the
-            // number in force.
+            // Speeds: one slider and one number field per value, both writing
+            // through the same store. Dragging is for tuning against the image,
+            // typing is for a number the slider cannot land on exactly. The
+            // field is not overwritten while typing ("200" would become "4"
+            // after the first keystroke); the clamp lands on blur instead, so
+            // the number on screen is always the number in force.
             const speedSection = section('Скорость');
             const speedInputs = {};
-            for (const [name, label] of Object.entries(speedLabels)) {
+            const speedSliders = {};
+            const speedRefreshers = {};
+            const hintStyle = 'font:11px system-ui;color:hsl(var(--muted-foreground))';
+            let speedGroup = null;
+            for (const [name, spec] of Object.entries(speedFields)) {
               const [min, max, step] = speedLimits[name];
+              if (spec.group !== speedGroup) {
+                speedGroup = spec.group;
+                const groupTitle = document.createElement('div');
+                groupTitle.textContent = spec.group;
+                groupTitle.style.cssText = 'font:600 12px system-ui;margin:8px 0 2px;' +
+                  'color:hsl(var(--muted-foreground))';
+                speedSection.append(groupTitle);
+              }
+              const wrap = document.createElement('div');
+              wrap.style.cssText = 'padding:0 0 8px';
               const line = row();
+              line.style.padding = '0';
               const caption = document.createElement('span');
-              caption.textContent = label;
+              caption.textContent = spec.label;
               caption.style.cssText = 'flex:1;font:13px system-ui';
-              const input = field('number', kddvSettings.speeds[name], {min, max, step, 'aria-label': label});
-              input.style.width = '110px';
-              input.addEventListener('input', () => {
-                kddvSettings.speeds[name] = numberIn(input.value, min, max, kddvSettings.speeds[name]);
+              const unit = document.createElement('span');
+              unit.textContent = spec.unit;
+              unit.style.cssText = hintStyle;
+              const input = field('number', kddvSettings.speeds[name],
+                // The group goes into the name: "Шаг сдвига" exists twice, for
+                // the pan and for the crosshair.
+                {min, max, step, 'aria-label': `${spec.group}: ${spec.label}, ${spec.unit}`});
+              input.style.width = '76px';
+              const slider = field('range', kddvSettings.speeds[name],
+                {min, max, step, 'aria-label': `${spec.group}: ${spec.label}, ползунок`});
+              slider.style.cssText = 'width:100%;margin:3px 0 0;accent-color:hsl(var(--primary))';
+              const store = value => {
+                kddvSettings.speeds[name] = numberIn(value, min, max, kddvSettings.speeds[name]);
                 saveSettings();
+                speedRefreshers[name]?.();
+              };
+              slider.addEventListener('input', () => {
+                store(slider.value);
+                input.value = String(kddvSettings.speeds[name]);
+              });
+              input.addEventListener('input', () => {
+                const typed = Number(input.value);
+                if (!Number.isFinite(typed)) return; // halfway through "-" or ""
+                store(typed);
+                slider.value = String(kddvSettings.speeds[name]);
               });
               input.addEventListener('change', () => {input.value = String(kddvSettings.speeds[name]);});
+              const hint = document.createElement('div');
+              hint.textContent = spec.hint;
+              hint.style.cssText = `${hintStyle};margin:3px 0 0`;
               speedInputs[name] = input;
-              line.append(caption, input);
-              speedSection.append(line);
+              speedSliders[name] = slider;
+              wrap.append(line, slider, hint);
+              line.append(caption, input, unit);
+              // Slices per second is what the interval actually means, and it is
+              // also where Shift lands: it halves both timings.
+              if (name === 'scrollRepeat') {
+                const rate = document.createElement('div');
+                rate.style.cssText = `${hintStyle};margin:1px 0 0`;
+                speedRefreshers[name] = () => {
+                  const every = kddvSettings.speeds.scrollRepeat;
+                  const perSecond = Math.round(1000 / every);
+                  rate.textContent = `≈ ${perSecond} срезов в секунду, с Shift ≈ ${perSecond * 2}`;
+                };
+                speedRefreshers[name]();
+                wrap.append(rate);
+              }
+              speedSection.append(wrap);
             }
             // Window/level presets: name, W, C, key. One key addresses one preset,
             // which is why taking a key releases it everywhere else.
@@ -501,6 +608,8 @@ window.config = {
               saveSettings();
               for (const [name, input] of Object.entries(speedInputs)) {
                 input.value = String(kddvSettings.speeds[name]);
+                speedSliders[name].value = input.value;
+                speedRefreshers[name]?.();
               }
               renderLevels();
             });
@@ -685,8 +794,10 @@ window.config = {
           // `border-highlight`): the frame is the pane wrapper's last child while
           // `data-is-active` sits two levels inside it, hence :has().
           // Amber instead of the stock pure yellow, which glares on the dark green
-          // chrome. Measure mode stays purple: the ruler KDDV draws next to it is
-          // purple too (#c77dff), so frame and instrument read as one thing.
+          // chrome. Measure mode stays purple: the mint the ruler now uses is
+          // already the stock frame colour of the active pane, so a mint frame
+          // would erase the signal that the mode is on. Purple is the one hue the
+          // theme does not use elsewhere.
           const kddvStyle = document.createElement('style');
           kddvStyle.dataset.cy = 'kddv-style';
           kddvStyle.textContent = `
@@ -773,11 +884,28 @@ window.config = {
               {debounceLoading: false});
           };
           // parallelScale is the planar zoom of both a stack and an MPR viewport.
-          // Outside measure mode the camera keeps its focal point, so the image
-          // grows around its centre. In measure mode the ruler is the reference:
-          // the voxel under it must stay on the same pixel, otherwise a finding
-          // slides away exactly when the scale is raised to read it.
-          const zoomAboutRuler = (viewport, camera, parallelScale) => {
+          // Outside both modes below the camera keeps its focal point, so the
+          // image grows around its centre. Measure mode and crosshairs each own a
+          // point that must not move: the voxel under the ruler centre, and the
+          // voxel under the crosshair centre. Without this a finding slides away
+          // exactly when the scale is raised to read it.
+          const zoomAnchor = viewport => {
+            if (measureMode) {
+              const canvas = viewport.canvas || viewport.element?.querySelector('canvas');
+              if (!canvas) return null;
+              const rect = canvas.getBoundingClientRect();
+              return [rect.width / 2 + rulerOffset.x, rect.height / 2 + rulerOffset.y];
+            }
+            if (!crosshairKeysActive()) return null;
+            const tool = configureCrosshair();
+            if (!tool) return null;
+            try {
+              return viewport.worldToCanvas(tool.toolCenter);
+            } catch {
+              return null; // the pane is being rebuilt under us
+            }
+          };
+          const zoomAboutAnchor = (viewport, camera, parallelScale, anchorCanvas) => {
             const canvas = viewport.canvas || viewport.element?.querySelector('canvas');
             if (!canvas || !camera.focalPoint || !camera.position ||
                 typeof viewport.canvasToWorld !== 'function') return false;
@@ -786,7 +914,7 @@ window.config = {
             let anchor;
             let centreWorld;
             try {
-              anchor = viewport.canvasToWorld([centre[0] + rulerOffset.x, centre[1] + rulerOffset.y]);
+              anchor = viewport.canvasToWorld(anchorCanvas);
               centreWorld = viewport.canvasToWorld(centre);
             } catch {
               return false; // the pane is being rebuilt under us
@@ -794,7 +922,7 @@ window.config = {
             // A parallel projection is affine: the scale divides the world span
             // by the factor, so a world offset from the canvas centre keeps its
             // direction and grows by that factor. The camera shift that pins the
-            // ruler centre to its voxel is therefore (anchor - centre) * (1 - factor).
+            // anchor to its voxel is therefore (anchor - centre) * (1 - factor).
             const ratio = 1 - parallelScale / camera.parallelScale;
             const shift = anchor.map((value, index) => (value - centreWorld[index]) * ratio);
             viewport.setCamera({
@@ -809,7 +937,8 @@ window.config = {
             const camera = viewport?.getCamera?.();
             if (typeof camera?.parallelScale !== 'number') return;
             const parallelScale = camera.parallelScale * (direction > 0 ? zoomStep : 1 / zoomStep);
-            if (!(measureMode && zoomAboutRuler(viewport, camera, parallelScale))) {
+            const anchor = zoomAnchor(viewport);
+            if (!(anchor && zoomAboutAnchor(viewport, camera, parallelScale, anchor))) {
               viewport.setCamera({parallelScale});
             }
             viewport.render();
@@ -875,12 +1004,20 @@ window.config = {
           // geometry, so they stay exact at any zoom and read the same distance
           // the Length tool would report for that span. j/k/h/l move the ruler,
           // Shift+H/L turn it, Shift+J/K (and the arrows) still page slices.
-          const rulerTickSteps = [0.5, 1, 2, 5, 10, 20, 50, 100];
+          // Labels sit on multiples of a number from the 1/2/5 series (…, 2, 5,
+          // 10, 20, 50 …), so counting between them is arithmetic by tens. The
+          // older rule labelled every N-th minor tick, which produced values like
+          // 12 and 24 that are slow to count by eye. Minor ticks subdivide the
+          // labelled step one decade down: 1→0.2, 2→0.5, 5→1, 20→5.
+          const rulerTickSteps = [0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500];
+          const rulerSubdivisions = {0.5: 5, 1: 5, 2: 4, 5: 5, 10: 5, 20: 4, 50: 5,
+            100: 5, 200: 4, 500: 5};
           const rulerMoveKeys = {KeyH: [-1, 0], KeyL: [1, 0], KeyK: [0, -1], KeyJ: [0, 1]};
           const rulerMinTickGap = 8;          // pixels between minor ticks
           const rulerMinLabelGap = 48;        // pixels between value labels
-          const rulerColour = '#c77dff';
-          const rulerTextColour = '#e0aaff';
+          // The theme's mint, the same hue as the frame and the logo keys.
+          const rulerColour = '#7fd6a4';
+          const rulerTextColour = '#c3f5d8';
           let measureMode = false;
           let rulerOffset = {x: 0, y: 0};
           let rulerAngle = 0;                 // radians, clockwise on screen
@@ -893,10 +1030,9 @@ window.config = {
             'overflow:hidden;filter:drop-shadow(0 0 1px rgba(0,0,0,.9))';
           document.body.append(rulerSvg);
           const rulerNumber = value => Number.isInteger(value) ? String(value) : value.toFixed(1);
-          // 1/2/5 steps keep the labels countable at any zoom: take the smallest
-          // step whose on-screen spacing is still wide enough for a tick.
-          const rulerStepFor = mmPerPixel => rulerTickSteps.find(
-            step => step / mmPerPixel >= rulerMinTickGap) ?? rulerTickSteps[rulerTickSteps.length - 1];
+          // The smallest label step whose on-screen spacing still fits a value.
+          const rulerLabelStep = mmPerPixel => rulerTickSteps.find(
+            step => step / mmPerPixel >= rulerMinLabelGap) ?? rulerTickSteps[rulerTickSteps.length - 1];
           const svgNode = (name, attributes) => {
             const node = document.createElementNS('http://www.w3.org/2000/svg', name);
             for (const [attribute, value] of Object.entries(attributes)) node.setAttribute(attribute, value);
@@ -944,12 +1080,12 @@ window.config = {
             rulerSvg.style.height = `${rect.height}px`;
             rulerSvg.textContent = '';
             const reach = Math.hypot(rect.width, rect.height) / 2;
-            const horizontalStep = rulerStepFor(horizontalScale);
-            const verticalStep = rulerStepFor(verticalScale);
+            const horizontalLabel = rulerLabelStep(horizontalScale);
+            const verticalLabel = rulerLabelStep(verticalScale);
             const ticks = svgNode('path', {stroke: rulerColour, 'stroke-width': '1.5',
               fill: 'none', d: ''});
             const labels = [];
-            const drawAxis = (angle, step, scale) => {
+            const drawAxis = (angle, labelStep, scale) => {
               const ux = Math.cos(angle);
               const uy = Math.sin(angle);
               const nx = -uy;
@@ -958,27 +1094,32 @@ window.config = {
                 x1: center[0] - ux * reach, y1: center[1] - uy * reach,
                 x2: center[0] + ux * reach, y2: center[1] + uy * reach,
                 stroke: rulerColour, 'stroke-width': '1.5', 'stroke-linecap': 'round'}));
-              const spacing = step / scale;
+              // Ticks divide the labelled step; when even one decade down is too
+              // tight on screen, only the labelled ticks are drawn.
+              let tickStep = labelStep / (rulerSubdivisions[labelStep] ?? 5);
+              if (tickStep / scale < rulerMinTickGap) tickStep = labelStep;
+              const spacing = tickStep / scale;
               const count = Math.floor(reach / spacing);
-              const every = Math.max(1, Math.ceil(rulerMinLabelGap / spacing));
+              const perLabel = Math.round(labelStep / tickStep);
               let path = ticks.getAttribute('d');
               for (let index = -count; index <= count; index++) {
                 if (index === 0) continue;
                 const distance = index * spacing;
                 const x = center[0] + ux * distance;
                 const y = center[1] + uy * distance;
-                const half = index % every === 0 ? 7 : 3.5;
+                const major = index % perLabel === 0;
+                const half = major ? 7 : 3.5;
                 path += `M${(x - nx * half).toFixed(1)} ${(y - ny * half).toFixed(1)}` +
                   `L${(x + nx * half).toFixed(1)} ${(y + ny * half).toFixed(1)}`;
-                if (index % every === 0) {
+                if (major) {
                   labels.push({x: x + nx * (half + 6), y: y + ny * (half + 6),
-                    text: rulerNumber(Math.abs(index) * step)});
+                    text: rulerNumber(Math.round(Math.abs(index) * tickStep * 100) / 100)});
                 }
               }
               ticks.setAttribute('d', path);
             };
-            drawAxis(rulerAngle, horizontalStep, horizontalScale);
-            drawAxis(rulerAngle + Math.PI / 2, verticalStep, verticalScale);
+            drawAxis(rulerAngle, horizontalLabel, horizontalScale);
+            drawAxis(rulerAngle + Math.PI / 2, verticalLabel, verticalScale);
             rulerSvg.append(ticks);
             for (const label of labels) {
               if (label.x < 14 || label.x > rect.width - 14 ||
@@ -996,12 +1137,12 @@ window.config = {
             // Bottom centre is the one spot the metadata overlays never sit in;
             // the pill keeps the text readable over the image and above the
             // window-level row.
-            const stepText = horizontalStep === verticalStep ? `${horizontalStep} мм` :
-              `${horizontalStep}×${verticalStep} мм`;
+            const stepText = horizontalLabel === verticalLabel ? `${horizontalLabel} мм` :
+              `${horizontalLabel}×${verticalLabel} мм`;
             const caption = svgNode('text', {x: (rect.width / 2).toFixed(1),
               y: (rect.height - 52).toFixed(1), fill: rulerTextColour, 'font-size': '12px',
               'font-family': 'system-ui', 'text-anchor': 'middle'});
-            caption.textContent = `${stepText} · 0 в центре · ` +
+            caption.textContent = `подпись каждые ${stepText} · 0 в центре · ` +
               `${Math.round(rulerAngle * 180 / Math.PI)}° · j/k/h/l двигать · ` +
               'Shift+H/L поворот · Z+J/K зум';
             caption.dataset.cy = 'kddv-ruler-caption';
@@ -1018,6 +1159,11 @@ window.config = {
             stopHold();
             if (enabled) {
               setZoomHeld(false);
+              // One pane, one guide: the ruler and the MPR crosshair sit on top
+              // of each other and both want H/J/K/L, so a mode turns the other
+              // off (`setCrosshairs` is initialised further down; this only runs
+              // on a keypress, long after the mode has entered).
+              setCrosshairs(false);
               rulerOffset = {x: 0, y: 0};
               rulerAngle = 0;
               document.documentElement.dataset.kddvMeasure = '';
@@ -1106,6 +1252,19 @@ window.config = {
             }
             if (measureMode) {
               const run = measureAction(event);
+              if (!run) return;
+              event.preventDefault();
+              event.stopImmediatePropagation();
+              if (event.repeat) return;
+              startHold(run);
+              return;
+            }
+            // Crosshairs claim the same keys while they are on, so H/L stop
+            // walking the panes in that mode — the crosshair is the thing being
+            // placed. A click on a pane still makes it active, and F3 gives the
+            // keys back.
+            if (crosshairKeysActive()) {
+              const run = crosshairAction(event);
               if (!run) return;
               event.preventDefault();
               event.stopImmediatePropagation();
@@ -1689,6 +1848,52 @@ window.config = {
             event.stopImmediatePropagation();
           };
           const cancelCrosshairDrag = () => {crosshairDrag = null;};
+          // Crosshairs behave like the ruler: while the tool is on, plain
+          // H/J/K/L move its centre by one screen step and Shift+J/K still pages
+          // slices. The step is in pixels, not millimetres: the same world delta
+          // would mean different distances on a different series.
+          const crosshairViewport = () => {
+            const oneUp = singleMpr();
+            if (oneUp) return oneUp;
+            const state = viewportGridService.getState();
+            const viewport = cornerstoneViewportService.getCornerstoneViewport(state.activeViewportId);
+            return isMprViewport(state.viewports.get(state.activeViewportId)) ? viewport : null;
+          };
+          const crosshairKeysActive = () => Boolean(crosshairEnabled() && crosshairViewport());
+          const moveCrosshairBy = ([x, y]) => {
+            const viewport = crosshairViewport();
+            if (!viewport || !crosshairEnabled()) return;
+            const tool = configureCrosshair();
+            if (!tool) return;
+            const step = speeds().crosshairStep;
+            let point;
+            try {
+              const centre = viewport.worldToCanvas(tool.toolCenter);
+              point = viewport.canvasToWorld([centre[0] + x * step, centre[1] + y * step]);
+            } catch {
+              return; // the pane is being rebuilt under us
+            }
+            tool.setToolCenter(point);
+            viewport.render();
+          };
+          const setCrosshairs = enabled => {
+            if (enabled === crosshairEnabled()) return;
+            configureCrosshair();
+            commandsManager.runCommand('toggleActiveDisabledToolbar',
+              {itemId: 'Crosshairs', toolGroupIds: ['mpr']});
+            singleMpr()?.render();
+            if (enabled) setMeasureMode(false);
+          };
+          const crosshairAction = event => {
+            if (event.ctrlKey || event.altKey || event.metaKey) return null;
+            const direction = scrollKeys[event.key?.toLowerCase()];
+            if (zoomHeld && direction) return () => zoomOnce(direction);
+            // Arrows keep paging slices; Shift+J/K pages like in measure mode.
+            if (event.shiftKey) return direction ? () => scrollOnce(direction) : null;
+            const move = rulerMoveKeys[event.code];
+            if (move) return () => moveCrosshairBy(move);
+            return direction ? () => scrollOnce(direction) : null;
+          };
           document.addEventListener('mousedown', onCrosshairDown, true);
           document.addEventListener('mousemove', onCrosshairMove, true);
           document.addEventListener('mouseup', onCrosshairUp, true);
@@ -1812,14 +2017,10 @@ window.config = {
           commandsManager.registerCommand('DEFAULT', 'localToggleMprCrosshairs', {
             commandFn: () => {
               const state = viewportGridService.getState();
-              if (isMprViewport(state.viewports.get(state.activeViewportId))) {
-                configureCrosshair();
-                const result = commandsManager.runCommand('toggleActiveDisabledToolbar', {
-                  itemId: 'Crosshairs', toolGroupIds: ['mpr'],
-                });
-                singleMpr()?.render();
-                return result;
-              }
+              if (!isMprViewport(state.viewports.get(state.activeViewportId))) return;
+              // The crosshair and the ruler share H/J/K/L and the same pane, so
+              // turning one on turns the other off.
+              setCrosshairs(!crosshairEnabled());
             },
           });
           commandsManager.registerCommand('DEFAULT', 'localNextMprProjection', {
