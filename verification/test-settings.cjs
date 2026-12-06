@@ -206,6 +206,40 @@ const SEEDED = {
     assert.notDeepEqual(await voi(), expectedVoi(SEEDED.windowLevels[2]),
       'key 3 must not apply the preset it no longer names');
 
+    // Direction: the F12 checkbox turns Ctrl+H from "the image travels left"
+    // into "the camera travels left".
+    const probe = async () => page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      const viewport = services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId);
+      const rect = viewport.element.getBoundingClientRect();
+      window.__panProbe = viewport.canvasToWorld([rect.width / 2, rect.height / 2]);
+      return {width: rect.width, height: rect.height};
+    });
+    const where = () => page.evaluate(() => {
+      const services = window.__ohifTestContext.servicesManager.services;
+      const viewport = services.cornerstoneViewportService.getCornerstoneViewport(
+        services.viewportGridService.getState().activeViewportId);
+      return viewport.worldToCanvas(window.__panProbe);
+    });
+    const panLeft = async () => {
+      await page.keyboard.down('Control');
+      await page.keyboard.press('h');
+      await page.keyboard.up('Control');
+      return where();
+    };
+    await page.keyboard.press('F12');
+    await page.waitForSelector('[data-cy="kddv-settings"]');
+    const invertBox = '[data-cy="kddv-settings"] input[aria-label="Панорамирование: инвертировать направление"]';
+    await page.locator(invertBox).check();
+    assert.equal((await storedSettings()).panInvert, true, 'the checkbox must be stored');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-cy="kddv-settings"]', {state: 'detached'});
+    const invertedGeometry = await probe();
+    const invertedPosition = await panLeft();
+    assert.ok(invertedPosition[0] > invertedGeometry.width / 2 + 4,
+      `with the inversion on, Ctrl+H must push the image right: probe went to x=${invertedPosition[0]}`);
+
     // Pointer: hidden after the seeded 300 ms of stillness, back on movement.
     await page.mouse.move(600, 400);
     await page.waitForTimeout(700);

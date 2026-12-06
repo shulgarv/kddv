@@ -115,6 +115,9 @@ window.config = {
               crosshairStep: 8, // canvas pixels per MPR crosshair press
               cursorHide: 2000, // ms of pointer stillness before it disappears
             },
+            // Not a speed: Ctrl+H/J/K/L moves the image with the key by default,
+            // and some readers expect the camera to travel instead.
+            panInvert: false,
             windowLevels: [
               {name: 'Мягкие ткани', window: 400, center: 40, key: '1'},
               {name: 'Лёгкие', window: 1500, center: -600, key: '2'},
@@ -207,6 +210,7 @@ window.config = {
             const levels = storedLevels.length ? storedLevels.slice(0, 12) : base.windowLevels;
             return {
               speeds,
+              panInvert: stored?.panInvert === true,
               windowLevels: levels.map((preset, index) => ({
                 name: String(preset?.name ?? base.windowLevels[index]?.name ?? `Окно ${index + 1}`).slice(0, 40),
                 window: numberIn(preset?.window, -32000, 32000, base.windowLevels[index]?.window ?? 400),
@@ -434,11 +438,34 @@ window.config = {
             // field is not overwritten while typing ("200" would become "4"
             // after the first keystroke); the clamp lands on blur instead, so
             // the number on screen is always the number in force.
-            const speedSection = section('Скорость');
+            const speedSection = section('Скорость и направление');
             const speedInputs = {};
             const speedSliders = {};
             const speedRefreshers = {};
             const hintStyle = 'font:11px system-ui;color:hsl(var(--muted-foreground))';
+            // Direction, not a speed: some readers expect the camera to travel
+            // with the key instead of the image. It sits in the pan group because
+            // that is the gesture it flips.
+            let panInvertBox = null;
+            const panInvertRow = () => {
+              const label = document.createElement('label');
+              label.style.cssText = 'display:flex;align-items:center;gap:8px;padding:2px 0 8px;' +
+                'font:13px system-ui;cursor:pointer';
+              const box = document.createElement('input');
+              box.type = 'checkbox';
+              box.checked = kddvSettings.panInvert;
+              box.setAttribute('aria-label', 'Панорамирование: инвертировать направление');
+              box.style.cssText = 'width:15px;height:15px;margin:0;accent-color:hsl(var(--primary))';
+              box.addEventListener('change', () => {
+                kddvSettings.panInvert = box.checked;
+                saveSettings();
+              });
+              const text = document.createElement('span');
+              text.textContent = 'Инвертировать: H сдвигает изображение вправо, а не влево';
+              panInvertBox = box;
+              label.append(box, text);
+              return label;
+            };
             let speedGroup = null;
             for (const [name, spec] of Object.entries(speedFields)) {
               const [min, max, step] = speedLimits[name];
@@ -505,6 +532,7 @@ window.config = {
                 wrap.append(rate);
               }
               speedSection.append(wrap);
+              if (name === 'panStep') speedSection.append(panInvertRow());
             }
             // Window/level presets: name, W, C, key. One key addresses one preset,
             // which is why taking a key releases it everywhere else.
@@ -611,6 +639,7 @@ window.config = {
                 speedSliders[name].value = input.value;
                 speedRefreshers[name]?.();
               }
+              if (panInvertBox) panInvertBox.checked = kddvSettings.panInvert;
               renderLevels();
             });
             const closeButton = smallButton('Готово', () => close());
@@ -949,9 +978,13 @@ window.config = {
             const camera = viewport?.getCamera?.();
             if (!camera?.focalPoint || !viewport.canvasToWorld) return;
             const step = speeds().panStep;
+            // The setting flips the gesture, not the table: panKeys keeps meaning
+            // "the side the image travels to".
+            const flip = kddvSettings.panInvert ? -1 : 1;
+            const [dx, dy] = [x * flip, y * flip];
             const {width, height} = viewport.element.getBoundingClientRect();
             const from = viewport.canvasToWorld([width / 2, height / 2]);
-            const to = viewport.canvasToWorld([width / 2 + x * step, height / 2 + y * step]);
+            const to = viewport.canvasToWorld([width / 2 + dx * step, height / 2 + dy * step]);
             const delta = to.map((value, index) => value - from[index]);
             viewport.setCamera({
               focalPoint: camera.focalPoint.map((value, index) => value - delta[index]),
