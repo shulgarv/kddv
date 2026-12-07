@@ -70,6 +70,35 @@ function logLine(...parts) {
   } catch {}
 }
 
+// Свидетельство жизни главного процесса. Когда окно зависает, вопрос уже не в
+// том, что напечатала страница (она молчит), а в том, жив ли процесс окна:
+// отметки каждые 5 с после входа в MPR отвечают на него. Пока отметки идут,
+// заблокирован рендерер; если они кончились вместе со страницей — завис или
+// умер весь процесс.
+const HEARTBEAT_INTERVAL_MS = 5000;
+const HEARTBEAT_TOTAL_MS = 60000;
+let heartbeatTimer = null;
+
+function stopHeartbeat() {
+  if (!heartbeatTimer) return;
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+}
+
+function startHeartbeat() {
+  stopHeartbeat();
+  const startedAt = Date.now();
+  heartbeatTimer = setInterval(() => {
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= HEARTBEAT_TOTAL_MS) {
+      logLine('[kddv] heartbeat end', elapsed);
+      stopHeartbeat();
+      return;
+    }
+    logLine('[kddv] heartbeat ' + elapsed + ' ms');
+  }, HEARTBEAT_INTERVAL_MS);
+}
+
 // Минидампы остаются на диске рядом с журналом: без них падение GPU-процесса
 // не отличить от ошибки драйвера.
 crashReporter.start({uploadToServer: false});
@@ -240,6 +269,10 @@ function createWindow(url) {
     const reportable = message.startsWith('[kddv]') || level === 'error' || level === 'warning' ||
       level === 2 || level === 3;
     if (reportable) logLine('[renderer]', message, details.sourceId ? '(' + details.sourceId + ':' + details.lineNumber + ')' : '');
+    // Вход в MPR включает отметки, подтверждение кадров — выключает: в штатном
+    // сценарии остаётся три строки, в зависшем — они идут, пока жив процесс.
+    if (message.startsWith('[kddv] mpr open')) startHeartbeat();
+    else if (message.startsWith('[kddv] mpr frames')) stopHeartbeat();
   });
   window.webContents.on('unresponsive', () => logLine('[renderer] unresponsive'));
   window.webContents.on('responsive', () => logLine('[renderer] responsive'));
@@ -262,6 +295,7 @@ function createWindow(url) {
 
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => {
+  stopHeartbeat();
   if (serverProcess && !serverProcess.killed) serverProcess.kill();
 });
 

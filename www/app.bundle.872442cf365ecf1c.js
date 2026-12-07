@@ -436182,15 +436182,30 @@ function vtkOpenGLTexture(publicAPI, model) {
 		if (!depth) return;
 		const context = model.context;
 		const split = model.localSplitDepth;
+		// Layers per call follow the slice size, not a fixed number: one call must
+		// stay under UPLOAD_CHUNK_BYTES whatever the in-plane resolution is.
+		const bytesPerLayer = Math.max(1, Math.ceil(pixels.byteLength / (width * height * depth)));
+		const layersPerCall = Math.max(1, Math.floor(LOCAL_UPLOAD_CHUNK_BYTES / (width * height * bytesPerLayer)));
 		const upload = (handle, targetZ, layers, offsetLayers) => {
 			if (layers <= 0) return;
 			context.bindTexture(model.target, handle);
 			const sliceSize = width * height;
-			const data = offsetLayers
-				? pixels.subarray(offsetLayers * sliceSize, (offsetLayers + layers) * sliceSize)
-				: pixels;
-			context.texSubImage3D(model.target, 0, x, y, targetZ, width, height, layers,
-				model.format, model.openGLDataType, data);
+			const calls = Math.ceil(layers / layersPerCall);
+			for (let call = 0; call < calls; call++) {
+				const start = call * layersPerCall;
+				const count = Math.min(layersPerCall, layers - start);
+				const from = offsetLayers + start;
+				// A bulk upload is one entry per call: the last one written is the one
+				// the driver stopped in.
+				if (calls > 1) {
+					try {
+						console.info("[kddv] volume upload " + (call + 1) + "/" + calls + " layers=" + count +
+							" z=" + (targetZ + start) + " of " + depth);
+					} catch (error) {}
+				}
+				context.texSubImage3D(model.target, 0, x, y, targetZ + start, width, height, count,
+					model.format, model.openGLDataType, pixels.subarray(from * sliceSize, (from + count) * sliceSize));
+			}
 		};
 		if (split) {
 			// Low texture keeps slices [0..split], high texture [split..depth-1];
@@ -436232,17 +436247,30 @@ function vtkOpenGLTexture(publicAPI, model) {
 		if (bytes <= LOCAL_TEXTURE_LIMIT_BYTES) return 0;
 		return Math.ceil(model.depth / 2);
 	};
-	const localReportVolumeAllocation = (dataType, texStorage) => {
+	const localStorageStartedAt = {at: 0};
+	const localReportVolumeAllocation = (dataType, texStorage, hasData) => {
 		// The MPR freeze on Windows leaves no trace anywhere else, so the size of
 		// the allocation is written before it happens: desktop/main.js copies page
 		// lines prefixed with [kddv] into the log next to the window profile.
+		// The timestamp also starts the clock localReportStorageReady reports.
 		try {
+			localStorageStartedAt.at = performance.now();
 			const bytes = model.width * model.height * model.depth * Math.max(1, model.components) *
 				model._openGLRenderWindow.getDefaultTextureByteSize(dataType, getNorm16Ext(), publicAPI.useHalfFloat());
 			console.info("[kddv] volume texture " + model.width + "x" + model.height + "x" + model.depth +
 				" MiB=" + Math.round(bytes / 1048576) + " internalFormat=" + model.internalFormat +
 				" split=" + (model.localSplitDepth || 0) + " texStorage=" + texStorage +
+				" data=" + (hasData ? "yes" : "no") +
+				" uploadChunkMiB=" + Math.round(LOCAL_UPLOAD_CHUNK_BYTES / 1048576) +
 				" limitMiB=" + Math.round(LOCAL_TEXTURE_LIMIT_BYTES / 1048576));
+		} catch (error) {}
+	};
+	const localReportStorageReady = () => {
+		// Separates "the allocation itself never returned" from "the upload did not".
+		try {
+			console.info("[kddv] volume storage ok " +
+				Math.round(performance.now() - localStorageStartedAt.at) + " ms, contextLost=" +
+				model.context.isContextLost());
 		} catch (error) {}
 	};
 	const localReportAllocationError = () => {
@@ -436267,6 +436295,7 @@ function vtkOpenGLTexture(publicAPI, model) {
 		model.localSplitDepth = 0;
 	};
 	const LOCAL_TEXTURE_LIMIT_BYTES = 943718400;
+	const LOCAL_UPLOAD_CHUNK_BYTES = 8388608;
 	try {
 		window.__ohifLocalVolumeTextureSplit = Object.assign({enabled: true, limitBytes: LOCAL_TEXTURE_LIMIT_BYTES},
 			window.__ohifLocalVolumeTextureSplit || {});
@@ -436314,7 +436343,7 @@ function vtkOpenGLTexture(publicAPI, model) {
 			model.localSplitDepth = localSplitDepthFor(dataTypeToUse);
 			// Before the allocation, not after: a driver stall inside texStorage3D
 			// never returns, and the log has to hold the attempt itself.
-			localReportVolumeAllocation(dataTypeToUse, useTexStorage(dataTypeToUse));
+			localReportVolumeAllocation(dataTypeToUse, useTexStorage(dataTypeToUse), scaledData[0] != null);
 			if (model.localSplitDepth) {
 				const lowDepth = model.localSplitDepth + 1;
 				const highDepth = model.depth - model.localSplitDepth;
@@ -436327,6 +436356,7 @@ function vtkOpenGLTexture(publicAPI, model) {
 					model.localSplitHandle = localCreateSplitTexture();
 					model.context.texImage3D(model.target, 0, model.internalFormat, model.width, model.height, highDepth, 0, model.format, model.openGLDataType, null);
 				}
+				localReportStorageReady();
 				publicAPI.bind();
 				try {
 					const splitRecord = window.__ohifLocalVolumeTextureSplit || {};
@@ -436341,8 +436371,14 @@ function vtkOpenGLTexture(publicAPI, model) {
 				if (scaledData[0] != null) publicAPI.localUploadSlices(0, 0, 0, model.width, model.height, model.depth, scaledData[0]);
 			} else if (useTexStorage(dataTypeToUse)) {
 				model.context.texStorage3D(model.target, 1, model.internalFormat, model.width, model.height, model.depth);
-				if (scaledData[0] != null) model.context.texSubImage3D(model.target, 0, 0, 0, 0, model.width, model.height, model.depth, model.format, model.openGLDataType, scaledData[0]);
-			} else model.context.texImage3D(model.target, 0, model.internalFormat, model.width, model.height, model.depth, 0, model.format, model.openGLDataType, scaledData[0]);
+				localReportStorageReady();
+				// Same chunked upload as the split path: a single texSubImage3D over the
+				// whole volume is what stopped returning on Windows.
+				if (scaledData[0] != null) publicAPI.localUploadSlices(0, 0, 0, model.width, model.height, model.depth, scaledData[0]);
+			} else {
+				model.context.texImage3D(model.target, 0, model.internalFormat, model.width, model.height, model.depth, 0, model.format, model.openGLDataType, scaledData[0]);
+				localReportStorageReady();
+			}
 			localReportAllocationError();
 			model._prevTexParams = getTexParams();
 		} else if (hasUpdatedExtents) {
