@@ -58,6 +58,26 @@ def patch_ui_bundle(source):
 
 
 def patch_default_bundle(source):
+    # OHIF's stack-context prefetch can eventually prime a whole stack. CPU-MPR
+    # owns its tiny directional window; don't prime the same derived images here.
+    marker = '/**\n * Native GenericViewport ("next") backend.'
+    source = replace_once(source, marker, '''const kddvStandardPrefetch = new WeakSet();
+function kddvConfigureStackPrefetch(viewport) {
+  const element = viewport.element;
+  const prefetch = dist_esm.utilities.stackContextPrefetch;
+  if (viewport.getImageIds?.()?.[0]?.startsWith('kddv-mpr:')) {
+    if (kddvStandardPrefetch.delete(element)) prefetch.disable(element);
+    return;
+  }
+  prefetch.enable(element);
+  kddvStandardPrefetch.add(element);
+}
+
+''' + marker)
+    source = replace_once(source, 'dist_esm.utilities.stackContextPrefetch.enable(vp.element);',
+                          'kddvConfigureStackPrefetch(vp);')
+    source = replace_once(source, 'dist_esm.utilities.stackContextPrefetch.enable(element);',
+                          'kddvConfigureStackPrefetch(viewport);')
     # Shift+< / Shift+> must not land on a service series (topogram, dose report,
     # SR). The rail hides the same ones, and the predicate lives in app-config.js
     # (window.__kddvSeriesFilter) so both sides always agree.

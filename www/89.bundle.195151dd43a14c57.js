@@ -24769,6 +24769,18 @@ function getDefaultVoiRangeFromMetadata(imageId) {
   return esm.utilities.windowLevel.toLowHighRange(ww, wc);
 }
 
+const kddvStandardPrefetch = new WeakSet();
+function kddvConfigureStackPrefetch(viewport) {
+  const element = viewport.element;
+  const prefetch = dist_esm.utilities.stackContextPrefetch;
+  if (viewport.getImageIds?.()?.[0]?.startsWith('kddv-mpr:')) {
+    if (kddvStandardPrefetch.delete(element)) prefetch.disable(element);
+    return;
+  }
+  prefetch.enable(element);
+  kddvStandardPrefetch.add(element);
+}
+
 /**
  * Native GenericViewport ("next") backend. Selected when `appConfig.useNextViewports`
  * is on. Routes the mount by the bound data shape (native stack and volume content
@@ -24900,7 +24912,7 @@ class NextViewportBackend {
     // already populated imageIds via genericViewportDisplaySetMetadataProvider, so
     // getStackData returns a valid stack at enable() time. Scroll re-prefetch is
     // driven by the native STACK_NEW_IMAGE event.
-    dist_esm.utilities.stackContextPrefetch.enable(vp.element);
+    kddvConfigureStackPrefetch(vp);
 
     // Restore persisted pan/zoom/rotation/flip (+ view reference) on top of the
     // HP-derived defaults applied above, so a returning display set recovers its
@@ -26076,7 +26088,7 @@ class CornerstoneViewportService_CornerstoneViewportService extends core_src/* .
       if (element !== viewport.element) {
         return;
       }
-      dist_esm.utilities.stackContextPrefetch.enable(element);
+      kddvConfigureStackPrefetch(viewport);
     });
     const overlayProcessingResults = this._processExtraDisplaySetsForViewport(viewport);
     const referencedImageId = presentations?.positionPresentation?.viewReference?.referencedImageId;

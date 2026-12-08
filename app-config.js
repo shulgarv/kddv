@@ -2467,6 +2467,109 @@ window.config = {
               });
             },
           });
+          // Отдельный бюджет для производных плоскостей; исходные DICOM-срезы
+          // и буфер объёма сюда не входят. Порядок Map — от старых к свежим.
+          const CPU_MPR_CACHE_BYTES = 48 * 1024 * 1024;
+          const CPU_MPR_AHEAD = 3;
+          const cpuMprPlaneCache = new Map();
+          let cpuMprCacheBytes = 0;
+          let cpuMprEvictions = 0;
+          let cpuMprTrimTimer = null;
+          let cpuMprIdle = null;
+          const isCpuMprImage = imageId => typeof imageId === 'string' && imageId.startsWith(cpuMprScheme + ':');
+
+          const forgetCpuMprPlane = imageId => {
+            cpuMprCacheBytes -= cpuMprPlaneCache.get(imageId) ?? 0;
+            cpuMprPlaneCache.delete(imageId);
+          };
+          const onCpuMprCacheRemoved = ({detail}) => forgetCpuMprPlane(detail?.imageId);
+          const touchCpuMprPlane = imageId => {
+            const bytes = cpuMprPlaneCache.get(imageId);
+            if (bytes === undefined) return;
+            cpuMprPlaneCache.delete(imageId);
+            cpuMprPlaneCache.set(imageId, bytes);
+          };
+          const cpuMprVolumePins = () => {
+            const pinned = new Set();
+            for (const volume of cornerstone.cache.getVolumes()) {
+              // Cornerstone запрещает вытеснять изображения, занятые объёмом.
+              for (const imageId of volume?.imageIds ?? []) {
+                if (cpuMprPlaneCache.has(imageId)) pinned.add(imageId);
+              }
+            }
+            return pinned;
+          };
+          const trimCpuMprCache = () => {
+            cpuMprTrimTimer = null;
+            if (cpuMprCacheBytes <= CPU_MPR_CACHE_BYTES) return;
+            const pinned = cpuMprVolumePins();
+            for (const id of viewportGridService.getState().viewports.keys()) {
+              const viewport = cornerstoneViewportService.getCornerstoneViewport(id);
+              // StackViewport меняет индекс раньше, чем показывает новый кадр.
+              // Защищаем и реально показанный срез, и текущую цель прокрутки.
+              pinned.add(viewport?.getCornerstoneImage?.()?.imageId);
+              pinned.add(viewport?.getCurrentImageId?.());
+              pinned.add(viewport?.getImageIds?.()?.[viewport?.targetImageIdIndex]);
+            }
+            for (const imageId of cpuMprPlaneCache.keys()) {
+              if (pinned.has(imageId)) continue;
+              if (cornerstone.cache.getImageLoadObject(imageId)) {
+                cornerstone.cache.removeImageLoadObject(imageId);
+                cpuMprEvictions += 1;
+              }
+              forgetCpuMprPlane(imageId);
+              if (cpuMprCacheBytes <= CPU_MPR_CACHE_BYTES) break;
+            }
+          };
+          const requestCpuMprTrim = () => {
+            if (cpuMprCacheBytes > CPU_MPR_CACHE_BYTES && cpuMprTrimTimer === null) {
+              cpuMprTrimTimer = setTimeout(trimCpuMprCache, 0);
+            }
+          };
+          const onCpuMprCacheAdded = ({detail}) => {
+            const entry = detail?.image;
+            if (!isCpuMprImage(entry?.imageId)) return;
+            forgetCpuMprPlane(entry.imageId);
+            cpuMprPlaneCache.set(entry.imageId, entry.sizeInBytes);
+            cpuMprCacheBytes += entry.sizeInBytes;
+            requestCpuMprTrim();
+          };
+          cornerstone.eventTarget.addEventListener(cornerstone.EVENTS.IMAGE_CACHE_IMAGE_ADDED, onCpuMprCacheAdded);
+          cornerstone.eventTarget.addEventListener(cornerstone.EVENTS.IMAGE_CACHE_IMAGE_REMOVED, onCpuMprCacheRemoved);
+
+          const cancelCpuMprPrefetch = () => {
+            if (cpuMprIdle !== null) window.cancelIdleCallback(cpuMprIdle);
+            cpuMprIdle = null;
+          };
+          const scheduleCpuMprPrefetch = (viewport, index, imageId, direction) => {
+            cancelCpuMprPrefetch();
+            if (!direction || !window.requestIdleCallback) return;
+            const imageIds = viewport.getImageIds();
+            let step = 1;
+            const run = deadline => {
+              cpuMprIdle = null;
+              if (cornerstoneViewportService.getCornerstoneViewport(viewport.id) !== viewport ||
+                  viewport.getCurrentImageId?.() !== imageId) return;
+              // Один реслайс за вызов, только в свободное время. Новая цель
+              // прокрутки отменяет остаток окна, а не догоняет старые запросы.
+              if (deadline.timeRemaining() >= 4) {
+                while (step <= CPU_MPR_AHEAD) {
+                  const nextId = imageIds[index + direction * step++];
+                  if (!isCpuMprImage(nextId)) return;
+                  if (cornerstone.cache.getImageLoadObject(nextId)) {
+                    touchCpuMprPlane(nextId);
+                    continue;
+                  }
+                  cornerstone.imageLoader.loadAndCacheImage(nextId, {requestType: 'prefetch'})
+                    .catch(() => {}); // visible image loading reports its own errors
+                  break;
+                }
+              }
+              if (step <= CPU_MPR_AHEAD) cpuMprIdle = window.requestIdleCallback(run);
+            };
+            cpuMprIdle = window.requestIdleCallback(run);
+          };
+
           // Колесо и перетаскивание (B) идут через StackViewport.scroll, который
           // откладывает переход на 40 мс, пока срез не в кеше, и сбрасывает этот
           // таймер на каждом тике: при быстрой протяжке картинка обновляется
@@ -2474,18 +2577,11 @@ window.config = {
           // debounceLoading: false — отсюда «на клавишах плавно, мышью дёргается».
           // Ставим тот же debounceLoading: false стекам.
           //
-          // Побочный эффект: без задержки каждый тик ставит в очередь загрузку
-          // своего среза, и при быстрой протяжке в очереди копятся десятки
-          // срезов, которые уже никто не увидит, — они занимают диск и
-          // задерживают нужный. Поэтому сразу после перехода выбрасываем из
-          // очереди срезы этого же стека, кроме нового: ответы на них всё равно
-          // отбрасываются в StackViewport.successCallback (там сверяется
-          // currentImageIdIndex), так что ничего не теряется.
-          // Бюджет кадра на панелях CPU-MPR: сколько стоит один переход на
-          // новую плоскость от вызова до готовой отрисовки. Только измерение,
-          // ничего не откладывается: при первом заходе на этот путь попытка
-          // схлопывать обновления по requestAnimationFrame дала зависание, а
-          // выигрыш не подтвердился.
+          // Общая очередь Cornerstone не привязывает запрос к конкретной панели:
+          // одинаковые imageId могут быть нужны другой панели или загрузчику объёма.
+          // Не фильтруем её по стеку. Поздние ответы не сменят текущий срез:
+          // StackViewport сам проверяет currentImageIdIndex.
+          // Измеряем Promise перехода, а не время показа кадра на экране.
           const frameStats = new Map();
           const recordFrame = (viewportId, ms, index) => {
             const stats = frameStats.get(viewportId) ?? {count: 0, total: 0, max: 0};
@@ -2497,7 +2593,7 @@ window.config = {
               kddvLog(`cpu mpr display ${viewportId}: ${stats.count} frames, ` +
                 `avg ${(stats.total / stats.count).toFixed(1)} ms, ` +
                 `max ${stats.max.toFixed(1)} ms, last ${ms.toFixed(1)} ms ` +
-                `at ${index}`);
+                `at ${index} cacheMiB=${(cpuMprCacheBytes / 1048576).toFixed(1)} evicted=${cpuMprEvictions}`);
               stats.max = 0;
             }
           };
@@ -2518,16 +2614,7 @@ window.config = {
           // фоновые чтения встают в ту же очередь, что и срез под курсором.
           let lastInteraction = 0;
           const fastScrollViewports = new WeakSet();
-          const pruneStaleSlices = (viewport, keepImageId) => {
-            if (!keepImageId) return;
-            const imageIds = viewport.getImageIds?.();
-            if (!imageIds?.length) return;
-            const inStack = new Set(imageIds);
-            cornerstone.imageLoadPoolManager?.filterRequests(({additionalDetails}) => {
-              const imageId = additionalDetails?.imageId;
-              return Boolean(imageId) && imageId !== keepImageId && inStack.has(imageId);
-            });
-          };
+
           const applyFastScroll = () => {
             const wrapped = [];
             for (const viewportId of viewportGridService.getState().viewports.keys()) {
@@ -2542,14 +2629,8 @@ window.config = {
               const scroll = viewport.scroll;
               viewport.scroll = function (delta, _debounce, loop) {
                 lastInteraction = performance.now();
-                const result = scroll.call(this, delta, false, loop);
-                try {
-                  const index = this.targetImageIdIndex;
-                  pruneStaleSlices(this, this.getImageIds()[index]);
-                } catch {
-                  // вьюпорт уже разобран — чистить нечего
-                }
-                return result;
+                cancelCpuMprPrefetch();
+                return scroll.call(this, delta, false, loop);
               };
               wrapped.push(viewportId);
             }
@@ -2574,9 +2655,7 @@ window.config = {
             // Список растёт на всю серию; чистим на границе, повторная
             // подгрузка уже закешированного отсекается проверкой ниже.
             if (prefetchedImageIds.size > 4000) prefetchedImageIds.clear();
-            // Плоскости CPU-MPR строятся за 1-3 мс из уже прочитанных вокселей:
-            // подгружать их впрок нечего, а память они займут.
-            if (imageIds[index]?.startsWith(cpuMprScheme + ':')) return;
+            if (isCpuMprImage(imageIds[index])) return;
             for (let offset = -PREFETCH_BEHIND; offset <= PREFETCH_AHEAD; offset += 1) {
               if (offset === 0) continue;
               const imageId = imageIds[index + offset];
@@ -2703,9 +2782,8 @@ window.config = {
                 }
                 return;
               }
-              // Панели CPU-MPR нарезаны из этой же серии за 1-3 мс: заливка их
-              // не ускорит, а память займёт (343 плоскости на проекцию).
-              if (imageIds[0].startsWith(cpuMprScheme + ':')) return;
+              // У производных плоскостей отдельный бюджет и окно предзагрузки.
+              if (isCpuMprImage(imageIds[0])) return;
               fillWaits = 0;
               const signature = imageIds.length + ':' + imageIds[0];
               if (signature === fillSignature) return;
@@ -2717,6 +2795,8 @@ window.config = {
           };
           scheduleFill();
           const prefetchWatched = new WeakSet();
+          const cpuMprLastSlice = new WeakMap();
+          const prefetchListeners = new AbortController();
           // Подгрузка запускается только когда прокрутка замерла: на быстрой
           // серии тиков чтение 12 соседних файлов на каждый забирает диск, и
           // именно взаимодействие начинает ждать. Так же делает и без нас
@@ -2743,10 +2823,29 @@ window.config = {
             const element = viewport?.element;
             if (!element || prefetchWatched.has(element)) return;
             prefetchWatched.add(element);
+            // VIEWPORT_DATA_CHANGED может прийти уже после первого показа.
+            const currentImage = viewport.getCornerstoneImage?.()?.imageId;
+            if (isCpuMprImage(currentImage) && currentImage === viewport.getCurrentImageId?.()) {
+              cpuMprLastSlice.set(viewport, {stack: viewport.getImageIds()[0], index: viewport.getCurrentImageIdIndex()});
+            }
             element.addEventListener(cornerstone.EVENTS.STACK_NEW_IMAGE, event => {
               const live = cornerstoneViewportService.getCornerstoneViewport(viewportId);
-              schedulePrefetch(live, event.detail?.imageIdIndex);
-            });
+              if (!live || live.element !== element) return;
+              const {imageId, imageIdIndex:index} = event.detail ?? {};
+              if (!isCpuMprImage(imageId)) {
+                cpuMprLastSlice.delete(live);
+                schedulePrefetch(live, index);
+                return;
+              }
+              touchCpuMprPlane(imageId);
+              requestCpuMprTrim();
+              const stack = live.getImageIds()[0];
+              const previous = cpuMprLastSlice.get(live);
+              cpuMprLastSlice.set(live, {stack, index});
+              if (previous?.stack === stack && previous.index !== index) {
+                scheduleCpuMprPrefetch(live, index, imageId, Math.sign(index - previous.index));
+              }
+            }, {signal: prefetchListeners.signal});
           };
           const {unsubscribe: stopPrefetchWatch} = cornerstoneViewportService.subscribe(
             cornerstoneViewportService.EVENTS.VIEWPORT_DATA_CHANGED, watchPrefetch);
@@ -2760,6 +2859,18 @@ window.config = {
             stopFastScroll();
             stopPrefetchWatch();
             stopFillOnChange();
+            prefetchListeners.abort();
+            cancelCpuMprPrefetch();
+            clearTimeout(cpuMprTrimTimer);
+            cornerstone.eventTarget.removeEventListener(cornerstone.EVENTS.IMAGE_CACHE_IMAGE_ADDED, onCpuMprCacheAdded);
+            cornerstone.eventTarget.removeEventListener(cornerstone.EVENTS.IMAGE_CACHE_IMAGE_REMOVED, onCpuMprCacheRemoved);
+            const pinned = cpuMprVolumePins();
+            for (const imageId of cpuMprPlaneCache.keys()) {
+              if (!pinned.has(imageId) && cornerstone.cache.getImageLoadObject(imageId)) {
+                cornerstone.cache.removeImageLoadObject(imageId);
+              }
+            }
+            cpuMprPlaneCache.clear();
             fillGeneration += 1;
             clearTimeout(prefetchTimer);
             clearTimeout(fillTimer);
