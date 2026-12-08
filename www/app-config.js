@@ -2536,6 +2536,10 @@ window.config = {
               });
             };
           };
+          // Момент последнего действия пользователя. Заливка кеша на него
+          // оглядывается: на Windows за каждым файлом стоит антивирус, и
+          // фоновые чтения встают в ту же очередь, что и срез под курсором.
+          let lastInteraction = 0;
           const fastScrollViewports = new WeakSet();
           const pruneStaleSlices = (viewport, keepImageId) => {
             if (!keepImageId) return;
@@ -2560,6 +2564,7 @@ window.config = {
               if (viewportId.startsWith('mprc-')) coalesceFrames(viewport, viewportId);
               const scroll = viewport.scroll;
               viewport.scroll = function (delta, _debounce, loop) {
+                lastInteraction = performance.now();
                 const result = scroll.call(this, delta, false, loop);
                 try {
                   const index = this.targetImageIdIndex;
@@ -2623,6 +2628,7 @@ window.config = {
           const FILL_CONCURRENCY = 3;
           const FILL_START_DELAY_MS = 1000;
           const FILL_CACHE_SHARE = 0.6;
+          const FILL_PAUSE_MS = 250;
           // Поколение отменяет заливку, если серию сменили: воркеры сравнивают
           // своё поколение с текущим и выходят.
           let fillGeneration = 0;
@@ -2662,6 +2668,12 @@ window.config = {
             let cached = 0;
             const worker = async () => {
               while (generation === fillGeneration && cursor < order.length) {
+                // Пока листают, фоновые чтения только мешают: ждём паузы, не
+                // забирая срез из очереди.
+                if (performance.now() - lastInteraction < FILL_PAUSE_MS) {
+                  await new Promise(resolve => setTimeout(resolve, 50));
+                  continue;
+                }
                 const imageId = order[cursor];
                 cursor += 1;
                 // Уже в памяти или уже грузится (окном соседей или самим
