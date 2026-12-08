@@ -2164,7 +2164,6 @@ window.config = {
                   columnPixelSpacing: plane.columnPixelSpacing,
                   rowPixelSpacing: plane.rowPixelSpacing,
                   invert: false,
-                  numberOfComponents: 1,
                   dataType: plane.pixelData instanceof Float32Array ? 'Float32' : 'Int16',
                   sizeInBytes: plane.pixelData.byteLength,
                 });
@@ -2450,6 +2449,61 @@ window.config = {
           // очереди срезы этого же стека, кроме нового: ответы на них всё равно
           // отбрасываются в StackViewport.successCallback (там сверяется
           // currentImageIdIndex), так что ничего не теряется.
+          // Каждый переход на новую плоскость CPU-MPR — это сборка среза,
+          // создание текстуры и отрисовка. Колесо шлёт тики чаще, чем кадр
+          // успевает пройти, и они складываются в очередь: каждая следующая
+          // плоскость ждёт предыдущие, курсор отстаёт от руки. Поэтому на панелях
+          // CPU-MPR setImageIdIndex выполняется не чаще раза в кадр и всегда для
+          // последнего выбранного среза: промежуточные плоскости никто не увидит,
+          // а показанный срез не отстаёт.
+          const frameStats = new Map();
+          const recordFrame = (viewportId, ms, index) => {
+            const stats = frameStats.get(viewportId) ?? {count: 0, total: 0, max: 0};
+            stats.count += 1;
+            stats.total += ms;
+            stats.max = Math.max(stats.max, ms);
+            frameStats.set(viewportId, stats);
+            if (stats.count % 100 === 0) {
+              kddvLog(`cpu mpr display ${viewportId}: ${stats.count} frames, ` +
+                `avg ${(stats.total / stats.count).toFixed(1)} ms, ` +
+                `max ${stats.max.toFixed(1)} ms, last ${ms.toFixed(1)} ms ` +
+                `at ${index}`);
+              stats.max = 0;
+            }
+          };
+          const coalesceFrames = (viewport, viewportId) => {
+            const setIndex = viewport.setImageIdIndex;
+            let queuedIndex = null;
+            let frame = 0;
+            let waiters = [];
+            viewport.setImageIdIndex = function (index) {
+              queuedIndex = index;
+              return new Promise(resolve => {
+                waiters.push(resolve);
+                if (frame) return;
+                frame = requestAnimationFrame(() => {
+                  frame = 0;
+                  const target = queuedIndex;
+                  const pending = waiters;
+                  queuedIndex = null;
+                  waiters = [];
+                  const started = performance.now();
+                  // Панель могли разобрать между тиком и кадром (смена
+                  // раскладки): тогда ни загружать, ни логировать нечего.
+                  try {
+                    Promise.resolve(setIndex.call(viewport, target))
+                      .then(result => {
+                        recordFrame(viewportId, performance.now() - started, target);
+                        pending.forEach(done => done(result));
+                      })
+                      .catch(() => pending.forEach(done => done()));
+                  } catch (error) {
+                    pending.forEach(done => done());
+                  }
+                });
+              });
+            };
+          };
           const fastScrollViewports = new WeakSet();
           const pruneStaleSlices = (viewport, keepImageId) => {
             if (!keepImageId) return;
@@ -2471,6 +2525,7 @@ window.config = {
               if (typeof viewport.scroll !== 'function' ||
                   typeof viewport.getImageIds !== 'function') continue;
               fastScrollViewports.add(viewport);
+              if (viewportId.startsWith('mprc-')) coalesceFrames(viewport, viewportId);
               const scroll = viewport.scroll;
               viewport.scroll = function (delta, _debounce, loop) {
                 const result = scroll.call(this, delta, false, loop);
