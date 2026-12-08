@@ -2093,17 +2093,42 @@ window.config = {
           // Загрузчик cornerstone: imageId → изображение-срез. Изображение
           // собирается из того же кэша вокселей, который держит объём, поэтому
           // отдельной копии нет.
+          // Сводка по сборке плоскостей: без неё видно только «тормозит», а
+          // нужно знать, сколько стоит реслайс, сколько — остальной путь
+          // cornerstone и не строятся ли одни и те же плоскости повторно.
+          const planeStats = new Map();
+          const countPlaneBuild = (key, index, orientation, resliceMs, totalMs) => {
+            const stats = planeStats.get(key) ??
+              {planes: 0, built: new Set(), resliceMs: 0, totalMs: 0};
+            stats.planes += 1;
+            if (stats.built.has(index)) stats.repeatPlanes = (stats.repeatPlanes ?? 0) + 1;
+            stats.built.add(index);
+            stats.resliceMs += resliceMs;
+            stats.totalMs += totalMs;
+            planeStats.set(key, stats);
+            if (stats.planes % 100 === 0) {
+              kddvLog(`cpu mpr build ${orientation} ${stats.planes} planes: ` +
+                `reslice ${Math.round(stats.resliceMs)} ms, ` +
+                `total ${Math.round(stats.totalMs)} ms, ` +
+                `repeat=${stats.repeatPlanes ?? 0}`);
+            }
+          };
+
           const loadCpuMprPlane = imageId => {
             const [, key, indexText] = imageId.split(':');
             const family = cpuMprFamilies.get(key);
+            const started = performance.now();
             const promise = new Promise((resolve, reject) => {
               if (!family) {
                 reject(new Error(`Unknown CPU MPR plane family in ${imageId}`));
                 return;
               }
               const index = Math.max(0, Math.min(Number(indexText), family.count - 1));
+              let plane = null;
               try {
-                const plane = cpuMprPlane(family, index);
+                const resliceStarted = performance.now();
+                plane = cpuMprPlane(family, index);
+                const resliceMs = performance.now() - resliceStarted;
                 // Диапазон по плоскости: вырожденный означает, что в массив
                 // попали ещё не заполненные воксели (объём не дочитан).
                 if (!family.loggedPlanes) family.loggedPlanes = new Set();
@@ -2114,6 +2139,8 @@ window.config = {
                     `${plane.columns}x${plane.rows} ` +
                     `range=[${planeRange.min}, ${planeRange.max}]`);
                 }
+                countPlaneBuild(key, index, family.orientation ?? 'oblique', resliceMs,
+                  performance.now() - started);
                 resolve({
                   imageId,
                   color: false,
@@ -2273,7 +2300,7 @@ window.config = {
               family.frameOfReferenceUID = frameOfReferenceUID;
               family.seriesInstanceUID = `kddv-mpr-${source.SeriesInstanceUID}-${family.key}`;
               family.imageIds = Array.from({length: family.count},
-                (unused, index) => cpuMprImageId(family, index));
+                (_value, index) => cpuMprImageId(family, index));
               family.name = family.orientation;
               kddvLog(`cpu mpr family ${family.orientation} ` +
                 `${family.columns}x${family.rows} planes=${family.count} ` +
