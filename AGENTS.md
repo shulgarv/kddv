@@ -191,8 +191,8 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 `~/.config/KDDV/logs/kddv.log`, Windows: `%APPDATA%\KDDV\logs\kddv.log`,
 одна ротация при 4 МиБ): версии GPU и статус ускорения, `child-process-gone`
 (туда падает GPU-процесс), `render-process-gone`, зависание страницы и её
-сообщения с пометкой `[kddv]`. Ничего не отправляется в сеть; пациентских
-данных в журнале нет.
+сообщения с пометкой `[kddv]`. Журнал пишется локально и не отправляется
+автоматически.
 
 Ищи `run start … trace=f2-v1` и ближайший к сбою блок `[kddv] mpr #N t=…ms`.
 Трасса включается по `F2`, привязана к первой новой текстуре выбранного
