@@ -11,6 +11,12 @@ PRISTINE_SHA256 = 'af0b258d8a220383b7e55d62a3d4a96777a127935e3c5a71134f8f3d2c087
 
 
 THEME_LINK = '<link href="/kddv-theme.css" rel="stylesheet">'
+# CPU-реслайс MPR (mpr-reslice.js) грузится до app-config.js: это обычный
+# скрипт с геометрией плоскостей, без сборки и без зависимостей.
+RESLICE_SCRIPT = '<script src="/mpr-reslice.js"></script>'
+CONFIG_SCRIPT = '<script rel="preload" as="script" src="/app-config.js"></script>'
+RESLICE_SOURCE = ROOT / 'mpr-reslice.js'
+RESLICE_SERVED = ROOT / 'www/mpr-reslice.js'
 ICON_LINK = '<link href="/assets/kddv-icon.svg" rel="icon" type="image/svg+xml" sizes="any">'
 STYLESHEET_MARKER = '<link href="/app.bundle.css" rel="stylesheet">'
 
@@ -35,6 +41,26 @@ def apply_theme_links():
     html = html.replace(STYLESHEET_MARKER, STYLESHEET_MARKER + THEME_LINK + ICON_LINK)
     index.write_text(html)
     print('Linked KDDV theme and icon from index.html')
+
+
+def apply_script_links():
+    """Copy the CPU MPR reslicer next to the viewer and load it from index.html.
+
+    index.html распаковывается из образа OHIF при каждой переустановке, поэтому
+    ссылка чинится тем же прогоном, что и тема. Скрипт стоит перед
+    app-config.js: app-config.js исполняется, пока <head> разбирается, и
+    window.kddvReslice должен существовать к моменту, когда его спросят.
+    """
+    RESLICE_SERVED.write_bytes(RESLICE_SOURCE.read_bytes())
+    index = ROOT / 'www/index.html'
+    html = index.read_text()
+    if RESLICE_SCRIPT in html:
+        print('CPU reslice script already linked')
+        return
+    if html.count(CONFIG_SCRIPT) != 1:
+        raise RuntimeError('Unexpected index.html: no single app-config.js script')
+    index.write_text(html.replace(CONFIG_SCRIPT, RESLICE_SCRIPT + CONFIG_SCRIPT))
+    print('Copied mpr-reslice.js and linked it from index.html')
 
 
 def apply():
@@ -71,7 +97,6 @@ def apply():
     temporary = BUNDLE.with_suffix('.js.tmp')
     temporary.write_bytes(patched)
     temporary.replace(BUNDLE)
-    BUNDLE.with_suffix('.js.gz').write_bytes(gzip.compress(patched, mtime=0))
     record.write_text(json.dumps({
         'version': '3.13.12', 'source_sha256': source_hash,
         'original_sha256': PRISTINE_SHA256,
@@ -84,3 +109,4 @@ if __name__ == '__main__':
     apply()
     apply_default_extension()
     apply_theme_links()
+    apply_script_links()

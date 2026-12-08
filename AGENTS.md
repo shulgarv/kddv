@@ -9,6 +9,7 @@
 |-|-|
 | `app-config.js` | основная конфигурация: хоткеи, команды, стили. Рабочая копия — `www/app-config.js` |
 | `kddv-theme.css` | палитра и правки вида поверх `app.bundle.css`. Рабочая копия — `www/kddv-theme.css` |
+| `mpr-reslice.js` | CPU-реслайс плоскостей MPR: выборка из массива вокселей, без 3D-текстуры. Рабочая копия — `www/mpr-reslice.js`, ссылку ставит `apply-viewer-fixes.py` |
 | `compatibility/` | патчи бандлов, их оригиналы (`*.original.js.gz`) и записи применения |
 | `viewer_ui.py`, `kddv_ui.py`, `apply-*.py`, `split_volume_texture.py` | скрипты, которые пересобирают бандлы из оригиналов и патчей |
 | `server/` | Rust-сервер: раздача `www`, метаданные для импортёра |
@@ -225,6 +226,27 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 `origin` и `bounds` объёма — из них он и посчитан (`sampleDistance` есть
 `(spacing[0]+spacing[1]+spacing[2])/6`).
 
+### MPR без 3D-текстуры
+
+Одна 3D-текстура на всю серию — единственная точка отказа MPR: на Windows КТ
+512x512x341 (171 МиБ одной аллокацией) вешает рендерер, тогда как 61 МиБ
+работают. Нативные просмотрщики (RadiAnt, Weasis, OsiriX) в этой ситуации не
+падают, потому что строят плоскости на CPU из массива вокселей, а GPU отдают
+только экран.
+
+`mpr-reslice.js` — первая часть этого пути: чистая геометрия без DOM и без
+сборки (осевые проекции выборкой с шагом, произвольная плоскость трилинейной
+интерполяцией, мировые координаты чере́з `direction`/`spacing`). Проверяется
+численно на синтетическом объёме, где значение вокселя кодирует свои индексы:
+`node verification/test-mpr-reslice.cjs`. В вьюере модуль доступен как
+`window.kddvReslice`; MPR пока идёт старым путём (`F2` → volume-вьюпорты).
+
+Что осталось до переключения: у cornerstone-объёма нет единого массива вокселей
+(`voxelManager.getScalarData()` бросает `No scalar data available`, данные
+собираются по срезам из кэша изображений) — нужна непрерывная копия либо
+`setScalarData` в сам voxelManager; дальше `imageLoader` на схеме `kddv-mpr`,
+свой протокол на stack-вьюпортах, перекрестье и slab (`T`) на CPU.
+
 ## Проверки
 
 Сервер для браузерных проверок должен слушать `127.0.0.1:3000` и отдавать
@@ -232,6 +254,12 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 
 ```bash
 KDDV_SITE=$PWD/www ./result/bin/kddv-local &      # или: nix run .#kddv-local
+```
+
+Чистая геометрия реслайса (Node, без браузера и без сервера):
+
+```bash
+node verification/test-mpr-reslice.cjs
 ```
 
 Запуск одной строкой:

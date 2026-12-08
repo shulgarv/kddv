@@ -10,6 +10,7 @@ const path = require('node:path');
 const PAIRS = [
   ['app-config.js', 'www/app-config.js'],
   ['kddv-theme.css', 'www/kddv-theme.css'],
+  ['mpr-reslice.js', 'www/mpr-reslice.js'],
 ];
 
 const root = path.join(__dirname, '..');

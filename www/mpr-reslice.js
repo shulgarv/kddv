@@ -1,0 +1,186 @@
+// CPU-реслайс для MPR: плоскости строятся из массива вокселей, который и так
+// лежит в памяти (cornerstone держит объём в RAM). GPU при этом не выделяет на
+// весь объём ни одной текстуры — именно на такой большой аллокации драйвер
+// Intel/D3D11 вешает рендерер на Windows. Так MPR делают нативные просмотрщики
+// (RadiAnt, Weasis, OsiriX): axial — это исходный срез, coronal/sagittal —
+// выборка с шагом, наклонная плоскость — трилинейная интерполяция по дробным
+// индексам.
+//
+// Объём в терминах cornerstone: dimensions [x, y, z], spacing [sx, sy, sz],
+// данные — плоский массив, где x меняется быстрее всего (index = z*x*y + y*x + x).
+//
+// Файл намеренно не трогает DOM и не зависит от сборки: проверяется в
+// verification/test-mpr-reslice.cjs на синтетическом объёме, а в вьюере
+// доступен как window.kddvReslice.
+(function attachKddvReslice(root) {
+  'use strict';
+
+  // Массив вокселей объёма. В сборке это voxelManager; прямые поля — запасной
+  // путь для тестов и для случаев, когда объём собран вручную.
+  function scalarData(volume) {
+    const fromManager = volume.voxelManager?.getScalarData?.();
+    if (fromManager) return fromManager;
+    const direct = volume.getScalarData?.();
+    if (direct) return direct;
+    const scalars = volume.imageData?.getPointData?.().getScalars?.();
+    return scalars?.getData?.();
+  }
+
+  // Всё, что нужно реслайсу, в одном месте: у cornerstone-объёма эти поля
+  // разложены по разным местам, и собирать их в каждом вызове — источник
+  // расхождений.
+  function geometry(volume) {
+    const dimensions = volume.dimensions ?? volume.imageData.getDimensions();
+    const spacing = volume.spacing ?? volume.imageData.getSpacing();
+    const origin = volume.origin ?? volume.imageData.getOrigin();
+    // direction — ортонормированные косинусы (row-major 3x3): world = origin +
+    // direction * (index * spacing). Обратное преобразование — транспонирование.
+    const direction = volume.direction ?? volume.imageData.getDirection?.() ?? [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    const data = scalarData(volume);
+    if (!data) throw new Error('kddvReslice: у объёма нет массива вокселей');
+    return {dimensions, spacing, origin, direction, data};
+  }
+
+  // Мировые координаты → индексы вокселей (дробные).
+  function worldToIndex(view, world) {
+    const {spacing, origin, direction} = view;
+    const d = [world[0] - origin[0], world[1] - origin[1], world[2] - origin[2]];
+    // D^T * d — потому что D ортонормированная.
+    const local = [
+      direction[0] * d[0] + direction[3] * d[1] + direction[6] * d[2],
+      direction[1] * d[0] + direction[4] * d[1] + direction[7] * d[2],
+      direction[2] * d[0] + direction[5] * d[1] + direction[8] * d[2],
+    ];
+    return [local[0] / spacing[0], local[1] / spacing[1], local[2] / spacing[2]];
+  }
+
+  // Единичный мировой вектор → шаг в индексах вокселей. Шаг в плоскости
+  // задаётся в миллиметрах, а индексы неоднородны: 1 мм по z и 1 мм по x —
+  // это разное число вокселей.
+  function worldStepToIndexStep(view, vector) {
+    const {spacing, direction} = view;
+    const local = [
+      direction[0] * vector[0] + direction[3] * vector[1] + direction[6] * vector[2],
+      direction[1] * vector[0] + direction[4] * vector[1] + direction[7] * vector[2],
+      direction[2] * vector[0] + direction[5] * vector[1] + direction[8] * vector[2],
+    ];
+    return [local[0] / spacing[0], local[1] / spacing[1], local[2] / spacing[2]];
+  }
+
+  // Трилинейная выборка по дробным индексам. За пределами объёма — 0: в
+  // наклонной плоскости выйдя за куб, показывать нечего, а обрезать размер
+  // выхода по габаритам — забота вызывающего.
+  function sampleTrilinear(view, x, y, z) {
+    const [dimX, dimY, dimZ] = view.dimensions;
+    if (!(x >= 0 && y >= 0 && z >= 0 && x <= dimX - 1 && y <= dimY - 1 && z <= dimZ - 1)) return 0;
+    const data = view.data;
+    const x0 = Math.floor(x), y0 = Math.floor(y), z0 = Math.floor(z);
+    const x1 = Math.min(x0 + 1, dimX - 1), y1 = Math.min(y0 + 1, dimY - 1), z1 = Math.min(z0 + 1, dimZ - 1);
+    const fx = x - x0, fy = y - y0, fz = z - z0;
+    const rowStride = dimX;
+    const sliceStride = dimX * dimY;
+    const at = (ix, iy, iz) => data[iz * sliceStride + iy * rowStride + ix];
+    const low = at(x0, y0, z0) * (1 - fx) + at(x1, y0, z0) * fx;
+    const lowNextRow = at(x0, y1, z0) * (1 - fx) + at(x1, y1, z0) * fx;
+    const high = at(x0, y0, z1) * (1 - fx) + at(x1, y0, z1) * fx;
+    const highNextRow = at(x0, y1, z1) * (1 - fx) + at(x1, y1, z1) * fx;
+    const lowLayer = low * (1 - fy) + lowNextRow * fy;
+    const highLayer = high * (1 - fy) + highNextRow * fy;
+    return lowLayer * (1 - fz) + highLayer * fz;
+  }
+
+  // Осевые проекции — частный случай, но самый частый: здесь выборка с шагом,
+  // без интерполяции. Axial возвращается подмассивом исходных данных (только
+  // чтение), coronal/sagittal собираются в новый массив.
+  const axisIndex = {axial: 2, sagittal: 0, coronal: 1};
+  function axisMaxIndex(volume, orientation) {
+    const dimensions = volume.dimensions ?? volume.imageData.getDimensions();
+    return dimensions[axisIndex[orientation]] - 1;
+  }
+
+  function axisAligned(volume, orientation, index) {
+    const view = geometry(volume);
+    const [dimX, dimY, dimZ] = view.dimensions;
+    const [spacingX, spacingY, spacingZ] = view.spacing;
+    const sliceStride = dimX * dimY;
+    const k = Math.max(0, Math.min(Math.round(index), axisMaxIndex(volume, orientation)));
+    const Data = view.data.constructor;
+
+    if (orientation === 'axial') {
+      return {
+        orientation, index: k, columns: dimX, rows: dimY,
+        columnPixelSpacing: spacingX, rowPixelSpacing: spacingY,
+        pixelData: view.data.subarray(k * sliceStride, (k + 1) * sliceStride),
+      };
+    }
+    if (orientation === 'sagittal') {
+      // Горизонталь — вдоль z (голова-ноги), вертикаль — вдоль y.
+      // Хранение строкой: columns (z) меняются быстрее, как ждёт cornerstone.
+      const pixelData = new Data(dimZ * dimY);
+      for (let z = 0; z < dimZ; z++) {
+        const sliceStart = z * sliceStride;
+        for (let y = 0; y < dimY; y++) {
+          pixelData[y * dimZ + z] = view.data[sliceStart + y * dimX + k];
+        }
+      }
+      return {
+        orientation, index: k, columns: dimZ, rows: dimY,
+        columnPixelSpacing: spacingZ, rowPixelSpacing: spacingY, pixelData,
+      };
+    }
+    if (orientation === 'coronal') {
+      // Горизонталь — вдоль z, вертикаль — вдоль x.
+      const pixelData = new Data(dimZ * dimX);
+      for (let z = 0; z < dimZ; z++) {
+        const sliceStart = z * sliceStride + k * dimX;
+        for (let x = 0; x < dimX; x++) pixelData[x * dimZ + z] = view.data[sliceStart + x];
+      }
+      return {
+        orientation, index: k, columns: dimZ, rows: dimX,
+        columnPixelSpacing: spacingZ, rowPixelSpacing: spacingX, pixelData,
+      };
+    }
+    throw new Error('kddvReslice: неизвестная проекция ' + orientation);
+  }
+
+  // Произвольная плоскость: центр и две единичные мировые оси, размеры и шаг
+  // выхода в миллиметрах. Вызывается для наклонных реформатов.
+  function plane(volume, options) {
+    const view = geometry(volume);
+    const {center, axisU, axisV, columns, rows, columnSpacing, rowSpacing} = options;
+    const Data = view.data.constructor;
+    const pixelData = new Data(columns * rows);
+    const centerIndex = worldToIndex(view, center);
+    const stepU = worldStepToIndexStep(view, axisU);
+    const stepV = worldStepToIndexStep(view, axisV);
+    const halfU = ((columns - 1) / 2) * columnSpacing;
+    const halfV = ((rows - 1) / 2) * rowSpacing;
+    for (let row = 0; row < rows; row++) {
+      const alongV = row * rowSpacing - halfV;
+      for (let column = 0; column < columns; column++) {
+        const alongU = column * columnSpacing - halfU;
+        const x = centerIndex[0] + stepU[0] * alongU + stepV[0] * alongV;
+        const y = centerIndex[1] + stepU[1] * alongU + stepV[1] * alongV;
+        const z = centerIndex[2] + stepU[2] * alongU + stepV[2] * alongV;
+        pixelData[row * columns + column] = sampleTrilinear(view, x, y, z);
+      }
+    }
+    return {columns, rows, columnPixelSpacing: columnSpacing, rowPixelSpacing: rowSpacing, pixelData};
+  }
+
+  // Минимум и максимум по плоскости: их просит cornerstone для рендера.
+  function range(pixelData) {
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < pixelData.length; i++) {
+      const value = pixelData[i];
+      if (value < min) min = value;
+      if (value > max) max = value;
+    }
+    if (!Number.isFinite(min)) return {min: 0, max: 1};
+    return {min, max};
+  }
+
+  root.kddvReslice = {geometry, worldToIndex, worldStepToIndexStep, sampleTrilinear,
+    axisAligned, axisMaxIndex, plane, range};
+})(typeof globalThis !== 'undefined' ? globalThis : this);
