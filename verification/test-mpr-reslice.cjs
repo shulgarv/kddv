@@ -143,17 +143,15 @@ check('samples outside the volume are zero',
   reslice.sampleTrilinear(view, 0, 0, dimZ) === 0);
 
 // --- direction -------------------------------------------------------------
-// world = origin + direction * (index * spacing); direction is row-major, its
-// columns are the voxel axes in world coordinates. A turned volume must map
-// back through the inverse of that matrix.
+// VTK stores direction column-major; each consecutive triple is a voxel axis.
 const worldOfIndex = (index, {spacing, origin, direction}) => [0, 1, 2].map(row =>
   origin[row] +
-  direction[row * 3] * index[0] * spacing[0] +
-  direction[row * 3 + 1] * index[1] * spacing[1] +
-  direction[row * 3 + 2] * index[2] * spacing[2]);
+  direction[row] * index[0] * spacing[0] +
+  direction[3 + row] * index[1] * spacing[1] +
+  direction[6 + row] * index[2] * spacing[2]);
 
-// 90 degrees about z: the voxel x axis points along world y, y along -x.
-const rotated = makeVolume({direction: [0, 1, 0, -1, 0, 0, 0, 0, 1]});
+// 90 degrees about z: the voxel x axis points along -y, y along +x.
+const rotated = makeVolume({direction: [0, -1, 0, 1, 0, 0, 0, 0, 1]});
 const rotatedView = reslice.geometry(rotated);
 check('a rotated direction maps world back to the same index',
   reslice.worldToIndex(rotatedView, worldOfIndex([1, 2, 0], rotated))
@@ -163,6 +161,11 @@ check('a rotated direction maps world back to the same index',
 check('a rotated direction keeps millimetre steps anisotropic in index space',
   Math.abs(reslice.worldStepToIndexStep(rotatedView, [0, 1, 0])[0] + 1 / 2) < 1e-9 &&
   Math.abs(reslice.worldStepToIndexStep(rotatedView, [1, 0, 0])[1] - 1 / 3) < 1e-9);
+
+const inferior = makeVolume({direction: [1, 0, 0, 0, -1, 0, 0, 0, -1]});
+check('reformats of an inferior-pointing acquisition start at source slice zero',
+  reslice.axisAligned(inferior, 'sagittal', 2).pixelData[0] === value(2, 0, 0) &&
+  reslice.axisAligned(inferior, 'coronal', 1).pixelData[0] === value(0, 1, 0));
 
 // --- voxel access ----------------------------------------------------------
 // A streaming volume's manager throws from getScalarData (its data lives in the
@@ -181,6 +184,13 @@ check('a streaming volume is read through getCompleteScalarDataArray',
     [...data.slice(0, dimX * dimY)].join());
 
 // --- voxel readiness -------------------------------------------------------
+const mixedTypes = {dimensions: [1, 1, 3], spacing: [1, 1, 1], origin: [0, 0, 0],
+  direction: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+  voxelManager: {getCompleteScalarDataArray: () => { throw new Error('would truncate to Int8'); }}};
+reslice.cacheMixedScalarSlices(mixedTypes, [Int8Array.of(-99), Uint8Array.of(216), Uint16Array.of(65535)]);
+check('mixed decoded slices preserve signed and unsigned voxel values',
+  reslice.geometry(mixedTypes).data.join() === '-99,216,65535');
+
 check('a filled volume has no blank slices', reslice.blankSlices(volume) === 0);
 
 // Срезы ложатся в массив по одному уже после load(): пока их нет, там нули, и

@@ -56,14 +56,17 @@ function readDiagnosticLogging() {
   }
 }
 
+function writePreference(file, value) {
+  const pending = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(pending, JSON.stringify(value) + '\n');
+  fs.renameSync(pending, file);
+}
+
 function setDiagnosticLogging(enabled) {
   if (typeof enabled !== 'boolean') throw new TypeError('Expected boolean for diagnostic logging');
   if (enabled === diagnosticLogging) return diagnosticLogging;
-  const file = diagnosticPreference();
-  const pending = `${file}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(pending, JSON.stringify(enabled) + '\n');
-    fs.renameSync(pending, file);
+    writePreference(diagnosticPreference(), enabled);
   } catch {
     throw new Error('Could not save diagnostic logging preference');
   }
@@ -75,6 +78,27 @@ function setDiagnosticLogging(enabled) {
     stopHeartbeat();
   }
   return diagnosticLogging;
+}
+
+const mprPreference = () => path.join(app.getPath('userData'), 'mpr-method.json');
+
+function readMprMethod() {
+  try {
+    return JSON.parse(fs.readFileSync(mprPreference(), 'utf8')) === 'cpu' ? 'cpu' : 'gpu';
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return 'gpu';
+    throw new Error('Could not read MPR method');
+  }
+}
+
+function setMprMethod(method) {
+  if (method !== 'cpu' && method !== 'gpu') throw new TypeError('Invalid MPR method');
+  try {
+    writePreference(mprPreference(), method);
+  } catch {
+    throw new Error('Could not save MPR method');
+  }
+  return method;
 }
 
 function logFile() {
@@ -283,7 +307,7 @@ function createWindow(url) {
     icon: path.join(__dirname, 'build/icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
-      // Node недоступен странице; preload даёт только управление журналом.
+      // Node недоступен странице; preload даёт только типизированные настройки.
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
@@ -301,12 +325,19 @@ function createWindow(url) {
   window.webContents.on('will-navigate', denyForeign);
   window.webContents.on('will-redirect', denyForeign);
   window.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
-  window.webContents.ipc.handle('kddv:diagnostic-logging', (event, ...args) => {
+  const assertViewerSender = event => {
     const frame = event.senderFrame;
     if (!frame || frame !== window.webContents.mainFrame || new URL(frame.url).origin !== origin) {
-      throw new Error('Untrusted diagnostic logging sender');
+      throw new Error('Untrusted viewer settings sender');
     }
+  };
+  window.webContents.ipc.handle('kddv:diagnostic-logging', (event, ...args) => {
+    assertViewerSender(event);
     return args.length === 0 ? diagnosticLogging : setDiagnosticLogging(args[0]);
+  });
+  window.webContents.ipc.handle('kddv:mpr-method', (event, ...args) => {
+    assertViewerSender(event);
+    return args.length === 0 ? readMprMethod() : setMprMethod(args[0]);
   });
 
   // Сообщения страницы нужны для отладки GPU: WebGL не бросает исключений,

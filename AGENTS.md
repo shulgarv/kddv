@@ -247,15 +247,21 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 интерполяцией, мировые координаты чере́з `direction`/`spacing`). Проверяется
 численно на синтетическом объёме, где значение вокселя кодирует свои индексы:
 `node verification/test-mpr-reslice.cjs`. В вьюере модуль доступен как
-`window.kddvReslice`; MPR пока идёт старым путём (`F2` → volume-вьюпорты).
+`window.kddvReslice`. Cornerstone хранит оси `direction` тройками (column-major).
+Порядок axial CPU-MPR и строк sagittal/coronal задаётся знаком оси объёма по Z
+пациента; позиция и ориентация кадров должны совпадать с выборкой вокселей.
 
 У стримингового объёма `voxelManager.getScalarData()` бросает
 `No scalar data available`: данные лежат по срезам в кеше изображений.
 `getCompleteScalarDataArray()` собирает отдельный плотный массив поверх этих
-срезов, а `mpr-reslice.js` кеширует его по объекту объёма. Проверено: значения
-совпадают с пикселями исходных срезов. `getRange()` даёт min/max сразу.
+срезов, а `mpr-reslice.js` кеширует его по объекту объёма. При разных типах
+исходных срезов CPU сам заполняет один буфер общего типа: сборка Cornerstone
+в тип первого среза может исказить HU. `getRange()` даёт min/max сразу.
 
-Путь собран целиком и работает с `F7` (старый `F2` не тронут):
+Путь работает с `F7` всегда и с `F2` после выбора CPU в `F12`. GPU остаётся
+способом по умолчанию. В Electron выбор хранится в `userData/mpr-method.json`
+через preload, в браузере — в `kddv.settings.v1`.
+
 `imageLoader` на схеме `kddv-mpr`, метаданные срезов (`imagePlaneModule`,
 `imagePixelModule`, `generalSeriesModule`, `voiLutModule`), три набора со
 стеком плоскостей и протокол `mprCpu` на stack-вьюпортах. Объём создаётся тем
@@ -309,9 +315,8 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
   раз, после готовности. Стало 7.4 с, из которых 0.35 с — сборка, остальное —
   дочитывание 830 срезов.
 
-Осталось: перекрестье и наклонные плоскости (нужен `plane()` вместо
-`axisAligned` + поворот осей), slab/MIP (`T`) на CPU, перенос горячих клавиш с
-`F2` на новый путь и удаление старого volume-MPR.
+В CPU-пути пока нет перекрестья, наклонных плоскостей (нужен `plane()` вместо
+`axisAligned` + поворот осей) и slab/MIP (`T`).
 
 Отдельно проверен встроенный путь cornerstone: `setConfiguration({rendering:
 {useGenericViewport: true}})` действительно пересоздаёт вьюпорты как
@@ -342,6 +347,12 @@ node verification/test-mpr-reslice.cjs
 пикселей трёх плоскостей, рендер новых кадров и возврат при прокрутке колесом.
 Готовый `kddv-mpr` кадр помечается `ImageQualityStatus.FULL_RESOLUTION`:
 без этого progressive loader сообщает `Couldn't decode` даже при отрисовке.
+
+Выбор способа, геометрия и `J/K`: `node verification/test-mpr-method.cjs
+<корень make-import-fixtures.py>` с настройками Playwright ниже. Проверяет
+реальные кадры CPU-MPR, HU и координаты пациента при двух знаках оси объёма,
+а в браузере также выбор GPU. С `KDDV_ELECTRON_PATH` дополнительно проверяет
+сохранение CPU после перезапуска на другом loopback-порту.
 
 Кеш `F7`: сгенерировать `verification/make-large-volume-fixture.py
 <output.zip> ramp 341`, распаковать архив в отдельный каталог и запустить

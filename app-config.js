@@ -105,6 +105,7 @@ window.config = {
           // The stock 1/2/3/4 bindings point at CT presets from the bundle; this
           // list replaces them and is what those keys act on.
           const defaultSettings = () => ({
+            mprMethod: 'gpu',
             speeds: {
               scrollStart: 120, // ms of holding before the repeat starts
               scrollRepeat: 30, // ms between two repeats
@@ -208,6 +209,7 @@ window.config = {
             const storedLevels = Array.isArray(stored?.windowLevels) ? stored.windowLevels : [];
             const levels = storedLevels.length ? storedLevels.slice(0, 12) : base.windowLevels;
             return {
+              mprMethod: stored?.mprMethod === 'cpu' ? 'cpu' : base.mprMethod,
               speeds,
               panInvert: stored?.panInvert === true,
               windowLevels: levels.map((preset, index) => ({
@@ -223,9 +225,23 @@ window.config = {
           const saveSettings = () => {
             try {
               localStorage.setItem(settingsKey, JSON.stringify(kddvSettings));
+              return true;
             } catch (error) {
               console.warn('KDDV: настройки не сохранены', error);
+              return false;
             }
+          };
+          // В Electron сохраняем MPR отдельно от origin: смена порта не должна
+          // возвращать проблемный GPU-режим. В браузере используем настройки F12.
+          const desktopMpr = window.kddvDesktopMpr;
+          const getMprMethod = async () => desktopMpr ? desktopMpr.getMethod() : kddvSettings.mprMethod;
+          const setMprMethod = async method => {
+            if (desktopMpr) return desktopMpr.setMethod(method);
+            const previous = kddvSettings.mprMethod;
+            kddvSettings.mprMethod = method;
+            if (saveSettings()) return method;
+            kddvSettings.mprMethod = previous;
+            throw new Error('Could not save MPR method');
           };
           // A binding is one string in one shape: modifiers in a fixed order,
           // then the key. The settings dialog records keys and the listeners
@@ -442,6 +458,44 @@ window.config = {
             const speedSliders = {};
             const speedRefreshers = {};
             const hintStyle = 'font:11px system-ui;color:hsl(var(--muted-foreground))';
+            const mprSection = section('MPR');
+            const mprLabel = document.createElement('label');
+            mprLabel.style.cssText = 'display:flex;align-items:center;gap:8px;font:13px system-ui';
+            const mprSelect = document.createElement('select');
+            mprSelect.setAttribute('aria-label', 'Способ построения MPR');
+            mprSelect.style.cssText = 'padding:5px 8px;border-radius:5px;background:hsl(var(--background));' +
+              'color:hsl(var(--foreground));border:1px solid hsl(var(--input));font:13px system-ui';
+            mprSelect.append(new Option('GPU (объёмный)', 'gpu'), new Option('CPU (без 3D-текстуры)', 'cpu'));
+            mprSelect.selectedIndex = -1;
+            mprSelect.disabled = true;
+            mprLabel.append('Способ построения MPR', mprSelect);
+            const mprStatus = document.createElement('div');
+            mprStatus.style.cssText = `${hintStyle};margin:4px 0 0`;
+            mprStatus.setAttribute('role', 'status');
+            const mprNote = 'F2 использует выбранный способ. Если GPU-режим зависает, выберите CPU. ' +
+              'F7 всегда открывает MPR на CPU.';
+            mprStatus.textContent = mprNote;
+            let savedMprMethod;
+            getMprMethod().then(method => {
+              mprSelect.value = savedMprMethod = method;
+              mprSelect.disabled = false;
+            }).catch(() => {
+              mprStatus.textContent = 'Не удалось прочитать способ MPR. F7 открывает MPR на CPU.';
+            });
+            const updateMprMethod = async method => {
+              mprSelect.disabled = true;
+              try {
+                savedMprMethod = await setMprMethod(method);
+                mprStatus.textContent = mprNote;
+              } catch {
+                mprStatus.textContent = 'Не удалось сохранить способ MPR.';
+              }
+              mprSelect.value = savedMprMethod ?? '';
+              mprSelect.disabled = false;
+            };
+            mprSelect.addEventListener('change', () => updateMprMethod(mprSelect.value));
+            mprSection.append(mprLabel, mprStatus);
+            body.append(mprSection);
             // Журнал — настройка оболочки, не localStorage конкретного порта.
             const logging = window.kddvDesktopLogging;
             if (logging) {
@@ -668,8 +722,11 @@ window.config = {
             levelSection.append(levelActions);
             body.append(speedSection, levelSection);
             const resetAll = smallButton('Сбросить настройки просмотра', () => {
-              kddvSettings = defaultSettings();
-              saveSettings();
+              const defaults = defaultSettings();
+              // MPR сохраняется через свой обработчик и откатывается при ошибке.
+              kddvSettings = {...defaults, mprMethod: kddvSettings.mprMethod};
+              if (desktopMpr) saveSettings();
+              updateMprMethod(defaults.mprMethod);
               for (const [name, input] of Object.entries(speedInputs)) {
                 input.value = String(kddvSettings.speeds[name]);
                 speedSliders[name].value = input.value;
@@ -2019,7 +2076,7 @@ window.config = {
             requestAnimationFrame(countFrame);
             setTimeout(() => kddvLog(`mpr frames ${frames} in ${mprFrameWindowMs} ms`), mprFrameWindowMs);
           };
-          commandsManager.registerCommand('DEFAULT', 'localOpenMpr', {
+          commandsManager.registerCommand('DEFAULT', 'localOpenMprGpu', {
             commandFn: () => {
               const state = viewportGridService.getState();
               // Common layouts leave protocolId unchanged. Only a real MPR
@@ -2027,8 +2084,10 @@ window.config = {
               if (!commonLayout && hangingProtocolService.getState().protocolId === 'mpr' &&
                   state.isHangingProtocolLayout &&
                   isMprViewport(state.viewports.get(state.activeViewportId))) return;
-              const displaySetInstanceUIDs = state.viewports.get(state.activeViewportId)?.displaySetInstanceUIDs;
-              if (!displaySetInstanceUIDs?.length) return;
+              const activeSets = state.viewports.get(state.activeViewportId)?.displaySetInstanceUIDs;
+              if (!activeSets?.length) return;
+              const sourceUID = displaySetService.getDisplaySetByUID(activeSets[0])?.kddvCpuMprSourceUID;
+              const displaySetInstanceUIDs = sourceUID ? [sourceUID] : activeSets;
               reportMprStart(displaySetInstanceUIDs);
               preserveMprTool();
               resetCrosshairLayout();
@@ -2068,9 +2127,6 @@ window.config = {
 
           const vectorScale = (a, factor) => [a[0] * factor, a[1] * factor, a[2] * factor];
           const vectorAdd = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-          // Столбец матрицы direction — ось вокселей в мировых координатах.
-          const directionColumn = (direction, axis) =>
-            [direction[axis], direction[3 + axis], direction[6 + axis]];
 
           // Точка первого пикселя плоскости номер index: шаг вдоль нормали.
           const cpuMprPlaneOrigin = (family, index) =>
@@ -2085,24 +2141,25 @@ window.config = {
 
           // Три осевые семьи из геометрии объёма. Оси взяты из MPR_CAMERA_VALUES
           // cornerstone: горизонталь — viewRight, вертикаль — «вниз по экрану»
-          // (−viewUp), иначе сагитталь и корональ встают на бок. Для axial это
-          // +x и +y, для sagittal +y и −z, для coronal +x и −z.
+          // (−viewUp). Для sagittal/coronal первый ряд — со стороны головы,
+          // для axial стек тоже идёт от головы к ногам (J — вперёд, K — назад).
           const cpuMprAxisFamilies = view => {
-            const u = directionColumn(view.direction, 0);
-            const v = directionColumn(view.direction, 1);
-            const n = directionColumn(view.direction, 2);
+            const u = kddvReslice.axisDirection(view, 0);
+            const v = kddvReslice.axisDirection(view, 1);
+            const n = kddvReslice.axisDirection(view, 2);
             const [dimX, dimY, dimZ] = view.dimensions;
             const [spacingX, spacingY, spacingZ] = view.spacing;
-            // Верхний срез — первый ряд изображения у sagittal и coronal.
-            const topSlice = vectorAdd(view.origin, vectorScale(n, (dimZ - 1) * spacingZ));
+            const reverseSlices = kddvReslice.sliceIndexIncreasesSuperiorly(view);
+            const topSlice = reverseSlices ? vectorAdd(view.origin, vectorScale(n, (dimZ - 1) * spacingZ)) : view.origin;
+            const down = reverseSlices ? vectorScale(n, -1) : n;
             return [
-              addCpuMprFamily({orientation: 'axial', u, v, normal: n, first: view.origin,
+              addCpuMprFamily({orientation: 'axial', u, v, normal: down, first: topSlice, reverseSlices,
                 step: spacingZ, count: dimZ, columns: dimX, rows: dimY,
                 columnSpacing: spacingX, rowSpacing: spacingY}),
-              addCpuMprFamily({orientation: 'sagittal', u: v, v: vectorScale(n, -1),
+              addCpuMprFamily({orientation: 'sagittal', u: v, v: down,
                 normal: u, first: topSlice, step: spacingX, count: dimX,
                 columns: dimY, rows: dimZ, columnSpacing: spacingY, rowSpacing: spacingZ}),
-              addCpuMprFamily({orientation: 'coronal', u, v: vectorScale(n, -1),
+              addCpuMprFamily({orientation: 'coronal', u, v: down,
                 normal: v, first: topSlice, step: spacingY, count: dimY,
                 columns: dimX, rows: dimZ, columnSpacing: spacingX, rowSpacing: spacingZ}),
             ];
@@ -2115,7 +2172,8 @@ window.config = {
           const cpuMprPlane = (family, index) => {
             const volume = family.volume;
             if (family.orientation) {
-              return kddvReslice.axisAligned(volume, family.orientation, index);
+              const voxelIndex = family.reverseSlices ? family.count - 1 - index : index;
+              return kddvReslice.axisAligned(volume, family.orientation, voxelIndex);
             }
             return kddvReslice.plane(volume, {
               center: vectorAdd(family.first, vectorScale(family.normal,
@@ -2345,6 +2403,10 @@ window.config = {
             // пропорциональна объёму, поэтому меряем и платим её здесь, а не на
             // первой прокрутке с уже открытыми панелями.
             const assembleStarted = performance.now();
+            if (volume.voxelManager?.numberOfComponents === 1) {
+              kddvReslice.cacheMixedScalarSlices(volume, volume.imageIds.map(imageId =>
+                cornerstone.cache.getImage(imageId)?.getPixelData()));
+            }
             kddvReslice.geometry(volume);
             kddvLog(`cpu mpr volume ${source.imageIds.length} slices ` +
               `loaded=${loaded}/${total} range=[${range[0]}, ${range[1]}] ` +
@@ -2384,6 +2446,7 @@ window.config = {
           // SOP-инстансов и обнуляет наши плоскости (instances пустые).
           const cpuMprDisplaySet = (family, source) => ({
             displaySetInstanceUID: `${cpuMprScheme}:${family.key}`,
+            kddvCpuMprSourceUID: source.displaySetInstanceUID,
             SeriesInstanceUID: family.seriesInstanceUID,
             SeriesDescription: `MPR ${family.name} (CPU)`,
             SeriesNumber: source.SeriesNumber,
@@ -2451,21 +2514,26 @@ window.config = {
           };
           hangingProtocolService.addProtocol('mprCpu', cpuMprProtocol);
 
+          let cpuMprBuilding = false;
           commandsManager.registerCommand('DEFAULT', 'localOpenMprCpu', {
             commandFn: async () => {
+              if (cpuMprBuilding) return;
               const state = viewportGridService.getState();
               const activeViewport = state.viewports.get(state.activeViewportId);
               const displaySetInstanceUID = activeViewport?.displaySetInstanceUIDs?.[0];
               if (!displaySetInstanceUID) return;
               const source = displaySetService.getDisplaySetByUID(displaySetInstanceUID);
-              if (!source?.imageIds?.length) return;
+              if (!source?.imageIds?.length || source.kddvCpuMprSourceUID) return;
               const started = performance.now();
               let families;
+              cpuMprBuilding = true;
               try {
                 families = await buildCpuMprFamilies(source);
               } catch (error) {
                 kddvLog('cpu mpr failed: ' + (error?.message ?? error));
                 throw error;
+              } finally {
+                cpuMprBuilding = false;
               }
               kddvLog(`cpu mpr planes ${families.map(family =>
                 `${family.orientation}=${family.count}`).join(' ')} ` +
@@ -2503,6 +2571,20 @@ window.config = {
                 kddvLog('cpu mpr failed: ' + error.message);
                 throw error;
               });
+            },
+          });
+          commandsManager.registerCommand('DEFAULT', 'localOpenMpr', {
+            commandFn: async () => {
+              let method;
+              try {
+                method = await getMprMethod();
+              } catch {
+                servicesManager.services.uiNotificationService.show({
+                  title: 'MPR', message: 'Не удалось прочитать настройки MPR. Используйте F7 для CPU.', type: 'error',
+                });
+                return;
+              }
+              return commandsManager.runCommand(method === 'cpu' ? 'localOpenMprCpu' : 'localOpenMprGpu');
             },
           });
           // Отдельный бюджет для производных плоскостей; исходные DICOM-срезы
@@ -3075,7 +3157,7 @@ window.config = {
           document.addEventListener('keydown', onMprTab, true);
           this._unsubscriptions.push(() => document.removeEventListener('keydown', onMprTab, true));
           this._unsubscriptions.push(() => {
-            for (const name of ['localOpenMpr', 'localOpenMprCpu', 'localOpen3D',
+            for (const name of ['localOpenMpr', 'localOpenMprGpu', 'localOpenMprCpu', 'localOpen3D',
               'localToggleMprCrosshairs',
               'localNextMprProjection', 'localNextCommonProjection']) {
               delete commandsManager.getContext('DEFAULT')[name];
@@ -3194,8 +3276,7 @@ window.config = {
               'a', 'n', '[', ']'].includes(key.toLowerCase())))),
           {commandName: 'localOpen3D', label: 'Open 3D (F4)', keys: ['f4'], isEditable: true},
           {commandName: 'localOpenMpr', label: 'Open MPR (F2)', keys: ['f2'], isEditable: true},
-          // Временный вход в CPU-реформат: пока он рядом со старым MPR, старый
-          // путь не под угрозой. Когда картинка сойдётся, клавиши меняются.
+          // Прямой вход в CPU-реформат независимо от настройки F2.
           {commandName: 'localOpenMprCpu', label: 'Open MPR CPU (F7)', keys: ['f7'], isEditable: true},
           {commandName: 'localToggleMprCrosshairs', label: 'Toggle MPR Crosshairs (F3)',
             keys: ['f3'], isEditable: true},

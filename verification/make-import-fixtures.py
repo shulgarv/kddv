@@ -14,8 +14,8 @@ assert spec and spec.loader
 fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 target = Path(sys.argv[1])
-for name in ('directory', 'charset', 'mixed', 'invalid', 'directory-only', 'mpr', 'mpr-slab', 'two-series',
-            'service-series'):
+for name in ('directory', 'charset', 'mixed', 'invalid', 'directory-only', 'mpr', 'mpr-slab',
+            'mpr-superior', 'mpr-inferior', 'two-series', 'service-series'):
     (target / name).mkdir(parents=True, exist_ok=True)
 for instance in range(1, 4):
     (target / 'directory' / f'ct-{instance}.dcm').write_bytes(fixtures.image_bytes(instance=instance))
@@ -30,6 +30,19 @@ for instance in range(1, 65):
         1064 if (x - 32)**2 + (y - 32)**2 < 576 else 24
         for y in range(64) for x in range(64)])
     slab.save_as(target / 'mpr-slab' / f'ct-{instance:03d}.dcm')
+    # Intensity increases towards the head, independently of the stored IOP.
+    # Both sign conventions must put the brighter end at the top in F7.
+    for folder, iop, position in (
+            ('mpr-superior', [1, 0, 0, 0, 1, 0], [5, -11, 1.25 * instance]),
+            ('mpr-inferior', [0, 1, 0, 0.8, 0, 0.6], [5 - 0.75 * instance, -11, instance])):
+        ramp = pydicom.dcmread(io.BytesIO(fixtures.image_bytes(instance=instance)))
+        ramp.ImageOrientationPatient = iop
+        ramp.ImagePositionPatient = position
+        ramp.PixelSpacing = [0.8, 0.6]
+        ramp.SliceThickness = 1.25
+        ramp.PixelData = struct.pack('<4096H', *[920 + 5 * instance + x // 8 + y // 8
+                                               for y in range(64) for x in range(64)])
+        ramp.save_as(target / folder / f'ct-{instance:03d}.dcm')
     (target / 'two-series' / f'ct-{instance:03d}.dcm').write_bytes(fixtures.image_bytes(instance=instance))
     second = pydicom.dcmread(io.BytesIO(fixtures.image_bytes(instance=instance)))
     second.SeriesInstanceUID += '.2'

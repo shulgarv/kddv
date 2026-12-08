@@ -111,17 +111,20 @@ async function run(page, fixture) {
   const shifted = [], restored = [];
   for (const [i, id] of ids.entries()) {
     let state = initial[i], steps = 0;
+    // The asymmetric mpr-slab marker lies superior to the middle axial slice.
+    // Axial now starts at the superior end, so go backwards to reach it.
+    const firstDirection = i === 0 ? -1 : 1;
     await page.mouse.move(state.x, state.y);
     const wheel = async direction => {
       await page.mouse.wheel(0, 120 * direction);
       state = await snapshot(id, state.index + direction, state.serial);
     };
     do {
-      await wheel(1);
+      await wheel(firstDirection);
       steps++;
     } while (steps < 6 || (steps < maxSteps && state.checksum === initial[i].checksum));
     shifted.push(state);
-    for (let step = 0; step < steps; step++) await wheel(-1);
+    for (let step = 0; step < steps; step++) await wheel(-firstDirection);
     restored.push(state);
   }
   assert.deepEqual(await page.evaluate(() => window.__f7Test.errors), {}, 'Cornerstone F7 IMAGE_LOAD_ERROR');

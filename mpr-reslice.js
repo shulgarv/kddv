@@ -21,6 +21,28 @@
   // дочитался позже, вызови forget(volume).
   const completeArrays = new WeakMap();
 
+  // Cornerstone собирает плотный массив в тип первого среза. Декодер может
+  // выбрать разные типы для разных срезов одной серии: например Int8 для
+  // [-100, 120] и Uint8 для [140, 220]. Не дать HU переполниться при копировании.
+  function cacheMixedScalarSlices(volume, slices) {
+    const types = new Set(slices.flatMap(slice => slice ? [slice.constructor.name] : []));
+    if (types.size < 2) return; // однородный объём соберёт Cornerstone
+    const smallTypes = ['Int8Array', 'Uint8Array', 'Int16Array', 'Uint16Array', 'Float32Array'];
+    const signed = types.has('Int8Array') || types.has('Int16Array');
+    const unsigned16 = types.has('Uint16Array');
+    const Data = [...types].some(type => !smallTypes.includes(type)) ? Float64Array
+      : types.has('Float32Array') || (signed && unsigned16) ? Float32Array
+      : unsigned16 ? Uint16Array : Int16Array;
+    const [columns, rows, depth] = volume.dimensions;
+    const sliceSize = columns * rows;
+    const data = new Data(sliceSize * depth);
+    for (let z = 0; z < depth; z++) {
+      const slice = slices[z];
+      if (slice?.length === sliceSize) data.set(slice, z * sliceSize);
+    }
+    completeArrays.set(volume, data);
+  }
+
   // Массив вокселей объёма. У стримингового объёма cornerstone нет одного
   // массива: данные лежат по срезам в кэше изображений, поэтому getScalarData()
   // бросает «No scalar data available». Собрать их целиком умеет
@@ -57,13 +79,17 @@
     const dimensions = volume.dimensions ?? volume.imageData.getDimensions();
     const spacing = volume.spacing ?? volume.imageData.getSpacing();
     const origin = volume.origin ?? volume.imageData.getOrigin();
-    // direction — ортонормированные косинусы (row-major 3x3): world = origin +
-    // direction * (index * spacing). Обратное преобразование — транспонирование.
+    // Cornerstone/VTK хранит три оси вокселей подряд (column-major 3×3).
     const direction = volume.direction ?? volume.imageData.getDirection?.() ?? [1, 0, 0, 0, 1, 0, 0, 0, 1];
     const data = scalarData(volume);
     if (!data) throw new Error('kddvReslice: у объёма нет массива вокселей');
     return {dimensions, spacing, origin, direction, data};
   }
+
+  const axisDirection = (view, axis) => Array.from(view.direction.slice(3 * axis, 3 * axis + 3));
+  // В DICOM LPS положительный Z направлен к голове. Знак оси объёма
+  // зависит от исходного IOP, а не от InstanceNumber или порядка файлов.
+  const sliceIndexIncreasesSuperiorly = view => view.direction[8] > 0;
 
   // Мировые координаты → индексы вокселей (дробные).
   function worldToIndex(view, world) {
@@ -71,9 +97,9 @@
     const d = [world[0] - origin[0], world[1] - origin[1], world[2] - origin[2]];
     // D^T * d — потому что D ортонормированная.
     const local = [
-      direction[0] * d[0] + direction[3] * d[1] + direction[6] * d[2],
-      direction[1] * d[0] + direction[4] * d[1] + direction[7] * d[2],
-      direction[2] * d[0] + direction[5] * d[1] + direction[8] * d[2],
+      direction[0] * d[0] + direction[1] * d[1] + direction[2] * d[2],
+      direction[3] * d[0] + direction[4] * d[1] + direction[5] * d[2],
+      direction[6] * d[0] + direction[7] * d[1] + direction[8] * d[2],
     ];
     return [local[0] / spacing[0], local[1] / spacing[1], local[2] / spacing[2]];
   }
@@ -84,9 +110,9 @@
   function worldStepToIndexStep(view, vector) {
     const {spacing, direction} = view;
     const local = [
-      direction[0] * vector[0] + direction[3] * vector[1] + direction[6] * vector[2],
-      direction[1] * vector[0] + direction[4] * vector[1] + direction[7] * vector[2],
-      direction[2] * vector[0] + direction[5] * vector[1] + direction[8] * vector[2],
+      direction[0] * vector[0] + direction[1] * vector[1] + direction[2] * vector[2],
+      direction[3] * vector[0] + direction[4] * vector[1] + direction[5] * vector[2],
+      direction[6] * vector[0] + direction[7] * vector[1] + direction[8] * vector[2],
     ];
     return [local[0] / spacing[0], local[1] / spacing[1], local[2] / spacing[2]];
   }
@@ -137,13 +163,14 @@
         pixelData: view.data.subarray(k * sliceStride, (k + 1) * sliceStride),
       };
     }
+    // Первый ряд соответствует верхнему срезу независимо от направления Z объёма.
+    const reverse = sliceIndexIncreasesSuperiorly(view);
+    const firstRow = reverse ? (dimZ - 1) * sliceStride : 0;
+    const rowStep = reverse ? -sliceStride : sliceStride;
     if (orientation === 'sagittal') {
-      // Горизонталь — вдоль y (перед-зад), вертикаль — вдоль z: сверху голова,
-      // поэтому номер строки отсчитывается от последнего среза к первому.
-      // Другая раскладка поворачивает сагитталь на бок.
       const pixelData = new Data(dimZ * dimY);
       for (let row = 0; row < dimZ; row++) {
-        const sliceStart = (dimZ - 1 - row) * sliceStride + k;
+        const sliceStart = firstRow + row * rowStep + k;
         for (let column = 0; column < dimY; column++) {
           pixelData[row * dimY + column] = view.data[sliceStart + column * dimX];
         }
@@ -157,7 +184,7 @@
       // Горизонталь — вдоль x (лево-право), вертикаль — вдоль z, как у сагиттали.
       const pixelData = new Data(dimZ * dimX);
       for (let row = 0; row < dimZ; row++) {
-        const sliceStart = (dimZ - 1 - row) * sliceStride + k * dimX;
+        const sliceStart = firstRow + row * rowStep + k * dimX;
         for (let column = 0; column < dimX; column++) {
           pixelData[row * dimX + column] = view.data[sliceStart + column];
         }
@@ -239,6 +266,7 @@
     completeArrays.delete(volume);
   }
 
-  root.kddvReslice = {geometry, worldToIndex, worldStepToIndexStep, sampleTrilinear,
+  root.kddvReslice = {geometry, axisDirection, sliceIndexIncreasesSuperiorly, cacheMixedScalarSlices,
+    worldToIndex, worldStepToIndexStep, sampleTrilinear,
     axisAligned, axisMaxIndex, plane, range, blankSlices, forget};
 })(typeof globalThis !== 'undefined' ? globalThis : this);
