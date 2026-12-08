@@ -2013,6 +2013,351 @@ window.config = {
               });
             },
           });
+          // --- MPR без 3D-текстуры ------------------------------------------
+          // Плоскости строятся на CPU (mpr-reslice.js) и уходят во вьюпорт
+          // обычными срезами: драйвер получает только 2D-текстуры размером с
+          // окно, и аллокация на всю серию, которая вешала рендерер на Windows,
+          // здесь не появляется. Объём (массив вокселей) при этом в памяти уже
+          // есть — его собирает cornerstone.
+          //
+          // Семья плоскостей — одна ось реформата: направление обхода, шаг,
+          // размеры выхода и точка первого пикселя. В imageId лежат только ключ
+          // семьи и номер плоскости (kddv-mpr:<ключ>:<номер>), геометрия — в
+          // реестре ниже, поэтому imageId не пухнет от наклонной плоскости.
+          const cpuMprScheme = 'kddv-mpr';
+          const cpuMprFamilies = new Map();
+          const cpuMprVolumes = new Map();
+          const cpuMprDisplaySets = [];
+          let cpuMprFamilySequence = 0;
+
+          const vectorScale = (a, factor) => [a[0] * factor, a[1] * factor, a[2] * factor];
+          const vectorAdd = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+          // Столбец матрицы direction — ось вокселей в мировых координатах.
+          const directionColumn = (direction, axis) =>
+            [direction[axis], direction[3 + axis], direction[6 + axis]];
+
+          // Точка первого пикселя плоскости номер index: шаг вдоль нормали.
+          const cpuMprPlaneOrigin = (family, index) =>
+            vectorAdd(family.first, vectorScale(family.normal, index * family.step));
+
+          const addCpuMprFamily = family => {
+            const key = String(++cpuMprFamilySequence);
+            const record = {...family, key};
+            cpuMprFamilies.set(key, record);
+            return record;
+          };
+
+          // Три осевые семьи из геометрии объёма. Горизонталь плоскости идёт по
+          // columns, вертикаль по rows: у сагиттали по горизонтали z, у
+          // коронали тоже z, поэтому их межпиксельный шаг — z-шаг объёма.
+          const cpuMprAxisFamilies = view => {
+            const u = directionColumn(view.direction, 0);
+            const v = directionColumn(view.direction, 1);
+            const normal = directionColumn(view.direction, 2);
+            const [dimX, dimY, dimZ] = view.dimensions;
+            const [spacingX, spacingY, spacingZ] = view.spacing;
+            return [
+              addCpuMprFamily({orientation: 'axial', u, v, normal, first: view.origin,
+                step: spacingZ, count: dimZ, columns: dimX, rows: dimY,
+                columnSpacing: spacingX, rowSpacing: spacingY}),
+              addCpuMprFamily({orientation: 'sagittal', u: normal, v, normal: u,
+                first: view.origin, step: spacingX, count: dimX,
+                columns: dimZ, rows: dimY, columnSpacing: spacingZ, rowSpacing: spacingY}),
+              addCpuMprFamily({orientation: 'coronal', u: normal, v: u, normal: v,
+                first: view.origin, step: spacingY, count: dimY,
+                columns: dimZ, rows: dimX, columnSpacing: spacingZ, rowSpacing: spacingX}),
+            ];
+          };
+
+          const cpuMprImageId = (family, index) => `${cpuMprScheme}:${family.key}:${index}`;
+
+          // Пиксели плоскости: осевые берутся выборкой с шагом, наклонные —
+          // трилинейной интерполяцией по произвольной плоскости.
+          const cpuMprPlane = (family, index) => {
+            const volume = family.volume;
+            if (family.orientation) {
+              return kddvReslice.axisAligned(volume, family.orientation, index);
+            }
+            return kddvReslice.plane(volume, {
+              center: vectorAdd(family.first, vectorScale(family.normal,
+                (index + (family.count - 1) / 2) * family.step)),
+              axisU: family.u, axisV: family.v,
+              columns: family.columns, rows: family.rows,
+              columnSpacing: family.columnSpacing, rowSpacing: family.rowSpacing,
+            });
+          };
+
+          // Загрузчик cornerstone: imageId → изображение-срез. Изображение
+          // собирается из того же кэша вокселей, который держит объём, поэтому
+          // отдельной копии нет.
+          const loadCpuMprPlane = imageId => {
+            const [, key, indexText] = imageId.split(':');
+            const family = cpuMprFamilies.get(key);
+            const promise = new Promise((resolve, reject) => {
+              if (!family) {
+                reject(new Error(`Unknown CPU MPR plane family in ${imageId}`));
+                return;
+              }
+              const index = Math.max(0, Math.min(Number(indexText), family.count - 1));
+              try {
+                const plane = cpuMprPlane(family, index);
+                resolve({
+                  imageId,
+                  color: false,
+                  columns: plane.columns,
+                  rows: plane.rows,
+                  // width/height/numberOfComponents и imageFrame нужны
+                  // cornerstone: сразу после загрузки он заводит поверх
+                  // пикселей VoxelManager и чистит imageFrame.pixelData.
+                  width: plane.columns,
+                  height: plane.rows,
+                  numberOfComponents: 1,
+                  imageFrame: {pixelData: plane.pixelData},
+                  getPixelData: () => plane.pixelData,
+                  minPixelValue: family.scalarRange[0],
+                  maxPixelValue: family.scalarRange[1],
+                  slope: 1,
+                  intercept: 0,
+                  windowCenter: family.voi.windowCenter,
+                  windowWidth: family.voi.windowWidth,
+                  voiLUTFunction: family.voi.voiLUTFunction,
+                  columnPixelSpacing: plane.columnPixelSpacing,
+                  rowPixelSpacing: plane.rowPixelSpacing,
+                  invert: false,
+                  numberOfComponents: 1,
+                  dataType: plane.pixelData instanceof Float32Array ? 'Float32' : 'Int16',
+                  sizeInBytes: plane.pixelData.byteLength,
+                });
+              } catch (error) {
+                reject(error);
+              }
+            });
+            return {promise};
+          };
+          cornerstone.imageLoader.registerImageLoader(cpuMprScheme, loadCpuMprPlane);
+
+          // Метаданные для наших imageId. Без них stack-вьюпорт не знает
+          // геометрию среза: ориентацию, положение, шаг пикселя и окно.
+          const cpuMprMetadataProvider = (type, imageId) => {
+            if (typeof imageId !== 'string' || !imageId.startsWith(cpuMprScheme + ':')) return;
+            const [, key, indexText] = imageId.split(':');
+            const family = cpuMprFamilies.get(key);
+            if (!family) return;
+            const index = Number(indexText);
+            if (type === 'imagePlaneModule') {
+              return {
+                frameOfReferenceUID: family.frameOfReferenceUID,
+                rows: family.rows,
+                columns: family.columns,
+                imageOrientationPatient: [...family.u, ...family.v],
+                imagePositionPatient: cpuMprPlaneOrigin(family, index),
+                pixelSpacing: [family.rowSpacing, family.columnSpacing],
+                sliceThickness: family.step,
+                spacingBetweenSlices: family.step,
+              };
+            }
+            if (type === 'imagePixelModule') {
+              return {
+                bitsAllocated: 16, bitsStored: 16, highBit: 15, pixelRepresentation: 1,
+                samplesPerPixel: 1, photometricInterpretation: 'MONOCHROME2',
+              };
+            }
+            if (type === 'generalSeriesModule') {
+              return {modality: family.modality,
+                seriesInstanceUID: family.seriesInstanceUID,
+                frameOfReferenceUID: family.frameOfReferenceUID};
+            }
+            if (type === 'generalImageModule') return {instanceNumber: index + 1};
+            if (type === 'voiLutModule') return family.voi;
+          };
+          // Высокий приоритет: провайдеры DICOM видят такой imageId впервые.
+          cornerstone.metaData.addProvider(cpuMprMetadataProvider, 10000);
+
+          // Окно берём у исходной серии: иначе каждый срез открывался бы со
+          // своим диапазоном и картинка мигала при прокрутке.
+          const cpuMprVoi = (cornerstone, sourceImageId, scalarRange) => {
+            const voi = cornerstone.metaData.get('voiLutModule', sourceImageId);
+            const pick = value => Array.isArray(value) ? value[0] : value;
+            const windowCenter = Number(pick(voi?.windowCenter));
+            const windowWidth = Number(pick(voi?.windowWidth));
+            if (Number.isFinite(windowCenter) && Number.isFinite(windowWidth) && windowWidth > 0) {
+              return {windowCenter, windowWidth, voiLUTFunction: voi?.VOILUTFunction ?? 'LINEAR'};
+            }
+            return {windowCenter: (scalarRange[0] + scalarRange[1]) / 2,
+              windowWidth: Math.max(1, scalarRange[1] - scalarRange[0]), voiLUTFunction: 'LINEAR'};
+          };
+
+          // Объём для реслайса: тот же стриминговый загрузчик, что и у MPR, но
+          // без вьюпорта — значит и без 3D-текстуры. Воксели собираются в
+          // массивы только когда их попросит реслайс.
+          const loadCpuMprVolume = async source => {
+            const cached = cpuMprVolumes.get(source.SeriesInstanceUID);
+            if (cached) return cached;
+            const started = performance.now();
+            const volumeId = `cornerstoneStreamingImageVolume:kddv-mpr:${source.SeriesInstanceUID}`;
+            const volume = await cornerstone.volumeLoader.createAndCacheVolume(volumeId,
+              {imageIds: source.imageIds});
+            await volume.load();
+            const entry = {volume, volumeId};
+            cpuMprVolumes.set(source.SeriesInstanceUID, entry);
+            kddvLog(`cpu mpr volume ${source.imageIds.length} slices in ` +
+              `${Math.round(performance.now() - started)} ms`);
+            return entry;
+          };
+
+          const buildCpuMprFamilies = async source => {
+            const {volume} = await loadCpuMprVolume(source);
+            const view = kddvReslice.geometry(volume);
+            const scalarRange = volume.voxelManager?.getRange?.() ?? [0, 1];
+            const voi = cpuMprVoi(cornerstone, source.imageIds[0], scalarRange);
+            const frameOfReferenceUID = cornerstone.metaData.get('imagePlaneModule',
+              source.imageIds[0])?.frameOfReferenceUID;
+            const families = cpuMprAxisFamilies(view);
+            for (const family of families) {
+              family.volume = volume;
+              family.scalarRange = scalarRange;
+              family.voi = voi;
+              family.modality = source.Modality ?? 'CT';
+              family.frameOfReferenceUID = frameOfReferenceUID;
+              family.seriesInstanceUID = `kddv-mpr-${source.SeriesInstanceUID}-${family.key}`;
+              family.imageIds = Array.from({length: family.count},
+                (unused, index) => cpuMprImageId(family, index));
+              family.name = family.orientation;
+            }
+            return families;
+          };
+
+          // Набор собирается с нуля, без копирования полей исходного: у того есть
+          // load() и instances, через которые OHIF заново выводит imageIds из
+          // SOP-инстансов и обнуляет наши плоскости (instances пустые).
+          const cpuMprDisplaySet = (family, source) => ({
+            displaySetInstanceUID: `${cpuMprScheme}:${family.key}`,
+            SeriesInstanceUID: family.seriesInstanceUID,
+            SeriesDescription: `MPR ${family.name} (CPU)`,
+            SeriesNumber: source.SeriesNumber,
+            SeriesDate: source.SeriesDate,
+            SeriesTime: source.SeriesTime,
+            StudyInstanceUID: source.StudyInstanceUID,
+            Modality: source.Modality,
+            // OHIF выбирает компонент вьюпорта по обработчику SOP-класса: без
+            // этого поля панель считает набор неотображаемым.
+            SOPClassHandlerId: source.SOPClassHandlerId,
+            SOPClassUID: source.SOPClassUID,
+            sopClassUids: source.sopClassUids,
+            FrameOfReferenceUID: family.frameOfReferenceUID,
+            imageIds: family.imageIds,
+            instances: [],
+            images: [],
+            numImageFrames: family.count,
+            isMultiFrame: false,
+            isReconstructable: false,
+            isDerived: true,
+            isDerivedWithSource: true,
+            madeInClient: true,
+            unsupported: false,
+          });
+
+          // Протокол: три stack-вьюпорта, каждый листает свою семью плоскостей.
+          // stack, а не volume, — это и есть весь смысл: cornerstone не создаёт
+          // 3D-текстуру, а показывает готовый срез.
+          const cpuMprProtocol = {
+            id: 'mprCpu',
+            name: 'MPR CPU 1x3',
+            locked: true,
+            protocolMatchingRules: [],
+            displaySetSelectors: {
+              axialPlane: {seriesMatchingRules: []},
+              sagittalPlane: {seriesMatchingRules: []},
+              coronalPlane: {seriesMatchingRules: []},
+            },
+            stages: [{
+              name: 'MPR 1x3 CPU',
+              viewportStructure: {
+                layoutType: 'grid',
+                properties: {
+                  rows: 1,
+                  columns: 3,
+                  layoutOptions: [
+                    {x: 0, y: 0, width: 1 / 3, height: 1},
+                    {x: 1 / 3, y: 0, width: 1 / 3, height: 1},
+                    {x: 2 / 3, y: 0, width: 1 / 3, height: 1},
+                  ],
+                },
+              },
+              viewports: ['axial', 'sagittal', 'coronal'].map(orientation => ({
+                viewportOptions: {
+                  viewportId: `mprc-${orientation}`,
+                  toolGroupId: 'mpr',
+                  viewportType: 'stack',
+                  initialImageOptions: {preset: 'middle'},
+                  syncGroups: [{type: 'voi', id: 'mpr', source: true, target: true,
+                    options: {syncColormap: true}}],
+                },
+                displaySets: [{id: `${orientation}Plane`, matchedDisplaySetsIndex: 0}],
+              })),
+            }],
+          };
+          hangingProtocolService.addProtocol('mprCpu', cpuMprProtocol);
+
+          commandsManager.registerCommand('DEFAULT', 'localOpenMprCpu', {
+            commandFn: async () => {
+              const state = viewportGridService.getState();
+              const activeViewport = state.viewports.get(state.activeViewportId);
+              const displaySetInstanceUID = activeViewport?.displaySetInstanceUIDs?.[0];
+              if (!displaySetInstanceUID) return;
+              const source = displaySetService.getDisplaySetByUID(displaySetInstanceUID);
+              if (!source?.imageIds?.length) return;
+              const started = performance.now();
+              const families = await buildCpuMprFamilies(source);
+              kddvLog(`cpu mpr planes ${families.map(family =>
+                `${family.orientation}=${family.count}`).join(' ')} ` +
+                `in ${Math.round(performance.now() - started)} ms`);
+              // Прошлые наборы убираем: иначе каждая F7 добавляет три серии.
+              for (const uid of cpuMprDisplaySets.splice(0)) {
+                displaySetService.deleteDisplaySet(uid);
+              }
+              const displaySets = families.map(family => cpuMprDisplaySet(family, source));
+              displaySetService.addDisplaySets(...displaySets);
+              // OHIF выводит imageIds стека из SOP-инстансов набора и перезаписывает
+              // поле, если в своём кеше ничего нет. Наши плоскости инстансов не
+              // имеют, поэтому кладём их в кеш сервиса заранее — тогда перезаписи
+              // не будет, а вьюпорт получит ровно эти imageIds.
+              const cacheService = servicesManager.services.cornerstoneCacheService;
+              for (const displaySet of displaySets) {
+                cacheService?.stackImageIds?.set(displaySet.displaySetInstanceUID,
+                  displaySet.imageIds);
+              }
+              kddvLog('cpu mpr display sets ' + displaySets.map(displaySet =>
+                `${displaySet.displaySetInstanceUID}:${displaySet.imageIds.length}`).join(' '));
+              cpuMprDisplaySets.push(...displaySets.map(displaySet => displaySet.displaySetInstanceUID));
+              const {activeStudyUID} = hangingProtocolService.getState();
+              const selectorMap = {};
+              families.forEach((family, index) => {
+                selectorMap[`${activeStudyUID}:${family.orientation}Plane:0`] =
+                  [displaySets[index].displaySetInstanceUID];
+              });
+              commonLayout = false;
+              mprOneUpViewports = null;
+              return Promise.resolve(hangingProtocolService.setProtocol('mprCpu', {
+                stageIndex: 0,
+                displaySetSelectorMap: selectorMap,
+              })).catch(error => {
+                kddvLog('cpu mpr failed: ' + error.message);
+                throw error;
+              });
+            },
+          });
+          this._unsubscriptions.push(() => {
+            cornerstone.imageLoader.registerImageLoader(cpuMprScheme, undefined);
+            cornerstone.metaData.removeProvider(cpuMprMetadataProvider);
+            hangingProtocolService.protocols.delete('mprCpu');
+            for (const uid of cpuMprDisplaySets.splice(0)) {
+              displaySetService.deleteDisplaySet(uid);
+            }
+            cpuMprFamilies.clear();
+            cpuMprVolumes.clear();
+          });
+
           // The volume3d renderer and the only3D protocol ship with the build but
           // no control reached them after the toolbar was removed. Open a single
           // 3D viewport for the active series, like localOpenMpr does for MPR.
@@ -2162,7 +2507,8 @@ window.config = {
           document.addEventListener('keydown', onMprTab, true);
           this._unsubscriptions.push(() => document.removeEventListener('keydown', onMprTab, true));
           this._unsubscriptions.push(() => {
-            for (const name of ['localOpenMpr', 'localOpen3D', 'localToggleMprCrosshairs',
+            for (const name of ['localOpenMpr', 'localOpenMprCpu', 'localOpen3D',
+              'localToggleMprCrosshairs',
               'localNextMprProjection', 'localNextCommonProjection']) {
               delete commandsManager.getContext('DEFAULT')[name];
             }
@@ -2280,6 +2626,9 @@ window.config = {
               'a', 'n', '[', ']'].includes(key.toLowerCase())))),
           {commandName: 'localOpen3D', label: 'Open 3D (F4)', keys: ['f4'], isEditable: true},
           {commandName: 'localOpenMpr', label: 'Open MPR (F2)', keys: ['f2'], isEditable: true},
+          // Временный вход в CPU-реформат: пока он рядом со старым MPR, старый
+          // путь не под угрозой. Когда картинка сойдётся, клавиши меняются.
+          {commandName: 'localOpenMprCpu', label: 'Open MPR CPU (F7)', keys: ['f7'], isEditable: true},
           {commandName: 'localToggleMprCrosshairs', label: 'Toggle MPR Crosshairs (F3)',
             keys: ['f3'], isEditable: true},
           {commandName: 'setToolActive', commandOptions: {toolName: 'StackScroll'},

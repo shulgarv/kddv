@@ -247,8 +247,32 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 `Int16Array` за ~14 мс на 16x1024x1024 и кеширует его у себя. Проверено: значения
 совпадают с пикселями срезов в кэше. `getRange()` даёт min/max сразу.
 
-Что осталось до переключения: `imageLoader` на схеме `kddv-mpr`, свой протокол
-на stack-вьюпортах, перекрестье и slab (`T`) на CPU.
+Путь собран целиком и работает с `F7` (старый `F2` не тронут):
+`imageLoader` на схеме `kddv-mpr`, метаданные срезов (`imagePlaneModule`,
+`imagePixelModule`, `generalSeriesModule`, `voiLutModule`), три набора со
+стеком плоскостей и протокол `mprCpu` на stack-вьюпортах. Объём создаётся тем
+же стриминговым загрузчиком, но без volume-вьюпорта, поэтому 3D-текстуры не
+возникает вовсе (проверено перехватом `texStorage3D`/`texImage3D`: ноль вызовов).
+
+Три вещи, без которых OHIF не показывал наши плоскости, — на будущее, они не
+очевидны из кода:
+
+- `SOPClassHandlerId` у набора: по нему выбирается компонент вьюпорта, без него
+  «Viewport Not Supported Yet»;
+- `stackImageIds` в `cornerstoneCacheService`: OHIF выводит imageIds стека из
+  SOP-инстансов и перезаписывает поле набора, если в кеше пусто, — наши наборы
+  инстансов не имеют;
+- `width`, `height`, `numberOfComponents` и `imageFrame` у изображения:
+  `ensureVoxelManager` в cornerstone сразу после загрузки заводит VoxelManager и
+  обращается к `imageFrame.pixelData`.
+
+Прокрутка после кеша собранного массива — 1–3 мс на плоскость (до кеша было
+340 мс: `getCompleteScalarDataArray()` не кеширует результат и собирает массив
+заново на каждую загрузку изображения).
+
+Осталось: перекрестье и наклонные плоскости (нужен `plane()` вместо
+`axisAligned` + поворот осей), slab/MIP (`T`) на CPU, перенос горячих клавиш с
+`F2` на новый путь и удаление старого volume-MPR.
 
 Отдельно проверен встроенный путь cornerstone: `setConfiguration({rendering:
 {useGenericViewport: true}})` действительно пересоздаёт вьюпорты как
