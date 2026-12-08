@@ -2212,22 +2212,28 @@ window.config = {
             }
             return [0, 0];
           };
-          // load() возвращается раньше, чем данные ложатся в массив вокселей: на
-          // большой серии там ещё выделенный нулевой буфер, и getRange() тоже
-          // [0, 0]. Единственный признак готовности — ненулевые воксели; пока
-          // массив весь в нулях, плоскости вышли бы однотонными и осели бы в
-          // кеше изображений. Ждём по времени: сборка массива не бесплатна.
+          // load() возвращается через считанные миллисекунды, а срезы ложатся в
+          // массив вокселей ещё несколько секунд (на 341-срезовой серии около
+          // 4,5 с). Пока пустые срезы есть, сагитталь и корональ вышли бы с
+          // серым прямоугольником на незаполненной части, и этот частичный
+          // массив осел бы в кеше навсегда. Заполнение идёт монотонно, поэтому
+          // ждём, пока пустых не останется, и прекращаем ждать, если их число
+          // перестало падать — оставшиеся пустыми и останутся (воздух по краям).
           const waitForVolumeVoxels = async volume => {
-            let sampled = kddvReslice.sampledRange(volume);
-            const deadline = performance.now() + 15000;
-            let attempts = 0;
-            while (sampled.min === 0 && sampled.max === 0 && performance.now() < deadline) {
-              await new Promise(resolve => setTimeout(resolve, 150));
+            const deadline = performance.now() + 60000;
+            let blank = kddvReslice.blankSlices(volume);
+            let stalled = 0;
+            let waits = 0;
+            while (blank > 0 && performance.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, 200));
               kddvReslice.forget(volume);
-              sampled = kddvReslice.sampledRange(volume);
-              attempts += 1;
+              const next = kddvReslice.blankSlices(volume);
+              stalled = next < blank ? 0 : stalled + 1;
+              blank = next;
+              waits += 1;
+              if (stalled >= 10) break;
             }
-            return {meta: volumeRange(volume), sampled, attempts};
+            return {range: volumeRange(volume), blank, waits};
           };
 
           // Объём для реслайса: тот же стриминговый загрузчик, что и у MPR, но
@@ -2242,14 +2248,11 @@ window.config = {
               {imageIds: source.imageIds});
             await volume.load();
             // Срезы дочитываются и раскладываются по массиву после load().
-            // Пока объём пуст, плоскости вышли бы однотонными, а их изображения
-            // уже осели бы в кеше — поэтому ждём настоящий диапазон значений.
-            const {meta, sampled, attempts} = await waitForVolumeVoxels(volume);
+            const {range, blank, waits} = await waitForVolumeVoxels(volume);
             const entry = {volume, volumeId};
             cpuMprVolumes.set(source.SeriesInstanceUID, entry);
             kddvLog(`cpu mpr volume ${source.imageIds.length} slices ` +
-              `range=[${meta[0]}, ${meta[1]}] voxels=[${sampled.min}, ${sampled.max}] ` +
-              `waits=${attempts} in ` +
+              `range=[${range[0]}, ${range[1]}] blank=${blank} waits=${waits} in ` +
               `${Math.round(performance.now() - started)} ms`);
             return entry;
           };

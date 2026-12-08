@@ -181,16 +181,19 @@ check('a streaming volume is read through getCompleteScalarDataArray',
     [...data.slice(0, dimX * dimY)].join());
 
 // --- voxel readiness -------------------------------------------------------
-check('sampledRange sees every value of a varying volume',
-  reslice.sampledRange(volume).min === Math.min(...volume.data) &&
-  reslice.sampledRange(volume).max === Math.max(...volume.data));
+check('a filled volume has no blank slices', reslice.blankSlices(volume) === 0);
 
-// A volume whose slices have not been copied in yet is all zeros: that is what
-// makes a plane look uniform, so it has to be distinguishable from real data.
+// Срезы ложатся в массив по одному уже после load(): пока их нет, там нули, и
+// плоскости вышли бы с серым прямоугольником на незаполненной части.
 const emptyVolume = {...volume, voxelManager: {
   getCompleteScalarDataArray: () => new Int16Array(volume.data.length)}};
-check('sampledRange reports a not-yet-filled volume as constant',
-  reslice.sampledRange(emptyVolume).min === 0 && reslice.sampledRange(emptyVolume).max === 0);
+check('an unfilled volume reports all slices blank',
+  reslice.blankSlices(emptyVolume) === volume.dimensions[2]);
+
+// Массив короче заявленного размера — это тоже «не готово», а не «заполнено».
+const shortVolume = {...volume, voxelManager: {
+  getCompleteScalarDataArray: () => new Int16Array(volume.data.length - 1)}};
+check('a short array counts as not ready', reslice.blankSlices(shortVolume) === Infinity);
 
 // --- misc ------------------------------------------------------------------
 const floatVolume = makeVolume({Data: Float32Array});
