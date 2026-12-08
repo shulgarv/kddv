@@ -2574,6 +2574,9 @@ window.config = {
             // Список растёт на всю серию; чистим на границе, повторная
             // подгрузка уже закешированного отсекается проверкой ниже.
             if (prefetchedImageIds.size > 4000) prefetchedImageIds.clear();
+            // Плоскости CPU-MPR строятся за 1-3 мс из уже прочитанных вокселей:
+            // подгружать их впрок нечего, а память они займут.
+            if (imageIds[index]?.startsWith(cpuMprScheme + ':')) return;
             for (let offset = -PREFETCH_BEHIND; offset <= PREFETCH_AHEAD; offset += 1) {
               if (offset === 0) continue;
               const imageId = imageIds[index + offset];
