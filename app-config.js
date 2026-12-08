@@ -2524,6 +2524,119 @@ window.config = {
                 `around ${index}`);
             }
           };
+          // Заливка всей серии в кеш. Окно соседей прогревает только то, куда
+          // вот-вот поедешь, и лаг всё равно виден на первых тактах — пока
+          // прочитается первый десяток срезов. Дешевле один раз прочитать файлы
+          // в фоне: серия 343x512x512 занимает ~180 МБ при лимите кеша 3 ГБ, а
+          // чтение идёт с приоритетом prefetch, то есть видимый срез всё равно
+          // грузится первым.
+          // Три одновременных чтения — намеренно мало: на Windows за каждым
+          // файлом стоит антивирус, и десятки параллельных чтений превращают
+          // заливку в ту же очередь, из-за которой всё и тормозило.
+          const FILL_CONCURRENCY = 3;
+          const FILL_START_DELAY_MS = 1000;
+          const FILL_CACHE_SHARE = 0.6;
+          // Поколение отменяет заливку, если серию сменили: воркеры сравнивают
+          // своё поколение с текущим и выходят.
+          let fillGeneration = 0;
+          let fillTimer = null;
+          const estimatedSeriesBytes = imageIds => {
+            if (!imageIds.length) return 0;
+            let pixel = null;
+            try {
+              pixel = cornerstone.metaData.get('imagePixelModule', imageIds[0]);
+            } catch {
+              pixel = null;
+            }
+            const rows = pixel?.rows || 512;
+            const columns = pixel?.columns || 512;
+            const bytesPerVoxel = (pixel?.bitsAllocated ?? 16) / 8;
+            return imageIds.length * rows * columns * bytesPerVoxel;
+          };
+          const fillCache = async viewport => {
+            const imageIds = viewport?.getImageIds?.();
+            if (!imageIds?.length) return;
+            const generation = ++fillGeneration;
+            const estimated = estimatedSeriesBytes(imageIds);
+            const cacheMax = cornerstone.cache.getMaxCacheSize?.() ?? Infinity;
+            if (estimated > cacheMax * FILL_CACHE_SHARE) {
+              kddvLog(`cache fill skipped: series ~${Math.round(estimated / 1048576)} MB ` +
+                `of ${Math.round(cacheMax / 1048576)} MB cache`);
+              return;
+            }
+            const index = viewport.getCurrentImageIdIndex?.() ?? 0;
+            // Вперёд от текущего среза, затем назад: листают обычно вперёд.
+            const order = [];
+            for (let i = index + 1; i < imageIds.length; i += 1) order.push(imageIds[i]);
+            for (let i = index - 1; i >= 0; i -= 1) order.push(imageIds[i]);
+            let cursor = 0;
+            const started = Date.now();
+            let loaded = 0;
+            let cached = 0;
+            const worker = async () => {
+              while (generation === fillGeneration && cursor < order.length) {
+                const imageId = order[cursor];
+                cursor += 1;
+                // Уже в памяти или уже грузится (окном соседей или самим
+                // просмотром) — повторный запрос не нужен.
+                if (cornerstone.cache.getImageLoadObject(imageId)) {
+                  cached += 1;
+                  continue;
+                }
+                try {
+                  await cornerstone.imageLoader.loadAndCacheImage(imageId, {
+                    requestType: 'prefetch',
+                  });
+                  loaded += 1;
+                } catch {
+                  // Битый файл не должен останавливать заливку остальных.
+                }
+              }
+            };
+            kddvLog(`cache fill start n=${order.length} ` +
+              `~${Math.round(estimated / 1048576)} MB from ${index}`);
+            await Promise.all(Array.from({length: FILL_CONCURRENCY}, worker));
+            if (generation === fillGeneration) {
+              kddvLog(`cache fill done loaded=${loaded} cached=${cached} ` +
+                `of ${order.length} in ${Date.now() - started} ms`);
+            }
+          };
+          // Подпись серии (сколько срезов и первый imageId): заливка нужна одна
+          // на серию, а VIEWPORT_DATA_CHANGED летит и на смену раскладки, и на
+          // каждую пересборку панели.
+          let fillSignature = null;
+          let fillWaits = 0;
+          const scheduleFill = ({viewportId} = {}) => {
+            clearTimeout(fillTimer);
+            // Заливаем ту панель, о которой сообщил сервис: активной может быть
+            // и панель CPU-MPR, а заливать надо серию, из которой её нарезали.
+            const targetId = viewportId ?? viewportGridService.getState().activeViewportId;
+            fillTimer = setTimeout(() => {
+              fillTimer = null;
+              const viewport = cornerstoneViewportService.getCornerstoneViewport(targetId);
+              const imageIds = viewport?.getImageIds?.();
+              if (!imageIds?.length) {
+                // Режим вошёл раньше, чем открылась серия: ждём срезов, но не
+                // бесконечно, иначе таймер останется крутиться у пустого окна.
+                if (fillWaits < 25) {
+                  fillWaits += 1;
+                  scheduleFill();
+                }
+                return;
+              }
+              // Панели CPU-MPR нарезаны из этой же серии за 1-3 мс: заливка их
+              // не ускорит, а память займёт (343 плоскости на проекцию).
+              if (imageIds[0].startsWith(cpuMprScheme + ':')) return;
+              fillWaits = 0;
+              const signature = imageIds.length + ':' + imageIds[0];
+              if (signature === fillSignature) return;
+              fillSignature = signature;
+              fillCache(viewport).catch(error => {
+                kddvLog('cache fill failed: ' + (error?.message ?? error));
+              });
+            }, FILL_START_DELAY_MS);
+          };
+          scheduleFill();
           const prefetchWatched = new WeakSet();
           // Подгрузка запускается только когда прокрутка замерла: на быстрой
           // серии тиков чтение 12 соседних файлов на каждый забирает диск, и
@@ -2558,12 +2671,19 @@ window.config = {
           };
           const {unsubscribe: stopPrefetchWatch} = cornerstoneViewportService.subscribe(
             cornerstoneViewportService.EVENTS.VIEWPORT_DATA_CHANGED, watchPrefetch);
+          // Смена серии — новый набор срезов: заливка прежней серии больше не
+          // нужна, а новая начинается с той же паузы, что и вход в режим.
+          const {unsubscribe: stopFillOnChange} = cornerstoneViewportService.subscribe(
+            cornerstoneViewportService.EVENTS.VIEWPORT_DATA_CHANGED, scheduleFill);
 
           this._unsubscriptions.push(() => {
             cornerstone.imageLoader.registerImageLoader(cpuMprScheme, undefined);
             stopFastScroll();
             stopPrefetchWatch();
+            stopFillOnChange();
+            fillGeneration += 1;
             clearTimeout(prefetchTimer);
+            clearTimeout(fillTimer);
             prefetchedImageIds.clear();
             cornerstone.metaData.removeProvider(cpuMprMetadataProvider);
             hangingProtocolService.protocols.delete('mprCpu');
