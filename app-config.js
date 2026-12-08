@@ -2143,6 +2143,8 @@ window.config = {
                   performance.now() - started);
                 resolve({
                   imageId,
+                  // Реслайс уже готов целиком: progressive loader ждёт этот статус.
+                  imageQualityStatus: cornerstone.Enums.ImageQualityStatus.FULL_RESOLUTION,
                   color: false,
                   columns: plane.columns,
                   rows: plane.rows,

@@ -328,6 +328,13 @@ KDDV_SITE=$PWD/www ./result/bin/kddv-local &      # или: nix run .#kddv-local
 node verification/test-mpr-reslice.cjs
 ```
 
+Загрузка и отрисовка `F7`: запустить `node verification/test-f7-image-quality.cjs
+<каталог mpr-slab из make-import-fixtures.py>` с настройками Playwright ниже.
+Тест проверяет отсутствие `IMAGE_LOAD_ERROR` от Cornerstone, размеры и шаг
+пикселей трёх плоскостей, рендер новых кадров и возврат при прокрутке колесом.
+Готовый `kddv-mpr` кадр помечается `ImageQualityStatus.FULL_RESOLUTION`:
+без этого progressive loader сообщает `Couldn't decode` даже при отрисовке.
+
 Кеш `F7`: сгенерировать `verification/make-large-volume-fixture.py
 <output.zip> ramp 341`, распаковать архив в отдельный каталог и запустить
 `node verification/test-cpu-mpr-cache.cjs <каталог>` с настройками Playwright.
