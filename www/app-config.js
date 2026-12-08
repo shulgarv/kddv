@@ -2184,6 +2184,12 @@ window.config = {
             if (!family) return;
             const index = Number(indexText);
             if (type === 'imagePlaneModule') {
+              // Кроме DICOM-полей нужны производные: метаданные, отданные
+              // провайдером, cornerstone не нормализует — getImagePlaneModule
+              // ищет ровно эти имена и, не найдя, подставляет шаг 1 мм и
+              // стандартные косинусы (usingDefaultValues: true). С шагом 1
+              // сагитталь и корональ рисуются квадратным пикселем, и срез
+              // выглядит сплюснутым: 512x343 вместо 206x171 мм.
               return {
                 frameOfReferenceUID: family.frameOfReferenceUID,
                 rows: family.rows,
@@ -2191,6 +2197,12 @@ window.config = {
                 imageOrientationPatient: [...family.u, ...family.v],
                 imagePositionPatient: cpuMprPlaneOrigin(family, index),
                 pixelSpacing: [family.rowSpacing, family.columnSpacing],
+                rowPixelSpacing: family.rowSpacing,
+                columnPixelSpacing: family.columnSpacing,
+                // rowCosines — направление строки (растёт индекс столбца), это
+                // первые три числа IOP; columnCosines — вторые три.
+                rowCosines: [...family.u],
+                columnCosines: [...family.v],
                 sliceThickness: family.step,
                 spacingBetweenSlices: family.step,
               };
@@ -2245,21 +2257,35 @@ window.config = {
           // массив осел бы в кеше навсегда. Заполнение идёт монотонно, поэтому
           // ждём, пока пустых не останется, и прекращаем ждать, если их число
           // перестало падать — оставшиеся пустыми и останутся (воздух по краям).
+          // Готовность считаем по кешу изображений, а не по массиву вокселей.
+          // getCompleteScalarDataArray() каждый раз собирает весь объём: на серии
+          // 768x768x838 это почти гигабайт копирования на итерацию, и такой
+          // опрос подвешивал главный поток на секунды — прокрутка в это время
+          // стоит колом. Кеш изображений отвечает за микросекунды.
           const waitForVolumeVoxels = async volume => {
+            const imageIds = volume.imageIds ?? [];
+            const total = imageIds.length;
+            const loadedCount = () => {
+              let loaded = 0;
+              for (const imageId of imageIds) {
+                if (cornerstone.cache.isLoaded(imageId)) loaded += 1;
+              }
+              return loaded;
+            };
             const deadline = performance.now() + 60000;
-            let blank = kddvReslice.blankSlices(volume);
-            let stalled = 0;
+            let loaded = loadedCount();
             let waits = 0;
-            while (blank > 0 && performance.now() < deadline) {
-              await new Promise(resolve => setTimeout(resolve, 200));
-              kddvReslice.forget(volume);
-              const next = kddvReslice.blankSlices(volume);
-              stalled = next < blank ? 0 : stalled + 1;
-              blank = next;
-              waits += 1;
-              if (stalled >= 10) break;
+            while (total > 0 && loaded < total && performance.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, 150));
+              const next = loadedCount();
+              // Хвост, который не приходит, — это пропущенные/битые срезы:
+              // ждать их до минуты бессмысленно.
+              if (next === loaded) waits += 4;
+              else waits += 1;
+              loaded = next;
+              if (waits > 200) break;
             }
-            return {range: volumeRange(volume), blank, waits};
+            return {range: volumeRange(volume), loaded, total};
           };
 
           // Объём для реслайса: тот же стриминговый загрузчик, что и у MPR, но
@@ -2274,12 +2300,18 @@ window.config = {
               {imageIds: source.imageIds});
             await volume.load();
             // Срезы дочитываются и раскладываются по массиву после load().
-            const {range, blank, waits} = await waitForVolumeVoxels(volume);
+            const {range, loaded, total} = await waitForVolumeVoxels(volume);
             const entry = {volume, volumeId};
             cpuMprVolumes.set(source.SeriesInstanceUID, entry);
+            // Первое обращение к вокселям собирает их в один массив. Стоимость
+            // пропорциональна объёму, поэтому меряем и платим её здесь, а не на
+            // первой прокрутке с уже открытыми панелями.
+            const assembleStarted = performance.now();
+            kddvReslice.geometry(volume);
             kddvLog(`cpu mpr volume ${source.imageIds.length} slices ` +
-              `range=[${range[0]}, ${range[1]}] blank=${blank} waits=${waits} in ` +
-              `${Math.round(performance.now() - started)} ms`);
+              `loaded=${loaded}/${total} range=[${range[0]}, ${range[1]}] ` +
+              `voxels ${Math.round(performance.now() - assembleStarted)} ms, ` +
+              `total ${Math.round(performance.now() - started)} ms`);
             return entry;
           };
 
