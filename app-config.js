@@ -2436,8 +2436,37 @@ window.config = {
               });
             },
           });
+          // Колесо и перетаскивание (B) идут через StackViewport.scroll, который
+          // откладывает переход на 40 мс, пока срез не в кеше. J/K прокручивают
+          // через setImageIdIndex с debounceLoading: false — отсюда «на клавишах
+          // плавно, мышью дёргается»: у плоских срезов CPU-MPR в кеше cornerstone
+          // их нет, и каждый тик колеса/перетаскивания ждёт. Ставим тот же
+          // debounceLoading: false только панелям CPU-MPR; обычные серии не
+          // затронуты.
+          const fastScrollViewports = new WeakSet();
+          const applyFastScroll = () => {
+            const wrapped = [];
+            for (const viewportId of viewportGridService.getState().viewports.keys()) {
+              if (!viewportId.startsWith('mprc-')) continue;
+              const viewport = cornerstoneViewportService.getCornerstoneViewport(viewportId);
+              if (!viewport || fastScrollViewports.has(viewport)) continue;
+              if (typeof viewport.scroll !== 'function') continue;
+              fastScrollViewports.add(viewport);
+              const scroll = viewport.scroll;
+              viewport.scroll = function (delta) {
+                return scroll.call(this, delta, false);
+              };
+              wrapped.push(viewportId);
+            }
+            if (wrapped.length) kddvLog('cpu mpr fast scroll: ' + wrapped.join(','));
+          };
+          applyFastScroll();
+          const {unsubscribe: stopFastScroll} = cornerstoneViewportService.subscribe(
+            cornerstoneViewportService.EVENTS.VIEWPORT_DATA_CHANGED, applyFastScroll);
+
           this._unsubscriptions.push(() => {
             cornerstone.imageLoader.registerImageLoader(cpuMprScheme, undefined);
+            stopFastScroll();
             cornerstone.metaData.removeProvider(cpuMprMetadataProvider);
             hangingProtocolService.protocols.delete('mprCpu');
             for (const uid of cpuMprDisplaySets.splice(0)) {
