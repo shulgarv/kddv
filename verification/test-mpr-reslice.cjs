@@ -180,6 +180,18 @@ check('a streaming volume is read through getCompleteScalarDataArray',
   [...reslice.axisAligned(streamingVolume, 'axial', 0).pixelData].join() ===
     [...data.slice(0, dimX * dimY)].join());
 
+// --- voxel readiness -------------------------------------------------------
+check('sampledRange sees every value of a varying volume',
+  reslice.sampledRange(volume).min === Math.min(...volume.data) &&
+  reslice.sampledRange(volume).max === Math.max(...volume.data));
+
+// A volume whose slices have not been copied in yet is all zeros: that is what
+// makes a plane look uniform, so it has to be distinguishable from real data.
+const emptyVolume = {...volume, voxelManager: {
+  getCompleteScalarDataArray: () => new Int16Array(volume.data.length)}};
+check('sampledRange reports a not-yet-filled volume as constant',
+  reslice.sampledRange(emptyVolume).min === 0 && reslice.sampledRange(emptyVolume).max === 0);
+
 // --- misc ------------------------------------------------------------------
 const floatVolume = makeVolume({Data: Float32Array});
 check('the pixel array keeps the volume data type',

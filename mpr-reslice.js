@@ -195,6 +195,23 @@
     return {columns, rows, columnPixelSpacing: columnSpacing, rowPixelSpacing: rowSpacing, pixelData};
   }
 
+  // Диапазон по разреженной выборке вокселей: полный проход по большой серии
+  // дорог, а отличить «данные пришли» от «массив ещё нулевой» хватает выборки.
+  function sampledRange(volume, samples = 4096) {
+    const view = geometry(volume);
+    const data = view.data;
+    const stride = Math.max(1, Math.floor(data.length / samples));
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < data.length; i += stride) {
+      const value = data[i];
+      if (value < min) min = value;
+      if (value > max) max = value;
+    }
+    if (!Number.isFinite(min)) return {min: 0, max: 0};
+    return {min, max};
+  }
+
   // Минимум и максимум по плоскости: их просит cornerstone для рендера.
   function range(pixelData) {
     let min = Infinity;
@@ -214,5 +231,5 @@
   }
 
   root.kddvReslice = {geometry, worldToIndex, worldStepToIndexStep, sampleTrilinear,
-    axisAligned, axisMaxIndex, plane, range, forget};
+    axisAligned, axisMaxIndex, plane, range, sampledRange, forget};
 })(typeof globalThis !== 'undefined' ? globalThis : this);

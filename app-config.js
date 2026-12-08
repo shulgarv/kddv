@@ -2212,13 +2212,22 @@ window.config = {
             }
             return [0, 0];
           };
-          const waitForVolumeRange = async volume => {
-            let range = volumeRange(volume);
-            for (let attempt = 0; attempt < 50 && range[1] <= range[0]; attempt++) {
-              await new Promise(resolve => setTimeout(resolve, 200));
-              range = volumeRange(volume);
+          // load() возвращается раньше, чем данные ложатся в массив вокселей: на
+          // большой серии там ещё выделенный нулевой буфер, и getRange() тоже
+          // [0, 0]. Единственный признак готовности — ненулевые воксели; пока
+          // массив весь в нулях, плоскости вышли бы однотонными и осели бы в
+          // кеше изображений. Ждём по времени: сборка массива не бесплатна.
+          const waitForVolumeVoxels = async volume => {
+            let sampled = kddvReslice.sampledRange(volume);
+            const deadline = performance.now() + 15000;
+            let attempts = 0;
+            while (sampled.min === 0 && sampled.max === 0 && performance.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, 150));
+              kddvReslice.forget(volume);
+              sampled = kddvReslice.sampledRange(volume);
+              attempts += 1;
             }
-            return range;
+            return {meta: volumeRange(volume), sampled, attempts};
           };
 
           // Объём для реслайса: тот же стриминговый загрузчик, что и у MPR, но
@@ -2235,11 +2244,12 @@ window.config = {
             // Срезы дочитываются и раскладываются по массиву после load().
             // Пока объём пуст, плоскости вышли бы однотонными, а их изображения
             // уже осели бы в кеше — поэтому ждём настоящий диапазон значений.
-            const range = await waitForVolumeRange(volume);
+            const {meta, sampled, attempts} = await waitForVolumeVoxels(volume);
             const entry = {volume, volumeId};
             cpuMprVolumes.set(source.SeriesInstanceUID, entry);
             kddvLog(`cpu mpr volume ${source.imageIds.length} slices ` +
-              `range=[${range[0]}, ${range[1]}] in ` +
+              `range=[${meta[0]}, ${meta[1]}] voxels=[${sampled.min}, ${sampled.max}] ` +
+              `waits=${attempts} in ` +
               `${Math.round(performance.now() - started)} ms`);
             return entry;
           };
@@ -2262,6 +2272,10 @@ window.config = {
               family.imageIds = Array.from({length: family.count},
                 (unused, index) => cpuMprImageId(family, index));
               family.name = family.orientation;
+              kddvLog(`cpu mpr family ${family.orientation} ` +
+                `${family.columns}x${family.rows} planes=${family.count} ` +
+                `step=${family.step} iop=[${[...family.u, ...family.v].join(',')}] ` +
+                `first=[${cpuMprPlaneOrigin(family, 0).join(',')}]`);
             }
             return families;
           };
@@ -2347,7 +2361,13 @@ window.config = {
               const source = displaySetService.getDisplaySetByUID(displaySetInstanceUID);
               if (!source?.imageIds?.length) return;
               const started = performance.now();
-              const families = await buildCpuMprFamilies(source);
+              let families;
+              try {
+                families = await buildCpuMprFamilies(source);
+              } catch (error) {
+                kddvLog('cpu mpr failed: ' + (error?.message ?? error));
+                throw error;
+              }
               kddvLog(`cpu mpr planes ${families.map(family =>
                 `${family.orientation}=${family.count}`).join(' ')} ` +
                 `in ${Math.round(performance.now() - started)} ms`);
