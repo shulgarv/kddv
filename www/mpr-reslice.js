@@ -15,11 +15,21 @@
 (function attachKddvReslice(root) {
   'use strict';
 
-  // Массив вокселей объёма. В сборке это voxelManager; прямые поля — запасной
-  // путь для тестов и для случаев, когда объём собран вручную.
+  // Массив вокселей объёма. У стримингового объёма cornerstone нет одного
+  // массива: данные лежат по срезам в кэше изображений, поэтому getScalarData()
+  // бросает «No scalar data available». Собрать их целиком (и закешировать у
+  // себя) умеет getCompleteScalarDataArray(); это единственный путь без
+  // собственной копии объёма. Прямые поля оставлены для тестов.
   function scalarData(volume) {
-    const fromManager = volume.voxelManager?.getScalarData?.();
-    if (fromManager) return fromManager;
+    const manager = volume.voxelManager;
+    try {
+      const fromManager = manager?.getScalarData?.();
+      if (fromManager) return fromManager;
+    } catch {
+      // Динамический менеджер стримингового объёма — берём полный массив ниже.
+    }
+    const complete = manager?.getCompleteScalarDataArray?.();
+    if (complete) return complete;
     const direct = volume.getScalarData?.();
     if (direct) return direct;
     const scalars = volume.imageData?.getPointData?.().getScalars?.();

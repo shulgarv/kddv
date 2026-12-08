@@ -241,11 +241,22 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 `node verification/test-mpr-reslice.cjs`. В вьюере модуль доступен как
 `window.kddvReslice`; MPR пока идёт старым путём (`F2` → volume-вьюпорты).
 
-Что осталось до переключения: у cornerstone-объёма нет единого массива вокселей
-(`voxelManager.getScalarData()` бросает `No scalar data available`, данные
-собираются по срезам из кэша изображений) — нужна непрерывная копия либо
-`setScalarData` в сам voxelManager; дальше `imageLoader` на схеме `kddv-mpr`,
-свой протокол на stack-вьюпортах, перекрестье и slab (`T`) на CPU.
+Воксели берутся без собственной копии: у стримингового объёма
+`voxelManager.getScalarData()` бросает `No scalar data available` (данные лежат
+по срезам в кэше изображений), а `getCompleteScalarDataArray()` собирает полный
+`Int16Array` за ~14 мс на 16x1024x1024 и кеширует его у себя. Проверено: значения
+совпадают с пикселями срезов в кэше. `getRange()` даёт min/max сразу.
+
+Что осталось до переключения: `imageLoader` на схеме `kddv-mpr`, свой протокол
+на stack-вьюпортах, перекрестье и slab (`T`) на CPU.
+
+Отдельно проверен встроенный путь cornerstone: `setConfiguration({rendering:
+{useGenericViewport: true}})` действительно пересоздаёт вьюпорты как
+`planarNext` (`PlanarViewportLegacyAdapter`) с рендер-путями `CPU_VOLUME` и
+`VTK_VOLUME_SLICE`, то есть без 3D-текстуры на всю серию. Но OHIF 3.13.12 не
+передаёт таким вьюпортам данные: после открытия MPR у них `renderPaths: []` и
+чёрный экран. Чтобы это включить, надо патчить сервис вьюпортов бандла ради
+незаконченного чужого кода — дороже, чем свой реслайс.
 
 ## Проверки
 

@@ -148,6 +148,22 @@ check('a rotated direction keeps millimetre steps anisotropic in index space',
   Math.abs(reslice.worldStepToIndexStep(rotatedView, [0, 1, 0])[0] + 1 / 2) < 1e-9 &&
   Math.abs(reslice.worldStepToIndexStep(rotatedView, [1, 0, 0])[1] - 1 / 3) < 1e-9);
 
+// --- voxel access ----------------------------------------------------------
+// A streaming volume's manager throws from getScalarData (its data lives in the
+// image cache) and only assembles the array on getCompleteScalarDataArray.
+const streaming = makeVolume();
+const data = streaming.voxelManager.getScalarData();
+const streamingVolume = {dimensions: streaming.dimensions, spacing: streaming.spacing,
+  origin: streaming.origin, direction: streaming.direction,
+  voxelManager: {
+    getScalarData() { throw new Error('No scalar data available'); },
+    getCompleteScalarDataArray: () => data,
+  }};
+check('a streaming volume is read through getCompleteScalarDataArray',
+  reslice.geometry(streamingVolume).data === data &&
+  [...reslice.axisAligned(streamingVolume, 'axial', 0).pixelData].join() ===
+    [...data.slice(0, dimX * dimY)].join());
+
 // --- misc ------------------------------------------------------------------
 const floatVolume = makeVolume({Data: Float32Array});
 check('the pixel array keeps the volume data type',
