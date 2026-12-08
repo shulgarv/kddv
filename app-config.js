@@ -34,9 +34,8 @@ function localMprVolumeDecimationFactor(imageIds, getMetadata, capabilities,
   return Math.max(1, Math.ceil(Math.sqrt(textureBytes / budget)));
 }
 
-// Строки с этой пометкой оболочка (desktop/main.js) копирует в журнал рядом с
-// профилем окна: на Windows MPR зависает, не оставляя ни ошибки, ни следа в
-// консоли, поэтому отметки о входе в MPR и о кадрах пишутся всегда.
+// Когда журнал включён, оболочка (desktop/main.js) сохраняет строки с этой
+// пометкой рядом с профилем окна. Консоль браузера остаётся независимой.
 function kddvLog(message) {
   try {
     console.warn('[kddv] ' + message);
@@ -443,6 +442,43 @@ window.config = {
             const speedSliders = {};
             const speedRefreshers = {};
             const hintStyle = 'font:11px system-ui;color:hsl(var(--muted-foreground))';
+            // Журнал — настройка оболочки, не localStorage конкретного порта.
+            const logging = window.kddvDesktopLogging;
+            if (logging) {
+              const diagnostics = section('Диагностика');
+              const label = document.createElement('label');
+              label.style.cssText = 'display:flex;align-items:center;gap:8px;font:13px system-ui;cursor:pointer';
+              const box = document.createElement('input');
+              box.type = 'checkbox';
+              box.disabled = true;
+              box.style.cssText = 'width:15px;height:15px;margin:0;accent-color:hsl(var(--primary))';
+              label.append(box, 'Записывать диагностический журнал');
+              const status = document.createElement('div');
+              status.style.cssText = `${hintStyle};margin:4px 0 0`;
+              status.setAttribute('role', 'status');
+              const note = 'Локальный файл kddv.log. Выключение останавливает запись и сохраняет старые записи.';
+              status.textContent = note;
+              let saved = false;
+              logging.getEnabled().then(enabled => {
+                box.checked = saved = enabled;
+                box.disabled = false;
+              }).catch(() => {
+                status.textContent = 'Не удалось прочитать настройку журнала.';
+              });
+              box.addEventListener('change', async () => {
+                box.disabled = true;
+                try {
+                  saved = await logging.setEnabled(box.checked);
+                  status.textContent = note;
+                } catch {
+                  status.textContent = 'Не удалось сохранить настройку журнала.';
+                }
+                box.checked = saved;
+                box.disabled = false;
+              });
+              diagnostics.append(label, status);
+              body.append(diagnostics);
+            }
             // Direction, not a speed: some readers expect the camera to travel
             // with the key instead of the image. It sits in the pan group because
             // that is the gesture it flips.
@@ -631,7 +667,7 @@ window.config = {
             levelActions.append(addLevel, resetLevels);
             levelSection.append(levelActions);
             body.append(speedSection, levelSection);
-            const resetAll = smallButton('Сбросить всё', () => {
+            const resetAll = smallButton('Сбросить настройки просмотра', () => {
               kddvSettings = defaultSettings();
               saveSettings();
               for (const [name, input] of Object.entries(speedInputs)) {

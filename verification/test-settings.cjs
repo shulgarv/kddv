@@ -96,7 +96,8 @@ const SEEDED = {
     };
     const storedSettings = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), PRESET_KEY);
 
-    await page.goto('http://127.0.0.1:3000/localbasic', {waitUntil: 'networkidle'});
+    await page.goto(new URL('/localbasic', process.env.KDDV_TEST_URL || 'http://127.0.0.1:3000').href,
+      {waitUntil: 'networkidle'});
     await importFixture();
 
     // W/C presets: a key from the settings applies its own numbers...
@@ -164,6 +165,8 @@ const SEEDED = {
     // Settings window: rows come from the stored list, capture re-keys a preset.
     await page.keyboard.press('F12');
     await page.waitForSelector('[data-cy="kddv-settings"]');
+    assert.equal(await page.getByRole('checkbox', {name: 'Записывать диагностический журнал'}).count(),
+      0, 'a browser tab has no desktop log file');
     const keyButton = index => page.evaluate(index => {
       const row = [...document.querySelectorAll('[data-cy="kddv-settings"] input[aria-label]')]
         .find(input => input.getAttribute('aria-label') === `Ширина окна ${index}`)?.parentElement;

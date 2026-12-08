@@ -38,10 +38,44 @@ let mainWindow = null;
 // Диагностика падений. На Windows MPR закрывал окно без следа: отличить
 // падение GPU-процесса от нехватки памяти, от потери WebGL-контекста и от
 // ошибки в странице было нечем. Журнал лежит рядом с профилем окна
-// (app.getPath('userData')/logs/kddv.log) и никуда не отправляется; пациентских
-// данных в нём нет — только версии, лимиты GPU и сообщения движка.
+// (app.getPath('userData')/logs/kddv.log) и никуда не отправляется.
+// Сообщения движка при включённой записи могут содержать пути и UID.
 const LOG_MAX_BYTES = 4 * 1024 * 1024;
 let logFilePath = null;
+let diagnosticLogging = false;
+
+// Настройку читает главный процесс ещё до запуска сервера и измерений GPU.
+// Порт окна и localStorage на неё не влияют.
+const diagnosticPreference = () => path.join(app.getPath('userData'), 'diagnostic-logging.json');
+
+function readDiagnosticLogging() {
+  try {
+    return JSON.parse(fs.readFileSync(diagnosticPreference(), 'utf8')) === true;
+  } catch {
+    return false;
+  }
+}
+
+function setDiagnosticLogging(enabled) {
+  if (typeof enabled !== 'boolean') throw new TypeError('Expected boolean for diagnostic logging');
+  if (enabled === diagnosticLogging) return diagnosticLogging;
+  const file = diagnosticPreference();
+  const pending = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(pending, JSON.stringify(enabled) + '\n');
+    fs.renameSync(pending, file);
+  } catch {
+    throw new Error('Could not save diagnostic logging preference');
+  }
+  diagnosticLogging = enabled;
+  if (enabled) {
+    logLine('[kddv] diagnostic logging enabled');
+    logGpuInfo();
+  } else {
+    stopHeartbeat();
+  }
+  return diagnosticLogging;
+}
 
 function logFile() {
   if (logFilePath) return logFilePath;
@@ -56,6 +90,7 @@ function logFile() {
 }
 
 function logLine(...parts) {
+  if (!diagnosticLogging) return;
   const rendered = parts.map(part => (typeof part === 'string' ? part : JSON.stringify(part)));
   const line = new Date().toISOString() + ' ' + rendered.join(' ');
   console.log(line);
@@ -68,6 +103,14 @@ function logLine(...parts) {
     if (fs.existsSync(file) && fs.statSync(file).size > LOG_MAX_BYTES) fs.renameSync(file, file + '.1');
     fs.appendFileSync(file, line + '\n');
   } catch {}
+}
+
+function logGpuInfo() {
+  // Запрос идёт фоном и не задерживает окно.
+  app.getGPUInfo('complete')
+    .then(info => logLine('[gpu-info]', info))
+    .catch(error => logLine('[gpu-info] failed', error.message));
+  try { logLine('[gpu-features]', app.getGPUFeatureStatus()); } catch {}
 }
 
 // Свидетельство жизни главного процесса. Когда окно зависает, вопрос уже не в
@@ -240,10 +283,11 @@ function createWindow(url) {
     icon: path.join(__dirname, 'build/icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
-      // Страница общается с сервером по HTTP, Node ей не нужен.
+      // Node недоступен странице; preload даёт только управление журналом.
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
+      preload: path.join(__dirname, 'preload.js'),
     },
   });
 
@@ -257,11 +301,19 @@ function createWindow(url) {
   window.webContents.on('will-navigate', denyForeign);
   window.webContents.on('will-redirect', denyForeign);
   window.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
+  window.webContents.ipc.handle('kddv:diagnostic-logging', (event, ...args) => {
+    const frame = event.senderFrame;
+    if (!frame || frame !== window.webContents.mainFrame || new URL(frame.url).origin !== origin) {
+      throw new Error('Untrusted diagnostic logging sender');
+    }
+    return args.length === 0 ? diagnosticLogging : setDiagnosticLogging(args[0]);
+  });
 
   // Сообщения страницы нужны для отладки GPU: WebGL не бросает исключений,
   // отказ аллокации текстуры приходит как gl.INVALID_OPERATION или потеря
   // контекста, а их app-config.js пишет в консоль с пометкой [kddv].
   window.webContents.on('console-message', (...args) => {
+    if (!diagnosticLogging) return;
     const details = args[1] && typeof args[1] === 'object' ? args[1]
       : {level: args[1], message: args[2], lineNumber: args[3], sourceId: args[4]};
     const message = String(details.message ?? '');
@@ -300,13 +352,8 @@ app.on('before-quit', () => {
 });
 
 app.whenReady().then(async () => {
-  // Версии GPU и драйвера нужны рядом с падением MPR: лимит текстуры, от
-  // которого отталкивается split_volume_texture.py, зависит от них. Запрос
-  // идёт фоном и не задерживает окно.
-  app.getGPUInfo('complete')
-    .then(info => logLine('[gpu-info]', info))
-    .catch(error => logLine('[gpu-info] failed', error.message));
-  try { logLine('[gpu-features]', app.getGPUFeatureStatus()); } catch {}
+  diagnosticLogging = readDiagnosticLogging();
+  if (diagnosticLogging) logGpuInfo();
   try {
     createWindow(await startServer());
   } catch (error) {

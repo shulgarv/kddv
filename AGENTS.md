@@ -47,7 +47,7 @@
   Максимумы там 3–5× от значений по умолчанию намеренно: на линейном ползунке
   широкий диапазон сжимает всё рабочее в первую десятую хода. Ползунок пишет в
   то же хранилище, что и поле, поэтому `speeds()` видит правку сразу.
-  `panInvert` — единственная галочка в окне: она переворачивает жест
+  `panInvert` — галочка направления: она переворачивает жест
   `Ctrl+H/J/K/L`, а таблица `panKeys` остаётся в смысле «сторона, куда едет
   изображение» (`panOnce` умножает шаг на −1).
 - Служебные серии (топограмма, отчёт о дозе, SR) определяет один предикат —
@@ -187,12 +187,20 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 
 ### Журнал падений
 
-`main.js` пишет в `app.getPath('userData')/logs/kddv.log` (Linux:
+`F12` → «Диагностика» → «Записывать диагностический журнал» в окне Electron.
+По умолчанию выключено. `diagnostic-logging.json` в `userData` читается до
+запуска сервера: настройка не зависит от порта или `localStorage`. Включение
+пишет снимок состояния GPU, выключение останавливает запись и heartbeat,
+но не удаляет имеющиеся файлы и не меняет локальные минидампы Electron.
+`desktop/preload.js` даёт странице только чтение/изменение этой галочки;
+его нужно включать и в файлы electron-builder, и в `nix/kddv-desktop.nix`.
+
+При включённой записи `main.js` пишет в `app.getPath('userData')/logs/kddv.log` (Linux:
 `~/.config/KDDV/logs/kddv.log`, Windows: `%APPDATA%\KDDV\logs\kddv.log`,
 одна ротация при 4 МиБ): версии GPU и статус ускорения, `child-process-gone`
 (туда падает GPU-процесс), `render-process-gone`, зависание страницы и её
-сообщения с пометкой `[kddv]`. Ничего не отправляется в сеть; пациентских
-данных в журнале нет.
+сообщения с пометкой `[kddv]`. Журнал не отправляется в сеть; сообщения движка
+могут содержать пути и идентификаторы. Для проверки используйте синтетику.
 
 Строки с этой пометкой добавляет `app-config.js`: лимиты устройства
 (`MAX_TEXTURE_SIZE`, `MAX_3D_TEXTURE_SIZE`, `EXT_texture_norm16`), каждая
@@ -371,6 +379,12 @@ OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright \
 KDDV_ELECTRON_PATH=/nix/store/2sq…/bin/electron \
 node verification/test-desktop-shell.cjs /tmp/kddv-fixtures/two-series
 ```
+
+Настройка журнала: `node verification/test-desktop-logging.cjs` с теми же
+переменными и каталогом `mpr-slab`. Тест сравнивает содержимое `kddv.log`
+после реального F7, выключения записи и перезапуска изолированного профиля.
+Для готового Linux-пакета `KDDV_ELECTRON_PATH` указывает на его исполняемый
+файл, а `KDDV_TEST_PACKAGED=1` запускает его без аргумента `desktop/`.
 
 LOD вращения 3D: `node verification/test-3d-drag-quality.cjs /tmp/kddv-fixtures/mpr`.
 Падает, если `volumeRotateSampleFactor` в `app-config.js` и `expectedFactor`
