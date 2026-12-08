@@ -61,16 +61,14 @@ HELPERS = '''	publicAPI.localHasSplitTexture = () => !!model.localSplitHandle;
 				const start = call * layersPerCall;
 				const count = Math.min(layersPerCall, layers - start);
 				const from = offsetLayers + start;
-				// A bulk upload is one entry per call: the last one written is the one
-				// the driver stopped in.
-				if (calls > 1) {
-					try {
-						console.info("[kddv] volume upload " + (call + 1) + "/" + calls + " layers=" + count +
-							" z=" + (targetZ + start) + " of " + depth);
-					} catch (error) {}
-				}
+				const chunk = pixels.subarray(from * sliceSize, (from + count) * sliceSize);
+				const active = globalThis.__kddvGpuMprTrace;
+				const trace = active?.texture === publicAPI && active.context === context ? active : null;
+				const first = trace?.begin("texSubImage3D", ` z=${targetZ + start} layers=${count} bytes=${chunk.byteLength}`);
 				context.texSubImage3D(model.target, 0, x, y, targetZ + start, width, height, count,
-					model.format, model.openGLDataType, pixels.subarray(from * sliceSize, (from + count) * sliceSize));
+					model.format, model.openGLDataType, chunk);
+				if (first) trace.note("texSubImage3D returned");
+				if (trace) trace.uploadReturned(count);
 			}
 		};
 		if (split) {
@@ -113,7 +111,7 @@ HELPERS = '''	publicAPI.localHasSplitTexture = () => !!model.localSplitHandle;
 		if (bytes <= LOCAL_TEXTURE_LIMIT_BYTES) return 0;
 		return Math.ceil(model.depth / 2);
 	};
-	const localStorageStartedAt = {at: 0};
+	const localStorageStartedAt = {at: 0, trace: null};
 	const localReportVolumeAllocation = (dataType, texStorage, hasData) => {
 		// The MPR freeze on Windows leaves no trace anywhere else, so the size of
 		// the allocation is written before it happens: desktop/main.js copies page
@@ -130,9 +128,18 @@ HELPERS = '''	publicAPI.localHasSplitTexture = () => !!model.localSplitHandle;
 				" uploadChunkMiB=" + Math.round(LOCAL_UPLOAD_CHUNK_BYTES / 1048576) +
 				" limitMiB=" + Math.round(LOCAL_TEXTURE_LIMIT_BYTES / 1048576));
 		} catch (error) {}
+		const trace = globalThis.__kddvGpuMprTrace;
+		localStorageStartedAt.trace = null;
+		if (trace?.claim(model.context, publicAPI, model.volumeId)) {
+			localStorageStartedAt.trace = trace;
+			trace.note(`storage before ${model.width}x${model.height}x${model.depth} ` +
+				`internalFormat=${model.internalFormat} texStorage=${texStorage} split=${model.localSplitDepth || 0}`);
+		}
 	};
 	const localReportStorageReady = () => {
 		// Separates "the allocation itself never returned" from "the upload did not".
+		localStorageStartedAt.trace?.note("storage returned");
+		localStorageStartedAt.trace = null;
 		try {
 			console.info("[kddv] volume storage ok " +
 				Math.round(performance.now() - localStorageStartedAt.at) + " ms, contextLost=" +
@@ -344,6 +351,65 @@ try {
 function vtkOpenGLTexture(publicAPI, model) {""" % (MARKER, LIMIT_BYTES, MARKER)
 
 
+# These are the existing VTK status queries: report the return from the GL
+# call separately from the query, without adding GPU synchronization calls.
+SHADER_TRACE_HOOKS = [
+    ('''		model.context.compileShader(model.handle);
+		if (!model.context.getShaderParameter(model.handle, model.context.COMPILE_STATUS)) {''',
+     '''		const activeTrace = globalThis.__kddvGpuMprTrace;
+		const stage = model.shaderType === "Fragment" ? "compileShader fragment" : "compileShader vertex";
+		const firstCompile = activeTrace?.shaderContext === model.context && activeTrace.begin(stage);
+		model.context.compileShader(model.handle);
+		if (firstCompile) activeTrace.note(stage + " returned");
+		const shaderCompiled = model.context.getShaderParameter(model.handle, model.context.COMPILE_STATUS);
+		if (firstCompile) activeTrace.note(stage + " status ok=" + Boolean(shaderCompiled));
+		if (!shaderCompiled) {''', 'vtkShader.compile'),
+    ('''		model.context.linkProgram(model.handle);
+		if (!model.context.getProgramParameter(model.handle, model.context.LINK_STATUS)) {''',
+     '''		const activeTrace = globalThis.__kddvGpuMprTrace;
+		const firstLink = activeTrace?.shaderContext === model.context && activeTrace.begin("linkProgram");
+		model.context.linkProgram(model.handle);
+		if (firstLink) activeTrace.note("linkProgram returned");
+		const shaderLinked = model.context.getProgramParameter(model.handle, model.context.LINK_STATUS);
+		if (firstLink) activeTrace.note("linkProgram status ok=" + Boolean(shaderLinked));
+		if (!shaderLinked) {''', 'vtkShaderProgram.link'),
+]
+
+# Cornerstone's streaming mappers inherit these draw methods. F2 can run the
+# volume mapper; a reslice mapper uses the same trace but a different anchor.
+RESLICE_SHADER_UPDATE = '		publicAPI.updateShaders(model.tris, ren, actor);\n'
+VOLUME_SHADER_UPDATE = '''		if (!publicAPI.updateShaders(model.tris, ren, actor)) {
+			allTextures.forEach((texture) => texture.deactivate());
+			return;
+		}
+'''
+DRAW_ORIGINAL = '''		gl.drawArrays(gl.TRIANGLES, 0, model.tris.getCABO().getElementCount());
+		model.tris.getVAO().release();
+		allTextures.forEach((texture) => texture.deactivate());'''
+SHADER_TRACE_SCOPE = '''		const activeTrace = globalThis.__kddvGpuMprTrace;
+		const trace = activeTrace?.context === gl && !activeTrace.drawReturned &&
+			model.scalarTextures.includes(activeTrace.texture) ? activeTrace : null;
+		let localShadersReady;
+		if (trace) {
+			trace.shaderContext = gl;
+			try {
+				localShadersReady = publicAPI.updateShaders(model.tris, ren, actor);
+			} finally {
+				trace.shaderContext = null;
+			}
+		} else localShadersReady = publicAPI.updateShaders(model.tris, ren, actor);
+'''
+DRAW_PATCHED = '''		const elements = model.tris.getCABO().getElementCount();
+		const firstDraw = trace?.begin("drawArrays", ` mapper=MAPPER elements=${elements} submittedLayers=${trace.layers}`);
+		gl.drawArrays(gl.TRIANGLES, 0, elements);
+		if (firstDraw) {
+			trace.note("drawArrays returned");
+			trace.drawReturned = true;
+		}
+		model.tris.getVAO().release();
+		allTextures.forEach((texture) => texture.deactivate());'''
+
+
 def _replace_once(source, old, new, description):
     if source.count(old) != 1:
         raise RuntimeError(f'Unexpected {description} implementation ({source.count(old)} matches)')
@@ -372,6 +438,16 @@ def patch_bundle(source):
     for original, patched in STREAMING_SLICES:
         source = _replace_once(source, original, patched,
                                'vtkStreamingOpenGLTexture slice upload')
+    for original, patched, description in SHADER_TRACE_HOOKS:
+        source = _replace_once(source, original, patched, description)
+    source = _replace_once(source, RESLICE_SHADER_UPDATE + DRAW_ORIGINAL,
+                           SHADER_TRACE_SCOPE + DRAW_PATCHED.replace('MAPPER', 'reslice'),
+                           'vtkOpenGLImageResliceMapper.renderPieceDraw')
+    source = _replace_once(source, VOLUME_SHADER_UPDATE + DRAW_ORIGINAL,
+                           SHADER_TRACE_SCOPE + VOLUME_SHADER_UPDATE.replace(
+                               'publicAPI.updateShaders(model.tris, ren, actor)', 'localShadersReady') +
+                           DRAW_PATCHED.replace('MAPPER', 'volume'),
+                           'vtkOpenGLVolumeMapper.renderPieceDraw')
     source = _replace_once(source, SHADER_SAMPLER_ORIGINAL, SHADER_SAMPLER_PATCHED,
                            'vtkVolumeFS sampler declaration')
     source = _replace_once(source, SHADER_SAMPLE_ORIGINAL, SHADER_SAMPLE_PATCHED,

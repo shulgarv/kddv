@@ -431849,8 +431849,25 @@ function vtkOpenGLImageResliceMapper(publicAPI, model) {
 			allTextures.push(model.labelOutlineOpacityTexture);
 		}
 		allTextures.forEach((texture) => texture.activate());
-		publicAPI.updateShaders(model.tris, ren, actor);
-		gl.drawArrays(gl.TRIANGLES, 0, model.tris.getCABO().getElementCount());
+		const activeTrace = globalThis.__kddvGpuMprTrace;
+		const trace = activeTrace?.context === gl && !activeTrace.drawReturned &&
+			model.scalarTextures.includes(activeTrace.texture) ? activeTrace : null;
+		let localShadersReady;
+		if (trace) {
+			trace.shaderContext = gl;
+			try {
+				localShadersReady = publicAPI.updateShaders(model.tris, ren, actor);
+			} finally {
+				trace.shaderContext = null;
+			}
+		} else localShadersReady = publicAPI.updateShaders(model.tris, ren, actor);
+		const elements = model.tris.getCABO().getElementCount();
+		const firstDraw = trace?.begin("drawArrays", ` mapper=reslice elements=${elements} submittedLayers=${trace.layers}`);
+		gl.drawArrays(gl.TRIANGLES, 0, elements);
+		if (firstDraw) {
+			trace.note("drawArrays returned");
+			trace.drawReturned = true;
+		}
 		model.tris.getVAO().release();
 		allTextures.forEach((texture) => texture.deactivate());
 	};
@@ -434521,8 +434538,14 @@ function vtkShader(publicAPI, model) {
 		}
 		model.handle = model.context.createShader(stype);
 		model.context.shaderSource(model.handle, model.source);
+		const activeTrace = globalThis.__kddvGpuMprTrace;
+		const stage = model.shaderType === "Fragment" ? "compileShader fragment" : "compileShader vertex";
+		const firstCompile = activeTrace?.shaderContext === model.context && activeTrace.begin(stage);
 		model.context.compileShader(model.handle);
-		if (!model.context.getShaderParameter(model.handle, model.context.COMPILE_STATUS)) {
+		if (firstCompile) activeTrace.note(stage + " returned");
+		const shaderCompiled = model.context.getShaderParameter(model.handle, model.context.COMPILE_STATUS);
+		if (firstCompile) activeTrace.note(stage + " status ok=" + Boolean(shaderCompiled));
+		if (!shaderCompiled) {
 			const lastError = model.context.getShaderInfoLog(model.handle);
 			vtkErrorMacro(`Error compiling shader '${model.source}': ${lastError}`);
 			model.context.deleteShader(model.handle);
@@ -434647,8 +434670,13 @@ function vtkShaderProgram(publicAPI, model) {
 			return false;
 		}
 		model.uniformLocs = {};
+		const activeTrace = globalThis.__kddvGpuMprTrace;
+		const firstLink = activeTrace?.shaderContext === model.context && activeTrace.begin("linkProgram");
 		model.context.linkProgram(model.handle);
-		if (!model.context.getProgramParameter(model.handle, model.context.LINK_STATUS)) {
+		if (firstLink) activeTrace.note("linkProgram returned");
+		const shaderLinked = model.context.getProgramParameter(model.handle, model.context.LINK_STATUS);
+		if (firstLink) activeTrace.note("linkProgram status ok=" + Boolean(shaderLinked));
+		if (!shaderLinked) {
 			ShaderProgram_vtkErrorMacro(`Error linking shader ${model.context.getProgramInfoLog(model.handle)}`);
 			model.handle = 0;
 			return false;
@@ -436195,16 +436223,14 @@ function vtkOpenGLTexture(publicAPI, model) {
 				const start = call * layersPerCall;
 				const count = Math.min(layersPerCall, layers - start);
 				const from = offsetLayers + start;
-				// A bulk upload is one entry per call: the last one written is the one
-				// the driver stopped in.
-				if (calls > 1) {
-					try {
-						console.info("[kddv] volume upload " + (call + 1) + "/" + calls + " layers=" + count +
-							" z=" + (targetZ + start) + " of " + depth);
-					} catch (error) {}
-				}
+				const chunk = pixels.subarray(from * sliceSize, (from + count) * sliceSize);
+				const active = globalThis.__kddvGpuMprTrace;
+				const trace = active?.texture === publicAPI && active.context === context ? active : null;
+				const first = trace?.begin("texSubImage3D", ` z=${targetZ + start} layers=${count} bytes=${chunk.byteLength}`);
 				context.texSubImage3D(model.target, 0, x, y, targetZ + start, width, height, count,
-					model.format, model.openGLDataType, pixels.subarray(from * sliceSize, (from + count) * sliceSize));
+					model.format, model.openGLDataType, chunk);
+				if (first) trace.note("texSubImage3D returned");
+				if (trace) trace.uploadReturned(count);
 			}
 		};
 		if (split) {
@@ -436247,7 +436273,7 @@ function vtkOpenGLTexture(publicAPI, model) {
 		if (bytes <= LOCAL_TEXTURE_LIMIT_BYTES) return 0;
 		return Math.ceil(model.depth / 2);
 	};
-	const localStorageStartedAt = {at: 0};
+	const localStorageStartedAt = {at: 0, trace: null};
 	const localReportVolumeAllocation = (dataType, texStorage, hasData) => {
 		// The MPR freeze on Windows leaves no trace anywhere else, so the size of
 		// the allocation is written before it happens: desktop/main.js copies page
@@ -436264,9 +436290,18 @@ function vtkOpenGLTexture(publicAPI, model) {
 				" uploadChunkMiB=" + Math.round(LOCAL_UPLOAD_CHUNK_BYTES / 1048576) +
 				" limitMiB=" + Math.round(LOCAL_TEXTURE_LIMIT_BYTES / 1048576));
 		} catch (error) {}
+		const trace = globalThis.__kddvGpuMprTrace;
+		localStorageStartedAt.trace = null;
+		if (trace?.claim(model.context, publicAPI, model.volumeId)) {
+			localStorageStartedAt.trace = trace;
+			trace.note(`storage before ${model.width}x${model.height}x${model.depth} ` +
+				`internalFormat=${model.internalFormat} texStorage=${texStorage} split=${model.localSplitDepth || 0}`);
+		}
 	};
 	const localReportStorageReady = () => {
 		// Separates "the allocation itself never returned" from "the upload did not".
+		localStorageStartedAt.trace?.note("storage returned");
+		localStorageStartedAt.trace = null;
 		try {
 			console.info("[kddv] volume storage ok " +
 				Math.round(performance.now() - localStorageStartedAt.at) + " ms, contextLost=" +
@@ -437707,11 +437742,29 @@ function vtkOpenGLVolumeMapper(publicAPI, model) {
 			model.jitterTexture
 		];
 		allTextures.forEach((texture) => texture.activate());
-		if (!publicAPI.updateShaders(model.tris, ren, actor)) {
+		const activeTrace = globalThis.__kddvGpuMprTrace;
+		const trace = activeTrace?.context === gl && !activeTrace.drawReturned &&
+			model.scalarTextures.includes(activeTrace.texture) ? activeTrace : null;
+		let localShadersReady;
+		if (trace) {
+			trace.shaderContext = gl;
+			try {
+				localShadersReady = publicAPI.updateShaders(model.tris, ren, actor);
+			} finally {
+				trace.shaderContext = null;
+			}
+		} else localShadersReady = publicAPI.updateShaders(model.tris, ren, actor);
+		if (!localShadersReady) {
 			allTextures.forEach((texture) => texture.deactivate());
 			return;
 		}
-		gl.drawArrays(gl.TRIANGLES, 0, model.tris.getCABO().getElementCount());
+		const elements = model.tris.getCABO().getElementCount();
+		const firstDraw = trace?.begin("drawArrays", ` mapper=volume elements=${elements} submittedLayers=${trace.layers}`);
+		gl.drawArrays(gl.TRIANGLES, 0, elements);
+		if (firstDraw) {
+			trace.note("drawArrays returned");
+			trace.drawReturned = true;
+		}
 		model.tris.getVAO().release();
 		allTextures.forEach((texture) => texture.deactivate());
 	};

@@ -72,9 +72,8 @@ function logLine(...parts) {
 
 // Свидетельство жизни главного процесса. Когда окно зависает, вопрос уже не в
 // том, что напечатала страница (она молчит), а в том, жив ли процесс окна:
-// отметки каждые 5 с после входа в MPR отвечают на него. Пока отметки идут,
-// заблокирован рендерер; если они кончились вместе со страницей — завис или
-// умер весь процесс.
+// отметки каждые 5 с показывают, что главный процесс ещё может писать в лог.
+// Без отметок нельзя отличить закрытие приложения от зависания процесса.
 const HEARTBEAT_INTERVAL_MS = 5000;
 const HEARTBEAT_TOTAL_MS = 60000;
 let heartbeatTimer = null;
@@ -265,14 +264,19 @@ function createWindow(url) {
     const details = args[1] && typeof args[1] === 'object' ? args[1]
       : {level: args[1], message: args[2], lineNumber: args[3], sourceId: args[4]};
     const message = String(details.message ?? '');
+    // У структурированной трассы нет UID и путей. Не дописываем sourceId
+    // (URL документа может содержать идентификатор исследования).
+    const mprTrace = /^\[kddv\] mpr #\d+ t=\d+ms (.*)$/.exec(message);
+    if (mprTrace) {
+      logLine('[renderer]', message);
+      if (mprTrace[1].startsWith('open ')) startHeartbeat();
+      else if (mprTrace[1].startsWith('trace end ')) stopHeartbeat();
+      return;
+    }
     const level = details.level;
     const reportable = message.startsWith('[kddv]') || level === 'error' || level === 'warning' ||
       level === 2 || level === 3;
     if (reportable) logLine('[renderer]', message, details.sourceId ? '(' + details.sourceId + ':' + details.lineNumber + ')' : '');
-    // Вход в MPR включает отметки, подтверждение кадров — выключает: в штатном
-    // сценарии остаётся три строки, в зависшем — они идут, пока жив процесс.
-    if (message.startsWith('[kddv] mpr open')) startHeartbeat();
-    else if (message.startsWith('[kddv] mpr frames')) stopHeartbeat();
   });
   window.webContents.on('unresponsive', () => logLine('[renderer] unresponsive'));
   window.webContents.on('responsive', () => logLine('[renderer] responsive'));
@@ -296,10 +300,13 @@ function createWindow(url) {
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => {
   stopHeartbeat();
+  logLine('[kddv] run end pid=' + process.pid);
   if (serverProcess && !serverProcess.killed) serverProcess.kill();
 });
 
 app.whenReady().then(async () => {
+  logLine('[kddv] run start pid=' + process.pid + ' version=' + app.getVersion() +
+    ' electron=' + process.versions.electron + ' trace=f2-v1');
   // Версии GPU и драйвера нужны рядом с падением MPR: лимит текстуры, от
   // которого отталкивается split_volume_texture.py, зависит от них. Запрос
   // идёт фоном и не задерживает окно.

@@ -45,6 +45,64 @@ function kddvLog(message) {
   }
 }
 
+// First cold GPU-MPR volume only. Keep the volume/viewport IDs in memory for
+// matching; never include them in the trace. WebGL return is not GPU completion.
+let kddvGpuMprSequence = 0;
+function startKddvGpuMprTrace(volumeId, imageRenderedEvent, isMprPane, info) {
+  window.__kddvGpuMprTrace?.stop('replaced');
+  const started = performance.now();
+  const attempt = ++kddvGpuMprSequence;
+  const seen = new Set();
+  const panes = new Set();
+  let nextProgress = 0;
+  const checkpoints = [32, 128, 256, 512, 1024];
+  const trace = {
+    context: null, texture: null, shaderContext: null,
+    layers: 0, drawReturned: false,
+    note(message) {
+      kddvLog(`mpr #${attempt} t=${Math.round(performance.now() - started)}ms ${message}`);
+    },
+    claim(context, texture, candidateId) {
+      if (trace.texture || !context || candidateId !== volumeId) return false;
+      trace.context = context;
+      trace.texture = texture;
+      return true;
+    },
+    begin(stage, detail = '') {
+      if (seen.has(stage)) return false;
+      seen.add(stage);
+      trace.note(`${stage} before${detail}`);
+      return true;
+    },
+    uploadReturned(count) {
+      trace.layers += count;
+      if (nextProgress === checkpoints.length || trace.layers < checkpoints[nextProgress]) return;
+      trace.note(`upload progress submittedLayers=${trace.layers}`);
+      while (trace.layers >= checkpoints[nextProgress]) nextProgress++;
+    },
+    stop(reason) {
+      if (window.__kddvGpuMprTrace !== trace) return;
+      clearTimeout(timer);
+      document.removeEventListener(imageRenderedEvent, onImageRendered, true);
+      delete window.__kddvGpuMprTrace;
+      trace.note(`trace end reason=${reason} texture=${Boolean(trace.texture)} ` +
+        `submittedLayers=${trace.layers} panes=${panes.size}`);
+      trace.context = trace.texture = trace.shaderContext = null;
+    },
+  };
+  function onImageRendered(event) {
+    const id = event.detail?.viewportId;
+    if (!trace.drawReturned || panes.size === 3 || !id || panes.has(id) || !isMprPane(id)) return;
+    panes.add(id);
+    trace.note(`IMAGE_RENDERED pane=${panes.size} submittedLayers=${trace.layers}`);
+  }
+  window.__kddvGpuMprTrace = trace;
+  document.addEventListener(imageRenderedEvent, onImageRendered, true);
+  const timer = setTimeout(() => trace.stop('timeout'), 20000);
+  trace.note(`open ${info}`);
+  return trace;
+}
+
 window.config = {
   name: 'Local DICOM',
   routerBasename: '/',
@@ -1950,38 +2008,26 @@ window.config = {
               commandsManager.runCommand('setToolActive', {toolName, toolGroupId: 'mpr'});
             }
           };
-          // На Windows F2 иногда заканчивается зависанием окна без единой
-          // строки в консоли. Три отметки отвечают, где именно оно встало:
-          // «mpr open» — нажатие дошло до смены протокола, «first frame» — сцена
-          // отрисована, «frames N in 20000 ms» — счётчик кадров за окно
-          // наблюдения. Нет третьей строки — заблокирован цикл событий страницы;
-          // есть, но N равно нулю — цикл жив, а кадры не доходят до экрана
-          // (завис GPU-процесс или композитор).
-          const mprFrameWindowMs = 20000;
-          const reportMprStart = displaySetInstanceUIDs => {
-            const imageIds = displaySetService.getDisplaySetByUID(displaySetInstanceUIDs[0])?.imageIds ?? [];
+          let mprTrace;
+          this._unsubscriptions.push(() => mprTrace?.stop('mode-exit'));
+          const reportMprStart = displaySetUID => {
+            const displaySet = displaySetService.getDisplaySetByUID(displaySetUID);
+            const imageIds = displaySet?.imageIds ?? [];
             const getMetadata = (type, imageId) => cornerstone.metaData.get(type, imageId);
             const capabilities = cornerstone.getRenderingCapabilities?.();
             const bytes = localMprVolumeTextureBytes(imageIds, getMetadata, capabilities);
             const plane = imageIds.length ? getMetadata('imagePlaneModule', imageIds[0]) : null;
-            const splitLimit = window.__ohifLocalVolumeTextureSplit?.limitBytes ?? 0;
-            kddvLog(`mpr open imageIds=${imageIds.length} rows=${plane?.rows} columns=${plane?.columns}` +
-              // Геометрия важнее всего: NaN в PixelSpacing или ImagePositionPatient
-              // даёт NaN в spacing объёма, а он в шейдере — невалидный GLSL.
-              ` pixelSpacing=${JSON.stringify(plane?.pixelSpacing)}` +
-              ` position=${JSON.stringify(plane?.imagePositionPatient)}` +
+            // Same cache key as OHIF's CornerstoneCacheService, not a series UID.
+            const scheme = displaySet?.volumeLoaderSchema ?? 'cornerstoneStreamingImageVolume';
+            mprTrace = startKddvGpuMprTrace(`${scheme}:${displaySetUID}`,
+              cornerstone.Enums.Events.IMAGE_RENDERED, id => {
+                if (commonLayout || hangingProtocolService.getState().protocolId !== 'mpr') return false;
+                const pane = viewportGridService.getState().viewports.get(id);
+                return isMprViewport(pane) && pane.displaySetInstanceUIDs?.includes(displaySetUID);
+              }, `slices=${imageIds.length} rows=${plane?.rows} columns=${plane?.columns}` +
               ` textureMiB=${Math.round(bytes / 1048576)}` +
-              ` factor=${localMprVolumeDecimationFactor(imageIds, getMetadata, capabilities)}` +
-              ` splitLimitMiB=${Math.round(splitLimit / 1048576)}`);
-            const started = performance.now();
-            let frames = 0;
-            const countFrame = () => {
-              frames += 1;
-              if (frames === 1) kddvLog(`mpr frame 1 after ${Math.round(performance.now() - started)} ms`);
-              if (performance.now() - started < mprFrameWindowMs) requestAnimationFrame(countFrame);
-            };
-            requestAnimationFrame(countFrame);
-            setTimeout(() => kddvLog(`mpr frames ${frames} in ${mprFrameWindowMs} ms`), mprFrameWindowMs);
+              ` factor=${localMprVolumeDecimationFactor(imageIds, getMetadata, capabilities)}`);
+            return mprTrace;
           };
           commandsManager.registerCommand('DEFAULT', 'localOpenMpr', {
             commandFn: () => {
@@ -1993,7 +2039,7 @@ window.config = {
                   isMprViewport(state.viewports.get(state.activeViewportId))) return;
               const displaySetInstanceUIDs = state.viewports.get(state.activeViewportId)?.displaySetInstanceUIDs;
               if (!displaySetInstanceUIDs?.length) return;
-              reportMprStart(displaySetInstanceUIDs);
+              const trace = reportMprStart(displaySetInstanceUIDs[0]);
               preserveMprTool();
               resetCrosshairLayout();
               commonLayout = false;
@@ -2008,7 +2054,7 @@ window.config = {
                 },
               });
               return Promise.resolve(opened).catch(error => {
-                kddvLog('mpr failed: ' + error.message);
+                trace.stop('protocol-failed');
                 throw error;
               });
             },
