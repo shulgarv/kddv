@@ -2464,9 +2464,66 @@ window.config = {
           const {unsubscribe: stopFastScroll} = cornerstoneViewportService.subscribe(
             cornerstoneViewportService.EVENTS.VIEWPORT_DATA_CHANGED, applyFastScroll);
 
+          // Подгрузка вперёд с окном соседних срезов: пока один срез на экране,
+          // следующие декодируются/строятся в фоне на низком приоритете. Без неё
+          // первый проход по серии (а у CPU-MPR — первый проход по каждой
+          // проекции) тратит такт колеса на декодирование и создание текстуры
+          // с нуля, отсюда лаг, который проходит после прокрутки.
+          const PREFETCH_AHEAD = 8;
+          const PREFETCH_BEHIND = 4;
+          const prefetchedImageIds = new Set();
+          let prefetchLogged = false;
+          const prefetchNeighbours = (viewport, index) => {
+            const imageIds = viewport?.getImageIds?.();
+            if (!imageIds?.length || !Number.isFinite(index)) return;
+            // Список растёт на всю серию; чистим на границе, повторная
+            // подгрузка уже закешированного отсекается проверкой ниже.
+            if (prefetchedImageIds.size > 4000) prefetchedImageIds.clear();
+            for (let offset = -PREFETCH_BEHIND; offset <= PREFETCH_AHEAD; offset += 1) {
+              if (offset === 0) continue;
+              const imageId = imageIds[index + offset];
+              if (!imageId || prefetchedImageIds.has(imageId)) continue;
+              if (cornerstone.cache.getImageLoadObject(imageId)) continue;
+              prefetchedImageIds.add(imageId);
+              try {
+                cornerstone.imageLoader.loadAndCacheImage(imageId, {requestType: 'prefetch'});
+              } catch {
+                // Схема без поддержки подгрузки: пробовать повторно не нужно.
+                prefetchedImageIds.delete(imageId);
+              }
+            }
+            if (!prefetchLogged) {
+              prefetchLogged = true;
+              kddvLog(`prefetch window ${-PREFETCH_BEHIND}..${PREFETCH_AHEAD} ` +
+                `around ${index}`);
+            }
+          };
+          const prefetchWatched = new WeakSet();
+          // Событие нового среза cornerstone шлёт на элемент вьюпорта, поэтому
+          // подписываемся на сам элемент и переподписываемся, когда панель
+          // пересобрана (об этом сообщает VIEWPORT_DATA_CHANGED).
+          const watchPrefetch = ({viewportId}) => {
+            const viewport = cornerstoneViewportService.getCornerstoneViewport(viewportId);
+            const element = viewport?.element;
+            if (!element || prefetchWatched.has(element)) return;
+            prefetchWatched.add(element);
+            element.addEventListener(cornerstone.EVENTS.STACK_NEW_IMAGE, event => {
+              try {
+                const live = cornerstoneViewportService.getCornerstoneViewport(viewportId);
+                prefetchNeighbours(live, event.detail?.imageIdIndex);
+              } catch (error) {
+                kddvLog('prefetch failed: ' + (error?.message ?? error));
+              }
+            });
+          };
+          const {unsubscribe: stopPrefetchWatch} = cornerstoneViewportService.subscribe(
+            cornerstoneViewportService.EVENTS.VIEWPORT_DATA_CHANGED, watchPrefetch);
+
           this._unsubscriptions.push(() => {
             cornerstone.imageLoader.registerImageLoader(cpuMprScheme, undefined);
             stopFastScroll();
+            stopPrefetchWatch();
+            prefetchedImageIds.clear();
             cornerstone.metaData.removeProvider(cpuMprMetadataProvider);
             hangingProtocolService.protocols.delete('mprCpu');
             for (const uid of cpuMprDisplaySets.splice(0)) {
