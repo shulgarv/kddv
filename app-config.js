@@ -2101,6 +2101,16 @@ window.config = {
               const index = Math.max(0, Math.min(Number(indexText), family.count - 1));
               try {
                 const plane = cpuMprPlane(family, index);
+                // Диапазон по плоскости: вырожденный означает, что в массив
+                // попали ещё не заполненные воксели (объём не дочитан).
+                if (!family.loggedPlanes) family.loggedPlanes = new Set();
+                if (family.loggedPlanes.size < 2 && !family.loggedPlanes.has(index)) {
+                  family.loggedPlanes.add(index);
+                  const planeRange = kddvReslice.range(plane.pixelData);
+                  kddvLog(`cpu mpr plane ${family.orientation}:${index} ` +
+                    `${plane.columns}x${plane.rows} ` +
+                    `range=[${planeRange.min}, ${planeRange.max}]`);
+                }
                 resolve({
                   imageId,
                   color: false,
@@ -2187,6 +2197,27 @@ window.config = {
               windowWidth: Math.max(1, scalarRange[1] - scalarRange[0]), voiLUTFunction: 'LINEAR'};
           };
 
+          // Минимум/максимум по объёму: он известен из метаданных срезов ещё до
+          // того, как воксели разложены по массиву, и служит признаком «данные
+          // пришли» (у пустого объёма диапазон вырожденный).
+          const volumeRange = volume => {
+            try {
+              const range = volume.voxelManager?.getRange?.();
+              if (Array.isArray(range) && range.length === 2) return range;
+            } catch {
+              // Менеджер ещё не готов — считаем объём пустым.
+            }
+            return [0, 0];
+          };
+          const waitForVolumeRange = async volume => {
+            let range = volumeRange(volume);
+            for (let attempt = 0; attempt < 50 && range[1] <= range[0]; attempt++) {
+              await new Promise(resolve => setTimeout(resolve, 200));
+              range = volumeRange(volume);
+            }
+            return range;
+          };
+
           // Объём для реслайса: тот же стриминговый загрузчик, что и у MPR, но
           // без вьюпорта — значит и без 3D-текстуры. Воксели собираются в
           // массивы только когда их попросит реслайс.
@@ -2198,9 +2229,14 @@ window.config = {
             const volume = await cornerstone.volumeLoader.createAndCacheVolume(volumeId,
               {imageIds: source.imageIds});
             await volume.load();
+            // Срезы дочитываются и раскладываются по массиву после load().
+            // Пока объём пуст, плоскости вышли бы однотонными, а их изображения
+            // уже осели бы в кеше — поэтому ждём настоящий диапазон значений.
+            const range = await waitForVolumeRange(volume);
             const entry = {volume, volumeId};
             cpuMprVolumes.set(source.SeriesInstanceUID, entry);
-            kddvLog(`cpu mpr volume ${source.imageIds.length} slices in ` +
+            kddvLog(`cpu mpr volume ${source.imageIds.length} slices ` +
+              `range=[${range[0]}, ${range[1]}] in ` +
               `${Math.round(performance.now() - started)} ms`);
             return entry;
           };

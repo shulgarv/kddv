@@ -30,16 +30,19 @@
     const cached = completeArrays.get(volume);
     if (cached) return cached;
     const manager = volume.voxelManager;
-    try {
-      const fromManager = manager?.getScalarData?.();
-      if (fromManager) return fromManager;
-    } catch {
-      // Динамический менеджер стримингового объёма — берём полный массив ниже.
-    }
+    // Собранный по срезам массив идёт первым: getScalarData() у стримингового
+    // объёма может отдать уже выделенный, но ещё не заполненный буфер — тогда
+    // все плоскости получаются одинаковыми.
     const complete = manager?.getCompleteScalarDataArray?.();
     if (complete) {
       completeArrays.set(volume, complete);
       return complete;
+    }
+    try {
+      const fromManager = manager?.getScalarData?.();
+      if (fromManager) return fromManager;
+    } catch {
+      // Динамический менеджер стримингового объёма — ниже прямые поля объёма.
     }
     const direct = volume.getScalarData?.();
     if (direct) return direct;
