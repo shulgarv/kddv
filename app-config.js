@@ -235,6 +235,17 @@ window.config = {
           // возвращать проблемный GPU-режим. В браузере используем настройки F12.
           const desktopMpr = window.kddvDesktopMpr;
           const getMprMethod = async () => desktopMpr ? desktopMpr.getMethod() : kddvSettings.mprMethod;
+          const getMprMethodForCommand = async () => {
+            try {
+              return await getMprMethod();
+            } catch {
+              servicesManager.services.uiNotificationService.show({
+                title: 'MPR', message: 'Не удалось прочитать настройки MPR. Используйте F7 для CPU.', type: 'error',
+              });
+              // Never fall back to GPU on a failed preference read.
+              return null;
+            }
+          };
           const setMprMethod = async method => {
             if (desktopMpr) return desktopMpr.setMethod(method);
             const previous = kddvSettings.mprMethod;
@@ -765,7 +776,8 @@ window.config = {
           };
           let mprOneUpViewports = null;
           let switchingMprProjection = false;
-          let commonLayout = false;          const pendingCommonProjections = new Map();
+          let commonLayout = false;
+          const pendingCommonProjections = new Map();
           this._unsubscriptions.push(() => {
             for (const unsubscribe of pendingCommonProjections.values()) unsubscribe();
             pendingCommonProjections.clear();
@@ -776,11 +788,13 @@ window.config = {
                 hangingProtocolService.getState().protocolId !== 'default') return;
             const entry = state.viewports.get(state.activeViewportId);
             const viewport = cornerstoneViewportService.getCornerstoneViewport(state.activeViewportId);
-            const displaySets = entry?.displaySetInstanceUIDs.map(uid =>
-              servicesManager.services.displaySetService.getDisplaySetByUID(uid));
-            if (!viewport || !displaySets?.some(ds => ds?.isReconstructable) ||
+            const displaySets = entry?.displaySetInstanceUIDs.map(uid => displaySetService.getDisplaySetByUID(uid));
+            const derived = displaySets?.[0]?.kddvCpuMprSourceUID ? displaySets[0] : null;
+            const source = derived ? displaySetService.getDisplaySetByUID(derived.kddvCpuMprSourceUID)
+              : displaySets?.find(ds => ds?.isReconstructable);
+            if (!viewport || !source?.isReconstructable ||
                 ['volume3d', 'volume3D'].includes(viewport.type)) return;
-            return {state, entry, viewport, displaySets};
+            return {state, entry, viewport, source, derived};
           };
           const isMprViewport = viewport => viewport?.viewportOptions.toolGroupId === 'mpr';
           const isMprOneUp = state => state.layout.numRows === 1 && state.layout.numCols === 1 &&
@@ -2122,7 +2136,9 @@ window.config = {
           const cpuMprScheme = 'kddv-mpr';
           const cpuMprFamilies = new Map();
           const cpuMprVolumes = new Map();
+          const cpuMprSetsBySource = new Map();
           const cpuMprDisplaySets = [];
+          let cpuMprModeActive = true;
           let cpuMprFamilySequence = 0;
 
           const vectorScale = (a, factor) => [a[0] * factor, a[1] * factor, a[2] * factor];
@@ -2392,8 +2408,10 @@ window.config = {
             if (cached) return cached;
             const started = performance.now();
             const volumeId = `cornerstoneStreamingImageVolume:kddv-mpr:${source.SeriesInstanceUID}`;
+            // Some Cornerstone loaders reverse their input in place. Don't mutate
+            // the 2D stack that may still be open in this or another pane.
             const volume = await cornerstone.volumeLoader.createAndCacheVolume(volumeId,
-              {imageIds: source.imageIds});
+              {imageIds: [...source.imageIds]});
             await volume.load();
             // Срезы дочитываются и раскладываются по массиву после load().
             const {range, loaded, total} = await waitForVolumeVoxels(volume);
@@ -2447,6 +2465,7 @@ window.config = {
           const cpuMprDisplaySet = (family, source) => ({
             displaySetInstanceUID: `${cpuMprScheme}:${family.key}`,
             kddvCpuMprSourceUID: source.displaySetInstanceUID,
+            kddvCpuMprOrientation: family.orientation,
             SeriesInstanceUID: family.seriesInstanceUID,
             SeriesDescription: `MPR ${family.name} (CPU)`,
             SeriesNumber: source.SeriesNumber,
@@ -2471,6 +2490,39 @@ window.config = {
             madeInClient: true,
             unsupported: false,
           });
+
+          const getCpuMprDisplaySets = source => {
+            const sourceUID = source.displaySetInstanceUID;
+            const existing = cpuMprSetsBySource.get(sourceUID);
+            if (existing) return existing;
+            const started = performance.now();
+            const ready = buildCpuMprFamilies(source).then(families => {
+              if (!cpuMprModeActive) return;
+              const byOrientation = {};
+              const cacheService = servicesManager.services.cornerstoneCacheService;
+              for (const family of families) {
+                const set = cpuMprDisplaySet(family, source);
+                const uid = set.displaySetInstanceUID;
+                // Selectors and viewport lookups resolve by UID. Do not call
+                // addDisplaySets: it also publishes the planes as active series.
+                displaySetService.getDisplaySetCache().set(uid, set);
+                // OHIF would otherwise regenerate imageIds from the empty SOP list.
+                cacheService.stackImageIds.set(uid, set.imageIds);
+                cpuMprDisplaySets.push(uid);
+                byOrientation[family.orientation] = set;
+              }
+              kddvLog(`cpu mpr planes ${families.map(family =>
+                `${family.orientation}=${family.count}`).join(' ')} ` +
+                `in ${Math.round(performance.now() - started)} ms`);
+              return byOrientation;
+            }).catch(error => {
+              cpuMprSetsBySource.delete(sourceUID);
+              kddvLog('cpu mpr failed: ' + (error?.message ?? error));
+              throw error;
+            });
+            cpuMprSetsBySource.set(sourceUID, ready);
+            return ready;
+          };
 
           // Протокол: три stack-вьюпорта, каждый листает свою семью плоскостей.
           // stack, а не volume, — это и есть весь смысл: cornerstone не создаёт
@@ -2522,46 +2574,23 @@ window.config = {
               const activeViewport = state.viewports.get(state.activeViewportId);
               const displaySetInstanceUID = activeViewport?.displaySetInstanceUIDs?.[0];
               if (!displaySetInstanceUID) return;
-              const source = displaySetService.getDisplaySetByUID(displaySetInstanceUID);
-              if (!source?.imageIds?.length || source.kddvCpuMprSourceUID) return;
-              const started = performance.now();
-              let families;
+              const displayed = displaySetService.getDisplaySetByUID(displaySetInstanceUID);
+              if (displayed?.kddvCpuMprSourceUID && !commonLayout && state.isHangingProtocolLayout &&
+                  hangingProtocolService.getState().protocolId === 'mprCpu' && isMprViewport(activeViewport)) return;
+              const source = displayed?.kddvCpuMprSourceUID
+                ? displaySetService.getDisplaySetByUID(displayed.kddvCpuMprSourceUID) : displayed;
+              if (!source?.imageIds?.length) return;
+              let displaySets;
               cpuMprBuilding = true;
               try {
-                families = await buildCpuMprFamilies(source);
-              } catch (error) {
-                kddvLog('cpu mpr failed: ' + (error?.message ?? error));
-                throw error;
+                displaySets = await getCpuMprDisplaySets(source);
               } finally {
                 cpuMprBuilding = false;
               }
-              kddvLog(`cpu mpr planes ${families.map(family =>
-                `${family.orientation}=${family.count}`).join(' ')} ` +
-                `in ${Math.round(performance.now() - started)} ms`);
-              // Прошлые наборы убираем: иначе каждая F7 добавляет три серии.
-              for (const uid of cpuMprDisplaySets.splice(0)) {
-                displaySetService.deleteDisplaySet(uid);
-              }
-              const displaySets = families.map(family => cpuMprDisplaySet(family, source));
-              displaySetService.addDisplaySets(...displaySets);
-              // OHIF выводит imageIds стека из SOP-инстансов набора и перезаписывает
-              // поле, если в своём кеше ничего нет. Наши плоскости инстансов не
-              // имеют, поэтому кладём их в кеш сервиса заранее — тогда перезаписи
-              // не будет, а вьюпорт получит ровно эти imageIds.
-              const cacheService = servicesManager.services.cornerstoneCacheService;
-              for (const displaySet of displaySets) {
-                cacheService?.stackImageIds?.set(displaySet.displaySetInstanceUID,
-                  displaySet.imageIds);
-              }
-              kddvLog('cpu mpr display sets ' + displaySets.map(displaySet =>
-                `${displaySet.displaySetInstanceUID}:${displaySet.imageIds.length}`).join(' '));
-              cpuMprDisplaySets.push(...displaySets.map(displaySet => displaySet.displaySetInstanceUID));
+              if (!displaySets) return;
               const {activeStudyUID} = hangingProtocolService.getState();
-              const selectorMap = {};
-              families.forEach((family, index) => {
-                selectorMap[`${activeStudyUID}:${family.orientation}Plane:0`] =
-                  [displaySets[index].displaySetInstanceUID];
-              });
+              const selectorMap = Object.fromEntries(Object.entries(displaySets).map(([orientation, set]) =>
+                [`${activeStudyUID}:${orientation}Plane:0`, [set.displaySetInstanceUID]]));
               commonLayout = false;
               mprOneUpViewports = null;
               return Promise.resolve(hangingProtocolService.setProtocol('mprCpu', {
@@ -2575,15 +2604,8 @@ window.config = {
           });
           commandsManager.registerCommand('DEFAULT', 'localOpenMpr', {
             commandFn: async () => {
-              let method;
-              try {
-                method = await getMprMethod();
-              } catch {
-                servicesManager.services.uiNotificationService.show({
-                  title: 'MPR', message: 'Не удалось прочитать настройки MPR. Используйте F7 для CPU.', type: 'error',
-                });
-                return;
-              }
+              const method = await getMprMethodForCommand();
+              if (!method) return;
               return commandsManager.runCommand(method === 'cpu' ? 'localOpenMprCpu' : 'localOpenMprGpu');
             },
           });
@@ -2997,9 +3019,15 @@ window.config = {
             prefetchedImageIds.clear();
             cornerstone.metaData.removeProvider(cpuMprMetadataProvider);
             hangingProtocolService.protocols.delete('mprCpu');
+            cpuMprModeActive = false;
+            const stackImageIds = servicesManager.services.cornerstoneCacheService.stackImageIds;
             for (const uid of cpuMprDisplaySets.splice(0)) {
-              displaySetService.deleteDisplaySet(uid);
+              // deleteDisplaySet is for active series; it splices the active list
+              // even when a UID exists only in the lookup cache.
+              displaySetService.getDisplaySetCache().delete(uid);
+              stackImageIds.delete(uid);
             }
+            cpuMprSetsBySource.clear();
             cpuMprFamilies.clear();
             cpuMprVolumes.clear();
           });
@@ -3081,63 +3109,94 @@ window.config = {
               }
             },
           });
+          const replaceCommonProjection = (target, {uids, displaySetOptions, viewportType, orientation}) => {
+            const {state, entry, viewport} = target;
+            const id = state.activeViewportId;
+            // Cancel queued scroll on the old stack before replacing its data.
+            if (viewport.debouncedTimeout) clearTimeout(viewport.debouncedTimeout);
+            cornerstoneViewportService.storePresentation({viewportId: id});
+            const voiRange = viewport.getProperties().voiRange;
+            const matches = ids => ids?.length === uids.length && uids.every((uid, index) => uid === ids[index]);
+            const {unsubscribe} = cornerstoneViewportService.subscribe(
+              cornerstoneViewportService.EVENTS.VIEWPORT_DATA_CHANGED, ({viewportId, viewportData}) => {
+                if (viewportId !== id) return;
+                const current = matches(viewportGridService.getDisplaySetsUIDsForViewport(id));
+                if (current && viewportType === 'stack' && viewportData?.data?.[0]?.displaySetInstanceUID !== uids[0]) return;
+                unsubscribe();
+                pendingCommonProjections.delete(id);
+                const live = cornerstoneViewportService.getCornerstoneViewport(id);
+                if (!live || !current) return;
+                if (viewportType === 'volume') {
+                  commandsManager.runCommand('setViewportOrientation', {viewportId: id, orientation});
+                }
+                if (voiRange) live.setProperties({voiRange: {...voiRange}});
+                live.render();
+              });
+            pendingCommonProjections.set(id, unsubscribe);
+            try {
+              return commandsManager.runCommand('setDisplaySetsForViewports', {
+                viewportsToUpdate: [{
+                  viewportId: id, displaySetInstanceUIDs: uids, displaySetOptions,
+                  viewportOptions: {
+                    ...entry.viewportOptions, viewportType, orientation,
+                    ...(viewportType === 'stack' ? {initialImageOptions: {preset: 'middle'}} : {}),
+                    toolGroupId: entry.viewportOptions.toolGroupId || 'default',
+                  },
+                }],
+              });
+            } catch (error) {
+              unsubscribe();
+              pendingCommonProjections.delete(id);
+              throw error;
+            }
+          };
           commandsManager.registerCommand('DEFAULT', 'localNextCommonProjection', {
-            commandFn: () => {
+            commandFn: async () => {
               const target = getCommonProjectionTarget();
               if (!target) return;
-              const {state, entry, viewport, displaySets} = target;
-              if (pendingCommonProjections.has(state.activeViewportId)) return;
-              const order = ['axial', 'coronal', 'sagittal'];
-              let current = cornerstoneViewportService.getOrientation(state.activeViewportId);
-              if (!order.includes(current)) {
-                // Acquisition plane may be sagittal/coronal as well as axial.
-                const normal = viewport.getCamera?.().viewPlaneNormal;
-                if (normal) {
-                  const axis = normal.map(Math.abs).indexOf(Math.max(...normal.map(Math.abs)));
-                  current = ['sagittal', 'coronal', 'axial'][axis];
-                }
-              }
-              const orientation = order[(Math.max(0, order.indexOf(current)) + 1) % order.length];
-              const volumeMode = viewport.type === 'orthographic' || viewport.getCurrentMode?.() === 'volume';
-              if (volumeMode) {
-                return commandsManager.runCommand('setViewportOrientation', {
-                  viewportId: state.activeViewportId, orientation,
-                });
-              }
-              // A queued stack scroll must not run against the destroyed
-              // stack instance after replacing it with a volume viewport.
-              if (viewport.debouncedTimeout) clearTimeout(viewport.debouncedTimeout);
-              cornerstoneViewportService.storePresentation({viewportId: state.activeViewportId});
-              const voiRange = viewport.getProperties().voiRange;
-              const {unsubscribe} = cornerstoneViewportService.subscribe(
-                cornerstoneViewportService.EVENTS.VIEWPORT_DATA_CHANGED, ({viewportId}) => {
-                  if (viewportId !== state.activeViewportId) return;
-                  unsubscribe();
-                  pendingCommonProjections.delete(viewportId);
-                  const live = cornerstoneViewportService.getCornerstoneViewport(viewportId);
-                  const currentUIDs = viewportGridService.getDisplaySetsUIDsForViewport(viewportId);
-                  if (!live || !entry.displaySetInstanceUIDs.every(uid => currentUIDs?.includes(uid))) return;
-                  commandsManager.runCommand('setViewportOrientation', {viewportId, orientation});
-                  if (voiRange) live.setProperties({voiRange: {...voiRange}});
-                  live.render();
-                });
-              pendingCommonProjections.set(state.activeViewportId, unsubscribe);
+              const {state, entry, viewport, source, derived} = target;
+              const id = state.activeViewportId;
+              if (pendingCommonProjections.has(id)) return;
+              const preparing = () => {};
+              pendingCommonProjections.set(id, preparing);
+              // Loading the CPU volume can take seconds. Never overwrite a
+              // different series, pane or layout selected during that time.
+              const stillActive = () => {
+                const live = getCommonProjectionTarget();
+                return pendingCommonProjections.get(id) === preparing && live?.entry === entry &&
+                  live.viewport === viewport && live.state.activeViewportId === id;
+              };
               try {
-                return commandsManager.runCommand('setDisplaySetsForViewports', {
-                  viewportsToUpdate: [{
-                    viewportId: state.activeViewportId,
-                    displaySetInstanceUIDs: [...entry.displaySetInstanceUIDs],
-                    displaySetOptions: entry.displaySetOptions || displaySets.map(() => ({})),
-                    viewportOptions: {
-                      ...entry.viewportOptions, viewportType: 'volume', orientation,
-                      toolGroupId: entry.viewportOptions.toolGroupId || 'default',
-                    },
-                  }],
-                });
-              } catch (error) {
-                unsubscribe();
-                pendingCommonProjections.delete(state.activeViewportId);
-                throw error;
+                const method = await getMprMethodForCommand();
+                if (!method || !stillActive()) return;
+                const order = ['axial', 'coronal', 'sagittal'];
+                const volumeMode = viewport.type === 'orthographic' || viewport.getCurrentMode?.() === 'volume';
+                let current = derived?.kddvCpuMprOrientation ?? cornerstoneViewportService.getOrientation(id);
+                if (method === 'cpu' && !volumeMode && !derived) current = 'axial'; // source plane in the CPU basis
+                if (!order.includes(current)) {
+                  // For GPU the acquisition plane may also be sagittal/coronal.
+                  const normal = viewport.getCamera?.().viewPlaneNormal;
+                  if (normal) {
+                    const axis = normal.map(Math.abs).indexOf(Math.max(...normal.map(Math.abs)));
+                    current = ['sagittal', 'coronal', 'axial'][axis];
+                  }
+                }
+                const orientation = order[(Math.max(0, order.indexOf(current)) + 1) % order.length];
+                if (method === 'cpu') {
+                  const sets = await getCpuMprDisplaySets(source);
+                  if (!sets || !stillActive()) return;
+                  return replaceCommonProjection(target, {uids: [sets[orientation].displaySetInstanceUID],
+                    displaySetOptions: [{}], viewportType: 'stack', orientation});
+                }
+                if (volumeMode) {
+                  return commandsManager.runCommand('setViewportOrientation', {viewportId: id, orientation});
+                }
+                const uids = derived ? [source.displaySetInstanceUID] : [...entry.displaySetInstanceUIDs];
+                return replaceCommonProjection(target, {uids,
+                  displaySetOptions: (derived ? null : entry.displaySetOptions) || uids.map(() => ({})),
+                  viewportType: 'volume', orientation});
+              } finally {
+                if (pendingCommonProjections.get(id) === preparing) pendingCommonProjections.delete(id);
               }
             },
           });

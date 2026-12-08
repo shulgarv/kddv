@@ -258,8 +258,8 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 исходных срезов CPU сам заполняет один буфер общего типа: сборка Cornerstone
 в тип первого среза может исказить HU. `getRange()` даёт min/max сразу.
 
-Путь работает с `F7` всегда и с `F2` после выбора CPU в `F12`. GPU остаётся
-способом по умолчанию. В Electron выбор хранится в `userData/mpr-method.json`
+`F7` всегда открывает CPU-MPR; `F2` и `Tab` в Common читают настройку `F12`.
+GPU остаётся способом по умолчанию. В Electron выбор хранится в `userData/mpr-method.json`
 через preload, в браузере — в `kddv.settings.v1`.
 
 `imageLoader` на схеме `kddv-mpr`, метаданные срезов (`imagePlaneModule`,
@@ -276,6 +276,11 @@ Windows: `.github/workflows/build-windows.yml` собирает `kddv-server.exe
 - `stackImageIds` в `cornerstoneCacheService`: OHIF выводит imageIds стека из
   SOP-инстансов и перезаписывает поле набора, если в кеше пусто, — наши наборы
   инстансов не имеют;
+- производные наборы регистрируются только в `getDisplaySetCache()`, без
+  `addDisplaySets`: явные селекторы протокола и Common находят их по UID, а
+  Studies не считает их отдельными сериями. `Tab`, `F2` и `F7` используют
+  один набор из трёх плоскостей на исходную серию. Удалять производные UID
+  надо из обоих кешей, не через `deleteDisplaySet` (он меняет активный список);
 - `width`, `height`, `numberOfComponents` и `imageFrame` у изображения:
   `ensureVoxelManager` в cornerstone сразу после загрузки заводит VoxelManager и
   обращается к `imageFrame.pixelData`.
@@ -351,8 +356,9 @@ node verification/test-mpr-reslice.cjs
 Выбор способа, геометрия и `J/K`: `node verification/test-mpr-method.cjs
 <корень make-import-fixtures.py>` с настройками Playwright ниже. Проверяет
 реальные кадры CPU-MPR, HU и координаты пациента при двух знаках оси объёма,
-а в браузере также выбор GPU. С `KDDV_ELECTRON_PATH` дополнительно проверяет
-сохранение CPU после перезапуска на другом loopback-порту.
+переключение проекций `Tab` без 3D-текстур и лишних записей в Studies, а
+в браузере также выбор GPU и неизменность соседней панели. С `KDDV_ELECTRON_PATH`
+проверяет `Tab` после перезапуска на другом loopback-порту.
 
 Кеш `F7`: сгенерировать `verification/make-large-volume-fixture.py
 <output.zip> ramp 341`, распаковать архив в отдельный каталог и запустить

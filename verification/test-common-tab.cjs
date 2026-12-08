@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const fixture = process.argv[2];
+const origin = new URL(process.env.KDDV_TEST_URL || 'http://127.0.0.1:3000').origin;
 
 (async () => {
   const browser = await chromium.launch({executablePath: process.env.OHIF_CHROMIUM_PATH || '/usr/bin/chromium', args: [
@@ -14,7 +15,7 @@ const fixture = process.argv[2];
     const errors = [], external = [], checks = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => {
-      if (/^https?:/.test(request.url()) && !request.url().startsWith('http://127.0.0.1:3000/')) {
+      if (/^https?:/.test(request.url()) && new URL(request.url()).origin !== origin) {
         external.push(request.url());
       }
     });
@@ -29,16 +30,12 @@ const fixture = process.argv[2];
           const configured = apply(initialize);
           return function (context) {
             window.__ohifTestContext = context;
-            window.__ohifDataReady = new Set();
-            const service = context.servicesManager.services.cornerstoneViewportService;
-            service.subscribe(service.EVENTS.VIEWPORT_DATA_CHANGED, ({viewportId}) =>
-              window.__ohifDataReady.add(viewportId));
             return configured.call(this, context);
           };
         };
       `});
     });
-    await page.goto('http://127.0.0.1:3000/localbasic', {waitUntil: 'networkidle'});
+    await page.goto(`${origin}/localbasic`, {waitUntil: 'networkidle'});
     await page.locator('input[webkitdirectory]').setInputFiles(fixture);
     await page.waitForFunction(() => {
       const services = window.__ohifTestContext?.servicesManager.services;
@@ -101,7 +98,6 @@ const fixture = process.argv[2];
       v.setProperties({voiRange: {lower: -230, upper: 410}}); v.render();
     });
     await cycle('Common 1x1');
-    await page.evaluate(() => window.__ohifDataReady.clear());
     await command('setViewportGridLayout', {numRows: 2, numCols: 2});
     await page.waitForFunction(() => window.__ohifTestContext.servicesManager.services.viewportGridService
       .getState().viewports.size === 4);
@@ -117,23 +113,28 @@ const fixture = process.argv[2];
         !!s.cornerstoneViewportService.getCornerstoneViewport(pane.viewportId)?.getImageData?.());
     });
     // Put another series in each neighbour and select the bottom-right pane.
-    const selected = await page.evaluate(() => {
+    const {selected, targets} = await page.evaluate(() => {
       const c = window.__ohifTestContext, s = c.servicesManager.services, g = s.viewportGridService.getState();
-      window.__ohifDataReady.clear();
       const displaySets = s.displaySetService.getActiveDisplaySets();
       const panes = [...g.viewports.values()];
-      c.commandsManager.runCommand('setDisplaySetsForViewports', {viewportsToUpdate: panes.map((v, index) => ({
+      const targets = panes.map((v, index) => ({
         viewportId: v.viewportId, displaySetInstanceUIDs: [displaySets[index % displaySets.length].displaySetInstanceUID],
         viewportOptions: {viewportType: 'stack', toolGroupId: 'default'}, displaySetOptions: [{}],
-      }))});
+      }));
+      c.commandsManager.runCommand('setDisplaySetsForViewports', {viewportsToUpdate: targets});
       s.viewportGridService.setActiveViewportId(panes[3].viewportId);
-      return panes[3].viewportId;
+      return {selected: panes[3].viewportId, targets};
     });
-    await page.waitForFunction(() => {
-      const s = window.__ohifTestContext.servicesManager.services, g = s.viewportGridService.getState();
-      return [...g.viewports.keys()].every(id => window.__ohifDataReady.has(id) && s.cornerstoneViewportService.getCornerstoneViewport(id)
-        ?.getImageIds?.().length === 64);
-    });
+    // A pane that already shows the assigned stack need not emit a new event.
+    await page.waitForFunction(targets => {
+      const s = window.__ohifTestContext.servicesManager.services;
+      return targets.every(({viewportId, displaySetInstanceUIDs: [uid]}) => {
+        const v = s.cornerstoneViewportService.getCornerstoneViewport(viewportId);
+        const ids = s.displaySetService.getDisplaySetByUID(uid)?.imageIds;
+        return s.viewportGridService.getDisplaySetsUIDsForViewport(viewportId)?.[0] === uid &&
+          v?.getImageIds?.().length === 64 && ids?.includes(v.getCornerstoneImage?.()?.imageId);
+      });
+    }, targets);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await page.keyboard.press('Shift+d');
     await cycle('Common 2x2 selected');
