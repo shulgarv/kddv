@@ -138,30 +138,33 @@
       };
     }
     if (orientation === 'sagittal') {
-      // Горизонталь — вдоль z (голова-ноги), вертикаль — вдоль y.
-      // Хранение строкой: columns (z) меняются быстрее, как ждёт cornerstone.
+      // Горизонталь — вдоль y (перед-зад), вертикаль — вдоль z: сверху голова,
+      // поэтому номер строки отсчитывается от последнего среза к первому.
+      // Другая раскладка поворачивает сагитталь на бок.
       const pixelData = new Data(dimZ * dimY);
-      for (let z = 0; z < dimZ; z++) {
-        const sliceStart = z * sliceStride;
-        for (let y = 0; y < dimY; y++) {
-          pixelData[y * dimZ + z] = view.data[sliceStart + y * dimX + k];
+      for (let row = 0; row < dimZ; row++) {
+        const sliceStart = (dimZ - 1 - row) * sliceStride + k;
+        for (let column = 0; column < dimY; column++) {
+          pixelData[row * dimY + column] = view.data[sliceStart + column * dimX];
         }
       }
       return {
-        orientation, index: k, columns: dimZ, rows: dimY,
-        columnPixelSpacing: spacingZ, rowPixelSpacing: spacingY, pixelData,
+        orientation, index: k, columns: dimY, rows: dimZ,
+        columnPixelSpacing: spacingY, rowPixelSpacing: spacingZ, pixelData,
       };
     }
     if (orientation === 'coronal') {
-      // Горизонталь — вдоль z, вертикаль — вдоль x.
+      // Горизонталь — вдоль x (лево-право), вертикаль — вдоль z, как у сагиттали.
       const pixelData = new Data(dimZ * dimX);
-      for (let z = 0; z < dimZ; z++) {
-        const sliceStart = z * sliceStride + k * dimX;
-        for (let x = 0; x < dimX; x++) pixelData[x * dimZ + z] = view.data[sliceStart + x];
+      for (let row = 0; row < dimZ; row++) {
+        const sliceStart = (dimZ - 1 - row) * sliceStride + k * dimX;
+        for (let column = 0; column < dimX; column++) {
+          pixelData[row * dimX + column] = view.data[sliceStart + column];
+        }
       }
       return {
-        orientation, index: k, columns: dimZ, rows: dimX,
-        columnPixelSpacing: spacingZ, rowPixelSpacing: spacingX, pixelData,
+        orientation, index: k, columns: dimX, rows: dimZ,
+        columnPixelSpacing: spacingX, rowPixelSpacing: spacingZ, pixelData,
       };
     }
     throw new Error('kddvReslice: неизвестная проекция ' + orientation);

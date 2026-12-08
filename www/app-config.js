@@ -2047,25 +2047,28 @@ window.config = {
             return record;
           };
 
-          // Три осевые семьи из геометрии объёма. Горизонталь плоскости идёт по
-          // columns, вертикаль по rows: у сагиттали по горизонтали z, у
-          // коронали тоже z, поэтому их межпиксельный шаг — z-шаг объёма.
+          // Три осевые семьи из геометрии объёма. Оси взяты из MPR_CAMERA_VALUES
+          // cornerstone: горизонталь — viewRight, вертикаль — «вниз по экрану»
+          // (−viewUp), иначе сагитталь и корональ встают на бок. Для axial это
+          // +x и +y, для sagittal +y и −z, для coronal +x и −z.
           const cpuMprAxisFamilies = view => {
             const u = directionColumn(view.direction, 0);
             const v = directionColumn(view.direction, 1);
-            const normal = directionColumn(view.direction, 2);
+            const n = directionColumn(view.direction, 2);
             const [dimX, dimY, dimZ] = view.dimensions;
             const [spacingX, spacingY, spacingZ] = view.spacing;
+            // Верхний срез — первый ряд изображения у sagittal и coronal.
+            const topSlice = vectorAdd(view.origin, vectorScale(n, (dimZ - 1) * spacingZ));
             return [
-              addCpuMprFamily({orientation: 'axial', u, v, normal, first: view.origin,
+              addCpuMprFamily({orientation: 'axial', u, v, normal: n, first: view.origin,
                 step: spacingZ, count: dimZ, columns: dimX, rows: dimY,
                 columnSpacing: spacingX, rowSpacing: spacingY}),
-              addCpuMprFamily({orientation: 'sagittal', u: normal, v, normal: u,
-                first: view.origin, step: spacingX, count: dimX,
-                columns: dimZ, rows: dimY, columnSpacing: spacingZ, rowSpacing: spacingY}),
-              addCpuMprFamily({orientation: 'coronal', u: normal, v: u, normal: v,
-                first: view.origin, step: spacingY, count: dimY,
-                columns: dimZ, rows: dimX, columnSpacing: spacingZ, rowSpacing: spacingX}),
+              addCpuMprFamily({orientation: 'sagittal', u: v, v: vectorScale(n, -1),
+                normal: u, first: topSlice, step: spacingX, count: dimX,
+                columns: dimY, rows: dimZ, columnSpacing: spacingY, rowSpacing: spacingZ}),
+              addCpuMprFamily({orientation: 'coronal', u, v: vectorScale(n, -1),
+                normal: v, first: topSlice, step: spacingY, count: dimY,
+                columns: dimX, rows: dimZ, columnSpacing: spacingX, rowSpacing: spacingZ}),
             ];
           };
 
@@ -2442,10 +2445,14 @@ window.config = {
               const state = viewportGridService.getState();
               if (!isMprOneUp(state) || !mprOneUpViewports || switchingMprProjection ||
                   !cornerstoneViewportService.getCornerstoneViewport(state.activeViewportId)) return;
+              // У осевого MPR ориентация лежит в viewportOptions, у CPU-реформата
+              // её несёт id вьюпорта (mprc-axial и т.д.).
+              const projectionOf = viewport => viewport.viewportOptions.orientation
+                ?.replace('_reformat', '') ?? /^mprc-(axial|sagittal|coronal)$/
+                .exec(viewport.viewportId)?.[1];
               const order = ['coronal', 'sagittal', 'axial'];
               const projections = order.map(orientation => mprOneUpViewports.find(viewport =>
-                viewport.viewportOptions.orientation?.replace('_reformat', '') === orientation))
-                .filter(Boolean);
+                projectionOf(viewport) === orientation)).filter(Boolean);
               const index = projections.findIndex(viewport => viewport.viewportId === state.activeViewportId);
               if (index < 0 || projections.length < 2) return;
               const next = projections[(index + 1) % projections.length];

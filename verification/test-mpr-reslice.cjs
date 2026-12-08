@@ -58,27 +58,34 @@ check('axial keeps the source slice, its size and both spacings',
   axial.columnPixelSpacing === 2 && axial.rowPixelSpacing === 3 &&
   [...axial.pixelData].join() === [...volume.data.slice(sliceStride, 2 * sliceStride)].join());
 
+// Sagittal: columns run along y (front-back), rows along z from the top slice
+// down, so the image is upright with the head at the top.
 const sagittal = reslice.axisAligned(volume, 'sagittal', 2);
 let sagittalMatches = true;
-for (let z = 0; z < dimZ; z++) {
-  for (let y = 0; y < dimY; y++) {
-    if (sagittal.pixelData[y * dimZ + z] !== value(2, y, z)) sagittalMatches = false;
+for (let row = 0; row < dimZ; row++) {
+  for (let column = 0; column < dimY; column++) {
+    if (sagittal.pixelData[row * dimY + column] !== value(2, column, dimZ - 1 - row)) {
+      sagittalMatches = false;
+    }
   }
 }
-check('sagittal maps z to columns and y to rows, with z spacing across',
-  sagittalMatches && sagittal.columns === dimZ && sagittal.rows === dimY &&
-  sagittal.columnPixelSpacing === 4 && sagittal.rowPixelSpacing === 3);
+check('sagittal maps y to columns and z (top first) to rows',
+  sagittalMatches && sagittal.columns === dimY && sagittal.rows === dimZ &&
+  sagittal.columnPixelSpacing === 3 && sagittal.rowPixelSpacing === 4);
 
+// Coronal: columns along x, rows along z the same way.
 const coronal = reslice.axisAligned(volume, 'coronal', 1);
 let coronalMatches = true;
-for (let z = 0; z < dimZ; z++) {
-  for (let x = 0; x < dimX; x++) {
-    if (coronal.pixelData[x * dimZ + z] !== value(x, 1, z)) coronalMatches = false;
+for (let row = 0; row < dimZ; row++) {
+  for (let column = 0; column < dimX; column++) {
+    if (coronal.pixelData[row * dimX + column] !== value(column, 1, dimZ - 1 - row)) {
+      coronalMatches = false;
+    }
   }
 }
-check('coronal maps z to columns and x to rows, with z spacing across',
-  coronalMatches && coronal.columns === dimZ && coronal.rows === dimX &&
-  coronal.columnPixelSpacing === 4 && coronal.rowPixelSpacing === 2);
+check('coronal maps x to columns and z (top first) to rows',
+  coronalMatches && coronal.columns === dimX && coronal.rows === dimZ &&
+  coronal.columnPixelSpacing === 2 && coronal.rowPixelSpacing === 4);
 
 check('slice index is clamped to the last slice',
   reslice.axisAligned(volume, 'axial', 99).index === dimZ - 1 &&
@@ -98,21 +105,30 @@ const axialPlane = reslice.plane(volume, {
 check('an arbitrary plane on the axial grid equals the axial slice',
   [...axialPlane.pixelData].join() === [...axial.pixelData].join());
 
-// 90 degrees from axial: the sagittal slice, addressed the same way.
+// 90 degrees from axial: the sagittal slice, with the same axes the viewer uses
+// (columns along +y, rows along -z).
 const sagittalPlane = reslice.plane(volume, {
-  center: [10 + 2 * 2, 20 + 1 * 3, 30 + 0.5 * 4],
-  axisU: [0, 0, 1], axisV: [0, 1, 0],
-  columns: dimZ, rows: dimY, columnSpacing: 4, rowSpacing: 3,
+  center: [10 + 2 * 2, 20 + 3, 30 + 4 - 2],
+  axisU: [0, 1, 0], axisV: [0, 0, -1],
+  columns: dimY, rows: dimZ, columnSpacing: 3, rowSpacing: 4,
 });
 check('a plane built through the volume axis equals the sagittal slice',
   [...sagittalPlane.pixelData].join() === [...sagittal.pixelData].join());
+
+const coronalPlane = reslice.plane(volume, {
+  center: [10 + 3, 20 + 1 * 3, 30 + 4 - 2],
+  axisU: [1, 0, 0], axisV: [0, 0, -1],
+  columns: dimX, rows: dimZ, columnSpacing: 2, rowSpacing: 4,
+});
+check('a plane built through the volume axis equals the coronal slice',
+  [...coronalPlane.pixelData].join() === [...coronal.pixelData].join());
 
 // A half-voxel diagonal plane runs between voxels: every sample is an average,
 // so the values must stay between the neighbouring voxels and never on grid.
 const oblique = reslice.plane(volume, {
   center: [10 + 1.5 * 2, 20 + 1 * 3, 30 + 0.5 * 4],
   axisU: [Math.SQRT1_2, 0, Math.SQRT1_2], axisV: [0, 1, 0],
-  columns: dimZ, rows: dimY, columnSpacing: 4, rowSpacing: 3,
+  columns: 2, rows: 3, columnSpacing: 4, rowSpacing: 3,
 });
 // Column 0, row 1 of the oblique plane samples index (0.7929, 1, 0.1464): x sits
 // between voxels 0 and 1 (fx = 0.7929), y = 1 exactly, z between slices
