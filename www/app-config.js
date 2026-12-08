@@ -2437,28 +2437,54 @@ window.config = {
             },
           });
           // Колесо и перетаскивание (B) идут через StackViewport.scroll, который
-          // откладывает переход на 40 мс, пока срез не в кеше. J/K прокручивают
-          // через setImageIdIndex с debounceLoading: false — отсюда «на клавишах
-          // плавно, мышью дёргается»: у плоских срезов CPU-MPR в кеше cornerstone
-          // их нет, и каждый тик колеса/перетаскивания ждёт. Ставим тот же
-          // debounceLoading: false только панелям CPU-MPR; обычные серии не
-          // затронуты.
+          // откладывает переход на 40 мс, пока срез не в кеше, и сбрасывает этот
+          // таймер на каждом тике: при быстрой протяжке картинка обновляется
+          // только когда замедлишься. J/K прокручивают через setImageIdIndex с
+          // debounceLoading: false — отсюда «на клавишах плавно, мышью дёргается».
+          // Ставим тот же debounceLoading: false стекам.
+          //
+          // Побочный эффект: без задержки каждый тик ставит в очередь загрузку
+          // своего среза, и при быстрой протяжке в очереди копятся десятки
+          // срезов, которые уже никто не увидит, — они занимают диск и
+          // задерживают нужный. Поэтому сразу после перехода выбрасываем из
+          // очереди срезы этого же стека, кроме нового: ответы на них всё равно
+          // отбрасываются в StackViewport.successCallback (там сверяется
+          // currentImageIdIndex), так что ничего не теряется.
           const fastScrollViewports = new WeakSet();
+          const pruneStaleSlices = (viewport, keepImageId) => {
+            if (!keepImageId) return;
+            const imageIds = viewport.getImageIds?.();
+            if (!imageIds?.length) return;
+            const inStack = new Set(imageIds);
+            cornerstone.imageLoadPoolManager?.filterRequests(({additionalDetails}) => {
+              const imageId = additionalDetails?.imageId;
+              return Boolean(imageId) && imageId !== keepImageId && inStack.has(imageId);
+            });
+          };
           const applyFastScroll = () => {
             const wrapped = [];
             for (const viewportId of viewportGridService.getState().viewports.keys()) {
-              if (!viewportId.startsWith('mprc-')) continue;
               const viewport = cornerstoneViewportService.getCornerstoneViewport(viewportId);
               if (!viewport || fastScrollViewports.has(viewport)) continue;
-              if (typeof viewport.scroll !== 'function') continue;
+              // scroll есть только у стека: у объёмных вьюпортов прокрутка идёт
+              // через setViewState, и туда лезть нельзя.
+              if (typeof viewport.scroll !== 'function' ||
+                  typeof viewport.getImageIds !== 'function') continue;
               fastScrollViewports.add(viewport);
               const scroll = viewport.scroll;
-              viewport.scroll = function (delta) {
-                return scroll.call(this, delta, false);
+              viewport.scroll = function (delta, _debounce, loop) {
+                const result = scroll.call(this, delta, false, loop);
+                try {
+                  const index = this.targetImageIdIndex;
+                  pruneStaleSlices(this, this.getImageIds()[index]);
+                } catch {
+                  // вьюпорт уже разобран — чистить нечего
+                }
+                return result;
               };
               wrapped.push(viewportId);
             }
-            if (wrapped.length) kddvLog('cpu mpr fast scroll: ' + wrapped.join(','));
+            if (wrapped.length) kddvLog('stack fast scroll: ' + wrapped.join(','));
           };
           applyFastScroll();
           const {unsubscribe: stopFastScroll} = cornerstoneViewportService.subscribe(
@@ -2499,6 +2525,24 @@ window.config = {
             }
           };
           const prefetchWatched = new WeakSet();
+          // Подгрузка запускается только когда прокрутка замерла: на быстрой
+          // серии тиков чтение 12 соседних файлов на каждый забирает диск, и
+          // именно взаимодействие начинает ждать. Так же делает и без нас
+          // cornerstone: StackViewport.scroll ждёт паузы, а не грузит каждый
+          // пропущенный срез.
+          const PREFETCH_IDLE_MS = 150;
+          let prefetchTimer = null;
+          const schedulePrefetch = (viewport, index) => {
+            clearTimeout(prefetchTimer);
+            prefetchTimer = setTimeout(() => {
+              prefetchTimer = null;
+              try {
+                prefetchNeighbours(viewport, index);
+              } catch (error) {
+                kddvLog('prefetch failed: ' + (error?.message ?? error));
+              }
+            }, PREFETCH_IDLE_MS);
+          };
           // Событие нового среза cornerstone шлёт на элемент вьюпорта, поэтому
           // подписываемся на сам элемент и переподписываемся, когда панель
           // пересобрана (об этом сообщает VIEWPORT_DATA_CHANGED).
@@ -2508,12 +2552,8 @@ window.config = {
             if (!element || prefetchWatched.has(element)) return;
             prefetchWatched.add(element);
             element.addEventListener(cornerstone.EVENTS.STACK_NEW_IMAGE, event => {
-              try {
-                const live = cornerstoneViewportService.getCornerstoneViewport(viewportId);
-                prefetchNeighbours(live, event.detail?.imageIdIndex);
-              } catch (error) {
-                kddvLog('prefetch failed: ' + (error?.message ?? error));
-              }
+              const live = cornerstoneViewportService.getCornerstoneViewport(viewportId);
+              schedulePrefetch(live, event.detail?.imageIdIndex);
             });
           };
           const {unsubscribe: stopPrefetchWatch} = cornerstoneViewportService.subscribe(
@@ -2523,6 +2563,7 @@ window.config = {
             cornerstone.imageLoader.registerImageLoader(cpuMprScheme, undefined);
             stopFastScroll();
             stopPrefetchWatch();
+            clearTimeout(prefetchTimer);
             prefetchedImageIds.clear();
             cornerstone.metaData.removeProvider(cpuMprMetadataProvider);
             hangingProtocolService.protocols.delete('mprCpu');
