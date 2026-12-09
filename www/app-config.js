@@ -1079,6 +1079,33 @@ window.config = {
             }
             viewport.render();
           };
+          // Keep the stock Zoom tool's drag speed, limits and bindings. Only
+          // replace its mouse-down anchor for a right drag in the ruler pane.
+          for (const id of ['default', 'mpr']) {
+            const tool = toolGroupService.getToolGroup(id)?.getToolInstance('Zoom');
+            if (!tool?.mouseDragCallback || !tool.preMouseDownCallback) continue;
+            const drag = tool.mouseDragCallback;
+            tool.mouseDragCallback = function (event) {
+              const {element, mouseButton} = event.detail;
+              const viewport = measureMode && mouseButton === cornerstoneTools.Enums.MouseBindings.Secondary
+                ? flatViewport() : null;
+              if (!viewport || viewport.element !== element) return drag.call(this, event);
+              const anchor = zoomAnchor(viewport);
+              if (!anchor) return drag.call(this, event);
+              const {initialMousePosWorld, dirVec} = this;
+              // Re-evaluate the ruler point if the ruler moves during a drag.
+              // Restore the real mouse anchor for any subsequent native drag.
+              try {
+                this.preMouseDownCallback({detail: {element,
+                  currentPoints: {world: viewport.canvasToWorld(anchor)}}});
+                return drag.call(this, event);
+              } finally {
+                this.initialMousePosWorld = initialMousePosWorld;
+                this.dirVec = dirVec;
+              }
+            };
+            this._unsubscriptions.push(() => {tool.mouseDragCallback = drag;});
+          }
           // The world-space shift PanTool applies while dragging, in key steps.
           const panOnce = ([x, y]) => {
             const viewport = flatViewport();
@@ -3499,8 +3526,6 @@ window.config = {
     ...marks.map((shape, index) =>
       `<rect class="kddv-loader-key" style="--key:${index}" ${shape}/>`),
     '</svg>',
-    '<div class="kddv-loader-bar"><div class="kddv-loader-fill"></div></div>',
-    '<div class="kddv-loader-label"></div>',
   ].join('');
 
   // Доля прочитанных файлов или null, когда числа ничего не значат.
@@ -3512,29 +3537,23 @@ window.config = {
 
   const animate = host => {
     const keys = [...host.querySelectorAll('.kddv-loader-key')];
-    const fill = host.querySelector('.kddv-loader-fill');
-    const label = host.querySelector('.kddv-loader-label');
     let lit = -1;
     // Кадр идёт непрерывно, пока элемент на экране: DOM трогаем только когда
     // значение изменилось, иначе браузер каждый кадр пересчитывает стили.
     const setState = state => {
       if (host.dataset.state !== state) host.dataset.state = state;
     };
-    const setLabel = text => {
-      if (label.textContent !== text) label.textContent = text;
-    };
     const frame = () => {
       if (!host.isConnected) return; // элемент снят вместе с экраном
       const value = progress();
       if (value === null) {
         setState('loading');
-        if (fill.style.width) fill.style.width = '';
-        setLabel('Загрузка…');
+        if (host.hasAttribute('aria-valuenow')) host.removeAttribute('aria-valuenow');
         lit = -1;
       } else {
         setState('progress');
-        fill.style.width = (value * 100).toFixed(1) + '%';
-        setLabel(`Импорт ${Math.round(value * 100)}%`);
+        const percentage = String(Math.round(value * 100));
+        if (host.getAttribute('aria-valuenow') !== percentage) host.setAttribute('aria-valuenow', percentage);
         // Клавиши горят до текущей доли; переписываем атрибуты только при
         // переходе через клавишу, а не в каждом кадре.
         const upTo = Math.round(value * keys.length);
@@ -3553,6 +3572,8 @@ window.config = {
   const prepare = host => {
     if (host.dataset.kddvLoader) return;
     host.dataset.kddvLoader = 'ready';
+    host.setAttribute('role', 'progressbar');
+    host.setAttribute('aria-label', 'Загрузка исследования');
     // pi-lens-ignore: no-inner-html-js — статичная SVG-иконка, внешних данных в разметке нет
     host.insertAdjacentHTML('beforeend', markup);
     animate(host);

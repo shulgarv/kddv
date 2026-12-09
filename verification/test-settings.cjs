@@ -6,8 +6,8 @@
 //   - the key recorded in the dialog takes effect and is stored in
 //     localStorage, which is what survives a restart;
 //   - Ctrl+H moves the image left, i.e. the image travels with the key;
-//   - a zoom in measure mode keeps the voxel under the ruler centre on the
-//     same pixel;
+//   - key and right-button zoom in measure mode keep the voxel under the
+//     ruler centre on the same pixel; outside it, dragging keeps the pointer anchor;
 //   - the pointer disappears after the configured pause and comes back on move.
 const {chromium} = require(process.env.OHIF_PLAYWRIGHT_PATH || 'playwright');
 const assert = require('node:assert/strict');
@@ -133,34 +133,63 @@ const SEEDED = {
     await page.keyboard.press('d');
     await page.keyboard.press('j');
     await page.keyboard.press('j');
+    await page.keyboard.press('l');
     const rulerAnchor = () => page.evaluate(() => {
       const services = window.__ohifTestContext.servicesManager.services;
       const viewport = services.cornerstoneViewportService.getCornerstoneViewport(
         services.viewportGridService.getState().activeViewportId);
       const canvas = viewport.element.querySelector('canvas');
       const rect = canvas.getBoundingClientRect();
-      // The ruler sits at the canvas centre plus its offset: two presses of j
-      // with the seeded step of 8 px put it 16 px lower.
-      window.__rulerAnchor = [rect.width / 2, rect.height / 2 + 16];
-      return {world: viewport.canvasToWorld(window.__rulerAnchor),
-        scale: viewport.getCamera().parallelScale,
+      // sample the displayed crosshair, not the mouse-down point or pane centre
+      const circle = document.querySelector('[data-cy="kddv-ruler"] circle');
+      const point = [Number(circle.getAttribute('cx')), Number(circle.getAttribute('cy'))];
+      return {point, world: viewport.canvasToWorld(point), scale: viewport.getCamera().parallelScale,
+        mouse: {x: Math.round(rect.left + rect.width * 0.3), y: Math.round(rect.top + rect.height * 0.35)},
         measure: document.documentElement.dataset.kddvMeasure !== undefined};
+    });
+    await page.waitForFunction(() => {
+      const ruler = document.querySelector('[data-cy="kddv-ruler"]');
+      const circle = ruler?.querySelector('circle');
+      return circle && Number(circle.getAttribute('cx')) === ruler.getBoundingClientRect().width / 2 + 8;
     });
     const before = await rulerAnchor();
     assert.ok(before.measure, 'D must enter measure mode');
     await page.keyboard.down('z');
     await page.keyboard.press('k');
     await page.keyboard.up('z');
-    const after = await page.evaluate(() => {
+    const after = await rulerAnchor();
+    assert.notEqual(after.scale, before.scale, 'Z+K must change the scale');
+    const drift = (a, b) => Math.hypot(...a.map((value, index) => value - b[index]));
+    assert.ok(drift(after.world, before.world) < 0.01, 'Z+K must pin the ruler centre');
+    const rightDrag = async ({x, y}, dy) => {
+      await page.mouse.move(x, y);
+      await page.mouse.down({button: 'right'});
+      await page.mouse.move(x, y + dy, {steps: 8});
+      await page.mouse.up({button: 'right'});
+    };
+    for (const dy of [90, -90]) {
+      const start = await rulerAnchor();
+      await rightDrag(start.mouse, dy);
+      const end = await rulerAnchor();
+      assert.ok(dy > 0 ? end.scale < start.scale : end.scale > start.scale,
+        'right drag must retain the native zoom direction');
+      assert.deepEqual(end.point, start.point, 'right drag must not move the ruler');
+      const mm = drift(end.world, start.world);
+      assert.ok(mm < 0.01, `right drag must pin the ruler centre, drifted ${mm} mm`);
+    }
+    await page.keyboard.press('d');
+    const pointerAnchor = ({x, y}) => page.evaluate(({x, y}) => {
       const services = window.__ohifTestContext.servicesManager.services;
       const viewport = services.cornerstoneViewportService.getCornerstoneViewport(
         services.viewportGridService.getState().activeViewportId);
-      return {world: viewport.canvasToWorld(window.__rulerAnchor), scale: viewport.getCamera().parallelScale};
-    });
-    assert.notEqual(after.scale, before.scale, 'Z+K must change the scale');
-    const drift = Math.hypot(...after.world.map((value, index) => value - before.world[index]));
-    assert.ok(drift < 0.01, `the ruler centre must stay on its voxel, drifted ${drift} mm`);
-    await page.keyboard.press('d');
+      const {left, top} = viewport.canvas.getBoundingClientRect();
+      return {world: viewport.canvasToWorld([x - left, y - top]), scale: viewport.getCamera().parallelScale};
+    }, {x, y});
+    const normalStart = await pointerAnchor(before.mouse);
+    await rightDrag(before.mouse, 90);
+    const normalEnd = await pointerAnchor(before.mouse);
+    assert.ok(normalEnd.scale < normalStart.scale, 'right drag outside D must still zoom');
+    assert.ok(drift(normalStart.world, normalEnd.world) < 0.01, 'normal right drag must use the pointer anchor');
 
     // Settings window: rows come from the stored list, capture re-keys a preset.
     await page.keyboard.press('F12');

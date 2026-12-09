@@ -103,6 +103,16 @@ div.bg-muted.border-dashed {
   box-shadow: 0 1.5rem 4rem -2rem hsl(160 40% 2% / 0.9);
 }
 
+/* Как только вместо приглашения показывается загрузчик, убираем карточку.
+ * drop-shadow из классов OHIF привязывает абсолютную подложку к карточке;
+ * без фильтра загрузчик закрывает весь экран, а не только её содержимое. */
+div.bg-muted.border-dashed:has(kddv-loading) {
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  filter: none;
+}
+
 /* Индикатор загрузки вместо знака OHIF. Разметку кладёт localLoadingMark()
  * в app-config.js, а класс сборки (h-full w-full bg-background) до элемента не
  * доходит: React для неизвестного тега ставит атрибут classname, а не class.
@@ -111,17 +121,14 @@ div.bg-muted.border-dashed {
  *
  * Два состояния в data-state: loading — число файлов ещё неизвестно (или
  * импорт кончился и открывается вьюер), горит бегущая по клавишам волна;
- * progress — клавиши горят по доле прочитанных файлов, полоса и подпись
- * показывают процент. */
+ * progress — долю прочитанных файлов показывают сами клавиши. */
 kddv-loading {
   position: absolute;
   inset: 0;
   z-index: 50;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 1.1rem;
   /* Подложка та же, что была у штатного индикатора: содержимое карточки
    * (знак, слоган, кнопки) на время импорта не должно просвечивать. */
   background: hsl(var(--background));
@@ -166,45 +173,6 @@ kddv-loading[data-state='progress'] .kddv-loader-key[data-lit='1'] {
   fill-opacity: 1;
 }
 
-.kddv-loader-bar {
-  width: 10rem;
-  height: 3px;
-  border-radius: 999px;
-  background: hsl(var(--border));
-  overflow: hidden;
-}
-
-.kddv-loader-fill {
-  width: 0;
-  height: 100%;
-  border-radius: inherit;
-  background: hsl(var(--primary));
-  transition: width 0.2s ease;
-}
-
-kddv-loading[data-state='loading'] .kddv-loader-fill {
-  width: 35%;
-  animation: kddv-loader-sweep 1.6s ease-in-out infinite;
-}
-
-@keyframes kddv-loader-sweep {
-  0%, 100% {
-    transform: translateX(-100%);
-  }
-
-  50% {
-    transform: translateX(286%);
-  }
-}
-
-.kddv-loader-label {
-  color: hsl(var(--muted-foreground));
-  font: 400 0.8125rem/1.2 system-ui, sans-serif;
-  letter-spacing: 0.02em;
-  /* Проценты меняются каждые несколько кадров: цифры одной ширины не дают
-   * подписи дрожать. */
-  font-variant-numeric: tabular-nums;
-}
 
 /* Наследие OHIF: <select> из react-select красит пункты и полосы прокрутки
  * жёстко зашитыми синими (#0944b3), мимо переменных. Встречается в диалогах
