@@ -48,11 +48,11 @@ nix develop                # python3 + pydicom 3.0.2, node, cargo, curl, unzip
 
 ### Windows
 
-`.github/workflows/build-windows.yml` собирается на каждый push в `main`
-и на теги `v*`: `cargo test` + `cargo build` дают `kddv-server.exe`,
-`electron-builder` — установщик NSIS и portable `.exe` в артефакте
-`kddv-windows`. Подписи кода нет, поэтому SmartScreen покажет предупреждение
-при первом запуске — это ожидаемо.
+`.github/workflows/build-windows.yml` запускается вручную через **Actions →
+build-windows → Run workflow** или `gh workflow run build-windows.yml`.
+После тестов и сборки Rust-сервера в артефакт `kddv-windows` попадает только
+portable `KDDV <версия>.exe`, без установщика. Файл не подписан, поэтому
+при первом запуске SmartScreen может показать предупреждение.
 
 ## Как открыть исследование
 

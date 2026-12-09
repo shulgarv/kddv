@@ -5,16 +5,13 @@
 # которому нужна своя платформа, отсюда windows-latest. Сборка из NixOS дала бы
 # FHS-окружение, wine и patchelf — отдельный проект ради того же артефакта.
 #
-# Артефакты: desktop/dist/KDDV Setup <версия>.exe (установщик) и
-# KDDV <версия>.exe (portable). Подписи кода нет, поэтому SmartScreen покажет
-# предупреждение при первом запуске — это ожидаемо.
+# Артефакт: desktop/dist/KDDV <версия>.exe (portable, без установщика).
+# Подписи кода нет, поэтому SmartScreen может предупредить при первом запуске.
 #
 # Собирается только вручную (`gh workflow run build-windows` или кнопка
-# Run workflow), когда нужен новый .exe: артефакт — 240 МБ при квоте в 500 МБ
-# на бесплатном плане, и прогон на каждый push её занимает без пользы. Версия
-# в артефакте берётся из checkout, не из тега, поэтому теги сборку не
-# запускают. Цена решения: Rust-крейт и оболочка больше не проверяются на
-# Windows автоматически — первая сборка под Windows это и покажет.
+# Run workflow), когда нужен новый .exe: артефакты занимают квоту хранения.
+# Версия в артефакте берётся из checkout, не из тега; push и теги сборку
+# не запускают.
 name: build-windows
 
 on:
@@ -46,8 +43,7 @@ jobs:
         with:
           toolchain: stable
 
-      # Тесты крейта идут перед упаковкой: на windows-раннере это первая
-      # проверка того, что сервер вообще собирается и работает под Windows.
+      # Тесты крейта идут перед упаковкой на Windows.
       - name: Собрать сервер
         run: |
           cargo test --release --manifest-path ../server/Cargo.toml
@@ -59,16 +55,24 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Собрать окно
+      - name: Собрать portable .exe
         run: |
           npm install
-          npx electron-builder --win --publish never
+          npx electron-builder --win portable --publish never
+
+      - name: Проверить состав артефакта
+        run: |
+          $package = Get-Content -Raw package.json | ConvertFrom-Json
+          $expected = "$($package.productName) $($package.version).exe"
+          $files = @(Get-ChildItem -LiteralPath dist -Filter '*.exe' -File)
+          if ($files.Count -ne 1 -or $files[0].Name -cne $expected) {
+            throw "Ожидался только $expected; найдены: $($files.Name -join ', ')"
+          }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: kddv-windows
           path: desktop/dist/*.exe
-          # Две недели хватает, чтобы скачать артефакт, и квота в 500 МБ не
-          # выбирается тремя прогонами по 240 МБ.
+          # Две недели на скачивание артефакта.
           retention-days: 14
           if-no-files-found: error
