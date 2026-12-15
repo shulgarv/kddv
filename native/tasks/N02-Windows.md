@@ -7,7 +7,7 @@
 ## 1. Сборка
 
 - Единственный файл вне `native/`, который можно менять: **новый** `.github/workflows/build-native-windows.yml`. Не правь workflow Electron. `windows-latest`, x86_64-pc-windows-msvc, Rust stable + rustfmt, `permissions: contents: read`, actions закрепи полными SHA по примеру `build-windows.yml`.
-- `workflow_dispatch` и `push` только в `kddv-native` с фильтром путей `native/**` и самого workflow. До появления workflow в основной ветке нельзя рассчитывать на кнопку ручного запуска. Не делай push самостоятельно.
+- `workflow_dispatch` и `push` только в `kddv-native` с фильтром путей `native/**` и самого workflow. До появления workflow в основной ветке нельзя рассчитывать на кнопку ручного запуска. Публикация — по `AGENTS.md`.
 - Из `native/`: `cargo fmt --check`, `cargo test --locked`, `cargo build --release --locked`. Сохрани в лог версии rustc/cargo, SHA коммита, размер EXE. Проверь скрипт из раздела 3 без дисплея. Любой провал должен ломать job.
 - Артефакт `kddv-native-windows-x64`: `kddv-native.exe`, `measure-startup.ps1`, краткая инструкция. Файлы рядом в корне архива, без target/, PDB и лишних бинарников. Отсутствие файлов — ошибка. Не измеряй быстродействие на CI-раннере.
 
