@@ -80,6 +80,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
+        action: "Листать срезы перетаскиванием ЛКМ вверх или вниз",
+        keys: "Тянуть ЛКМ",
+        keywords: "мышь лкм левая кнопка перетаскивание листание срезы drag scroll left button primary тянуть вверх вниз",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
         action: "Следующая серия с первого среза (Ю)",
         keys: "Shift+.",
         keywords: "серия серии следующая next series shift+. shift period точка ю реконструкция",
@@ -369,6 +375,12 @@ mod tests {
         assert!(actions("F5")
             .iter()
             .any(|action| action.contains("Вернуться к выбору")));
+        assert!(actions("ЛКМ")
+            .iter()
+            .any(|action| action.contains("перетаскиванием ЛКМ")));
+        assert!(actions("drag")
+            .iter()
+            .any(|action| action.contains("перетаскиванием ЛКМ")));
     }
 
     #[test]

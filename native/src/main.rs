@@ -285,7 +285,8 @@ enum CameraKey {
 
 /// Cursor gesture started on the image viewport. The start camera and pointer
 /// are kept so every move recomputes from the gesture start, not by summing
-/// incremental deltas.
+/// incremental deltas. Left-button slice dragging accumulates increments and
+/// keeps the last pointer Y plus the unused distance remainder.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PointerGesture {
     Zoom {
@@ -297,6 +298,41 @@ enum PointerGesture {
         start_camera: Camera,
         start_pointer: [f64; 2],
     },
+    Scroll {
+        last_y: f64,
+        remainder: f64,
+    },
+}
+
+/// Logical points per slice for left-button dragging, as in OHIF `StackScroll`:
+/// one slice per `max(2, viewport_height / max(slice_count, 8))`.
+fn slice_drag_threshold(viewport_height: f64, slice_count: usize) -> f64 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return 2.0;
+    }
+    (viewport_height / slice_count.max(8) as f64).max(2.0)
+}
+
+/// Fold one pointer Y increment into whole slice steps toward zero and the
+/// unused remainder. The caller applies series boundaries.
+fn accumulate_slice_drag(remainder: f64, dy: f64, threshold: f64) -> (i32, f64) {
+    if !remainder.is_finite() || !dy.is_finite() || !threshold.is_finite() || threshold <= 0.0 {
+        return (0, 0.0);
+    }
+    let total = remainder + dy;
+    if !total.is_finite() {
+        return (0, 0.0);
+    }
+    let raw = (total / threshold).trunc();
+    let steps = if raw >= f64::from(i32::MAX) {
+        i32::MAX
+    } else if raw <= f64::from(i32::MIN) {
+        i32::MIN
+    } else {
+        raw as i32
+    };
+    let rest = total - f64::from(steps) * threshold;
+    (steps, if rest.is_finite() { rest } else { 0.0 })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1019,6 +1055,81 @@ impl KddvApp {
         }
     }
 
+    /// Slice dragging works only on a shown series image whose requested
+    /// series matches the shown one: an unfinished series switch must not
+    /// start a drag against the old series still on screen.
+    fn slice_drag_context(&self) -> Option<(usize, usize)> {
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        directory.shown.as_ref()?;
+        let requested = directory.session.requested_position();
+        if let Some(shown) = directory.session.shown() {
+            if shown.position.series != requested.series {
+                return None;
+            }
+        }
+        let slice_count = directory.session.series_frame_count(requested.series);
+        if slice_count == 0 {
+            return None;
+        }
+        Some((slice_count, requested.slice))
+    }
+
+    fn requested_slice_at_boundary(&self, slice_count: usize) -> bool {
+        let ViewState::Directory(directory) = &self.state else {
+            return false;
+        };
+        let slice = directory.session.requested_position().slice;
+        slice == 0 || slice + 1 >= slice_count
+    }
+
+    fn apply_slice_drag_move(
+        &mut self,
+        pointer_y: f64,
+        geometry: ViewGeometry,
+        last_y: f64,
+        remainder: f64,
+    ) -> bool {
+        let dy = pointer_y - last_y;
+        let Some((slice_count, current_slice)) = self.slice_drag_context() else {
+            self.pointer_gesture = None;
+            return false;
+        };
+        let mut steps = 0;
+        let at_first = current_slice == 0;
+        let at_last = current_slice + 1 >= slice_count;
+        let mut new_remainder = if !dy.is_finite() || slice_count <= 1 {
+            0.0
+        } else if (at_last && dy > 0.0) || (at_first && dy < 0.0) {
+            // Beyond the series boundary keep no debt, so reversing direction
+            // takes effect after one threshold again.
+            0.0
+        } else {
+            let threshold = slice_drag_threshold(f64::from(geometry.area.height()), slice_count);
+            let (computed, rest) = accumulate_slice_drag(remainder, dy, threshold);
+            steps = computed;
+            rest
+        };
+        let mut changed = false;
+        if steps != 0 {
+            let moved = self.navigate_slice_requested(steps);
+            if moved == 0 {
+                new_remainder = 0.0;
+            } else {
+                changed = true;
+                if moved != steps || self.requested_slice_at_boundary(slice_count) {
+                    new_remainder = 0.0;
+                }
+            }
+        }
+        self.pointer_gesture = Some(PointerGesture::Scroll {
+            last_y: pointer_y,
+            remainder: new_remainder,
+        });
+        changed
+    }
+
     fn navigate_series_requested(&mut self, delta: i32) -> bool {
         if let ViewState::Directory(directory) = &mut self.state {
             directory.session.navigate_series(delta)
@@ -1205,12 +1316,14 @@ impl KddvApp {
     fn process_pointer_events(&mut self, events: &[egui::Event], now: Duration) {
         let has_image = self.has_viewer_image();
         let geometry = self.view_geometry;
+        let mut slice_changed = false;
         for event in events {
             match event {
                 egui::Event::PointerButton {
                     pos,
                     button,
                     pressed,
+                    modifiers,
                     ..
                 } => {
                     if !has_image {
@@ -1223,6 +1336,23 @@ impl KddvApp {
                         continue;
                     };
                     match (*button, *pressed) {
+                        (egui::PointerButton::Primary, true) => {
+                            if self.pointer_gesture.is_none()
+                                && modifiers.is_none()
+                                && geometry.area.contains(*pos)
+                                && self.slice_drag_context().is_some()
+                            {
+                                self.pointer_gesture = Some(PointerGesture::Scroll {
+                                    last_y: f64::from(pos.y),
+                                    remainder: 0.0,
+                                });
+                            }
+                        }
+                        (egui::PointerButton::Primary, false) => {
+                            if matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. })) {
+                                self.pointer_gesture = None;
+                            }
+                        }
                         (egui::PointerButton::Secondary, true) => {
                             if self.pointer_gesture.is_none() && geometry.area.contains(*pos) {
                                 let anchor = [
@@ -1326,6 +1456,11 @@ impl KddvApp {
                             );
                             self.camera = camera;
                         }
+                        PointerGesture::Scroll { last_y, remainder } => {
+                            if self.apply_slice_drag_move(pointer[1], geometry, last_y, remainder) {
+                                slice_changed = true;
+                            }
+                        }
                     }
                 }
                 egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
@@ -1334,6 +1469,11 @@ impl KddvApp {
                 }
                 _ => {}
             }
+        }
+        if slice_changed {
+            // One final request per frame for the whole drag; intermediate
+            // pointer events only move the requested slice.
+            self.sync_directory_now(now, None);
         }
     }
 
@@ -3368,22 +3508,26 @@ mod tests {
         );
     }
 
-    fn directory_app(frames: usize) -> KddvApp {
+    fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         use kddv_native::series::{Catalog, FrameRef, Series};
 
         let catalog = Catalog {
-            series: vec![Series {
-                study_instance_uid: "study.1".into(),
-                series_instance_uid: "series.1".into(),
-                series_number: Some(1),
-                frames: (0..frames)
-                    .map(|index| FrameRef {
-                        path: PathBuf::from(format!("frame-{index}.dcm")),
-                        sop_instance_uid: format!("sop.{index}"),
-                        projection_mm: index as f64,
-                    })
-                    .collect(),
-            }],
+            series: series_frames
+                .iter()
+                .enumerate()
+                .map(|(series_index, &frames)| Series {
+                    study_instance_uid: "study.1".into(),
+                    series_instance_uid: format!("series.{}", series_index + 1),
+                    series_number: Some((series_index + 1) as i64),
+                    frames: (0..frames)
+                        .map(|index| FrameRef {
+                            path: PathBuf::from(format!("series-{series_index}-frame-{index}.dcm")),
+                            sop_instance_uid: format!("sop.{series_index}.{index}"),
+                            projection_mm: index as f64,
+                        })
+                        .collect(),
+                })
+                .collect(),
             skipped: 0,
         };
         KddvApp {
@@ -3417,6 +3561,10 @@ mod tests {
             settings_modal: None,
             settings_path: None,
         }
+    }
+
+    fn directory_app(frames: usize) -> KddvApp {
+        directory_app_with_series(&[frames])
     }
 
     fn requested_position(app: &KddvApp) -> kddv_native::session::Position {
@@ -3460,6 +3608,31 @@ mod tests {
 
     fn pointer_moved(pos: egui::Pos2) -> egui::Event {
         egui::Event::PointerMoved(pos)
+    }
+
+    fn pointer_button_with_modifiers(
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        pressed: bool,
+        modifiers: egui::Modifiers,
+    ) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers,
+        }
+    }
+
+    fn set_view_area_height(app: &mut KddvApp, height: f32) {
+        let mut geometry = app.view_geometry.expect("view geometry");
+        geometry.area =
+            egui::Rect::from_min_size(geometry.area.min, egui::vec2(geometry.area.width(), height));
+        app.view_geometry = Some(geometry);
+    }
+
+    fn drag_start(app: &KddvApp) -> egui::Pos2 {
+        app.view_geometry.expect("view geometry").area.center()
     }
 
     fn close(a: f64, b: f64) -> bool {
@@ -5159,14 +5332,17 @@ mod tests {
         assert!(app.pointer_gesture.is_none());
         assert_eq!(requested_position(&app).slice, slice_before);
 
-        // Left click on the image is deliberately ignored.
+        // Left click and horizontal drag neither scroll nor move the camera.
         let before_left = app.camera;
+        let before_left_slice = requested_position(&app).slice;
         app.process_pointer_events(
             &[
                 pointer_button(centre, egui::PointerButton::Primary, true),
-                pointer_moved(egui::pos2(centre.x + 40.0, centre.y + 40.0)),
+                pointer_button(centre, egui::PointerButton::Primary, false),
+                pointer_button(centre, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(centre.x + 40.0, centre.y + 10.0)),
                 pointer_button(
-                    egui::pos2(centre.x + 40.0, centre.y + 40.0),
+                    egui::pos2(centre.x + 40.0, centre.y + 10.0),
                     egui::PointerButton::Primary,
                     false,
                 ),
@@ -5174,6 +5350,7 @@ mod tests {
             ms(15),
         );
         assert_eq!(app.camera, before_left);
+        assert_eq!(requested_position(&app).slice, before_left_slice);
         assert!(app.pointer_gesture.is_none());
 
         // Gestures started above the image (on controls) are not captured.
@@ -5186,6 +5363,593 @@ mod tests {
         );
         assert_eq!(app.camera, before_left);
         assert!(app.pointer_gesture.is_none());
+    }
+
+    #[test]
+    fn slice_drag_threshold_and_remainder_match_ohif_example() {
+        assert_eq!(slice_drag_threshold(640.0, 64), 10.0);
+        assert_eq!(slice_drag_threshold(640.0, 4), 80.0);
+        assert_eq!(slice_drag_threshold(10.0, 4), 2.0);
+        assert_eq!(slice_drag_threshold(0.0, 4), 2.0);
+        assert_eq!(slice_drag_threshold(f64::NAN, 4), 2.0);
+        assert_eq!(accumulate_slice_drag(0.0, 12.0, 10.0), (1, 2.0));
+        assert_eq!(accumulate_slice_drag(-8.0, -3.0, 10.0), (-1, -1.0));
+        assert_eq!(accumulate_slice_drag(0.0, -12.0, 10.0), (-1, -2.0));
+
+        let mut app = directory_app(64);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        set_view_area_height(&mut app, 640.0);
+        let start = drag_start(&app);
+        let camera_before = app.camera;
+        app.process_pointer_events(
+            &[pointer_button(start, egui::PointerButton::Primary, true)],
+            ms(0),
+        );
+        assert!(matches!(
+            app.pointer_gesture,
+            Some(PointerGesture::Scroll { .. })
+        ));
+        // +6, +6: one step and remainder 2; +18 adds two steps.
+        app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 6.0))], ms(1));
+        assert_eq!(requested_position(&app).slice, 0);
+        assert!(matches!(
+            app.pointer_gesture,
+            Some(PointerGesture::Scroll { remainder, .. }) if close(remainder, 6.0)
+        ));
+        app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 12.0))], ms(2));
+        assert_eq!(requested_position(&app).slice, 1);
+        assert!(matches!(
+            app.pointer_gesture,
+            Some(PointerGesture::Scroll { remainder, .. }) if close(remainder, 2.0)
+        ));
+        app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 30.0))], ms(3));
+        assert_eq!(requested_position(&app).slice, 3);
+        assert!(matches!(
+            app.pointer_gesture,
+            Some(PointerGesture::Scroll { remainder, .. }) if close(remainder, 0.0)
+        ));
+        app.process_pointer_events(
+            &[
+                pointer_moved(egui::pos2(start.x, start.y + 30.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 30.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(4),
+        );
+        assert!(app.pointer_gesture.is_none());
+        assert_eq!(app.camera, camera_before);
+        // Dragging is not a keyboard hold and is not reported by scroll trace.
+        assert!(!app.gestures.is_active());
+        app.reset_scroll_abort(ms(5));
+        assert!(app.scroll_trace.flush().is_empty());
+    }
+
+    #[test]
+    fn slice_drag_path_splitting_and_reversal_use_one_request_per_frame() {
+        let mut app = directory_app(64);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        set_view_area_height(&mut app, 640.0);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(10));
+        }
+        let start = drag_start(&app);
+        let mut events = vec![pointer_button(start, egui::PointerButton::Primary, true)];
+        // The same 100-point path split into many small events (threshold 10).
+        for step in 1..=40 {
+            events.push(pointer_moved(egui::pos2(
+                start.x,
+                start.y + f32::from(step as u16) * 2.5,
+            )));
+        }
+        events.push(pointer_button(
+            egui::pos2(start.x, start.y + 100.0),
+            egui::PointerButton::Primary,
+            false,
+        ));
+        app.process_pointer_events(&events, ms(0));
+        assert_eq!(requested_position(&app).slice, 20);
+        assert!(app.pointer_gesture.is_none());
+        let first_id = match &app.state {
+            ViewState::Directory(directory) => directory
+                .session
+                .outstanding_id()
+                .expect("one final request submitted"),
+            _ => panic!("not in directory"),
+        };
+        assert_eq!(first_id, 1, "all drag events coalesce into one request");
+
+        // Reversing within one drag subtracts the unused remainder first.
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(-5));
+        }
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 6.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 6.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(1),
+        );
+        assert_eq!(requested_position(&app).slice, 15);
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y - 6.0)),
+                pointer_moved(egui::pos2(start.x, start.y - 12.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y - 12.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(2),
+        );
+        // The +6 remainder from the previous frame does not leak across a
+        // new press; -12 gives one backward step and remainder -2.
+        assert_eq!(requested_position(&app).slice, 14);
+    }
+
+    #[test]
+    fn slice_drag_bounds_keep_no_debt_and_reverse_after_one_threshold() {
+        let mut app = directory_app(10);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        // 10 slices, height 200 -> max(2, 200/10) = 20 points per slice.
+        set_view_area_height(&mut app, 200.0);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(100));
+        }
+        assert_eq!(requested_position(&app).slice, 9);
+        let start = drag_start(&app);
+
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 6.0)),
+                pointer_moved(egui::pos2(start.x, start.y + 12.0)),
+                pointer_moved(egui::pos2(start.x, start.y + 27.0)),
+            ],
+            ms(0),
+        );
+        assert_eq!(requested_position(&app).slice, 9);
+        assert!(matches!(
+            app.pointer_gesture,
+            Some(PointerGesture::Scroll { remainder, .. }) if close(remainder, 0.0)
+        ));
+        // Reversing after dragging beyond the last slice takes one threshold.
+        app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 7.0))], ms(1));
+        assert_eq!(requested_position(&app).slice, 8);
+        app.process_pointer_events(
+            &[
+                pointer_moved(egui::pos2(start.x, start.y + 7.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 7.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(2),
+        );
+
+        // At the first slice outward movement also accumulates no debt.
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(-100));
+        }
+        assert_eq!(requested_position(&app).slice, 0);
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y - 6.0)),
+                pointer_moved(egui::pos2(start.x, start.y - 27.0)),
+                pointer_moved(egui::pos2(start.x, start.y - 7.0)),
+            ],
+            ms(3),
+        );
+        assert_eq!(requested_position(&app).slice, 1);
+        let _ = start;
+    }
+
+    #[test]
+    fn slice_drag_minimum_step_single_slice_and_single_file() {
+        let mut app = directory_app_with_series(&[4, 1]);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        // Height 4 with 4 slices -> raw 0.5, clamped to the 2-point minimum.
+        set_view_area_height(&mut app, 4.0);
+        let start = drag_start(&app);
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 1.5)),
+            ],
+            ms(0),
+        );
+        assert_eq!(requested_position(&app).slice, 0);
+        app.process_pointer_events(
+            &[
+                pointer_moved(egui::pos2(start.x, start.y + 2.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 2.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(1),
+        );
+        assert_eq!(requested_position(&app).slice, 1);
+
+        // A one-slice series never moves and submits no request.
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_series(1));
+        }
+        assert_eq!(requested_position(&app).slice, 0);
+        let mut one_slice = directory_app_with_series(&[1]);
+        install_viewer_geometry(&mut one_slice, 300.0, 400.0);
+        set_view_area_height(&mut one_slice, 640.0);
+        let start = drag_start(&one_slice);
+        one_slice.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 200.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 200.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(0),
+        );
+        assert_eq!(requested_position(&one_slice).slice, 0);
+        let outstanding = match &one_slice.state {
+            ViewState::Directory(directory) => directory.session.outstanding_id(),
+            _ => panic!("not in directory"),
+        };
+        assert!(outstanding.is_none());
+
+        // A single CT file uses the existing single-image view: no capture.
+        let ctx = egui::Context::default();
+        let mut single = directory_app(4);
+        let image = kddv_native::frame::Image::new(40, 30, [1.0, 1.0], vec![0.0; 1200]).unwrap();
+        single.apply_loaded_target(&ctx, LoadedTarget::File(Ok(image)));
+        single.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)),
+            image_width: 40.0,
+            image_height: 30.0,
+        });
+        let start = drag_start(&single);
+        single.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 500.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 500.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(0),
+        );
+        assert!(single.pointer_gesture.is_none());
+    }
+
+    #[test]
+    fn slice_drag_starts_from_requested_frame_and_replaces_pending_request() {
+        let mut app = directory_app(64);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        set_view_area_height(&mut app, 640.0);
+        if let ViewState::Directory(directory) = &mut app.state {
+            // Shown is absent and requested is already ahead of slice 0.
+            assert!(directory.session.navigate_slice(5));
+        }
+        let start = drag_start(&app);
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 12.0)),
+                pointer_moved(egui::pos2(start.x, start.y + 40.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 40.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(0),
+        );
+        assert_eq!(requested_position(&app).slice, 9);
+        let first_id = match &app.state {
+            ViewState::Directory(directory) => {
+                let id = directory.session.outstanding_id().expect("pending request");
+                assert_eq!(id, 1);
+                id
+            }
+            _ => panic!("not in directory"),
+        };
+
+        // Another drag frame replaces the waiting target instead of queuing.
+        let start = drag_start(&app);
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+                pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 10.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(1),
+        );
+        assert_eq!(requested_position(&app).slice, 10);
+        let second_id = match &mut app.state {
+            ViewState::Directory(directory) => directory
+                .session
+                .outstanding_id()
+                .expect("replacement request"),
+            _ => panic!("not in directory"),
+        };
+        assert!(second_id > first_id);
+        // The displaced response is stale and cannot move the shown frame.
+        let image = kddv_native::frame::Image::new(1, 1, [1.0, 1.0], vec![0.0]).unwrap();
+        if let ViewState::Directory(directory) = &mut app.state {
+            let outcome = directory.session.handle_response(
+                DecodeResponse {
+                    generation: directory.session.generation(),
+                    id: first_id,
+                    result: Ok(image),
+                },
+                8192,
+            );
+            assert!(matches!(outcome, ResponseOutcome::Stale));
+        }
+    }
+
+    #[test]
+    fn slice_drag_rejects_modifiers_panels_and_resets_capture() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(64);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        set_view_area_height(&mut app, 640.0);
+        let start = drag_start(&app);
+        let slice_before = requested_position(&app).slice;
+
+        // Any modifier at press rejects capture; horizontal motion and clicks
+        // never scroll.
+        for modifiers in [
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::CTRL,
+            egui::Modifiers::ALT,
+        ] {
+            app.process_pointer_events(
+                &[
+                    pointer_button_with_modifiers(
+                        start,
+                        egui::PointerButton::Primary,
+                        true,
+                        modifiers,
+                    ),
+                    pointer_moved(egui::pos2(start.x, start.y + 100.0)),
+                    pointer_button_with_modifiers(
+                        egui::pos2(start.x, start.y + 100.0),
+                        egui::PointerButton::Primary,
+                        false,
+                        modifiers,
+                    ),
+                ],
+                ms(0),
+            );
+            assert!(app.pointer_gesture.is_none());
+            assert_eq!(requested_position(&app).slice, slice_before);
+        }
+        let outside = egui::pos2(2.0, 2.0);
+        app.process_pointer_events(
+            &[
+                pointer_button(outside, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(outside.x, outside.y + 200.0)),
+            ],
+            ms(1),
+        );
+        assert!(app.pointer_gesture.is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        // Release outside the image still finishes the drag; later moves do
+        // nothing without a new press.
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+            ],
+            ms(2),
+        );
+        assert_eq!(requested_position(&app).slice, slice_before + 1);
+        assert!(app.pointer_gesture.is_some());
+        app.process_pointer_events(
+            &[pointer_button(
+                egui::pos2(start.x, start.y + 400.0),
+                egui::PointerButton::Primary,
+                false,
+            )],
+            ms(3),
+        );
+        assert!(app.pointer_gesture.is_none());
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(start.x, start.y + 500.0))],
+            ms(4),
+        );
+        assert_eq!(requested_position(&app).slice, slice_before + 1);
+
+        // Pointer leaving the window and focus loss both end capture.
+        for (at, reset_event) in [
+            (5, egui::Event::PointerGone),
+            (6, egui::Event::WindowFocused(false)),
+        ] {
+            app.process_pointer_events(
+                &[
+                    pointer_button(start, egui::PointerButton::Primary, true),
+                    pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+                ],
+                ms(at),
+            );
+            assert!(app.pointer_gesture.is_some());
+            let len_before = requested_position(&app).slice;
+            app.process_pointer_events(&[reset_event], ms(at));
+            assert!(app.pointer_gesture.is_none());
+            app.process_pointer_events(
+                &[pointer_moved(egui::pos2(start.x, start.y + 100.0))],
+                ms(at),
+            );
+            assert_eq!(requested_position(&app).slice, len_before);
+        }
+
+        // F12, F1 and F5 also drop a left-drag capture.
+        for (at, key) in [
+            (10, egui::Key::F12),
+            (11, egui::Key::F1),
+            (12, egui::Key::F5),
+        ] {
+            if matches!(app.state, ViewState::Picker) {
+                break;
+            }
+            app.process_pointer_events(
+                &[
+                    pointer_button(start, egui::PointerButton::Primary, true),
+                    pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+                ],
+                ms(at),
+            );
+            assert!(app.pointer_gesture.is_some());
+            let slice_before_key = requested_position(&app).slice;
+            let key_events = [press(key, Some(key))];
+            let early = app.process_early_input(&key_events, ms(at), &ctx);
+            assert_eq!(early.blocking, key != egui::Key::F5);
+            assert!(app.pointer_gesture.is_none());
+            if key != egui::Key::F5 {
+                let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+                app.process_early_input(&esc, ms(at), &ctx);
+                assert_eq!(requested_position(&app).slice, slice_before_key);
+            } else {
+                assert!(matches!(app.state, ViewState::Picker));
+            }
+        }
+    }
+
+    #[test]
+    fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
+        let mut app = directory_app_with_series(&[64, 8]);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        set_view_area_height(&mut app, 640.0);
+        let start = drag_start(&app);
+        let camera_before = app.camera;
+
+        // Left drag scrolls without changing the camera.
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 10.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(0),
+        );
+        assert_eq!(requested_position(&app).slice, 1);
+        assert_eq!(app.camera, camera_before);
+
+        // Right-button zoom and middle-button pan still work and keep slices.
+        let slice_before = requested_position(&app).slice;
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Secondary, true),
+                pointer_moved(egui::pos2(start.x, start.y - 100.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y - 100.0),
+                    egui::PointerButton::Secondary,
+                    false,
+                ),
+            ],
+            ms(1),
+        );
+        assert_ne!(app.camera.zoom(), camera_before.zoom());
+        assert_eq!(requested_position(&app).slice, slice_before);
+        let zoomed = app.camera;
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Middle, true),
+                pointer_moved(egui::pos2(start.x + 24.0, start.y)),
+                pointer_button(
+                    egui::pos2(start.x + 24.0, start.y),
+                    egui::PointerButton::Middle,
+                    false,
+                ),
+            ],
+            ms(2),
+        );
+        assert_ne!(app.camera.center(), zoomed.center());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        // A series-change key ends an active left drag.
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+            ],
+            ms(3),
+        );
+        assert!(app.pointer_gesture.is_some());
+        let series_events = parsed_viewer_events(&[key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )]);
+        let (changed, _) = app.process_viewer_events(&series_events, ms(4));
+        assert!(changed);
+        assert!(app.pointer_gesture.is_none());
+        assert_eq!(requested_position(&app).slice, 0);
+        assert_eq!(requested_position(&app).series, 1);
+
+        // An unfinished series switch (old frame still shown) cannot start a
+        // drag on the old series.
+        let mut pending = directory_app_with_series(&[64, 8]);
+        install_viewer_geometry(&mut pending, 300.0, 400.0);
+        set_view_area_height(&mut pending, 640.0);
+        if let ViewState::Directory(directory) = &mut pending.state {
+            let request = directory.session.sync().expect("initial request");
+            let image = kddv_native::frame::Image::new(4, 4, [1.0, 1.0], vec![0.0; 16]).unwrap();
+            let outcome = directory.session.handle_response(
+                DecodeResponse {
+                    generation: request.generation,
+                    id: request.id,
+                    result: Ok(image),
+                },
+                8192,
+            );
+            assert!(matches!(outcome, ResponseOutcome::Shown { .. }));
+            assert!(directory.session.navigate_series(1));
+        }
+        let start = drag_start(&pending);
+        pending.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 100.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 100.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(10),
+        );
+        assert!(pending.pointer_gesture.is_none());
+        assert_eq!(requested_position(&pending).series, 1);
+        assert_eq!(requested_position(&pending).slice, 0);
     }
 
     #[test]
