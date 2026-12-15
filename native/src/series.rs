@@ -1,0 +1,869 @@
+//! Directory indexing and deterministic CT series ordering, independent of GUI.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::dicom::{self, HeaderMeta, LoadError};
+
+/// Tolerance for unit length and orthogonality of ImageOrientationPatient.
+pub const ORIENTATION_TOLERANCE: f64 = 1e-4;
+/// Absolute tolerance for PixelSpacing [mm] and orientation compatibility.
+pub const PIXEL_SPACING_TOLERANCE_MM: f64 = 1e-4;
+
+/// Short user-facing error when a directory has no usable CT series.
+pub const NO_SERIES_MESSAGE: &str = "Нет доступных серий";
+
+/// One frame reference stored in the index; pixel data is never kept here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameRef {
+    pub path: PathBuf,
+    pub sop_instance_uid: String,
+    pub projection_mm: f64,
+}
+
+/// One compatible series with frames ordered along its slice normal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series {
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+    pub series_number: Option<i64>,
+    pub frames: Vec<FrameRef>,
+}
+
+/// Result of indexing a directory. `skipped` counts files not represented by
+/// any shown frame (unreadable, non-DICOM, DICOMDIR, unsupported, corrupt,
+/// duplicate SOP, or a rejected geometry group).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Catalog {
+    pub series: Vec<Series>,
+    pub skipped: usize,
+}
+
+impl Catalog {
+    pub fn is_empty(&self) -> bool {
+        self.series.is_empty()
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.series.iter().map(|series| series.frames.len()).sum()
+    }
+}
+
+/// Unit normal of the image plane: normalize(IOP[0..3] x IOP[3..6]).
+pub fn normal_from_orientation(orientation: [f64; 6]) -> Option<[f64; 3]> {
+    if !orientation.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let row = [orientation[0], orientation[1], orientation[2]];
+    let column = [orientation[3], orientation[4], orientation[5]];
+    let row_norm = dot(row, row).sqrt();
+    let column_norm = dot(column, column).sqrt();
+    if !row_norm.is_finite()
+        || !column_norm.is_finite()
+        || (row_norm - 1.0).abs() > ORIENTATION_TOLERANCE
+        || (column_norm - 1.0).abs() > ORIENTATION_TOLERANCE
+        || dot(row, column).abs() > ORIENTATION_TOLERANCE
+    {
+        return None;
+    }
+
+    let cross = [
+        row[1] * column[2] - row[2] * column[1],
+        row[2] * column[0] - row[0] * column[2],
+        row[0] * column[1] - row[1] * column[0],
+    ];
+    let norm = dot(cross, cross).sqrt();
+    if !norm.is_finite() || norm <= ORIENTATION_TOLERANCE {
+        return None;
+    }
+    Some([cross[0] / norm, cross[1] / norm, cross[2] / norm])
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn orientations_compatible(a: [f64; 6], b: [f64; 6]) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| (x - y).abs() <= ORIENTATION_TOLERANCE)
+}
+
+fn spacing_compatible(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() <= PIXEL_SPACING_TOLERANCE_MM
+        && (a[1] - b[1]).abs() <= PIXEL_SPACING_TOLERANCE_MM
+}
+
+fn geometry_compatible(first: &HeaderMeta, other: &HeaderMeta) -> bool {
+    first.frame_of_reference_uid == other.frame_of_reference_uid
+        && first.rows == other.rows
+        && first.columns == other.columns
+        && spacing_compatible(first.pixel_spacing, other.pixel_spacing)
+        && orientations_compatible(first.orientation, other.orientation)
+}
+
+/// Build a deterministic catalog from parsed headers. Input order does not
+/// matter: paths are sorted before duplicate resolution and geometry checks.
+fn build_catalog(mut candidates: Vec<(PathBuf, HeaderMeta)>, mut skipped: usize) -> Catalog {
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut groups: BTreeMap<(String, String), Vec<(PathBuf, HeaderMeta)>> = BTreeMap::new();
+    for (path, header) in candidates {
+        groups
+            .entry((
+                header.study_instance_uid.clone(),
+                header.series_instance_uid.clone(),
+            ))
+            .or_default()
+            .push((path, header));
+    }
+
+    let mut series_list = Vec::new();
+    for ((study_uid, series_uid), group) in groups {
+        // Duplicate SOPInstanceUID in one series keeps the lexicographically
+        // first path and does not add a second frame.
+        let mut seen_sop = BTreeSet::new();
+        let mut frames: Vec<(PathBuf, HeaderMeta)> = Vec::new();
+        for (path, header) in group {
+            if seen_sop.insert(header.sop_instance_uid.clone()) {
+                frames.push((path, header));
+            } else {
+                skipped += 1;
+            }
+        }
+        if frames.is_empty() {
+            continue;
+        }
+
+        let first = &frames[0].1;
+        let Some(normal) = normal_from_orientation(first.orientation) else {
+            skipped += frames.len();
+            continue;
+        };
+        if !normal.iter().all(|value| value.is_finite()) {
+            skipped += frames.len();
+            continue;
+        }
+        if frames.iter().any(|(_, header)| {
+            normal_from_orientation(header.orientation).is_none()
+                || !geometry_compatible(first, header)
+        }) {
+            skipped += frames.len();
+            continue;
+        }
+
+        let frames_len = frames.len();
+        let mut projected = Vec::with_capacity(frames_len);
+        let mut bad_projection = false;
+        for (path, header) in frames {
+            let projection = dot(header.position, normal);
+            if !projection.is_finite() {
+                bad_projection = true;
+                break;
+            }
+            projected.push((projection, path, header));
+        }
+        if bad_projection {
+            skipped += frames_len;
+            continue;
+        }
+
+        let series_number = projected
+            .iter()
+            .filter_map(|(_, _, header)| header.series_number)
+            .min();
+
+        projected.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.2.sop_instance_uid.cmp(&b.2.sop_instance_uid))
+        });
+
+        let frames = projected
+            .into_iter()
+            .map(|(projection, path, header)| FrameRef {
+                path,
+                sop_instance_uid: header.sop_instance_uid,
+                projection_mm: projection,
+            })
+            .collect();
+
+        series_list.push(Series {
+            study_instance_uid: study_uid,
+            series_instance_uid: series_uid,
+            series_number,
+            frames,
+        });
+    }
+
+    series_list.sort_by(|a, b| {
+        a.study_instance_uid
+            .cmp(&b.study_instance_uid)
+            .then_with(|| match (a.series_number, b.series_number) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.series_instance_uid.cmp(&b.series_instance_uid))
+    });
+
+    Catalog {
+        series: series_list,
+        skipped,
+    }
+}
+
+fn walk_entries(entries: std::fs::ReadDir, out: &mut Vec<PathBuf>) {
+    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                walk_entries(entries, out);
+            }
+        } else if file_type.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_files(root: &Path) -> Result<Vec<PathBuf>, LoadError> {
+    let metadata = std::fs::metadata(root).map_err(|_| LoadError::Io)?;
+    if !metadata.is_dir() {
+        return Err(LoadError::Io);
+    }
+    let entries = std::fs::read_dir(root).map_err(|_| LoadError::Io)?;
+    let mut files = Vec::new();
+    walk_entries(entries, &mut files);
+    files.sort();
+    Ok(files)
+}
+
+/// Index files using the supplied header reader. Kept separate so tests can
+/// count header calls and prove no frame decoding is performed.
+fn index_files_with<F>(files: &[PathBuf], mut read_header: F) -> Catalog
+where
+    F: FnMut(&Path) -> Result<HeaderMeta, LoadError>,
+{
+    let mut candidates = Vec::with_capacity(files.len());
+    let mut skipped = 0usize;
+    for path in files {
+        match read_header(path) {
+            Ok(header) => candidates.push((path.clone(), header)),
+            Err(_) => skipped += 1,
+        }
+    }
+    build_catalog(candidates, skipped)
+}
+
+/// Recursively index regular files in a directory without following symlinks.
+/// Files are read only up to (excluding) PixelData.
+pub fn index_directory(root: &Path) -> Result<Catalog, LoadError> {
+    let files = collect_files(root)?;
+    Ok(index_files_with(&files, dicom::load_header))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("kddv-native-{tag}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn header(sop: &str, position: [f64; 3]) -> HeaderMeta {
+        HeaderMeta {
+            sop_instance_uid: sop.to_string(),
+            study_instance_uid: "study.1".to_string(),
+            series_instance_uid: "series.1".to_string(),
+            frame_of_reference_uid: Some("for.1".to_string()),
+            series_number: Some(1),
+            rows: 2,
+            columns: 2,
+            pixel_spacing: [1.0, 1.0],
+            orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            position,
+        }
+    }
+
+    fn candidate(sop: &str, position: [f64; 3]) -> (PathBuf, HeaderMeta) {
+        (PathBuf::from(format!("{sop}.dcm")), header(sop, position))
+    }
+
+    fn order(catalog: &Catalog, series_index: usize) -> Vec<&str> {
+        catalog.series[series_index]
+            .frames
+            .iter()
+            .map(|frame| frame.sop_instance_uid.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn normal_is_unit_and_matches_both_fixture_orientations() {
+        let superior = normal_from_orientation([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
+        assert!((superior[0]).abs() < 1e-12);
+        assert!((superior[1]).abs() < 1e-12);
+        assert!((superior[2] - 1.0).abs() < 1e-12);
+
+        let inferior = normal_from_orientation([0.0, 1.0, 0.0, 0.8, 0.0, 0.6]).unwrap();
+        assert!((inferior[0] - 0.6).abs() < 1e-12);
+        assert!(inferior[1].abs() < 1e-12);
+        assert!((inferior[2] + 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_non_unit_non_orthogonal_and_non_finite_orientation() {
+        assert!(normal_from_orientation([2.0, 0.0, 0.0, 0.0, 1.0, 0.0]).is_none());
+        assert!(normal_from_orientation([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).is_none());
+        assert!(normal_from_orientation([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).is_none());
+        assert!(normal_from_orientation([f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn sorts_along_normal_not_z_and_shuffled_paths() {
+        let candidates = vec![
+            candidate("frame.03", [0.0, 0.0, 3.0]),
+            candidate("frame.01", [0.0, 0.0, 1.0]),
+            candidate("frame.02", [0.0, 0.0, 2.0]),
+        ];
+        let catalog = build_catalog(candidates, 0);
+        assert_eq!(catalog.series.len(), 1);
+        assert_eq!(order(&catalog, 0), vec!["frame.01", "frame.02", "frame.03"]);
+        let projections: Vec<f64> = catalog.series[0]
+            .frames
+            .iter()
+            .map(|frame| frame.projection_mm)
+            .collect();
+        assert_eq!(projections, vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn inferior_orientation_reverses_slice_order() {
+        let mut parts = Vec::new();
+        for instance in (1..=4).rev() {
+            let mut h = header(
+                &format!("sop.{instance}"),
+                [5.0 - 0.75 * f64::from(instance), -11.0, f64::from(instance)],
+            );
+            h.orientation = [0.0, 1.0, 0.0, 0.8, 0.0, 0.6];
+            parts.push((PathBuf::from(format!("ct-{instance:03}.dcm")), h));
+        }
+        let catalog = build_catalog(parts, 0);
+        assert_eq!(order(&catalog, 0), vec!["sop.4", "sop.3", "sop.2", "sop.1"]);
+    }
+
+    #[test]
+    fn oblique_series_orders_by_projection_not_z() {
+        let mut a = header("sop.a", [0.0, 0.0, 10.0]);
+        let mut b = header("sop.b", [2.0, 0.0, 0.0]);
+        let mut c = header("sop.c", [0.0, -3.0, 5.0]);
+        let iop = [0.6, 0.8, 0.0, 0.0, 0.0, 1.0];
+        a.orientation = iop;
+        b.orientation = iop;
+        c.orientation = iop;
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("c.dcm"), c),
+                (PathBuf::from("a.dcm"), a),
+                (PathBuf::from("b.dcm"), b),
+            ],
+            0,
+        );
+        assert_eq!(order(&catalog, 0), vec!["sop.a", "sop.b", "sop.c"]);
+        let projections: Vec<f64> = catalog.series[0]
+            .frames
+            .iter()
+            .map(|frame| frame.projection_mm)
+            .collect();
+        assert!((projections[0] - 0.0).abs() < 1e-12);
+        assert!((projections[1] - 1.6).abs() < 1e-12);
+        assert!((projections[2] - 1.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn groups_by_study_and_series_uid_not_names_or_numbers() {
+        let mut a = header("sop.a", [0.0, 0.0, 0.0]);
+        a.study_instance_uid = "study.2".to_string();
+        a.series_instance_uid = "series.a".to_string();
+        a.series_number = Some(7);
+        let mut b = header("sop.b", [0.0, 0.0, 1.0]);
+        b.study_instance_uid = "study.1".to_string();
+        b.series_instance_uid = "series.b".to_string();
+        b.series_number = Some(7);
+        let mut c = header("sop.c", [0.0, 0.0, 0.5]);
+        c.study_instance_uid = "study.1".to_string();
+        c.series_instance_uid = "series.a".to_string();
+        c.series_number = Some(7);
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("z.dcm"), a),
+                (PathBuf::from("x.dcm"), b),
+                (PathBuf::from("y.dcm"), c),
+            ],
+            0,
+        );
+        assert_eq!(catalog.series.len(), 3);
+        let keys: Vec<(&str, &str)> = catalog
+            .series
+            .iter()
+            .map(|s| {
+                (
+                    s.study_instance_uid.as_str(),
+                    s.series_instance_uid.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("study.1", "series.a"),
+                ("study.1", "series.b"),
+                ("study.2", "series.a"),
+            ]
+        );
+    }
+
+    #[test]
+    fn series_order_is_study_then_numeric_number_missing_last_then_uid() {
+        let make = |sop: &str, study: &str, series: &str, number: Option<i64>| {
+            let mut h = header(sop, [0.0, 0.0, 0.0]);
+            h.study_instance_uid = study.to_string();
+            h.series_instance_uid = series.to_string();
+            h.series_number = number;
+            (PathBuf::from(format!("{sop}.dcm")), h)
+        };
+        let catalog = build_catalog(
+            vec![
+                make("1", "study.b", "series.1", Some(1)),
+                make("2", "study.a", "series.none", None),
+                make("3", "study.a", "series.20", Some(20)),
+                make("4", "study.a", "series.2b", Some(2)),
+                make("5", "study.a", "series.2a", Some(2)),
+                make("6", "study.a", "series.1", Some(1)),
+            ],
+            0,
+        );
+        let ids: Vec<(&str, &str)> = catalog
+            .series
+            .iter()
+            .map(|s| {
+                (
+                    s.study_instance_uid.as_str(),
+                    s.series_instance_uid.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("study.a", "series.1"),
+                ("study.a", "series.2a"),
+                ("study.a", "series.2b"),
+                ("study.a", "series.20"),
+                ("study.a", "series.none"),
+                ("study.b", "series.1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_sop_in_series_keeps_one_deterministic_frame() {
+        let mut first = header("dup", [0.0, 0.0, 2.0]);
+        first.study_instance_uid = "study.1".to_string();
+        let mut second = header("dup", [0.0, 0.0, 1.0]);
+        second.study_instance_uid = "study.1".to_string();
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("b.dcm"), first),
+                (PathBuf::from("a.dcm"), second),
+            ],
+            0,
+        );
+        assert_eq!(catalog.series.len(), 1);
+        assert_eq!(catalog.series[0].frames.len(), 1);
+        assert_eq!(catalog.series[0].frames[0].path, PathBuf::from("a.dcm"));
+        assert_eq!(catalog.skipped, 1);
+    }
+
+    #[test]
+    fn duplicate_sop_across_different_series_is_not_removed() {
+        let mut a = header("same-sop", [0.0, 0.0, 0.0]);
+        a.series_instance_uid = "series.1".to_string();
+        a.series_number = Some(1);
+        let mut b = header("same-sop", [0.0, 0.0, 0.0]);
+        b.series_instance_uid = "series.2".to_string();
+        b.series_number = Some(2);
+        let catalog = build_catalog(
+            vec![(PathBuf::from("a.dcm"), a), (PathBuf::from("b.dcm"), b)],
+            0,
+        );
+        assert_eq!(catalog.series.len(), 2);
+        assert_eq!(catalog.frame_count(), 2);
+        assert_eq!(catalog.skipped, 0);
+    }
+
+    #[test]
+    fn equal_positions_are_kept_and_tie_broken_by_sop_uid() {
+        let catalog = build_catalog(
+            vec![
+                candidate("sop.b", [0.0, 0.0, 1.0]),
+                candidate("sop.a", [0.0, 0.0, 1.0]),
+            ],
+            0,
+        );
+        assert_eq!(order(&catalog, 0), vec!["sop.a", "sop.b"]);
+    }
+
+    #[test]
+    fn incompatible_geometry_rejects_only_that_group() {
+        let mut valid = header("ok", [0.0, 0.0, 0.0]);
+        valid.series_instance_uid = "series.ok".to_string();
+        let make_pair = |alter: &dyn Fn(&mut HeaderMeta)| {
+            let mut a = header("bad.a", [0.0, 0.0, 0.0]);
+            a.series_instance_uid = "series.bad".to_string();
+            let mut b = header("bad.b", [0.0, 0.0, 1.0]);
+            b.series_instance_uid = "series.bad".to_string();
+            alter(&mut b);
+            vec![
+                (PathBuf::from("bad-a.dcm"), a),
+                (PathBuf::from("bad-b.dcm"), b),
+                (PathBuf::from("ok.dcm"), valid.clone()),
+            ]
+        };
+
+        for (tag, alter) in [
+            (
+                "frame of reference",
+                Box::new(|h: &mut HeaderMeta| h.frame_of_reference_uid = Some("for.other".into()))
+                    as Box<dyn Fn(&mut HeaderMeta)>,
+            ),
+            (
+                "rows",
+                Box::new(|h: &mut HeaderMeta| h.rows = 3) as Box<dyn Fn(&mut HeaderMeta)>,
+            ),
+            (
+                "columns",
+                Box::new(|h: &mut HeaderMeta| h.columns = 3) as Box<dyn Fn(&mut HeaderMeta)>,
+            ),
+            (
+                "pixel spacing",
+                Box::new(|h: &mut HeaderMeta| h.pixel_spacing = [1.0, 1.01])
+                    as Box<dyn Fn(&mut HeaderMeta)>,
+            ),
+            (
+                "orientation",
+                Box::new(|h: &mut HeaderMeta| h.orientation = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0])
+                    as Box<dyn Fn(&mut HeaderMeta)>,
+            ),
+            (
+                "missing frame of reference",
+                Box::new(|h: &mut HeaderMeta| h.frame_of_reference_uid = None)
+                    as Box<dyn Fn(&mut HeaderMeta)>,
+            ),
+        ] {
+            let catalog = build_catalog(make_pair(&*alter), 0);
+            assert_eq!(catalog.series.len(), 1, "case: {tag}");
+            assert_eq!(catalog.series[0].series_instance_uid, "series.ok");
+            assert_eq!(catalog.skipped, 2, "case: {tag}");
+        }
+    }
+
+    #[test]
+    fn geometry_within_tolerance_is_accepted_but_invalid_orientation_is_skipped() {
+        let a = header("sop.a", [0.0, 0.0, 0.0]);
+        let mut b = header("sop.b", [0.0, 0.0, 1.0]);
+        b.pixel_spacing = [1.0 + 5e-5, 1.0 - 5e-5];
+        b.orientation = [1.0, 0.0, 0.0, 0.0, 1.0, 5e-5];
+        let catalog = build_catalog(
+            vec![(PathBuf::from("a.dcm"), a), (PathBuf::from("b.dcm"), b)],
+            0,
+        );
+        assert_eq!(catalog.frame_count(), 2);
+        assert_eq!(catalog.skipped, 0);
+
+        let mut bad = header("sop.bad", [0.0, 0.0, 1.0]);
+        bad.series_instance_uid = "series.bad".to_string();
+        bad.orientation = [2.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let catalog = build_catalog(vec![(PathBuf::from("bad.dcm"), bad)], 0);
+        assert!(catalog.series.is_empty());
+        assert_eq!(catalog.skipped, 1);
+    }
+
+    #[test]
+    fn missing_or_invalid_optional_number_does_not_break_group() {
+        let mut a = header("sop.a", [0.0, 0.0, 0.0]);
+        a.series_number = Some(5);
+        let mut b = header("sop.b", [0.0, 0.0, 1.0]);
+        b.series_number = None;
+        let catalog = build_catalog(
+            vec![(PathBuf::from("a.dcm"), a), (PathBuf::from("b.dcm"), b)],
+            0,
+        );
+        assert_eq!(catalog.frame_count(), 2);
+        assert_eq!(catalog.series[0].series_number, Some(5));
+    }
+
+    #[test]
+    fn empty_catalog_is_explicit_and_preserves_skipped_count() {
+        let catalog = build_catalog(Vec::new(), 3);
+        assert!(catalog.is_empty());
+        assert_eq!(catalog.frame_count(), 0);
+        assert_eq!(catalog.skipped, 3);
+        assert_eq!(NO_SERIES_MESSAGE, "Нет доступных серий");
+    }
+
+    #[test]
+    fn walk_is_recursive_sorted_and_skips_symlinks() {
+        let temp = TempDir::new("walk");
+        let sub = temp.0.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(temp.0.join("b.dcm"), b"x").unwrap();
+        std::fs::write(temp.0.join("a.txt"), b"x").unwrap();
+        std::fs::write(sub.join("c.dcm"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(sub.join("c.dcm"), temp.0.join("link.dcm")).unwrap();
+            std::os::unix::fs::symlink(&sub, temp.0.join("linkdir")).unwrap();
+        }
+
+        let files = collect_files(&temp.0).unwrap();
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&temp.0)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["a.txt", "b.dcm", "nested/c.dcm"]);
+    }
+
+    #[test]
+    fn index_reads_one_header_per_file_without_decoding_frames() {
+        let temp = TempDir::new("stub");
+        std::fs::create_dir_all(temp.0.join("sub")).unwrap();
+        let paths = vec![
+            temp.0.join("a.dcm"),
+            temp.0.join("b.dcm"),
+            temp.0.join("sub/c.dcm"),
+        ];
+        for path in &paths {
+            std::fs::write(path, b"not decoded by the stub").unwrap();
+        }
+        let files = collect_files(&temp.0).unwrap();
+        assert_eq!(files.len(), 3);
+
+        let calls = AtomicUsize::new(0);
+        let catalog = index_files_with(&files, |path| {
+            let index = calls.fetch_add(1, Ordering::Relaxed);
+            let mut h = header(&format!("sop.{index}"), [0.0, 0.0, index as f64]);
+            // Make each file a different frame of the same series.
+            h.sop_instance_uid = path.file_stem().unwrap().to_string_lossy().into_owned();
+            Ok(h)
+        });
+        // The closure is the only file reader: the index never invokes the
+        // full N03 decoder and never holds HU data.
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(catalog.series.len(), 1);
+        assert_eq!(catalog.series[0].frames.len(), 3);
+        assert_eq!(catalog.skipped, 0);
+    }
+
+    #[test]
+    fn empty_directory_has_no_series() {
+        let temp = TempDir::new("empty");
+        let catalog = index_directory(&temp.0).unwrap();
+        assert!(catalog.is_empty());
+        assert_eq!(catalog.skipped, 0);
+    }
+
+    fn copy_reversed_names(source: &Path, dest: &Path) {
+        std::fs::create_dir_all(dest).unwrap();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(source)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect();
+        files.sort();
+        files.reverse();
+        for (index, path) in files.iter().enumerate() {
+            let target = dest.join(format!("shuffled-{index:03}.blob"));
+            std::fs::copy(path, target).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs synthetic fixtures: set KDDV_N04_FIXTURES to the fixture root"]
+    fn external_synthetic_fixtures_with_shuffled_names_keep_order() {
+        let root = std::env::var_os("KDDV_N04_FIXTURES").expect("KDDV_N04_FIXTURES is not set");
+        let root = PathBuf::from(root);
+        let temp = TempDir::new("shuffled");
+        for name in ["mpr-superior", "mpr-inferior", "two-series"] {
+            let original = index_directory(&root.join(name)).expect("index original fixture");
+            let shuffled_dir = temp.0.join(name);
+            copy_reversed_names(&root.join(name), &shuffled_dir);
+            let shuffled = index_directory(&shuffled_dir).expect("index shuffled fixture");
+            assert_eq!(shuffled.skipped, 0, "fixture {name}");
+            assert_eq!(
+                shuffled.series.len(),
+                original.series.len(),
+                "fixture {name}"
+            );
+            for (a, b) in original.series.iter().zip(shuffled.series.iter()) {
+                assert_eq!(a.series_instance_uid, b.series_instance_uid);
+                assert_eq!(a.series_number, b.series_number);
+                assert_eq!(a.frames.len(), b.frames.len());
+                let a_sop: Vec<&str> = a
+                    .frames
+                    .iter()
+                    .map(|frame| frame.sop_instance_uid.as_str())
+                    .collect();
+                let b_sop: Vec<&str> = b
+                    .frames
+                    .iter()
+                    .map(|frame| frame.sop_instance_uid.as_str())
+                    .collect();
+                assert_eq!(a_sop, b_sop, "fixture {name}");
+                let first = crate::dicom::load_path(&b.frames[0].path).unwrap();
+                let original_first = crate::dicom::load_path(&a.frames[0].path).unwrap();
+                assert_eq!(first.hu(), original_first.hu(), "fixture {name}");
+                let last = crate::dicom::load_path(&b.frames[b.frames.len() - 1].path).unwrap();
+                let original_last =
+                    crate::dicom::load_path(&a.frames[a.frames.len() - 1].path).unwrap();
+                assert_eq!(last.hu(), original_last.hu(), "fixture {name}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs synthetic fixtures: set KDDV_N04_FIXTURES to the fixture root"]
+    fn external_synthetic_fixtures_order_and_pixels() {
+        use crate::dicom::load_path;
+        use crate::session::Session;
+
+        let root = std::env::var_os("KDDV_N04_FIXTURES").expect("KDDV_N04_FIXTURES is not set");
+        let root = PathBuf::from(root);
+
+        // Superior orientation: InstanceNumber 1 -> 64, HU -99 -> 216.
+        let superior = index_directory(&root.join("mpr-superior")).expect("index mpr-superior");
+        assert_eq!(superior.skipped, 0);
+        assert_eq!(superior.series.len(), 1);
+        let frames = &superior.series[0].frames;
+        assert_eq!(frames.len(), 64);
+        let mut superior_hu = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let instance = index + 1;
+            assert!(
+                frame.sop_instance_uid.ends_with(&format!(".{instance}")),
+                "unexpected SOP order at index {index}"
+            );
+            let image = load_path(&frame.path).expect("decode superior frame");
+            superior_hu.push(image.hu()[0]);
+            let expected = 5.0 * instance as f64 - 104.0;
+            assert!((image.hu()[0] - expected).abs() < 1e-9);
+        }
+        assert_eq!(superior_hu.first(), Some(&-99.0));
+        assert_eq!(superior_hu.last(), Some(&216.0));
+
+        // Reverse orientation: InstanceNumber 64 -> 1, HU 216 -> -99.
+        let inferior = index_directory(&root.join("mpr-inferior")).expect("index mpr-inferior");
+        assert_eq!(inferior.skipped, 0);
+        assert_eq!(inferior.series.len(), 1);
+        let frames = &inferior.series[0].frames;
+        assert_eq!(frames.len(), 64);
+        let mut inferior_hu = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let instance = 64 - index;
+            assert!(
+                frame.sop_instance_uid.ends_with(&format!(".{instance}")),
+                "unexpected reverse SOP order at index {index}"
+            );
+            let image = load_path(&frame.path).expect("decode inferior frame");
+            inferior_hu.push(image.hu()[0]);
+            let expected = 5.0 * instance as f64 - 104.0;
+            assert!((image.hu()[0] - expected).abs() < 1e-9);
+        }
+        assert_eq!(inferior_hu.first(), Some(&216.0));
+        assert_eq!(inferior_hu.last(), Some(&-99.0));
+
+        // Two series: 2 x 64, switching series changes frame identity even
+        // though the synthetic pictures are identical.
+        let two = index_directory(&root.join("two-series")).expect("index two-series");
+        assert_eq!(two.skipped, 0);
+        assert_eq!(two.series.len(), 2);
+        assert_eq!(two.series[0].frames.len(), 64);
+        assert_eq!(two.series[1].frames.len(), 64);
+        assert_ne!(
+            two.series[0].series_instance_uid,
+            two.series[1].series_instance_uid
+        );
+        assert_ne!(
+            two.series[0].frames[0].sop_instance_uid,
+            two.series[1].frames[0].sop_instance_uid
+        );
+        assert_ne!(two.series[0].frames[0].path, two.series[1].frames[0].path);
+        let first_pixels =
+            load_path(&two.series[0].frames[0].path).expect("decode first series frame");
+        let second_pixels =
+            load_path(&two.series[1].frames[0].path).expect("decode second series frame");
+        assert_eq!(first_pixels.hu(), second_pixels.hu());
+        assert_eq!(first_pixels.hu()[0], -1000.0);
+
+        let mut session = Session::new(two.clone());
+        let first_request = session.sync().expect("initial request");
+        assert_eq!(
+            first_request.sop_instance_uid,
+            two.series[0].frames[0].sop_instance_uid
+        );
+        assert!(session.navigate_series(1));
+        let second_request = session.sync().expect("next series request");
+        assert_eq!(
+            second_request.sop_instance_uid,
+            two.series[1].frames[0].sop_instance_uid
+        );
+        assert_ne!(
+            first_request.sop_instance_uid,
+            second_request.sop_instance_uid
+        );
+
+        // Mixed: readable CT is available, invalid file counted as skipped.
+        let mixed = index_directory(&root.join("mixed")).expect("index mixed");
+        assert_eq!(mixed.skipped, 1);
+        assert_eq!(mixed.series.len(), 1);
+        assert_eq!(mixed.series[0].frames.len(), 1);
+        let mixed_image = load_path(&mixed.series[0].frames[0].path).expect("decode mixed frame");
+        assert_eq!(mixed_image.hu()[0], -1000.0);
+
+        // Invalid directory: explicit no-series catalog with skipped counter.
+        let invalid = index_directory(&root.join("invalid")).expect("index invalid");
+        assert!(invalid.is_empty());
+        assert_eq!(invalid.skipped, 1);
+        assert_eq!(NO_SERIES_MESSAGE, "Нет доступных серий");
+    }
+}

@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use dicom_core::value::{PrimitiveValue, Value};
@@ -20,7 +20,14 @@ const CT_IMAGE_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.2";
 const EXPLICIT_VR_LITTLE_ENDIAN_UID: &str = "1.2.840.10008.1.2.1";
 
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
+const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
+const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
+const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
+const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
+const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
+const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
+const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
 const TAG_SAMPLES_PER_PIXEL: Tag = Tag(0x0028, 0x0002);
 const TAG_PHOTOMETRIC_INTERPRETATION: Tag = Tag(0x0028, 0x0004);
 const TAG_NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
@@ -66,6 +73,21 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Series and geometry metadata read from a file header without PixelData.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeaderMeta {
+    pub sop_instance_uid: String,
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+    pub frame_of_reference_uid: Option<String>,
+    pub series_number: Option<i64>,
+    pub rows: usize,
+    pub columns: usize,
+    pub pixel_spacing: [f64; 2],
+    pub orientation: [f64; 6],
+    pub position: [f64; 3],
+}
+
 /// Read one DICOM file with a size limit and decode it in the caller's thread.
 pub fn load_path(path: &Path) -> Result<Image, LoadError> {
     let metadata = std::fs::metadata(path).map_err(|_| LoadError::Io)?;
@@ -92,6 +114,51 @@ pub fn load_path(path: &Path) -> Result<Image, LoadError> {
         return Err(LoadError::TooLarge);
     }
     parse_bytes(&bytes)
+}
+
+/// Read only the header up to (excluding) PixelData, never the pixel buffer.
+/// The file limits and format checks are shared with `load_path`.
+pub fn load_header(path: &Path) -> Result<HeaderMeta, LoadError> {
+    let metadata = std::fs::metadata(path).map_err(|_| LoadError::Io)?;
+    if !metadata.is_file() {
+        return Err(LoadError::Io);
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(LoadError::TooLarge);
+    }
+
+    let mut file = File::open(path).map_err(|_| LoadError::Io)?;
+    let mut preamble = [0u8; 132];
+    file.read_exact(&mut preamble)
+        .map_err(|_| LoadError::Unsupported)?;
+    if &preamble[128..132] != b"DICM" {
+        return Err(LoadError::Unsupported);
+    }
+
+    // `FileMetaTable::from_reader` expects the DICM magic prefix, so rewind
+    // to offset 128 (the prefix is part of the reader input).
+    file.seek(SeekFrom::Start(128)).map_err(|_| LoadError::Io)?;
+    // Reject unsupported transfer syntaxes and non-CT objects before the dataset
+    // parser, as in `parse_bytes`.
+    let meta = FileMetaTable::from_reader(&mut file).map_err(|_| LoadError::Corrupt)?;
+    if meta.transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
+        return Err(LoadError::Unsupported);
+    }
+    if meta.media_storage_sop_class_uid() != CT_IMAGE_STORAGE_UID {
+        return Err(LoadError::Unsupported);
+    }
+
+    file.seek(SeekFrom::Start(0)).map_err(|_| LoadError::Io)?;
+    let limited = file.take(MAX_FILE_BYTES + 1);
+    let obj = OpenFileOptions::new()
+        .read_preamble(ReadPreamble::Always)
+        .read_until(TAG_PIXEL_DATA)
+        .from_reader(limited)
+        .map_err(map_read_error)?;
+    if obj.meta().transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
+        return Err(LoadError::Unsupported);
+    }
+    validate_header_dataset(&obj)
 }
 
 /// Decode Part 10 bytes already in memory.
@@ -129,6 +196,7 @@ fn map_read_error(error: ReadError) -> LoadError {
         ReadError::ReadUnrecognizedTransferSyntax { .. }
         | ReadError::ReadUnsupportedTransferSyntax { .. }
         | ReadError::ReadUnsupportedTransferSyntaxWithSuggestion { .. } => LoadError::Unsupported,
+        ReadError::OpenFile { .. } | ReadError::ReadFile { .. } => LoadError::Io,
         _ => LoadError::Corrupt,
     }
 }
@@ -203,7 +271,21 @@ fn optional_float(obj: &DefaultDicomObject, tag: Tag) -> Result<Option<f64>, Loa
     Ok(Some(values[0]))
 }
 
-fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
+struct CommonFields {
+    rows: usize,
+    columns: usize,
+    pixel_count: usize,
+    expected_bytes: usize,
+    expected_bytes_u32: u32,
+    pixel_spacing: [f64; 2],
+    bits_stored: u16,
+    signed: bool,
+    slope: f64,
+    intercept: f64,
+}
+
+/// Metadata checks shared by single-frame decoding and header-only indexing.
+fn validate_common(obj: &DefaultDicomObject) -> Result<CommonFields, LoadError> {
     let sop_class = required_text(obj, TAG_SOP_CLASS_UID)?;
     if sop_class != CT_IMAGE_STORAGE_UID {
         return Err(LoadError::Unsupported);
@@ -295,47 +377,126 @@ fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
         return Err(LoadError::Corrupt);
     }
 
+    Ok(CommonFields {
+        rows,
+        columns,
+        pixel_count,
+        expected_bytes,
+        expected_bytes_u32,
+        pixel_spacing,
+        bits_stored,
+        signed,
+        slope,
+        intercept,
+    })
+}
+
+fn required_uid(obj: &DefaultDicomObject, tag: Tag) -> Result<String, LoadError> {
+    let value = required_text(obj, tag)?;
+    if value.is_empty() {
+        return Err(LoadError::Corrupt);
+    }
+    Ok(value)
+}
+
+fn required_position(
+    obj: &DefaultDicomObject,
+    tag: Tag,
+    count: usize,
+) -> Result<Vec<f64>, LoadError> {
+    let values = required_float_values(obj, tag)?;
+    if values.len() != count || !values.iter().all(|value| value.is_finite()) {
+        return Err(LoadError::Corrupt);
+    }
+    Ok(values)
+}
+
+fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadError> {
+    let common = validate_common(obj)?;
+    let sop_instance_uid = required_uid(obj, TAG_SOP_INSTANCE_UID)?;
+    let study_instance_uid = required_uid(obj, TAG_STUDY_INSTANCE_UID)?;
+    let series_instance_uid = required_uid(obj, TAG_SERIES_INSTANCE_UID)?;
+    let frame_of_reference_uid =
+        optional_text(obj, TAG_FRAME_OF_REFERENCE_UID)?.filter(|value| !value.is_empty());
+
+    let series_number = match obj.get(TAG_SERIES_NUMBER) {
+        Some(element) => {
+            let text = element.value().to_str().map_err(|_| LoadError::Corrupt)?;
+            trim_text(&text).parse::<i64>().ok()
+        }
+        None => None,
+    };
+
+    let position_values = required_position(obj, TAG_IMAGE_POSITION_PATIENT, 3)?;
+    let orientation_values = required_position(obj, TAG_IMAGE_ORIENTATION_PATIENT, 6)?;
+    let position = [position_values[0], position_values[1], position_values[2]];
+    let orientation = [
+        orientation_values[0],
+        orientation_values[1],
+        orientation_values[2],
+        orientation_values[3],
+        orientation_values[4],
+        orientation_values[5],
+    ];
+
+    Ok(HeaderMeta {
+        sop_instance_uid,
+        study_instance_uid,
+        series_instance_uid,
+        frame_of_reference_uid,
+        series_number,
+        rows: common.rows,
+        columns: common.columns,
+        pixel_spacing: common.pixel_spacing,
+        orientation,
+        position,
+    })
+}
+
+fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
+    let common = validate_common(obj)?;
+
     let pixel_element = obj.get(TAG_PIXEL_DATA).ok_or(LoadError::Corrupt)?;
     match pixel_element.header().len.get() {
-        Some(length) if length == expected_bytes_u32 => {}
+        Some(length) if length == common.expected_bytes_u32 => {}
         Some(_) => return Err(LoadError::Corrupt),
         None => return Err(LoadError::Unsupported),
     }
 
     let hu = match pixel_element.value() {
         Value::Primitive(PrimitiveValue::U16(words)) => {
-            if words.len() != pixel_count {
+            if words.len() != common.pixel_count {
                 return Err(LoadError::Corrupt);
             }
             convert_pixels(
                 words.iter().copied(),
-                pixel_count,
-                bits_stored,
-                signed,
-                slope,
-                intercept,
+                common.pixel_count,
+                common.bits_stored,
+                common.signed,
+                common.slope,
+                common.intercept,
             )?
         }
         Value::Primitive(PrimitiveValue::U8(bytes)) => {
-            if bytes.len() != expected_bytes {
+            if bytes.len() != common.expected_bytes {
                 return Err(LoadError::Corrupt);
             }
             convert_pixels(
                 bytes
                     .chunks_exact(2)
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
-                pixel_count,
-                bits_stored,
-                signed,
-                slope,
-                intercept,
+                common.pixel_count,
+                common.bits_stored,
+                common.signed,
+                common.slope,
+                common.intercept,
             )?
         }
         Value::Primitive(PrimitiveValue::Empty) => return Err(LoadError::Corrupt),
         _ => return Err(LoadError::Unsupported),
     };
 
-    Image::new(columns, rows, pixel_spacing, hu).ok_or(LoadError::Corrupt)
+    Image::new(common.columns, common.rows, common.pixel_spacing, hu).ok_or(LoadError::Corrupt)
 }
 
 /// Mask unused high bits, sign-extend from `BitsStored`, and convert to HU once.
@@ -396,6 +557,7 @@ where
 mod tests {
     use super::*;
     use crate::frame::{FrameState, WindowPreset};
+    use std::path::PathBuf;
 
     const IMPLEMENTATION_CLASS_UID: &str = "1.2.826.0.1.3680043.10.543.9.2";
     const SOP_INSTANCE_UID: &str = "1.2.826.0.1.3680043.10.543.9.1.1";
@@ -419,6 +581,14 @@ mod tests {
         rescale_type: Option<String>,
         modality_lut: bool,
         pixels: Vec<u16>,
+        sop_instance_uid: String,
+        study_instance_uid: String,
+        series_instance_uid: String,
+        series_number: Option<String>,
+        instance_number: Option<String>,
+        position: String,
+        orientation: String,
+        frame_of_reference_uid: Option<String>,
     }
 
     impl TestDicom {
@@ -442,6 +612,14 @@ mod tests {
                 rescale_type: None,
                 modality_lut: false,
                 pixels: vec![24, 1064, 1524, 2048],
+                sop_instance_uid: SOP_INSTANCE_UID.to_string(),
+                study_instance_uid: "1.2.826.0.1.3680043.10.543.9".to_string(),
+                series_instance_uid: "1.2.826.0.1.3680043.10.543.9.1".to_string(),
+                series_number: Some("1".to_string()),
+                instance_number: Some("1".to_string()),
+                position: "0\\0\\0".to_string(),
+                orientation: "1\\0\\0\\0\\1\\0".to_string(),
+                frame_of_reference_uid: Some("1.2.826.0.1.3680043.10.543.9.2".to_string()),
             }
         }
 
@@ -459,7 +637,7 @@ mod tests {
             let mut body = Vec::new();
             body.extend_from_slice(&elem_long((0x0002, 0x0001), b"OB", &[0, 1]));
             body.extend_from_slice(&elem_ui((0x0002, 0x0002), self.sop_class.as_bytes()));
-            body.extend_from_slice(&elem_ui((0x0002, 0x0003), SOP_INSTANCE_UID.as_bytes()));
+            body.extend_from_slice(&elem_ui((0x0002, 0x0003), self.sop_instance_uid.as_bytes()));
             body.extend_from_slice(&elem_ui((0x0002, 0x0010), self.transfer_syntax.as_bytes()));
             body.extend_from_slice(&elem_ui(
                 (0x0002, 0x0012),
@@ -483,9 +661,44 @@ mod tests {
                 elem_ui((0x0008, 0x0016), self.sop_class.as_bytes()),
             ));
             elements.push((
+                (0x0008, 0x0018),
+                elem_ui((0x0008, 0x0018), self.sop_instance_uid.as_bytes()),
+            ));
+            elements.push((
                 (0x0008, 0x0060),
                 elem_text((0x0008, 0x0060), b"CS", self.modality.as_bytes(), b' '),
             ));
+            elements.push((
+                (0x0020, 0x000D),
+                elem_ui((0x0020, 0x000D), self.study_instance_uid.as_bytes()),
+            ));
+            elements.push((
+                (0x0020, 0x000E),
+                elem_ui((0x0020, 0x000E), self.series_instance_uid.as_bytes()),
+            ));
+            if let Some(number) = &self.series_number {
+                elements.push((
+                    (0x0020, 0x0011),
+                    elem_text((0x0020, 0x0011), b"IS", number.as_bytes(), b' '),
+                ));
+            }
+            if let Some(number) = &self.instance_number {
+                elements.push((
+                    (0x0020, 0x0013),
+                    elem_text((0x0020, 0x0013), b"IS", number.as_bytes(), b' '),
+                ));
+            }
+            elements.push((
+                (0x0020, 0x0032),
+                elem_text((0x0020, 0x0032), b"DS", self.position.as_bytes(), b' '),
+            ));
+            elements.push((
+                (0x0020, 0x0037),
+                elem_text((0x0020, 0x0037), b"DS", self.orientation.as_bytes(), b' '),
+            ));
+            if let Some(uid) = &self.frame_of_reference_uid {
+                elements.push(((0x0020, 0x0052), elem_ui((0x0020, 0x0052), uid.as_bytes())));
+            }
             elements.push((
                 (0x0028, 0x0002),
                 elem_short(
@@ -880,6 +1093,159 @@ mod tests {
         let result = load_path(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(result.err(), Some(LoadError::TooLarge));
+    }
+
+    fn temp_header_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("kddv-native-n04-{name}-{}.dcm", std::process::id()))
+    }
+
+    #[test]
+    fn header_reads_metadata_without_reading_pixel_bytes() {
+        let mut dicom = TestDicom::valid();
+        dicom.series_number = Some("7".to_string());
+        dicom.position = "1\\2\\3".to_string();
+        dicom.orientation = "0\\1\\0\\0.8\\0\\0.6".to_string();
+        let full = dicom.build();
+        let pixel_value_bytes = dicom.pixels.len() * 2;
+        let header_only = &full[..full.len() - pixel_value_bytes];
+        let path = temp_header_path("header-only");
+        std::fs::write(&path, header_only).unwrap();
+
+        let header = load_header(&path).expect("header must not need PixelData value");
+        assert_eq!(header.sop_instance_uid, dicom.sop_instance_uid);
+        assert_eq!(header.study_instance_uid, dicom.study_instance_uid);
+        assert_eq!(header.series_instance_uid, dicom.series_instance_uid);
+        assert_eq!(header.series_number, Some(7));
+        assert_eq!(header.rows, 2);
+        assert_eq!(header.columns, 2);
+        assert_eq!(header.pixel_spacing, [1.0, 1.0]);
+        assert_eq!(header.position, [1.0, 2.0, 3.0]);
+        assert_eq!(header.orientation, [0.0, 1.0, 0.0, 0.8, 0.0, 0.6]);
+        assert!(header.frame_of_reference_uid.is_some());
+
+        // The full N03 decoder still requires and validates the pixel value.
+        assert_eq!(load_path(&path).err(), Some(LoadError::Corrupt));
+        let _ = std::fs::remove_file(&path);
+
+        let full_path = temp_header_path("full");
+        std::fs::write(&full_path, &full).unwrap();
+        let full_header = load_header(&full_path).expect("full file header");
+        assert_eq!(full_header.sop_instance_uid, dicom.sop_instance_uid);
+        assert!(load_path(&full_path).is_ok());
+        let _ = std::fs::remove_file(&full_path);
+    }
+
+    #[test]
+    fn header_rejects_missing_uids_bad_geometry_and_unsupported_objects() {
+        let mut empty_sop = TestDicom::valid();
+        empty_sop.sop_instance_uid.clear();
+        assert_eq!(parse_header_error(&empty_sop), Err(LoadError::Corrupt));
+
+        let mut empty_study = TestDicom::valid();
+        empty_study.study_instance_uid.clear();
+        assert_eq!(parse_header_error(&empty_study), Err(LoadError::Corrupt));
+
+        let mut nan_position = TestDicom::valid();
+        nan_position.position = "0\\NaN\\0".to_string();
+        assert_eq!(parse_header_error(&nan_position), Err(LoadError::Corrupt));
+
+        let mut short_orientation = TestDicom::valid();
+        short_orientation.orientation = "1\\0\\0".to_string();
+        assert_eq!(
+            parse_header_error(&short_orientation),
+            Err(LoadError::Corrupt)
+        );
+
+        let mut bad_number = TestDicom::valid();
+        bad_number.series_number = Some("not-a-number".to_string());
+        let header = parse_header_ok(&bad_number);
+        assert_eq!(header.series_number, None);
+
+        let mut missing_number = TestDicom::valid();
+        missing_number.series_number = None;
+        assert_eq!(parse_header_ok(&missing_number).series_number, None);
+
+        let mut missing_for = TestDicom::valid();
+        missing_for.frame_of_reference_uid = None;
+        assert_eq!(parse_header_ok(&missing_for).frame_of_reference_uid, None);
+
+        let mut dicomdir = TestDicom::valid();
+        dicomdir.sop_class = "1.2.840.10008.1.3.10".to_string();
+        assert_eq!(parse_header_error(&dicomdir), Err(LoadError::Unsupported));
+    }
+
+    fn parse_header_error(dicom: &TestDicom) -> Result<HeaderMeta, LoadError> {
+        let bytes = dicom.build();
+        let path = temp_header_path("parse-error");
+        std::fs::write(&path, &bytes).unwrap();
+        let result = load_header(&path);
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    fn parse_header_ok(dicom: &TestDicom) -> HeaderMeta {
+        parse_header_error(dicom).expect("header must parse")
+    }
+
+    #[test]
+    fn header_rejects_non_dicom_and_file_over_limit() {
+        let path = temp_header_path("non-dicom");
+        std::fs::write(&path, b"not DICOM").unwrap();
+        assert_eq!(load_header(&path), Err(LoadError::Unsupported));
+        let _ = std::fs::remove_file(&path);
+
+        let path = temp_header_path("limit");
+        {
+            let file = File::create(&path).expect("create sparse temp file");
+            file.set_len(MAX_FILE_BYTES + 1)
+                .expect("set sparse file length");
+        }
+        assert_eq!(load_header(&path), Err(LoadError::TooLarge));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn index_directory_ignores_names_and_instance_numbers_for_geometry_order() {
+        let dir = temp_header_path("index-order");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries = [
+            ("z-last.dcm", "3", "0\\0\\1"),
+            ("a-first.dcm", "1", "0\\0\\3"),
+            ("m-middle.dcm", "2", "0\\0\\2"),
+        ];
+        for (name, instance_number, position) in entries {
+            let mut dicom = TestDicom::valid();
+            dicom.sop_instance_uid = format!("1.2.826.0.1.3680043.10.543.9.1.{instance_number}");
+            dicom.instance_number = Some(instance_number.to_string());
+            dicom.position = position.to_string();
+            std::fs::write(dir.join(name), dicom.build()).unwrap();
+        }
+        let catalog = crate::series::index_directory(&dir).expect("index generated files");
+        assert_eq!(catalog.skipped, 0);
+        assert_eq!(catalog.series.len(), 1);
+        assert_eq!(catalog.series[0].frames.len(), 3);
+        let projections: Vec<f64> = catalog.series[0]
+            .frames
+            .iter()
+            .map(|frame| frame.projection_mm)
+            .collect();
+        assert_eq!(projections, vec![1.0, 2.0, 3.0]);
+        // Files with positions 1, 2, 3 were named z-last, m-middle, a-first.
+        let names: Vec<String> = catalog.series[0]
+            .frames
+            .iter()
+            .map(|frame| {
+                frame
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["z-last.dcm", "m-middle.dcm", "a-first.dcm"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

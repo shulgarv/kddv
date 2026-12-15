@@ -1,11 +1,14 @@
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use eframe::egui;
 use kddv_native::dicom::{self, LoadError};
 use kddv_native::frame::{FrameState, Image, WindowPreset};
+use kddv_native::series::{self, Catalog, NO_SERIES_MESSAGE};
+use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
 
 const WINDOW_TITLE: &str = "KDDV Native";
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(20, 20, 22);
@@ -70,24 +73,157 @@ where
     CliArgs { startup, trace }
 }
 
+/// Result of classifying and reading the startup path in the background thread.
+enum Target {
+    File(Result<Image, LoadError>),
+    Directory(Catalog),
+    Failed(LoadError),
+}
+
+fn open_target(path: &Path) -> Target {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Target::File(dicom::load_path(path)),
+        Ok(metadata) if metadata.is_dir() => match series::index_directory(path) {
+            Ok(catalog) => Target::Directory(catalog),
+            Err(error) => Target::Failed(error),
+        },
+        _ => Target::Failed(LoadError::Io),
+    }
+}
+
+/// Single-slot request/response mailbox shared with the decode worker.
+struct MailboxState {
+    pending: Option<DecodeRequest>,
+    result: Option<DecodeResponse>,
+    stop: bool,
+}
+
+struct DecodeMailbox {
+    state: Mutex<MailboxState>,
+    condvar: Condvar,
+}
+
+impl DecodeMailbox {
+    fn submit(&self, request: DecodeRequest) {
+        let mut state = self.state.lock().expect("decode mailbox lock");
+        // Only the latest waiting request is kept.
+        state.pending = Some(request);
+        self.condvar.notify_one();
+    }
+
+    fn take_result(&self) -> Option<DecodeResponse> {
+        self.state
+            .lock()
+            .expect("decode mailbox lock")
+            .result
+            .take()
+    }
+}
+
+/// One persistent worker thread; never one thread per key press.
+struct DecodeWorker {
+    mailbox: Arc<DecodeMailbox>,
+}
+
+impl DecodeWorker {
+    fn spawn(ctx: egui::Context) -> Option<Self> {
+        let mailbox = Arc::new(DecodeMailbox {
+            state: Mutex::new(MailboxState {
+                pending: None,
+                result: None,
+                stop: false,
+            }),
+            condvar: Condvar::new(),
+        });
+        let worker_mailbox = Arc::clone(&mailbox);
+        let spawned = std::thread::Builder::new()
+            .name("kddv-decode".to_string())
+            .spawn(move || loop {
+                let request = {
+                    let mut state = worker_mailbox.state.lock().expect("decode mailbox lock");
+                    while state.pending.is_none() && !state.stop {
+                        state = worker_mailbox
+                            .condvar
+                            .wait(state)
+                            .expect("decode mailbox wait");
+                    }
+                    if state.stop && state.pending.is_none() {
+                        break;
+                    }
+                    state.pending.take().expect("pending decode request")
+                };
+
+                let result = dicom::load_path(&request.path);
+                {
+                    let mut state = worker_mailbox.state.lock().expect("decode mailbox lock");
+                    if state.stop {
+                        break;
+                    }
+                    // Bounded response slot: an older result is replaced by a
+                    // newer one instead of growing a queue.
+                    state.result = Some(DecodeResponse {
+                        id: request.id,
+                        result,
+                    });
+                }
+                ctx.request_repaint();
+            });
+        spawned.ok().map(|_| Self { mailbox })
+    }
+
+    fn submit(&self, request: DecodeRequest) {
+        self.mailbox.submit(request);
+    }
+
+    fn take_result(&self) -> Option<DecodeResponse> {
+        self.mailbox.take_result()
+    }
+}
+
+impl Drop for DecodeWorker {
+    fn drop(&mut self) {
+        let mut state = self.mailbox.state.lock().expect("decode mailbox lock");
+        state.stop = true;
+        self.mailbox.condvar.notify_one();
+    }
+}
+
 struct LoadedView {
     frame: FrameState,
     texture: egui::TextureHandle,
 }
 
+struct DirectoryView {
+    session: Session,
+    worker: DecodeWorker,
+    shown: Option<LoadedView>,
+    skipped: usize,
+}
+
+impl DirectoryView {
+    fn submit_pending(&mut self) {
+        if let Some(request) = self.session.sync() {
+            self.worker.submit(request);
+        }
+    }
+}
+
 enum ViewState {
     Synthetic(LoadedView),
-    Image(LoadedView),
     Loading {
-        receiver: Receiver<Result<Image, LoadError>>,
+        receiver: Receiver<Target>,
     },
+    Image(LoadedView),
+    Directory(DirectoryView),
     Error {
         message: &'static str,
+        skipped: Option<usize>,
     },
 }
 
 struct KddvApp {
     state: ViewState,
+    preset: WindowPreset,
     trace_start: Option<Instant>,
     first_frame_logged: bool,
 }
@@ -113,78 +249,186 @@ impl KddvApp {
                 let (sender, receiver) = mpsc::channel();
                 let ctx = cc.egui_ctx.clone();
                 let spawned = std::thread::Builder::new()
-                    .name("kddv-dicom-load".to_string())
+                    .name("kddv-target-load".to_string())
                     .spawn(move || {
-                        let result = dicom::load_path(&path);
-                        let _ = sender.send(result);
+                        let target = open_target(&path);
+                        let _ = sender.send(target);
                         ctx.request_repaint();
                     });
                 match spawned {
                     Ok(_) => ViewState::Loading { receiver },
                     Err(_) => ViewState::Error {
                         message: LoadError::Io.message(),
+                        skipped: None,
                     },
                 }
             }
-            Startup::Error(message) => ViewState::Error { message },
+            Startup::Error(message) => ViewState::Error {
+                message,
+                skipped: None,
+            },
         };
 
         Self {
             state,
+            preset: WindowPreset::default(),
             trace_start,
             first_frame_logged: false,
         }
     }
 
     fn set_preset(&mut self, preset: WindowPreset) {
-        let view = match &mut self.state {
-            ViewState::Synthetic(view) | ViewState::Image(view) => view,
-            ViewState::Loading { .. } | ViewState::Error { .. } => return,
-        };
-        if view.frame.set_preset(preset) {
-            view.texture
-                .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
+        if self.preset == preset {
+            return;
+        }
+        self.preset = preset;
+        match &mut self.state {
+            ViewState::Synthetic(view) | ViewState::Image(view) => {
+                if view.frame.set_preset(preset) {
+                    view.texture
+                        .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
+                }
+            }
+            ViewState::Directory(directory) => {
+                if let Some(view) = &mut directory.shown {
+                    if view.frame.set_preset(preset) {
+                        view.texture
+                            .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
+                    }
+                }
+            }
+            ViewState::Loading { .. } | ViewState::Error { .. } => {}
         }
     }
 
-    fn poll_load(&mut self, ctx: &egui::Context) {
-        let result = match &mut self.state {
+    fn poll_startup(&mut self, ctx: &egui::Context) {
+        let received = match &mut self.state {
             ViewState::Loading { receiver } => match receiver.try_recv() {
-                Ok(result) => Some(result),
+                Ok(target) => Some(target),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(LoadError::Io)),
+                Err(TryRecvError::Disconnected) => Some(Target::Failed(LoadError::Io)),
             },
             _ => None,
         };
-        let Some(result) = result else {
+        let Some(target) = received else {
             return;
         };
 
         let max_side = ctx.input(|input| input.max_texture_side);
-        match result {
-            Ok(image) if !fits_texture(image.columns(), image.rows(), max_side) => {
-                self.state = ViewState::Error {
-                    message: "Image exceeds GPU texture size limit",
-                };
+        match target {
+            Target::File(Ok(image)) => {
+                if !fits_texture(image.columns(), image.rows(), max_side) {
+                    self.state = ViewState::Error {
+                        message: "Image exceeds GPU texture size limit",
+                        skipped: None,
+                    };
+                } else {
+                    let frame = FrameState::from_image_with_preset(image, self.preset);
+                    let texture =
+                        ctx.load_texture("frame", gray_image(&frame), egui::TextureOptions::LINEAR);
+                    self.state = ViewState::Image(LoadedView { frame, texture });
+                }
             }
-            Ok(image) => {
-                let frame = FrameState::from_image(image);
-                let texture =
-                    ctx.load_texture("frame", gray_image(&frame), egui::TextureOptions::LINEAR);
-                self.state = ViewState::Image(LoadedView { frame, texture });
-            }
-            Err(error) => {
+            Target::File(Err(error)) => {
                 self.state = ViewState::Error {
                     message: error.message(),
+                    skipped: None,
                 };
+            }
+            Target::Failed(error) => {
+                self.state = ViewState::Error {
+                    message: error.message(),
+                    skipped: None,
+                };
+            }
+            Target::Directory(catalog) => {
+                if catalog.is_empty() {
+                    self.state = ViewState::Error {
+                        message: NO_SERIES_MESSAGE,
+                        skipped: Some(catalog.skipped),
+                    };
+                } else {
+                    let skipped = catalog.skipped;
+                    let session = Session::new(catalog);
+                    match DecodeWorker::spawn(ctx.clone()) {
+                        Some(worker) => {
+                            let mut directory = DirectoryView {
+                                session,
+                                worker,
+                                shown: None,
+                                skipped,
+                            };
+                            directory.submit_pending();
+                            self.state = ViewState::Directory(directory);
+                        }
+                        None => {
+                            self.state = ViewState::Error {
+                                message: LoadError::Io.message(),
+                                skipped: Some(skipped),
+                            };
+                        }
+                    }
+                }
             }
         }
     }
-}
 
-// The decoder's pixel budget does not bound either GPU texture dimension.
-fn fits_texture(columns: usize, rows: usize, max_side: usize) -> bool {
-    columns <= max_side && rows <= max_side
+    fn apply_navigation(&mut self, actions: &[Navigation]) {
+        let ViewState::Directory(directory) = &mut self.state else {
+            return;
+        };
+        for action in actions {
+            match *action {
+                Navigation::Slice(delta) => {
+                    directory.session.navigate_slice(delta);
+                }
+                Navigation::Series(delta) => {
+                    directory.session.navigate_series(delta);
+                }
+            }
+        }
+        if !actions.is_empty() {
+            directory.submit_pending();
+        }
+    }
+
+    fn poll_decode(&mut self, ctx: &egui::Context) {
+        let response = match &self.state {
+            ViewState::Directory(directory) => directory.worker.take_result(),
+            _ => None,
+        };
+        let Some(response) = response else {
+            return;
+        };
+        let max_side = ctx.input(|input| input.max_texture_side);
+        let preset = self.preset;
+
+        let ViewState::Directory(directory) = &mut self.state else {
+            return;
+        };
+        match directory.session.handle_response(response, max_side) {
+            ResponseOutcome::Stale => {}
+            ResponseOutcome::Shown { image, .. } => {
+                let frame = FrameState::from_image_with_preset(image, preset);
+                let colors = gray_image(&frame);
+                match &mut directory.shown {
+                    Some(view) => {
+                        view.frame = frame;
+                        view.texture.set(colors, egui::TextureOptions::LINEAR);
+                    }
+                    None => {
+                        let texture =
+                            ctx.load_texture("frame", colors, egui::TextureOptions::LINEAR);
+                        directory.shown = Some(LoadedView { frame, texture });
+                    }
+                }
+            }
+            ResponseOutcome::Failed { .. } => {
+                // Old pixels must not be presented as the failed slice.
+                directory.shown = None;
+            }
+        }
+    }
 }
 
 fn gray_image(frame: &FrameState) -> egui::ColorImage {
@@ -258,6 +502,73 @@ fn preset_from_events(events: &[egui::Event]) -> Option<WindowPreset> {
     selected
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Navigation {
+    Slice(i32),
+    Series(i32),
+}
+
+fn slice_delta_for_key(key: egui::Key) -> Option<i32> {
+    match key {
+        egui::Key::J | egui::Key::ArrowDown => Some(1),
+        egui::Key::K | egui::Key::ArrowUp => Some(-1),
+        _ => None,
+    }
+}
+
+fn series_delta_for_key(key: egui::Key) -> Option<i32> {
+    match key {
+        egui::Key::Period => Some(1),
+        egui::Key::Comma => Some(-1),
+        _ => None,
+    }
+}
+
+/// Parse slice/series navigation in event order. Repeats are accepted
+/// (`repeat` is ignored); extra modifiers are rejected. Wheel down means next
+/// slice, wheel up means previous slice.
+fn nav_actions_from_events(events: &[egui::Event]) -> Vec<Navigation> {
+    let mut actions = Vec::new();
+    for event in events {
+        match event {
+            egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                modifiers,
+                ..
+            } => {
+                if !*pressed {
+                    continue;
+                }
+                let effective_key = physical_key.or(Some(*key));
+                if modifiers.is_none() {
+                    if let Some(delta) = effective_key.and_then(slice_delta_for_key) {
+                        actions.push(Navigation::Slice(delta));
+                    }
+                } else if *modifiers == egui::Modifiers::SHIFT {
+                    if let Some(delta) = effective_key.and_then(series_delta_for_key) {
+                        actions.push(Navigation::Series(delta));
+                    }
+                }
+            }
+            egui::Event::MouseWheel {
+                delta, modifiers, ..
+            } => {
+                if modifiers.is_none() && delta.y != 0.0 {
+                    if delta.y < 0.0 {
+                        actions.push(Navigation::Slice(1));
+                    } else {
+                        actions.push(Navigation::Slice(-1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    actions
+}
+
 impl eframe::App for KddvApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -266,11 +577,20 @@ impl eframe::App for KddvApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        self.poll_load(&ctx);
+        self.poll_startup(&ctx);
 
         if let Some(preset) = ctx.input(|input| preset_from_events(&input.events)) {
             self.set_preset(preset);
         }
+
+        let actions = ctx.input(|input| nav_actions_from_events(&input.events));
+        if !actions.is_empty() {
+            self.apply_navigation(&actions);
+        }
+
+        // Input and any new request are processed before applying a worker
+        // response, so a late result can never overwrite a newer target.
+        self.poll_decode(&ctx);
 
         let mut showed_image = false;
         egui::CentralPanel::default()
@@ -294,13 +614,56 @@ impl eframe::App for KddvApp {
                     ui.add_space(6.0);
                     showed_image = draw_image(ui, view);
                 }
+                ViewState::Directory(directory) => {
+                    let series_count = directory.session.series_count();
+                    if let (Some(view), Some(shown)) = (&directory.shown, directory.session.shown())
+                    {
+                        let image = view.frame.image();
+                        let slice_count =
+                            directory.session.series_frame_count(shown.position.series);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("CT").strong());
+                            ui.label(format!(
+                                "Series {}/{} · Slice {}/{}",
+                                shown.position.series + 1,
+                                series_count,
+                                shown.position.slice + 1,
+                                slice_count
+                            ));
+                            ui.label(format!("{}×{}", image.columns(), image.rows()));
+                            ui.label(format!("W/C {}", view.frame.preset().label()));
+                            ui.label(format!("Пропущено: {}", directory.skipped));
+                            if directory.session.is_loading() {
+                                ui.label("Загрузка...");
+                            }
+                        });
+                        ui.add_space(6.0);
+                        showed_image = draw_image(ui, view);
+                    } else if let Some(message) = directory.session.error_message() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Ошибка").strong());
+                            ui.label(message);
+                            ui.label(format!("Пропущено: {}", directory.skipped));
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("CT").strong());
+                            ui.label(format!("Пропущено: {}", directory.skipped));
+                        });
+                        ui.add_space(6.0);
+                        ui.label("Загрузка...");
+                    }
+                }
                 ViewState::Loading { .. } => {
                     ui.label("Загрузка...");
                 }
-                ViewState::Error { message } => {
+                ViewState::Error { message, skipped } => {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Ошибка").strong());
                         ui.label(*message);
+                        if let Some(skipped) = skipped {
+                            ui.label(format!("Пропущено: {skipped}"));
+                        }
                     });
                 }
             });
@@ -368,8 +731,28 @@ mod tests {
         }
     }
 
+    fn repeat_key_event(key: egui::Key, physical_key: Option<egui::Key>) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: true,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
     fn press(key: egui::Key, physical_key: Option<egui::Key>) -> egui::Event {
         key_event(key, physical_key, true, egui::Modifiers::NONE)
+    }
+
+    fn wheel(delta_y: f32, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, delta_y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers,
+        }
     }
 
     #[test]
@@ -458,6 +841,135 @@ mod tests {
             press(egui::Key::Num1, Some(egui::Key::Num1)),
         ];
         assert_eq!(preset_from_events(&events), Some(WindowPreset::SoftTissue));
+    }
+
+    #[test]
+    fn slice_keys_use_physical_position_and_arrows() {
+        let events = [
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
+            press(egui::Key::K, Some(egui::Key::K)),
+            press(egui::Key::ArrowUp, Some(egui::Key::ArrowUp)),
+        ];
+        assert_eq!(
+            nav_actions_from_events(&events),
+            vec![
+                Navigation::Slice(1),
+                Navigation::Slice(1),
+                Navigation::Slice(-1),
+                Navigation::Slice(-1),
+            ]
+        );
+
+        // Physical key wins over logical key.
+        assert_eq!(
+            nav_actions_from_events(&[press(egui::Key::K, Some(egui::Key::J))]),
+            vec![Navigation::Slice(1)]
+        );
+        assert!(nav_actions_from_events(&[press(egui::Key::J, Some(egui::Key::A))]).is_empty());
+        assert_eq!(
+            nav_actions_from_events(&[press(egui::Key::J, None)]),
+            vec![Navigation::Slice(1)]
+        );
+    }
+
+    #[test]
+    fn repeat_is_accepted_and_modifiers_are_ignored_for_slice_keys() {
+        assert_eq!(
+            nav_actions_from_events(&[repeat_key_event(egui::Key::J, Some(egui::Key::J))]),
+            vec![Navigation::Slice(1)]
+        );
+        for modifiers in [
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::CTRL,
+            egui::Modifiers::ALT,
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        ] {
+            let events = [key_event(egui::Key::J, Some(egui::Key::J), true, modifiers)];
+            assert!(nav_actions_from_events(&events).is_empty());
+        }
+        let release = [key_event(
+            egui::Key::J,
+            Some(egui::Key::J),
+            false,
+            egui::Modifiers::NONE,
+        )];
+        assert!(nav_actions_from_events(&release).is_empty());
+    }
+
+    #[test]
+    fn shift_period_and_comma_switch_series_without_extra_modifiers() {
+        let next = [key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )];
+        let prev = [key_event(
+            egui::Key::Comma,
+            Some(egui::Key::Comma),
+            true,
+            egui::Modifiers::SHIFT,
+        )];
+        assert_eq!(nav_actions_from_events(&next), vec![Navigation::Series(1)]);
+        assert_eq!(nav_actions_from_events(&prev), vec![Navigation::Series(-1)]);
+
+        // Physical position wins; extra modifiers are rejected; no-Shift is not
+        // a series switch.
+        let physical = [key_event(
+            egui::Key::Comma,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )];
+        assert_eq!(
+            nav_actions_from_events(&physical),
+            vec![Navigation::Series(1)]
+        );
+        for modifiers in [
+            egui::Modifiers::NONE,
+            egui::Modifiers::SHIFT | egui::Modifiers::CTRL,
+            egui::Modifiers::SHIFT | egui::Modifiers::ALT,
+        ] {
+            let events = [key_event(
+                egui::Key::Period,
+                Some(egui::Key::Period),
+                true,
+                modifiers,
+            )];
+            assert!(nav_actions_from_events(&events).is_empty());
+        }
+    }
+
+    #[test]
+    fn wheel_down_is_next_slice_and_wheel_up_is_previous() {
+        assert_eq!(
+            nav_actions_from_events(&[wheel(-1.0, egui::Modifiers::NONE)]),
+            vec![Navigation::Slice(1)]
+        );
+        assert_eq!(
+            nav_actions_from_events(&[wheel(1.0, egui::Modifiers::NONE)]),
+            vec![Navigation::Slice(-1)]
+        );
+        assert!(nav_actions_from_events(&[wheel(-1.0, egui::Modifiers::CTRL)]).is_empty());
+        assert!(nav_actions_from_events(&[wheel(0.0, egui::Modifiers::NONE)]).is_empty());
+    }
+
+    #[test]
+    fn rapid_sequence_is_kept_in_event_order() {
+        let events = [
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::K, Some(egui::Key::K)),
+        ];
+        assert_eq!(
+            nav_actions_from_events(&events),
+            vec![
+                Navigation::Slice(1),
+                Navigation::Slice(1),
+                Navigation::Slice(-1),
+            ]
+        );
     }
 
     #[test]

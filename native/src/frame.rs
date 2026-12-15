@@ -174,7 +174,12 @@ impl FrameState {
 
     /// Decoded image with the default preset.
     pub fn from_image(image: Image) -> Self {
-        let preset = WindowPreset::default();
+        Self::from_image_with_preset(image, WindowPreset::default())
+    }
+
+    /// Decoded image rendered through the currently selected preset. Used when
+    /// a new slice arrives while the user already changed W/C.
+    pub fn from_image_with_preset(image: Image, preset: WindowPreset) -> Self {
         let pixels = image.render(preset.window());
         Self {
             preset,
@@ -291,6 +296,19 @@ mod tests {
         assert!(Image::new(1, 1, [f64::NAN, 1.0], vec![0.0]).is_none());
         assert!(Image::new(1, 1, [1.0, f64::INFINITY], vec![0.0]).is_none());
         assert!(Image::new(2, 2, [1.0, 1.0], vec![0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn arriving_image_keeps_preset_selected_during_decode() {
+        let image = Image::new(3, 1, [1.0, 1.0], vec![-1000.0, 40.0, 500.0]).expect("valid image");
+        let frame = FrameState::from_image_with_preset(image, WindowPreset::Wide);
+        assert_eq!(frame.preset(), WindowPreset::Wide);
+        assert_eq!(frame.pixels(), &[0, 94, 153]);
+
+        let mut old =
+            FrameState::from_image(Image::new(1, 1, [1.0, 1.0], vec![40.0]).expect("valid image"));
+        assert!(old.set_preset(WindowPreset::Wide));
+        assert_eq!(old.preset(), WindowPreset::Wide);
     }
 
     #[test]

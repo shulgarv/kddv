@@ -1,0 +1,691 @@
+//! Directory navigation state and decode request tracking, independent of egui.
+
+use std::path::PathBuf;
+
+use crate::dicom::LoadError;
+use crate::frame::Image;
+use crate::series::Catalog;
+
+/// Position in the catalog: series index and slice index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Position {
+    pub series: usize,
+    pub slice: usize,
+}
+
+/// One decode request handed to the single worker thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeRequest {
+    pub id: u64,
+    pub position: Position,
+    pub path: PathBuf,
+    pub sop_instance_uid: String,
+}
+
+/// One decode response produced by the worker thread.
+#[derive(Debug)]
+pub struct DecodeResponse {
+    pub id: u64,
+    pub result: Result<Image, LoadError>,
+}
+
+/// Identity of the frame whose pixels are currently shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownFrame {
+    pub position: Position,
+    pub sop_instance_uid: String,
+}
+
+/// What the UI should do after a worker response.
+#[derive(Debug)]
+pub enum ResponseOutcome {
+    Stale,
+    Shown {
+        image: Image,
+        position: Position,
+        sop_instance_uid: String,
+    },
+    Failed {
+        position: Position,
+        message: &'static str,
+    },
+}
+
+/// The decoder pixel budget does not bound either GPU texture dimension.
+pub fn fits_texture(columns: usize, rows: usize, max_side: usize) -> bool {
+    columns <= max_side && rows <= max_side
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Outstanding {
+    id: u64,
+    position: Position,
+}
+
+/// Navigation and in-flight request state for a folder catalog.
+///
+/// `requested` is the target the user navigated to; `shown` is the frame whose
+/// pixels are actually displayed. Fast navigation accumulates in `requested`,
+/// and stale responses are recognized by request id.
+pub struct Session {
+    catalog: Catalog,
+    requested: Position,
+    shown: Option<ShownFrame>,
+    outstanding: Option<Outstanding>,
+    error: Option<(&'static str, Position)>,
+    next_request_id: u64,
+}
+
+impl Session {
+    pub fn new(catalog: Catalog) -> Self {
+        Self {
+            catalog,
+            requested: Position::default(),
+            shown: None,
+            outstanding: None,
+            error: None,
+            next_request_id: 1,
+        }
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn requested_position(&self) -> Position {
+        self.requested
+    }
+
+    pub fn shown(&self) -> Option<&ShownFrame> {
+        self.shown.as_ref()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.outstanding.is_some()
+    }
+
+    pub fn error_message(&self) -> Option<&'static str> {
+        self.error.map(|(message, _)| message)
+    }
+
+    pub fn series_count(&self) -> usize {
+        self.catalog.series.len()
+    }
+
+    pub fn series_frame_count(&self, series: usize) -> usize {
+        self.catalog
+            .series
+            .get(series)
+            .map_or(0, |series| series.frames.len())
+    }
+
+    fn set_requested(&mut self, position: Position) {
+        if position != self.requested {
+            self.requested = position;
+            self.error = None;
+        }
+    }
+
+    /// Move the requested slice within the requested series. Returns true
+    /// only when the target actually changed.
+    pub fn navigate_slice(&mut self, delta: i32) -> bool {
+        if delta == 0 || self.catalog.series.is_empty() {
+            return false;
+        }
+        let current = self.requested;
+        let Some(series) = self.catalog.series.get(current.series) else {
+            return false;
+        };
+        let len = series.frames.len();
+        if len == 0 {
+            return false;
+        }
+        let next = (current.slice as i64 + i64::from(delta)).clamp(0, (len - 1) as i64) as usize;
+        if next == current.slice {
+            return false;
+        }
+        self.set_requested(Position {
+            series: current.series,
+            slice: next,
+        });
+        true
+    }
+
+    /// Switch to the next/previous series starting at its first slice.
+    pub fn navigate_series(&mut self, delta: i32) -> bool {
+        if delta == 0 || self.catalog.series.is_empty() {
+            return false;
+        }
+        let count = self.catalog.series.len();
+        let current = self.requested.series;
+        let next = (current as i64 + i64::from(delta)).clamp(0, (count - 1) as i64) as usize;
+        if next == current {
+            return false;
+        }
+        let position = Position {
+            series: next,
+            slice: 0,
+        };
+        if position == self.requested {
+            return false;
+        }
+        self.set_requested(position);
+        true
+    }
+
+    /// Return a decode request if the requested target is neither shown nor
+    /// already awaiting the same request. Only the last target is kept.
+    pub fn sync(&mut self) -> Option<DecodeRequest> {
+        if self.catalog.series.is_empty() {
+            return None;
+        }
+        self.catalog
+            .series
+            .get(self.requested.series)
+            .and_then(|series| series.frames.get(self.requested.slice))?;
+
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|(_, position)| *position != self.requested)
+        {
+            self.error = None;
+        }
+
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.position == self.requested)
+        {
+            // Navigation returned to the frame already on screen: cancel any
+            // waiting request instead of reading the same frame again.
+            self.outstanding = None;
+            return None;
+        }
+
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|(_, position)| *position == self.requested)
+        {
+            // Do not retry a failed frame without an explicit navigation.
+            self.outstanding = None;
+            return None;
+        }
+
+        if self
+            .outstanding
+            .as_ref()
+            .is_some_and(|outstanding| outstanding.position == self.requested)
+        {
+            return None;
+        }
+
+        let series = self.catalog.series.get(self.requested.series)?;
+        let frame = series.frames.get(self.requested.slice)?;
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.outstanding = Some(Outstanding {
+            id,
+            position: self.requested,
+        });
+        Some(DecodeRequest {
+            id,
+            position: self.requested,
+            path: frame.path.clone(),
+            sop_instance_uid: frame.sop_instance_uid.clone(),
+        })
+    }
+
+    /// Apply a worker response. Only the response matching the newest request
+    /// and current target can change the displayed frame or error.
+    pub fn handle_response(
+        &mut self,
+        response: DecodeResponse,
+        max_texture_side: usize,
+    ) -> ResponseOutcome {
+        let Some(outstanding) = self.outstanding else {
+            return ResponseOutcome::Stale;
+        };
+        if outstanding.id != response.id || outstanding.position != self.requested {
+            return ResponseOutcome::Stale;
+        }
+        self.outstanding = None;
+        let position = outstanding.position;
+        let Some(frame) = self
+            .catalog
+            .series
+            .get(position.series)
+            .and_then(|series| series.frames.get(position.slice))
+        else {
+            return ResponseOutcome::Stale;
+        };
+        let sop_instance_uid = frame.sop_instance_uid.clone();
+
+        match response.result {
+            Ok(image) if fits_texture(image.columns(), image.rows(), max_texture_side) => {
+                self.error = None;
+                self.shown = Some(ShownFrame {
+                    position,
+                    sop_instance_uid: sop_instance_uid.clone(),
+                });
+                ResponseOutcome::Shown {
+                    image,
+                    position,
+                    sop_instance_uid,
+                }
+            }
+            Ok(_) => {
+                let message = "Image exceeds GPU texture size limit";
+                self.error = Some((message, position));
+                // Old pixels must not be shown as the new slice.
+                self.shown = None;
+                ResponseOutcome::Failed { position, message }
+            }
+            Err(error) => {
+                let message = error.message();
+                self.error = Some((message, position));
+                self.shown = None;
+                ResponseOutcome::Failed { position, message }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::Image;
+    use crate::series::{FrameRef, Series};
+
+    fn frame(name: &str) -> FrameRef {
+        FrameRef {
+            path: PathBuf::from(format!("{name}.dcm")),
+            sop_instance_uid: name.to_string(),
+            projection_mm: 0.0,
+        }
+    }
+
+    fn catalog() -> Catalog {
+        Catalog {
+            series: vec![
+                Series {
+                    study_instance_uid: "study.1".to_string(),
+                    series_instance_uid: "series.1".to_string(),
+                    series_number: Some(1),
+                    frames: vec![frame("s0f0"), frame("s0f1"), frame("s0f2")],
+                },
+                Series {
+                    study_instance_uid: "study.1".to_string(),
+                    series_instance_uid: "series.2".to_string(),
+                    series_number: Some(2),
+                    frames: vec![frame("s1f0"), frame("s1f1")],
+                },
+            ],
+            skipped: 2,
+        }
+    }
+
+    fn image(value: f64) -> Image {
+        Image::new(1, 1, [1.0, 1.0], vec![value]).expect("valid test image")
+    }
+
+    fn response(id: u64, result: Result<Image, LoadError>) -> DecodeResponse {
+        DecodeResponse { id, result }
+    }
+
+    fn apply_shown(session: &mut Session, id: u64) {
+        let outcome = session.handle_response(response(id, Ok(image(1.0))), 8192);
+        assert!(matches!(outcome, ResponseOutcome::Shown { .. }));
+    }
+
+    #[test]
+    fn initial_request_is_first_slice_of_first_series() {
+        let mut session = Session::new(catalog());
+        let request = session.sync().expect("initial request");
+        assert_eq!(request.id, 1);
+        assert_eq!(
+            request.position,
+            Position {
+                series: 0,
+                slice: 0
+            }
+        );
+        assert_eq!(request.path, PathBuf::from("s0f0.dcm"));
+        assert_eq!(request.sop_instance_uid, "s0f0");
+        assert!(session.is_loading());
+        assert!(session.sync().is_none());
+    }
+
+    #[test]
+    fn rapid_keys_accumulate_from_requested_and_only_latest_is_requested() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+
+        // Same frame: J, J, K -> final target is slice 1, one request.
+        assert!(session.navigate_slice(1));
+        assert!(session.navigate_slice(1));
+        assert!(session.navigate_slice(-1));
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 0,
+                slice: 1
+            }
+        );
+        let second = session.sync().expect("one request for final target");
+        assert_eq!(second.position.slice, 1);
+
+        // Next frame: J again before the previous request finishes.
+        assert!(session.navigate_slice(1));
+        let third = session.sync().expect("new target replaces old");
+        assert!(third.id > second.id);
+        assert_eq!(third.position.slice, 2);
+
+        // Stale success and stale error from the replaced request are ignored.
+        let stale = session.handle_response(response(second.id, Ok(image(2.0))), 8192);
+        assert!(matches!(stale, ResponseOutcome::Stale));
+        assert_eq!(
+            session.shown().unwrap().position,
+            Position {
+                series: 0,
+                slice: 0
+            }
+        );
+        let stale_err = session.handle_response(response(second.id, Err(LoadError::Corrupt)), 8192);
+        assert!(matches!(stale_err, ResponseOutcome::Stale));
+
+        apply_shown(&mut session, third.id);
+        assert_eq!(
+            session.shown().unwrap().position,
+            Position {
+                series: 0,
+                slice: 2
+            }
+        );
+        assert_eq!(session.shown().unwrap().sop_instance_uid, "s0f2");
+    }
+
+    #[test]
+    fn boundaries_stop_without_reading_same_frame_again() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+
+        assert!(!session.navigate_slice(-1));
+        assert!(session.sync().is_none());
+
+        // Move to the last slice of the first series; next key is clamped.
+        assert!(session.navigate_slice(1));
+        let second = session.sync().unwrap();
+        apply_shown(&mut session, second.id);
+        assert!(session.navigate_slice(1));
+        let third = session.sync().unwrap();
+        apply_shown(&mut session, third.id);
+        assert_eq!(
+            session.shown().unwrap().position,
+            Position {
+                series: 0,
+                slice: 2
+            }
+        );
+
+        assert!(!session.navigate_slice(1));
+        assert!(session.sync().is_none());
+        assert!(!session.is_loading());
+
+        // Series boundaries do not move.
+        assert!(!session.navigate_series(-1));
+        assert!(session.sync().is_none());
+    }
+
+    #[test]
+    fn returning_to_shown_frame_cancels_pending_without_rereading() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+
+        assert!(session.navigate_slice(1));
+        let pending = session.sync().unwrap();
+        assert_eq!(pending.position.slice, 1);
+
+        assert!(session.navigate_slice(-1));
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 0,
+                slice: 0
+            }
+        );
+        assert!(session.sync().is_none());
+        assert!(!session.is_loading());
+
+        // The cancelled request's late success or error is stale.
+        let late_ok = session.handle_response(response(pending.id, Ok(image(1.0))), 8192);
+        assert!(matches!(late_ok, ResponseOutcome::Stale));
+        let late_err = session.handle_response(response(pending.id, Err(LoadError::Io)), 8192);
+        assert!(matches!(late_err, ResponseOutcome::Stale));
+        assert_eq!(
+            session.shown().unwrap().position,
+            Position {
+                series: 0,
+                slice: 0
+            }
+        );
+    }
+
+    #[test]
+    fn switching_series_while_loading_starts_at_first_slice_and_ignores_old_result() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+
+        assert!(session.navigate_slice(1));
+        let old = session.sync().unwrap();
+        assert_eq!(
+            old.position,
+            Position {
+                series: 0,
+                slice: 1
+            }
+        );
+
+        assert!(session.navigate_series(1));
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 1,
+                slice: 0
+            }
+        );
+        let new = session.sync().unwrap();
+        assert_eq!(
+            new.position,
+            Position {
+                series: 1,
+                slice: 0
+            }
+        );
+        assert_eq!(new.sop_instance_uid, "s1f0");
+        assert_ne!(new.sop_instance_uid, old.sop_instance_uid);
+
+        // Late success and late error for the old series must not overwrite.
+        assert!(matches!(
+            session.handle_response(response(old.id, Ok(image(2.0))), 8192),
+            ResponseOutcome::Stale
+        ));
+        assert!(matches!(
+            session.handle_response(response(old.id, Err(LoadError::Corrupt)), 8192),
+            ResponseOutcome::Stale
+        ));
+        assert_eq!(
+            session.shown().unwrap().position,
+            Position {
+                series: 0,
+                slice: 0
+            }
+        );
+
+        apply_shown(&mut session, new.id);
+        assert_eq!(
+            session.shown().unwrap().position,
+            Position {
+                series: 1,
+                slice: 0
+            }
+        );
+        assert_eq!(session.shown().unwrap().sop_instance_uid, "s1f0");
+
+        // Back to previous series also starts from slice 0.
+        assert!(session.navigate_series(-1));
+        let back = session.sync().unwrap();
+        assert_eq!(
+            back.position,
+            Position {
+                series: 0,
+                slice: 0
+            }
+        );
+        assert_eq!(back.sop_instance_uid, "s0f0");
+    }
+
+    #[test]
+    fn switching_series_before_first_frame_never_shows_old_identity() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        assert_eq!(first.sop_instance_uid, "s0f0");
+        assert!(session.navigate_series(1));
+        let second = session.sync().unwrap();
+        assert_eq!(second.sop_instance_uid, "s1f0");
+        assert!(matches!(
+            session.handle_response(response(first.id, Ok(image(1.0))), 8192),
+            ResponseOutcome::Stale
+        ));
+        assert!(session.shown().is_none());
+        apply_shown(&mut session, second.id);
+        assert_eq!(session.shown().unwrap().sop_instance_uid, "s1f0");
+    }
+
+    #[test]
+    fn error_clears_old_pixels_and_navigation_still_works() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+
+        assert!(session.navigate_slice(1));
+        let failing = session.sync().unwrap();
+        let outcome = session.handle_response(response(failing.id, Err(LoadError::Corrupt)), 8192);
+        match outcome {
+            ResponseOutcome::Failed { position, message } => {
+                assert_eq!(
+                    position,
+                    Position {
+                        series: 0,
+                        slice: 1
+                    }
+                );
+                assert_eq!(message, LoadError::Corrupt.message());
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(session.shown().is_none());
+        assert_eq!(session.error_message(), Some(LoadError::Corrupt.message()));
+        // No automatic retry of the failed target.
+        assert!(session.sync().is_none());
+        assert!(!session.is_loading());
+
+        // Navigation from the failed target succeeds.
+        assert!(session.navigate_slice(1));
+        assert_eq!(session.error_message(), None);
+        let next = session.sync().expect("request after navigation");
+        assert_eq!(
+            next.position,
+            Position {
+                series: 0,
+                slice: 2
+            }
+        );
+        apply_shown(&mut session, next.id);
+        assert_eq!(
+            session.shown().unwrap().position,
+            Position {
+                series: 0,
+                slice: 2
+            }
+        );
+        assert_eq!(session.error_message(), None);
+    }
+
+    #[test]
+    fn stale_success_after_newer_error_and_stale_error_after_newer_success() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+
+        assert!(session.navigate_slice(1));
+        let second = session.sync().unwrap();
+        assert!(session.navigate_slice(1));
+        let third = session.sync().unwrap();
+
+        // Newer request succeeds; older error must not clear it.
+        apply_shown(&mut session, third.id);
+        assert!(matches!(
+            session.handle_response(response(second.id, Err(LoadError::TooLarge)), 8192),
+            ResponseOutcome::Stale
+        ));
+        assert_eq!(
+            session.shown().unwrap().position,
+            Position {
+                series: 0,
+                slice: 2
+            }
+        );
+
+        // Navigate to another series, newer request fails; older success
+        // must not restore pixels over the error state.
+        assert!(session.navigate_series(1));
+        let fourth = session.sync().unwrap();
+        let outcome =
+            session.handle_response(response(fourth.id, Err(LoadError::Unsupported)), 8192);
+        assert!(matches!(outcome, ResponseOutcome::Failed { .. }));
+        assert!(session.shown().is_none());
+
+        assert!(session.navigate_slice(1));
+        let fifth = session.sync().unwrap();
+        assert!(matches!(
+            session.handle_response(response(fifth.id, Ok(image(3.0))), 8192),
+            ResponseOutcome::Shown { .. }
+        ));
+        // Late old success from before the error is ignored.
+        assert!(matches!(
+            session.handle_response(response(fifth.id, Ok(image(4.0))), 8192),
+            ResponseOutcome::Stale
+        ));
+        assert_eq!(session.shown().unwrap().sop_instance_uid, "s1f1");
+    }
+
+    #[test]
+    fn texture_limit_failure_preserves_old_pixels_only_until_result() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+
+        assert!(session.navigate_slice(1));
+        let second = session.sync().unwrap();
+        let outcome = session.handle_response(response(second.id, Ok(image(1.0))), 0);
+        assert!(matches!(outcome, ResponseOutcome::Failed { .. }));
+        assert!(session.shown().is_none());
+        assert_eq!(
+            session.error_message(),
+            Some("Image exceeds GPU texture size limit")
+        );
+    }
+
+    #[test]
+    fn texture_limit_checks_both_dimensions() {
+        assert!(fits_texture(8192, 2, 8192));
+        assert!(!fits_texture(32768, 2, 8192));
+        assert!(!fits_texture(2, 32768, 8192));
+    }
+}
