@@ -1,6 +1,6 @@
 # KDDV Native
 
-Экспериментальный просмотрщик на Rust. Основная платформа — NixOS. Сейчас это окно с синтетическим кадром, не программа для диагностики. Ближайшая цель — чтение КТ. [Сборка и замеры Windows](tasks/N02-Windows.md) отложены и не блокируют разработку.
+Экспериментальный просмотрщик на Rust. Основная платформа — NixOS. Сейчас это окно показывает один срез КТ из DICOM-файла (без пути — прежний синтетический кадр), не программа для диагностики. Следующий шаг — папка серии (N04). [Сборка и замеры Windows](tasks/N02-Windows.md) отложены и не блокируют разработку.
 
 Ветка `kddv-native`, отдельный Cargo-пакет в `native/`. Рабочий KDDV на Electron остаётся эталоном поведения. Не меняем `server/`, `desktop/`, `www/`, патчи и Windows-сборку Electron ради прототипа. Никаких данных пациентов в тестах, логах и репозитории. Используем только синтетику из `verification/` или генерируем в памяти.
 
@@ -197,3 +197,82 @@ event=first_ui_frame elapsed_us=N
 Результат Linux-проверки: сборка, unit-тесты и запуск под Xvfb с программным
 Vulkan (`lavapipe`) на Linux aarch64. Физический дисплей/GPU, Wayland и
 Windows x64 не проверялись.
+
+## N03: один срез КТ из DICOM-файла
+
+Запуск с одним позиционным путём (расширение не важно; `--` перед путём
+поддерживается):
+
+```sh
+cd native
+cargo run --release --locked -- --startup-trace /tmp/ct.dcm
+cargo run --release --locked -- -- /tmp/ct.dcm
+```
+
+Без пути остаётся синтетический кадр N01. Неизвестный флаг или лишний
+аргумент показывают короткую ошибку в окне и не открывают градиент. Файл
+читается и разбирается в фоновом потоке после создания окна; во время
+загрузки видна надпись «Загрузка...», `Esc` работает, `request_repaint`
+будит UI по результату. Успех показывает `CT`, размеры и текущие W/C, ошибка —
+короткую причину из набора «Ошибка ввода-вывода», «Повреждённые данные»,
+«Неподдерживаемый формат», «Превышен лимит» без пути, UID и текста парсера.
+`first_ui_frame` пишется только после появления целевого изображения.
+
+Поддерживается строго один несжатый кадр: Part 10 с `DICM`, CT Image Storage,
+Explicit VR Little Endian, `NumberOfFrames` отсутствует или `1`,
+`MONOCHROME2`, `SamplesPerPixel=1`, несжатый `PixelData`, `BitsAllocated=16`,
+`BitsStored` 1..16, `HighBit=BitsStored-1`, `PixelRepresentation` 0 или 1,
+`RescaleSlope`/`RescaleIntercept` конечные (slope не ноль), две положительные
+конечные величины `PixelSpacing`. Modality LUT и явно не-HU единицы
+(`RescaleType`/`Units`) отклоняются. Лимиты: файл до 64 МиБ, кадр до 16 Мп;
+длина пиксельных данных проверяется до выделения HU-буфера. Старшие биты
+маскируются, знак расширяется из `BitsStored`, HU считается один раз
+(`stored * RescaleSlope + RescaleIntercept`) и хранится в `f64` без
+округления; смена `1`/`2` пересчитывает серое из того же массива, не
+перечитывая файл. Пиксели не транспонируются и не переворачиваются; пропорции
+на экране — `Columns * PixelSpacing[1] : Rows * PixelSpacing[0]`.
+
+Проверки из `native/`:
+
+```sh
+cargo fmt --check
+cargo test --locked
+cargo build --release --locked
+```
+
+Исходники разделены: `src/dicom.rs` — чистый декодер без egui,
+`src/frame.rs` — `Image`, синтетика, `LinearWindow`, пресеты и геометрия,
+`src/main.rs` — CLI, фоновая загрузка и отрисовка.
+
+Независимая проверка на синтетике (новый временный каталог, без данных
+пациентов) из корня репозитория:
+
+```sh
+fixtures=$(mktemp -d)
+nix develop -c python3 verification/make-import-fixtures.py "$fixtures"
+nix run .#kddv-native -- --startup-trace "$fixtures/mpr-slab/ct-038.dcm"
+nix run .#kddv-native -- "$fixtures/mpr-superior/ct-001.dcm"
+nix run .#kddv-native -- "$fixtures/invalid/invalid.dcm"
+
+# явный Rust-тест значений по внешней синтетике
+cd native
+KDDV_N03_FIXTURES="$fixtures" cargo test --locked \
+  external_synthetic_fixtures_match_pydicom_values -- --ignored
+```
+
+Для `mpr-slab/ct-038.dcm` при W/C `400/40` точки `(x,y)` `(0,0)`, `(32,32)`,
+`(38,38)` дают `-1000, 40, 500` HU и серое `0, 128, 255`; у `mpr-superior`
+отношение ширины к высоте `0.75`. Значения проверяются в Rust до масштабирования.
+
+Проверено на машине разработки (Debian 13 aarch64, rustc 1.100.1, без `nix`):
+`cargo fmt --check`, `cargo test --locked` (25 тестов lib + 11 main, внешний
+тест `#[ignore]` запущен отдельно с pydicom 3.0.2 во временном venv),
+`cargo build --release --locked` и запуск под Xvfb с `lavapipe` и
+`--startup-trace` на `mpr-slab/ct-038.dcm`, `invalid.dcm`, неизвестном флаге и
+без пути. Сборка и запуск Nix-пакета на NixOS в этом прогоне не проверялись;
+`Cargo.lock` дополнен только зависимостями dicom-rs 0.10.1, максимальный MSRV
+остался 1.95 (как у pinned nixpkgs).
+
+Ограничения N03: только один кадр одного файла; папки, ZIP, серии, MPR,
+измерения, зум/панорамирование и сжатые/неявные/большие синтаксисы не
+поддерживаются; VOI из файла не используется; Windows не проверялся.

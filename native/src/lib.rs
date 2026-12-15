@@ -1,5 +1,6 @@
-//! Display transforms independent of the window toolkit and DICOM decoder.
+//! Display transforms and DICOM decoding independent of the window toolkit.
 
+pub mod dicom;
 pub mod frame;
 
 /// DICOM PS3.3 C.11.2.1.2 LINEAR window for MONOCHROME2, 8-bit output.

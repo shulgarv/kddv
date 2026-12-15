@@ -1,45 +1,208 @@
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use eframe::egui;
-use kddv_native::frame::{FrameState, WindowPreset, FRAME_SIDE};
+use kddv_native::dicom::{self, LoadError};
+use kddv_native::frame::{FrameState, Image, WindowPreset};
 
 const WINDOW_TITLE: &str = "KDDV Native";
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(20, 20, 22);
 
-struct KddvApp {
+#[derive(Debug, PartialEq, Eq)]
+enum Startup {
+    Synthetic,
+    File(PathBuf),
+    Error(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliArgs {
+    startup: Startup,
+    trace: bool,
+}
+
+fn parse_args<I>(args: I) -> CliArgs
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let dashdash = OsStr::new("--");
+    let trace_flag = OsStr::new("--startup-trace");
+    let mut trace = false;
+    let mut end_of_options = false;
+    let mut path: Option<PathBuf> = None;
+    let mut error: Option<&'static str> = None;
+
+    for arg in args {
+        if !end_of_options {
+            if arg.as_os_str() == dashdash {
+                end_of_options = true;
+                continue;
+            }
+            if arg.as_os_str() == trace_flag {
+                trace = true;
+                continue;
+            }
+            if arg.to_str().is_some_and(|text| text.starts_with('-')) {
+                if error.is_none() {
+                    error = Some("Неизвестный флаг");
+                }
+                continue;
+            }
+        }
+        if path.is_some() {
+            if error.is_none() {
+                error = Some("Лишние аргументы");
+            }
+        } else {
+            path = Some(PathBuf::from(arg));
+        }
+    }
+
+    let startup = if let Some(message) = error {
+        Startup::Error(message)
+    } else if let Some(path) = path {
+        Startup::File(path)
+    } else {
+        Startup::Synthetic
+    };
+    CliArgs { startup, trace }
+}
+
+struct LoadedView {
     frame: FrameState,
     texture: egui::TextureHandle,
+}
+
+enum ViewState {
+    Synthetic(LoadedView),
+    Image(LoadedView),
+    Loading {
+        receiver: Receiver<Result<Image, LoadError>>,
+    },
+    Error {
+        message: &'static str,
+    },
+}
+
+struct KddvApp {
+    state: ViewState,
     trace_start: Option<Instant>,
     first_frame_logged: bool,
 }
 
 impl KddvApp {
-    fn new(cc: &eframe::CreationContext<'_>, trace_start: Option<Instant>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        startup: Startup,
+        trace_start: Option<Instant>,
+    ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let frame = FrameState::new();
-        let texture = cc.egui_ctx.load_texture(
-            "synthetic-frame",
-            gray_image(&frame),
-            egui::TextureOptions::LINEAR,
-        );
+        let state = match startup {
+            Startup::Synthetic => {
+                let frame = FrameState::new();
+                let texture = cc.egui_ctx.load_texture(
+                    "synthetic-frame",
+                    gray_image(&frame),
+                    egui::TextureOptions::LINEAR,
+                );
+                ViewState::Synthetic(LoadedView { frame, texture })
+            }
+            Startup::File(path) => {
+                let (sender, receiver) = mpsc::channel();
+                let ctx = cc.egui_ctx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("kddv-dicom-load".to_string())
+                    .spawn(move || {
+                        let result = dicom::load_path(&path);
+                        let _ = sender.send(result);
+                        ctx.request_repaint();
+                    });
+                match spawned {
+                    Ok(_) => ViewState::Loading { receiver },
+                    Err(_) => ViewState::Error {
+                        message: LoadError::Io.message(),
+                    },
+                }
+            }
+            Startup::Error(message) => ViewState::Error { message },
+        };
+
         Self {
-            frame,
-            texture,
+            state,
             trace_start,
             first_frame_logged: false,
         }
     }
 
     fn set_preset(&mut self, preset: WindowPreset) {
-        if self.frame.set_preset(preset) {
-            self.texture
-                .set(gray_image(&self.frame), egui::TextureOptions::LINEAR);
+        let view = match &mut self.state {
+            ViewState::Synthetic(view) | ViewState::Image(view) => view,
+            ViewState::Loading { .. } | ViewState::Error { .. } => return,
+        };
+        if view.frame.set_preset(preset) {
+            view.texture
+                .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
+        }
+    }
+
+    fn poll_load(&mut self, ctx: &egui::Context) {
+        let result = match &mut self.state {
+            ViewState::Loading { receiver } => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(LoadError::Io)),
+            },
+            _ => None,
+        };
+        let Some(result) = result else {
+            return;
+        };
+
+        match result {
+            Ok(image) => {
+                let frame = FrameState::from_image(image);
+                let texture =
+                    ctx.load_texture("frame", gray_image(&frame), egui::TextureOptions::LINEAR);
+                self.state = ViewState::Image(LoadedView { frame, texture });
+            }
+            Err(error) => {
+                self.state = ViewState::Error {
+                    message: error.message(),
+                };
+            }
         }
     }
 }
 
 fn gray_image(frame: &FrameState) -> egui::ColorImage {
-    egui::ColorImage::from_gray([FRAME_SIDE, FRAME_SIDE], frame.pixels())
+    let image = frame.image();
+    egui::ColorImage::from_gray([image.columns(), image.rows()], frame.pixels())
+}
+
+fn draw_image(ui: &mut egui::Ui, view: &LoadedView) -> bool {
+    let available = ui.available_size();
+    let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+    let image = view.frame.image();
+    let width = image.display_width();
+    let height = image.display_height();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return false;
+    }
+    let scale = (f64::from(area.width()) / width).min(f64::from(area.height()) / height);
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    let size = egui::vec2((width * scale) as f32, (height * scale) as f32);
+    let rect = egui::Rect::from_center_size(area.center(), size);
+    ui.painter().image(
+        view.texture.id(),
+        rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+    true
 }
 
 fn digit_for_key(key: egui::Key) -> Option<u8> {
@@ -92,6 +255,8 @@ impl eframe::App for KddvApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        self.poll_load(&ctx);
+
         if let Some(preset) = ctx.input(|input| preset_from_events(&input.events)) {
             self.set_preset(preset);
         }
@@ -99,29 +264,33 @@ impl eframe::App for KddvApp {
         let mut showed_image = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BACKGROUND))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("SYNTHETIC").strong());
-                    ui.label(format!("W/C {}", self.frame.preset().label()));
-                });
-                ui.add_space(6.0);
-
-                let available = ui.available_size();
-                let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-                let side = FRAME_SIDE as f32;
-                let scale = (area.width() / side).min(area.height() / side);
-                if scale > 0.0 {
-                    let rect = egui::Rect::from_center_size(
-                        area.center(),
-                        egui::vec2(side * scale, side * scale),
-                    );
-                    ui.painter().image(
-                        self.texture.id(),
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                    showed_image = true;
+            .show(ui, |ui| match &self.state {
+                ViewState::Synthetic(view) => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("SYNTHETIC").strong());
+                        ui.label(format!("W/C {}", view.frame.preset().label()));
+                    });
+                    ui.add_space(6.0);
+                    showed_image = draw_image(ui, view);
+                }
+                ViewState::Image(view) => {
+                    let image = view.frame.image();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("CT").strong());
+                        ui.label(format!("{}×{}", image.columns(), image.rows()));
+                        ui.label(format!("W/C {}", view.frame.preset().label()));
+                    });
+                    ui.add_space(6.0);
+                    showed_image = draw_image(ui, view);
+                }
+                ViewState::Loading { .. } => {
+                    ui.label("Загрузка...");
+                }
+                ViewState::Error { message } => {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Ошибка").strong());
+                        ui.label(*message);
+                    });
                 }
             });
 
@@ -143,10 +312,8 @@ impl eframe::App for KddvApp {
 
 fn main() -> eframe::Result {
     let start = Instant::now();
-    let trace_start = std::env::args()
-        .skip(1)
-        .any(|arg| arg == "--startup-trace")
-        .then_some(start);
+    let CliArgs { startup, trace } = parse_args(std::env::args_os().skip(1));
+    let trace_start = trace.then_some(start);
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -166,7 +333,7 @@ fn main() -> eframe::Result {
             if let Some(start) = trace_start {
                 eprintln!("event=ui_init elapsed_us={}", start.elapsed().as_micros());
             }
-            Ok(Box::new(KddvApp::new(cc, trace_start)))
+            Ok(Box::new(KddvApp::new(cc, startup, trace_start)))
         }),
     )
 }
@@ -192,6 +359,10 @@ mod tests {
 
     fn press(key: egui::Key, physical_key: Option<egui::Key>) -> egui::Event {
         key_event(key, physical_key, true, egui::Modifiers::NONE)
+    }
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -269,5 +440,63 @@ mod tests {
             press(egui::Key::Num1, Some(egui::Key::Num1)),
         ];
         assert_eq!(preset_from_events(&events), Some(WindowPreset::SoftTissue));
+    }
+
+    #[test]
+    fn cli_no_arguments_keeps_synthetic() {
+        assert_eq!(
+            parse_args(args(&[])),
+            CliArgs {
+                startup: Startup::Synthetic,
+                trace: false
+            }
+        );
+    }
+
+    #[test]
+    fn cli_path_and_trace_flag() {
+        assert_eq!(
+            parse_args(args(&["--startup-trace", "scan.bin"])),
+            CliArgs {
+                startup: Startup::File(PathBuf::from("scan.bin")),
+                trace: true
+            }
+        );
+    }
+
+    #[test]
+    fn cli_double_dash_allows_flag_like_path() {
+        assert_eq!(
+            parse_args(args(&["--", "--startup-trace"])),
+            CliArgs {
+                startup: Startup::File(PathBuf::from("--startup-trace")),
+                trace: false
+            }
+        );
+    }
+
+    #[test]
+    fn cli_rejects_unknown_flags_and_extra_arguments() {
+        assert_eq!(
+            parse_args(args(&["--bogus"])),
+            CliArgs {
+                startup: Startup::Error("Неизвестный флаг"),
+                trace: false
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["first.dcm", "second.dcm"])),
+            CliArgs {
+                startup: Startup::Error("Лишние аргументы"),
+                trace: false
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["--startup-trace", "first.dcm", "--other"])),
+            CliArgs {
+                startup: Startup::Error("Неизвестный флаг"),
+                trace: true
+            }
+        );
     }
 }

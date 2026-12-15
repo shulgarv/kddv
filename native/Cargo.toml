@@ -11,3 +11,5 @@ eframe = { version = "0.38.0", default-features = false, features = [
     "wgpu",
     "x11",
 ] }
+dicom-core = "0.10.1"
+dicom-object = "0.10.1"
