@@ -382,7 +382,9 @@ impl KddvApp {
         }
         if let Some(pool) = &self.open_pool {
             pool.submit(generation, path);
-            self.loader_visual = None;
+            self.loader_visual = Some(LoadingVisual::new(
+                self.animation_clock.elapsed().as_secs_f64(),
+            ));
             self.state = ViewState::Loading;
         } else {
             self.state = ViewState::Error {
@@ -736,10 +738,14 @@ fn draw_loading_mark(
             origin + egui::vec2(key.x * scale, key.y * scale),
             egui::vec2(key.width * scale, key.height * scale),
         );
-        painter.rect_filled(
-            rect,
-            loader::KEY_RADIUS * scale,
-            primary_with_alpha(visual.opacity(index, now)),
+        // Preserve the SVG's fractional key widths and gaps at every DPI.
+        painter.add(
+            egui::epaint::RectShape::filled(
+                rect,
+                loader::KEY_RADIUS * scale,
+                primary_with_alpha(visual.opacity(index, now)),
+            )
+            .with_round_to_pixels(false),
         );
     }
 }
@@ -747,37 +753,45 @@ fn draw_loading_mark(
 fn draw_loading_screen(
     ui: &mut egui::Ui,
     snapshot: OpenProgressSnapshot,
-    visual_slot: &mut Option<LoadingVisual>,
+    visual: &mut LoadingVisual,
     now: f64,
     actions: &mut Vec<UiAction>,
 ) -> bool {
     let full = ui.available_rect_before_wrap();
     ui.painter().rect_filled(full, 0.0, LOADER_BACKGROUND);
-    ui.horizontal_wrapped(|ui| {
-        change_study_button(ui, actions);
-    });
-    let (area, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-    let visual = visual_slot.get_or_insert_with(|| LoadingVisual::new(now));
+    // Keep the keyboard centred on the window, not the space below a toolbar.
+    let (back, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+    let opacity = if response.hovered() { 1.0 } else { 0.5 };
+    ui.painter().arrow(
+        back.center() + egui::vec2(8.0, 0.0),
+        egui::vec2(-16.0, 0.0),
+        egui::Stroke::new(1.6, primary_with_alpha(opacity)),
+    );
+    if response
+        .on_hover_text("Сменить исследование (F5)")
+        .clicked()
+    {
+        actions.push(UiAction::ResetToPicker);
+    }
+    let area = full.shrink2(egui::vec2(0.0, back.height()));
     draw_loading_mark(ui.painter(), area, visual, snapshot, now);
     visual.is_animating(now)
 }
 
-fn directory_shows_loader(has_shown: bool, has_error: bool) -> bool {
-    !has_shown && !has_error
-}
-
-fn loading_indicator_needed(state: &ViewState) -> bool {
+// Only open_study starts a loader. Retire it on the first frame or error:
+// navigating away from a failed slice clears Session's error before new pixels arrive.
+fn active_loader<'a>(
+    state: &ViewState,
+    visual: &'a mut Option<LoadingVisual>,
+) -> Option<&'a mut LoadingVisual> {
     match state {
-        ViewState::Loading => true,
-        ViewState::Directory(directory) => directory_shows_loader(
-            directory.shown.is_some(),
-            directory.session.error_message().is_some(),
-        ),
-        ViewState::Picker
-        | ViewState::Synthetic(_)
-        | ViewState::Image(_)
-        | ViewState::Error { .. } => false,
+        ViewState::Loading => {}
+        ViewState::Directory(directory)
+            if directory.session.shown().is_none()
+                && directory.session.error_message().is_none() => {}
+        _ => *visual = None,
     }
+    visual.as_mut()
 }
 
 fn change_study_button(ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
@@ -1113,21 +1127,21 @@ impl eframe::App for KddvApp {
         self.poll_open(&ctx);
         self.poll_decode(&ctx);
 
-        let loader_needed = loading_indicator_needed(&self.state);
-        if !loader_needed {
-            self.loader_visual = None;
-        }
-        let mut loader_visual = if loader_needed {
-            self.loader_visual.take()
-        } else {
-            None
-        };
-        let progress_snapshot = self
-            .open_pool
-            .as_ref()
-            .map_or_else(OpenProgressSnapshot::default, |pool| pool.progress());
-        let now = self.animation_clock.elapsed().as_secs_f64();
+        let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
+        let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
+            if let Some(visual) = &mut loader {
+                let progress = self
+                    .open_pool
+                    .as_ref()
+                    .map_or_else(OpenProgressSnapshot::default, OpenPool::progress);
+                let now = self.animation_clock.elapsed().as_secs_f64();
+                loader_animating = draw_loading_screen(ui, progress, visual, now, actions);
+            } else {
+                // Navigating away from a failed slice, not opening a study.
+                change_study_button(ui, actions);
+            }
+        };
 
         let mut ui_actions: Vec<UiAction> = Vec::new();
         let rendered_picker = matches!(self.state, ViewState::Picker);
@@ -1193,24 +1207,10 @@ impl eframe::App for KddvApp {
                             change_study_button(ui, &mut ui_actions);
                         });
                     } else {
-                        loader_animating = draw_loading_screen(
-                            ui,
-                            progress_snapshot,
-                            &mut loader_visual,
-                            now,
-                            &mut ui_actions,
-                        );
+                        draw_pending(ui, &mut ui_actions);
                     }
                 }
-                ViewState::Loading => {
-                    loader_animating = draw_loading_screen(
-                        ui,
-                        progress_snapshot,
-                        &mut loader_visual,
-                        now,
-                        &mut ui_actions,
-                    );
-                }
+                ViewState::Loading => draw_pending(ui, &mut ui_actions),
                 ViewState::Error { message, skipped } => {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Ошибка").strong());
@@ -1229,12 +1229,7 @@ impl eframe::App for KddvApp {
         for action in ui_actions {
             self.apply_ui_action(action, &ctx);
         }
-        if loading_indicator_needed(&self.state) {
-            self.loader_visual = loader_visual;
-        } else {
-            self.loader_visual = None;
-        }
-        if loader_animating && loading_indicator_needed(&self.state) {
+        if loader_animating && self.loader_visual.is_some() {
             ctx.request_repaint_after(LOADER_REPAINT);
         }
 
@@ -1677,62 +1672,65 @@ mod tests {
     fn loading_mark_only_appears_while_waiting_for_first_frame() {
         use kddv_native::series::{Catalog, FrameRef, Series};
 
-        assert!(loading_indicator_needed(&ViewState::Loading));
-        assert!(!loading_indicator_needed(&ViewState::Picker));
-        assert!(!loading_indicator_needed(&ViewState::Error {
+        let mut visual = Some(LoadingVisual::new(0.0));
+        assert!(active_loader(&ViewState::Loading, &mut visual).is_some());
+        assert!(active_loader(&ViewState::Picker, &mut visual).is_none());
+        assert!(visual.is_none());
+        let mut visual = Some(LoadingVisual::new(0.0));
+        let error = ViewState::Error {
             message: LoadError::Io.message(),
             skipped: None,
-        }));
-        assert!(directory_shows_loader(false, false));
-        // Navigation over an already shown frame and a decode error must not
-        // bring the mark back or replace visible pixels.
-        assert!(!directory_shows_loader(true, false));
-        assert!(!directory_shows_loader(false, true));
-        assert!(!directory_shows_loader(true, true));
-
-        // Directory before the first decoded frame shows the mark.
-        let empty_directory = DirectoryView {
-            session: Session::new(Catalog::default()),
-            shown: None,
-            skipped: 0,
         };
-        assert!(loading_indicator_needed(&ViewState::Directory(
-            empty_directory
-        )));
+        assert!(active_loader(&error, &mut visual).is_none());
 
-        // Error returned by the first decode hides the mark.
         let catalog = Catalog {
             series: vec![Series {
                 study_instance_uid: "study.1".into(),
                 series_instance_uid: "series.1".into(),
                 series_number: None,
-                frames: vec![FrameRef {
-                    path: PathBuf::from("frame.dcm"),
-                    sop_instance_uid: "sop.1".into(),
-                    projection_mm: 0.0,
-                }],
+                frames: (0..2)
+                    .map(|i| FrameRef {
+                        path: PathBuf::from(format!("frame-{i}.dcm")),
+                        sop_instance_uid: format!("sop.{i}"),
+                        projection_mm: f64::from(i),
+                    })
+                    .collect(),
             }],
             skipped: 0,
         };
-        let mut session = Session::new(catalog);
-        let request = session.sync().expect("initial decode request");
-        let outcome = session.handle_response(
-            DecodeResponse {
-                generation: request.generation,
-                id: request.id,
-                result: Err(LoadError::Corrupt),
-            },
-            8192,
-        );
-        assert!(matches!(outcome, ResponseOutcome::Failed { .. }));
-        assert!(session.error_message().is_some());
-        let failed_directory = DirectoryView {
-            session,
-            shown: None,
-            skipped: 0,
-        };
-        assert!(!loading_indicator_needed(&ViewState::Directory(
-            failed_directory
-        )));
+        let image = kddv_native::frame::Image::new(1, 1, [1.0, 1.0], vec![0.0]).unwrap();
+        for result in [Ok(image), Err(LoadError::Corrupt)] {
+            let mut visual = Some(LoadingVisual::new(0.0));
+            let mut state = ViewState::Directory(DirectoryView {
+                session: Session::new(catalog.clone()),
+                shown: None,
+                skipped: 0,
+            });
+            assert!(active_loader(&state, &mut visual).is_some());
+            let ViewState::Directory(directory) = &mut state else {
+                unreachable!()
+            };
+            let request = directory.session.sync().expect("initial decode request");
+            let outcome = directory.session.handle_response(
+                DecodeResponse {
+                    generation: request.generation,
+                    id: request.id,
+                    result,
+                },
+                8192,
+            );
+            assert!(!matches!(outcome, ResponseOutcome::Stale));
+            assert!(active_loader(&state, &mut visual).is_none());
+
+            // J clears a decode error before the next response. Neither path
+            // should restart the study loader or its repaint timer.
+            let ViewState::Directory(directory) = &mut state else {
+                unreachable!()
+            };
+            assert!(directory.session.navigate_slice(1));
+            assert!(directory.session.sync().is_some());
+            assert!(directory.session.error_message().is_none());
+            assert!(active_loader(&state, &mut visual).is_none());
+        }
     }
 }

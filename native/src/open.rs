@@ -71,9 +71,8 @@ impl OpenProgress {
         total > 0
     }
 
-    /// Count one processed header, including skipped files. Returns true only
-    /// when the rounded lit key count changed, so the UI is woken at key
-    /// boundaries rather than once per file.
+    /// Wake at key boundaries and once at completion. Rounding can light
+    /// the last key before all headers (including skipped files) are read.
     pub fn advance(&self, generation: u64) -> bool {
         let mut state = self.state.lock().expect("progress lock");
         if state.generation != generation {
@@ -82,10 +81,12 @@ impl OpenProgress {
         let Some(total) = state.total else {
             return false;
         };
+        if state.done >= total {
+            return false;
+        }
         let before = lit_count(Some(total), state.done);
-        state.done = state.done.saturating_add(1).min(total);
-        let after = lit_count(Some(total), state.done);
-        after != before
+        state.done += 1;
+        state.done == total || lit_count(Some(total), state.done) != before
     }
 
     pub fn snapshot(&self) -> OpenProgressSnapshot {
@@ -446,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_notifies_only_when_lit_key_count_changes() {
+    fn progress_notifies_only_at_key_boundaries_and_completion() {
         let progress = OpenProgress::new();
         progress.reset(1);
         progress.set_total(1, 100);
@@ -454,6 +455,11 @@ mod tests {
         assert!(!progress.advance(1));
         assert!(progress.advance(1));
         assert_eq!(progress.snapshot().done, 2);
+        assert_eq!((3..=99).filter(|_| progress.advance(1)).count(), 41);
+        // Both 99 and 100 round to 42, but the final header ends animation.
+        assert!(progress.advance(1));
+        assert_eq!(progress.snapshot().done, 100);
+        assert!(!progress.advance(1));
     }
 
     #[cfg(target_os = "linux")]

@@ -128,6 +128,28 @@ pub fn lit_count(total: Option<usize>, done: usize) -> Option<usize> {
     Some((count as usize).min(KEY_COUNT))
 }
 
+/// CSS cubic-bezier(x1, y1, x2, 1): elapsed time is the x coordinate,
+/// not the curve parameter. Bisect x to sub-alpha precision.
+fn css_ease(time: f32, x1: f32, y1: f32, x2: f32) -> f32 {
+    if time <= 0.0 || time >= 1.0 {
+        return time.clamp(0.0, 1.0);
+    }
+    let bezier = |t: f32, a: f32, b: f32| {
+        let u = 1.0 - t;
+        3.0 * t * u * (u * a + t * b) + t * t * t
+    };
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..12 {
+        let t = (lo + hi) * 0.5;
+        if bezier(t, x1, x2) < time {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    bezier((lo + hi) * 0.5, y1, 1.0)
+}
+
 fn wave_opacity(elapsed: f64, index: usize) -> f32 {
     if !elapsed.is_finite() {
         return KEY_BASE_OPACITY;
@@ -137,8 +159,10 @@ fn wave_opacity(elapsed: f64, index: usize) -> f32 {
         return KEY_BASE_OPACITY;
     }
     let phase = ((elapsed - start) / WAVE_PERIOD_SECONDS).fract();
-    let wave = 0.5 * (1.0 - (std::f64::consts::TAU * phase).cos());
-    KEY_BASE_OPACITY + (1.0 - KEY_BASE_OPACITY) * wave as f32
+    // ease-in-out is symmetric and applies to each half of the wave.
+    let half = 2.0 * phase.min(1.0 - phase);
+    let wave = css_ease(half as f32, 0.42, 0.0, 0.58);
+    KEY_BASE_OPACITY + (1.0 - KEY_BASE_OPACITY) * wave
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,8 +191,8 @@ impl KeyFade {
         if (self.to - self.from).abs() <= f32::EPSILON {
             return self.to;
         }
-        let t = ((now - self.start) / PROGRESS_FADE_SECONDS).clamp(0.0, 1.0) as f32;
-        let eased = t * t * (3.0 - 2.0 * t);
+        let t = ((now - self.start) / PROGRESS_FADE_SECONDS) as f32;
+        let eased = css_ease(t, 0.25, 0.1, 0.25);
         self.from + (self.to - self.from) * eased
     }
 
@@ -207,6 +231,15 @@ impl LoadingVisual {
             self.progress_lit = None;
             return;
         };
+
+        // The last header starts sorting. Show the complete keyboard even
+        // if the previous fade is unfinished or this is the first UI pass.
+        if total == Some(done) {
+            self.mode = Mode::Progress;
+            self.progress_lit = Some(KEY_COUNT);
+            self.fades.fill(KeyFade::settled(1.0));
+            return;
+        }
 
         match self.mode {
             Mode::Wave => {
@@ -325,6 +358,10 @@ mod tests {
         assert!((visual.opacity(0, 0.0) - KEY_BASE_OPACITY).abs() < 1e-6);
         assert!((visual.opacity(20, 0.01) - KEY_BASE_OPACITY).abs() < 1e-6);
 
+        // CSS ease-in-out reaches 12.916% a quarter of the way to peak.
+        let quarter = 5.0 * WAVE_DELAY_SECONDS + WAVE_PERIOD_SECONDS * 0.125;
+        let expected = KEY_BASE_OPACITY + 0.12916 * (1.0 - KEY_BASE_OPACITY);
+        assert!((visual.opacity(5, quarter) - expected).abs() < 0.001);
         let peak = 5.0 * WAVE_DELAY_SECONDS + WAVE_PERIOD_SECONDS * 0.5;
         assert!((visual.opacity(5, peak) - 1.0).abs() < 1e-5);
         let next_cycle = peak + WAVE_PERIOD_SECONDS;
@@ -341,16 +378,26 @@ mod tests {
         visual.update(Some(100), 50, 1.0);
         assert!(visual.is_animating(1.05));
         let mid = visual.opacity(0, 1.1);
-        assert!(mid > KEY_BASE_OPACITY && mid < 1.0);
+        // CSS ease reaches 80.24% of the transition halfway through.
+        assert!((mid - (KEY_BASE_OPACITY + 0.8024 * (1.0 - KEY_BASE_OPACITY))).abs() < 0.001);
         assert!((visual.opacity(20, 1.1) - mid).abs() < 1e-6);
         assert!((visual.opacity(21, 1.1) - KEY_BASE_OPACITY).abs() < 1e-6);
         assert!(!visual.is_animating(1.2 + 1e-6));
         assert!((visual.opacity(0, 1.2 + 1e-6) - 1.0).abs() < 1e-6);
+    }
 
-        visual.update(Some(100), 100, 2.0);
-        assert!(visual.is_animating(2.1));
-        assert!(!visual.is_animating(2.2 + 1e-6));
-        assert!((visual.opacity(41, 2.2 + 1e-6) - 1.0).abs() < 1e-6);
+    #[test]
+    fn final_header_settles_all_keys_without_waiting_for_a_fade() {
+        for previous in [None, Some(50), Some(99)] {
+            let mut visual = LoadingVisual::new(0.0);
+            if let Some(done) = previous {
+                visual.update(Some(100), done, 1.0);
+                assert!(visual.is_animating(1.01));
+            }
+            visual.update(Some(100), 100, 1.01);
+            assert!(!visual.is_animating(1.01));
+            assert!((0..KEY_COUNT).all(|i| visual.opacity(i, 1.01) == 1.0));
+        }
     }
 
     #[test]
