@@ -42,6 +42,48 @@ fn gray_image(frame: &FrameState) -> egui::ColorImage {
     egui::ColorImage::from_gray([FRAME_SIDE, FRAME_SIDE], frame.pixels())
 }
 
+fn digit_for_key(key: egui::Key) -> Option<u8> {
+    match key {
+        egui::Key::Num1 => Some(1),
+        egui::Key::Num2 => Some(2),
+        _ => None,
+    }
+}
+
+/// Pick the preset from key events only, using the state carried by each event.
+///
+/// Physical key position wins; the logical key is a fallback only when the
+/// event has no physical key. Modifiers are taken from the event, not from the
+/// frame's current input state, so a modifier released in the same frame cannot
+/// turn a modified press into a preset switch. The last matching press in the
+/// frame wins. Release events and key numbers without a preset are ignored.
+fn preset_from_events(events: &[egui::Event]) -> Option<WindowPreset> {
+    let mut selected = None;
+    for event in events {
+        let egui::Event::Key {
+            key,
+            physical_key,
+            pressed,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if !*pressed || modifiers.any() {
+            continue;
+        }
+        let effective_key = physical_key.or(Some(*key));
+        if let Some(preset) = effective_key
+            .and_then(digit_for_key)
+            .and_then(WindowPreset::for_key_number)
+        {
+            selected = Some(preset);
+        }
+    }
+    selected
+}
+
 impl eframe::App for KddvApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -50,19 +92,7 @@ impl eframe::App for KddvApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        let key_number = ctx.input(|input| {
-            if input.modifiers.any() {
-                return None;
-            }
-            if input.key_pressed(egui::Key::Num1) {
-                Some(1)
-            } else if input.key_pressed(egui::Key::Num2) {
-                Some(2)
-            } else {
-                None
-            }
-        });
-        if let Some(preset) = key_number.and_then(WindowPreset::for_key_number) {
+        if let Some(preset) = ctx.input(|input| preset_from_events(&input.events)) {
             self.set_preset(preset);
         }
 
@@ -139,4 +169,105 @@ fn main() -> eframe::Result {
             Ok(Box::new(KddvApp::new(cc, trace_start)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_event(
+        key: egui::Key,
+        physical_key: Option<egui::Key>,
+        pressed: bool,
+        modifiers: egui::Modifiers,
+    ) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn press(key: egui::Key, physical_key: Option<egui::Key>) -> egui::Event {
+        key_event(key, physical_key, true, egui::Modifiers::NONE)
+    }
+
+    #[test]
+    fn physical_num2_with_logical_num1_selects_wide() {
+        let events = [press(egui::Key::Num1, Some(egui::Key::Num2))];
+        assert_eq!(preset_from_events(&events), Some(WindowPreset::Wide));
+    }
+
+    #[test]
+    fn physical_a_with_logical_num2_selects_nothing() {
+        let events = [press(egui::Key::Num2, Some(egui::Key::A))];
+        assert_eq!(preset_from_events(&events), None);
+    }
+
+    #[test]
+    fn missing_physical_key_falls_back_to_logical_digit() {
+        let events = [press(egui::Key::Num2, None)];
+        assert_eq!(preset_from_events(&events), Some(WindowPreset::Wide));
+    }
+
+    #[test]
+    fn release_selects_nothing() {
+        let events = [key_event(
+            egui::Key::Num1,
+            Some(egui::Key::Num1),
+            false,
+            egui::Modifiers::NONE,
+        )];
+        assert_eq!(preset_from_events(&events), None);
+    }
+
+    #[test]
+    fn modifiers_on_the_event_select_nothing() {
+        for modifiers in [
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::CTRL,
+            egui::Modifiers::ALT,
+        ] {
+            let events = [key_event(
+                egui::Key::Num1,
+                Some(egui::Key::Num1),
+                true,
+                modifiers,
+            )];
+            assert_eq!(preset_from_events(&events), None);
+        }
+    }
+
+    #[test]
+    fn modifier_released_in_the_same_frame_stays_ignored() {
+        // The press itself carries Ctrl; the frame's final modifier state is
+        // empty (Ctrl was released before the frame was handled). The event's
+        // own modifiers must decide, not the current input state.
+        let events = [
+            key_event(
+                egui::Key::Num1,
+                Some(egui::Key::Num1),
+                true,
+                egui::Modifiers::CTRL,
+            ),
+            key_event(
+                egui::Key::Num1,
+                Some(egui::Key::Num1),
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ];
+        assert_eq!(preset_from_events(&events), None);
+    }
+
+    #[test]
+    fn last_matching_press_in_frame_wins() {
+        let events = [
+            press(egui::Key::Num2, Some(egui::Key::Num2)),
+            press(egui::Key::Num1, Some(egui::Key::Num1)),
+        ];
+        assert_eq!(preset_from_events(&events), Some(WindowPreset::SoftTissue));
+    }
 }
