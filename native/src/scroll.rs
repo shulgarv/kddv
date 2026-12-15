@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-/// Effective interval never drops below this value, even with Shift.
+/// Effective interval never drops below this value, even with A acceleration.
 pub const MIN_INTERVAL_MS: u32 = 4;
 /// A long UI stall catches up at most this many intervals in one update; the
 /// rest of the debt is dropped instead of replayed as a burst.
@@ -37,7 +37,7 @@ impl Default for ScrollTiming {
     }
 }
 
-/// Timing after applying Shift. `first_repeat` is max(start, interval), so a
+/// Timing after applying A acceleration. `first_repeat` is max(start, interval), so a
 /// zero start still waits one interval and a nonzero start shorter than the
 /// interval does not produce a double step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,13 +52,13 @@ fn halve_up(ms: u32) -> u32 {
 }
 
 impl ScrollTiming {
-    pub fn effective(self, shift: bool) -> EffectiveTiming {
-        let start_ms = if shift {
+    pub fn effective(self, accelerated: bool) -> EffectiveTiming {
+        let start_ms = if accelerated {
             halve_up(self.start_ms)
         } else {
             self.start_ms
         };
-        let interval_ms = if shift {
+        let interval_ms = if accelerated {
             halve_up(self.interval_ms)
         } else {
             self.interval_ms
@@ -99,12 +99,12 @@ impl ScrollKey {
 pub enum ScrollInput {
     Press {
         key: ScrollKey,
-        shift: bool,
+        accelerated: bool,
         blocked: bool,
     },
     Release(ScrollKey),
     Modifiers {
-        shift: bool,
+        accelerated: bool,
         blocked: bool,
     },
     FocusLost,
@@ -143,7 +143,7 @@ struct ActiveHold<K, A> {
 /// changes are handled by clearing the held gesture.
 pub struct HoldMachine<K, A> {
     timing: ScrollTiming,
-    shift: bool,
+    accelerated: bool,
     blocked: bool,
     // Oldest to newest, distinct keys. A boundary can stop the timer while
     // the keys are still physically held.
@@ -155,7 +155,7 @@ impl<K: Copy + PartialEq, A: Copy> HoldMachine<K, A> {
     pub fn new(timing: ScrollTiming) -> Self {
         Self {
             timing,
-            shift: false,
+            accelerated: false,
             blocked: false,
             held: Vec::new(),
             active: None,
@@ -167,7 +167,7 @@ impl<K: Copy + PartialEq, A: Copy> HoldMachine<K, A> {
             return;
         }
         self.timing = timing;
-        let effective = self.timing.effective(self.shift);
+        let effective = self.timing.effective(self.accelerated);
         if let Some(active) = self.active.as_mut() {
             active.interval = effective.interval;
             active.next_due = now + active.interval;
@@ -207,31 +207,31 @@ impl<K: Copy + PartialEq, A: Copy> HoldMachine<K, A> {
     pub fn reset(&mut self) {
         self.held.clear();
         self.active = None;
-        self.shift = false;
+        self.accelerated = false;
         self.blocked = false;
     }
 
     fn effective(&self) -> EffectiveTiming {
-        self.timing.effective(self.shift)
+        self.timing.effective(self.accelerated)
     }
 
-    pub fn set_modifiers(&mut self, shift: bool, blocked: bool, now: Duration) {
+    pub fn set_modifiers(&mut self, accelerated: bool, blocked: bool, now: Duration) {
         if blocked {
             self.held.clear();
             self.active = None;
-            self.shift = shift;
+            self.accelerated = accelerated;
             self.blocked = true;
             return;
         }
-        let shift_changed = shift != self.shift;
-        self.shift = shift;
+        let accelerated_changed = accelerated != self.accelerated;
+        self.accelerated = accelerated;
         self.blocked = false;
-        if shift_changed {
+        if accelerated_changed {
             let effective = self.effective();
             if let Some(active) = self.active.as_mut() {
                 active.interval = effective.interval;
                 // Rebase from the change, not from the previous step, so
-                // toggling Shift does not inject an immediate extra step.
+                // toggling A does not inject an immediate extra step.
                 active.next_due = now + active.interval;
             }
         }
@@ -241,11 +241,11 @@ impl<K: Copy + PartialEq, A: Copy> HoldMachine<K, A> {
         &mut self,
         key: K,
         action: A,
-        shift: bool,
+        accelerated: bool,
         blocked: bool,
         now: Duration,
     ) -> Option<HoldStep<A>> {
-        self.set_modifiers(shift, blocked, now);
+        self.set_modifiers(accelerated, blocked, now);
         if self.blocked || self.held.iter().any(|(held, _)| *held == key) {
             return None;
         }
@@ -280,8 +280,8 @@ impl<K: Copy + PartialEq, A: Copy> HoldMachine<K, A> {
         }
     }
 
-    pub fn modifiers(&mut self, shift: bool, blocked: bool, now: Duration) {
-        self.set_modifiers(shift, blocked, now);
+    pub fn modifiers(&mut self, accelerated: bool, blocked: bool, now: Duration) {
+        self.set_modifiers(accelerated, blocked, now);
     }
 
     /// Return automatic steps due at `now`. The caller decides whether to
@@ -368,11 +368,11 @@ impl ScrollController {
         match input {
             ScrollInput::Press {
                 key,
-                shift,
+                accelerated,
                 blocked,
             } => self
                 .machine
-                .press(key, key.direction(), shift, blocked, now)
+                .press(key, key.direction(), accelerated, blocked, now)
                 .map(|step| ScrollStep {
                     direction: step.action,
                     steps: step.steps,
@@ -382,8 +382,11 @@ impl ScrollController {
                 self.machine.release(key, now);
                 None
             }
-            ScrollInput::Modifiers { shift, blocked } => {
-                self.machine.modifiers(shift, blocked, now);
+            ScrollInput::Modifiers {
+                accelerated,
+                blocked,
+            } => {
+                self.machine.modifiers(accelerated, blocked, now);
                 None
             }
             ScrollInput::FocusLost | ScrollInput::Reset => {
@@ -720,12 +723,12 @@ mod tests {
         Duration::from_millis(value)
     }
 
-    fn press(controller: &mut ScrollController, key: ScrollKey, shift: bool, now: Duration) {
+    fn press(controller: &mut ScrollController, key: ScrollKey, accelerated: bool, now: Duration) {
         let step = controller
             .handle(
                 ScrollInput::Press {
                     key,
-                    shift,
+                    accelerated,
                     blocked: false,
                 },
                 now,
@@ -745,10 +748,10 @@ mod tests {
         assert_eq!(effective.start, ms(0));
         assert_eq!(effective.interval, ms(15));
         assert_eq!(effective.first_repeat, ms(15));
-        let shifted = ScrollTiming::default().effective(true);
-        assert_eq!(shifted.start, ms(0));
-        assert_eq!(shifted.interval, ms(8));
-        assert_eq!(shifted.first_repeat, ms(8));
+        let accelerated = ScrollTiming::default().effective(true);
+        assert_eq!(accelerated.start, ms(0));
+        assert_eq!(accelerated.interval, ms(8));
+        assert_eq!(accelerated.first_repeat, ms(8));
     }
 
     #[test]
@@ -779,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_halves_up_and_clamps_interval() {
+    fn accelerated_halves_up_and_clamps_interval() {
         let timing = ScrollTiming {
             start_ms: 7,
             interval_ms: 15,
@@ -866,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_steps_at_0_8_16_24() {
+    fn accelerated_steps_at_0_8_16_24() {
         let mut controller = ScrollController::default();
         press(&mut controller, ScrollKey::J, true, ms(0));
         assert!(controller.poll(ms(0)).is_none());
@@ -886,12 +889,12 @@ mod tests {
     }
 
     #[test]
-    fn shift_change_during_hold_does_not_add_immediate_step() {
+    fn accelerated_change_during_hold_does_not_add_immediate_step() {
         let mut controller = ScrollController::default();
         press(&mut controller, ScrollKey::J, false, ms(0));
         controller.handle(
             ScrollInput::Modifiers {
-                shift: true,
+                accelerated: true,
                 blocked: false,
             },
             ms(10),
@@ -904,7 +907,7 @@ mod tests {
 
         controller.handle(
             ScrollInput::Modifiers {
-                shift: false,
+                accelerated: false,
                 blocked: false,
             },
             ms(30),
@@ -952,7 +955,7 @@ mod tests {
     fn ctrl_alt_or_focus_loss_stops_without_resuming() {
         for input in [
             ScrollInput::Modifiers {
-                shift: false,
+                accelerated: false,
                 blocked: true,
             },
             ScrollInput::FocusLost,
@@ -967,7 +970,7 @@ mod tests {
             assert!(controller.poll(ms(100)).is_none());
             controller.handle(
                 ScrollInput::Modifiers {
-                    shift: false,
+                    accelerated: false,
                     blocked: false,
                 },
                 ms(110),
@@ -991,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn sixty_hz_frames_merge_two_shift_intervals() {
+    fn sixty_hz_frames_merge_two_accelerated_intervals() {
         let mut controller = ScrollController::default();
         press(&mut controller, ScrollKey::J, true, ms(0));
         let step = controller.poll(ms(17)).expect("two 8ms intervals due");
@@ -1333,8 +1336,8 @@ mod tests {
     }
 
     #[test]
-    fn integration_fast_decoder_60hz_shift_travels_farther_with_same_visible_frames() {
-        fn run(shift: bool) -> (usize, usize) {
+    fn integration_fast_decoder_60hz_accelerated_travels_farther_with_same_visible_frames() {
+        fn run(accelerated: bool) -> (usize, usize) {
             let mut session = Session::new(catalog(128));
             let initial = session.sync().unwrap();
             assert!(matches!(
@@ -1349,7 +1352,7 @@ mod tests {
                 ResponseOutcome::Shown { .. }
             ));
             let mut controller = ScrollController::default();
-            press(&mut controller, ScrollKey::K, shift, ms(0));
+            press(&mut controller, ScrollKey::K, accelerated, ms(0));
             let moved = slice_delta(&mut session, ScrollKey::K.direction());
             assert_eq!(moved, 1);
             let request = session.sync().unwrap();
@@ -1414,7 +1417,7 @@ mod tests {
         );
         assert!(
             fast_distance > slow_distance,
-            "Shift must travel farther: slow={slow_distance}, fast={fast_distance}"
+            "A must travel farther: slow={slow_distance}, fast={fast_distance}"
         );
         assert!(slow_images >= 5);
     }

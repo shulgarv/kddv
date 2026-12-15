@@ -1,6 +1,8 @@
 //! Keyboard and modifier gestures for the 2D viewer: slice scrolling, held-Z
 //! zoom and Ctrl pan. Timing and repeat scheduling are shared with
 //! `scroll::HoldMachine`; this layer only maps keys and modes to actions.
+//! Physical A is the repeat accelerator; real Shift is only used to keep
+//! Shift+H/J/K/L free and is never passed to the timer as acceleration.
 
 use std::time::Duration;
 
@@ -16,6 +18,7 @@ pub enum ViewerKey {
     H,
     L,
     Z,
+    A,
     ZoomIn,
     ZoomOut,
 }
@@ -64,6 +67,7 @@ pub struct GestureController {
     z_held: bool,
     ctrl_held: bool,
     blocked: bool,
+    a_held: bool,
 }
 
 impl Default for GestureController {
@@ -79,6 +83,7 @@ impl GestureController {
             z_held: false,
             ctrl_held: false,
             blocked: false,
+            a_held: false,
         }
     }
 
@@ -114,8 +119,19 @@ impl GestureController {
         self.z_held
     }
 
+    pub fn accelerated(&self) -> bool {
+        self.a_held
+    }
+
     pub fn clear_active(&mut self) {
         self.machine.clear_active();
+    }
+
+    /// Cancel active and physically held gesture keys while keeping modifier
+    /// state (Z, Ctrl and A) for the next press. Releasing the old keys later
+    /// cannot resume a gesture.
+    pub fn cancel_holds(&mut self) {
+        self.machine.clear_gesture();
     }
 
     pub fn reset(&mut self) {
@@ -123,9 +139,10 @@ impl GestureController {
         self.z_held = false;
         self.ctrl_held = false;
         self.blocked = false;
+        self.a_held = false;
     }
 
-    fn sync_modifiers(&mut self, shift: bool, ctrl: bool, blocked: bool, now: Duration) {
+    fn sync_modifiers(&mut self, ctrl: bool, blocked: bool, now: Duration) {
         let mode_changed = ctrl != self.ctrl_held || blocked != self.blocked;
         self.ctrl_held = ctrl;
         self.blocked = blocked;
@@ -134,7 +151,7 @@ impl GestureController {
             // modifier or its key cannot produce a stray slice step.
             self.machine.clear_gesture();
         }
-        self.machine.modifiers(shift, self.blocked, now);
+        self.machine.modifiers(self.a_held, self.blocked, now);
     }
 
     pub fn handle(&mut self, input: GestureInput, now: Duration) -> Option<GestureStep> {
@@ -145,7 +162,17 @@ impl GestureController {
                 ctrl,
                 blocked,
             } => {
-                self.sync_modifiers(shift, ctrl, blocked, now);
+                self.sync_modifiers(ctrl, blocked, now);
+                if key == ViewerKey::A {
+                    // Physical A is the accelerator, not a gesture itself.
+                    // It works with Ctrl, Z, an active hold or in any press
+                    // order; system repeats are filtered by the parser.
+                    if !self.a_held {
+                        self.a_held = true;
+                        self.machine.modifiers(true, self.blocked, now);
+                    }
+                    return None;
+                }
                 if key == ViewerKey::Z {
                     if self.ctrl_held || self.blocked {
                         return None;
@@ -157,6 +184,18 @@ impl GestureController {
                     return None;
                 }
                 if self.blocked {
+                    return None;
+                }
+                // Shift no longer accelerates and Shift+H/J/K/L without Ctrl
+                // or the Z mode stay free instead of starting a gesture.
+                if shift
+                    && !self.ctrl_held
+                    && !self.z_held
+                    && matches!(
+                        key,
+                        ViewerKey::H | ViewerKey::J | ViewerKey::K | ViewerKey::L
+                    )
+                {
                     return None;
                 }
                 let action = if self.ctrl_held {
@@ -177,7 +216,7 @@ impl GestureController {
                         ViewerKey::K | ViewerKey::ArrowUp | ViewerKey::ZoomOut => {
                             Some(GestureAction::Zoom(-1))
                         }
-                        ViewerKey::H | ViewerKey::L | ViewerKey::Z => None,
+                        ViewerKey::H | ViewerKey::L | ViewerKey::Z | ViewerKey::A => None,
                     }
                 } else {
                     match key {
@@ -186,16 +225,21 @@ impl GestureController {
                         ViewerKey::K | ViewerKey::ArrowDown => Some(GestureAction::Slice(1)),
                         ViewerKey::ZoomIn => Some(GestureAction::Zoom(1)),
                         ViewerKey::ZoomOut => Some(GestureAction::Zoom(-1)),
-                        ViewerKey::H | ViewerKey::L | ViewerKey::Z => None,
+                        ViewerKey::H | ViewerKey::L | ViewerKey::Z | ViewerKey::A => None,
                     }
                 };
                 let action = action?;
                 self.machine
-                    .press(key, action, shift, self.blocked, now)
+                    .press(key, action, self.a_held, self.blocked, now)
                     .map(map_step)
             }
             GestureInput::Release(key) => {
-                if key == ViewerKey::Z {
+                if key == ViewerKey::A {
+                    if self.a_held {
+                        self.a_held = false;
+                        self.machine.modifiers(false, self.blocked, now);
+                    }
+                } else if key == ViewerKey::Z {
                     if self.z_held {
                         self.z_held = false;
                         self.machine.clear_gesture();
@@ -205,12 +249,8 @@ impl GestureController {
                 }
                 None
             }
-            GestureInput::Modifiers {
-                shift,
-                ctrl,
-                blocked,
-            } => {
-                self.sync_modifiers(shift, ctrl, blocked, now);
+            GestureInput::Modifiers { ctrl, blocked, .. } => {
+                self.sync_modifiers(ctrl, blocked, now);
                 None
             }
             GestureInput::FocusLost | GestureInput::Reset => {
@@ -482,43 +522,207 @@ mod tests {
     }
 
     #[test]
-    fn zoom_and_pan_holds_repeat_with_shift_acceleration_and_resume() {
+    fn a_accelerates_in_both_press_orders_and_release_returns_to_normal_speed() {
+        // A first, then the held direction key.
         let mut controller = GestureController::default();
-        assert_eq!(press(&mut controller, ViewerKey::Z, ms(0)), None);
-        controller.handle(
+        assert_eq!(press(&mut controller, ViewerKey::A, ms(0)), None);
+        assert!(controller.accelerated());
+        assert!(!controller.is_active(), "A alone must not step");
+        assert_eq!(
+            press(&mut controller, ViewerKey::J, ms(1)),
+            Some(GestureAction::Slice(-1))
+        );
+        // Accelerated interval is 8 ms; the immediate step was on press.
+        assert!(controller.poll(ms(8)).is_none());
+        assert_eq!(
+            controller.poll(ms(9)).map(|step| step.action),
+            Some(GestureAction::Slice(-1))
+        );
+        controller.handle(GestureInput::Release(ViewerKey::A), ms(12));
+        assert!(!controller.accelerated());
+        // Releasing A rebases on the normal interval without a jump/restart.
+        assert!(controller.poll(ms(26)).is_none());
+        assert_eq!(
+            controller.poll(ms(27)).map(|step| step.action),
+            Some(GestureAction::Slice(-1))
+        );
+
+        // Direction key first, then A while the hold is already running.
+        let mut controller = GestureController::default();
+        assert_eq!(
+            press(&mut controller, ViewerKey::K, ms(0)),
+            Some(GestureAction::Slice(1))
+        );
+        assert_eq!(press(&mut controller, ViewerKey::A, ms(5)), None);
+        assert!(controller.accelerated());
+        assert!(controller.poll(ms(12)).is_none());
+        assert_eq!(
+            controller.poll(ms(13)).map(|step| step.action),
+            Some(GestureAction::Slice(1))
+        );
+    }
+
+    #[test]
+    fn a_accelerates_zoom_and_pan_and_survives_ctrl_and_z_changes() {
+        let mut zoom = GestureController::default();
+        assert_eq!(press(&mut zoom, ViewerKey::Z, ms(0)), None);
+        assert_eq!(press(&mut zoom, ViewerKey::A, ms(1)), None);
+        assert_eq!(
+            press(&mut zoom, ViewerKey::J, ms(2)),
+            Some(GestureAction::Zoom(1))
+        );
+        assert!(zoom.poll(ms(9)).is_none());
+        assert_eq!(
+            zoom.poll(ms(10)).map(|step| step.action),
+            Some(GestureAction::Zoom(1))
+        );
+        // Ctrl changes the mode and clears the old gesture, but keeps A.
+        zoom.handle(
+            GestureInput::Modifiers {
+                shift: false,
+                ctrl: true,
+                blocked: false,
+            },
+            ms(11),
+        );
+        assert!(!zoom.is_active());
+        assert!(zoom.accelerated());
+        assert_eq!(
+            press_ctrl(&mut zoom, ViewerKey::L, ms(12)),
+            Some(GestureAction::Pan(1, 0))
+        );
+        assert!(zoom.poll(ms(19)).is_none());
+        assert_eq!(
+            zoom.poll(ms(20)).map(|step| step.action),
+            Some(GestureAction::Pan(1, 0))
+        );
+
+        // Ctrl+A and Z+A set the accelerator without launching a gesture.
+        let mut ctrl = GestureController::default();
+        ctrl.handle(
+            GestureInput::Modifiers {
+                shift: false,
+                ctrl: true,
+                blocked: false,
+            },
+            ms(0),
+        );
+        assert_eq!(press_ctrl(&mut ctrl, ViewerKey::A, ms(1)), None);
+        assert!(ctrl.accelerated());
+        assert!(!ctrl.is_active());
+        assert_eq!(
+            press_ctrl(&mut ctrl, ViewerKey::H, ms(2)),
+            Some(GestureAction::Pan(-1, 0))
+        );
+        ctrl.handle(GestureInput::Release(ViewerKey::A), ms(5));
+        assert!(!ctrl.accelerated());
+
+        let mut z = GestureController::default();
+        assert_eq!(press(&mut z, ViewerKey::Z, ms(0)), None);
+        assert_eq!(press(&mut z, ViewerKey::A, ms(1)), None);
+        assert!(z.accelerated());
+        assert!(!z.is_active());
+        assert_eq!(
+            press(&mut z, ViewerKey::K, ms(2)),
+            Some(GestureAction::Zoom(-1))
+        );
+    }
+
+    #[test]
+    fn last_press_wins_and_release_resumes_accelerated() {
+        let mut controller = GestureController::default();
+        assert_eq!(press(&mut controller, ViewerKey::A, ms(0)), None);
+        assert_eq!(
+            press(&mut controller, ViewerKey::J, ms(0)),
+            Some(GestureAction::Slice(-1))
+        );
+        assert_eq!(
+            press(&mut controller, ViewerKey::K, ms(5)),
+            Some(GestureAction::Slice(1))
+        );
+        controller.handle(GestureInput::Release(ViewerKey::K), ms(10));
+        assert_eq!(controller.active_key(), Some(ViewerKey::J));
+        // Resumed key uses the current accelerated interval and no start pause.
+        assert!(controller.poll(ms(17)).is_none());
+        assert_eq!(
+            controller.poll(ms(18)).map(|step| step.action),
+            Some(GestureAction::Slice(-1))
+        );
+    }
+
+    #[test]
+    fn shift_does_not_accelerate_and_shift_h_j_k_l_stay_free() {
+        for key in [ViewerKey::H, ViewerKey::J, ViewerKey::K, ViewerKey::L] {
+            let mut controller = GestureController::default();
+            let step = controller.handle(
+                GestureInput::Press {
+                    key,
+                    shift: true,
+                    ctrl: false,
+                    blocked: false,
+                },
+                ms(0),
+            );
+            assert_eq!(step, None, "{key:?}");
+            assert!(!controller.is_active(), "{key:?}");
+            assert!(controller.poll(ms(7)).is_none(), "{key:?}");
+        }
+
+        // Arrows and +/- keep working with Shift but at the normal interval.
+        let mut arrows = GestureController::default();
+        let step = arrows.handle(
             GestureInput::Press {
-                key: ViewerKey::J,
+                key: ViewerKey::ArrowDown,
                 shift: true,
                 ctrl: false,
                 blocked: false,
             },
             ms(0),
         );
-        // Shift halves 15 ms to 8 ms; the immediate step was on press.
-        assert!(controller.poll(ms(7)).is_none());
-        assert_eq!(
-            controller.poll(ms(8)).map(|step| step.action),
-            Some(GestureAction::Zoom(1))
-        );
-        controller.handle(
+        assert_eq!(step.map(|step| step.action), Some(GestureAction::Slice(1)));
+        assert!(arrows.poll(ms(8)).is_none());
+        assert!(arrows.poll(ms(14)).is_none());
+        assert!(arrows.poll(ms(15)).is_some());
+
+        let mut zoom = GestureController::default();
+        zoom.handle(
             GestureInput::Press {
-                key: ViewerKey::K,
+                key: ViewerKey::ZoomIn,
                 shift: true,
                 ctrl: false,
                 blocked: false,
             },
-            ms(10),
+            ms(0),
         );
-        controller.handle(GestureInput::Release(ViewerKey::K), ms(20));
-        assert_eq!(controller.active_key(), Some(ViewerKey::J));
-        assert!(controller.poll(ms(27)).is_none());
+        assert!(zoom.poll(ms(8)).is_none());
+        assert!(zoom.poll(ms(15)).is_some());
+
+        // A accelerates arrows and +/− exactly like the slice keys.
+        let mut arrows_accel = GestureController::default();
+        assert_eq!(press(&mut arrows_accel, ViewerKey::A, ms(0)), None);
         assert_eq!(
-            controller.poll(ms(28)).map(|step| step.action),
+            press(&mut arrows_accel, ViewerKey::ArrowDown, ms(0)),
+            Some(GestureAction::Slice(1))
+        );
+        assert!(arrows_accel.poll(ms(7)).is_none());
+        assert_eq!(
+            arrows_accel.poll(ms(8)).map(|step| step.action),
+            Some(GestureAction::Slice(1))
+        );
+        let mut zoom_in_accel = GestureController::default();
+        assert_eq!(press(&mut zoom_in_accel, ViewerKey::A, ms(0)), None);
+        assert_eq!(
+            press(&mut zoom_in_accel, ViewerKey::ZoomIn, ms(0)),
+            Some(GestureAction::Zoom(1))
+        );
+        assert!(zoom_in_accel.poll(ms(7)).is_none());
+        assert_eq!(
+            zoom_in_accel.poll(ms(8)).map(|step| step.action),
             Some(GestureAction::Zoom(1))
         );
 
+        // Shift+J with Ctrl still pans; with Z it still zooms, just not faster.
         let mut pan = GestureController::default();
-        pan.handle(GestureInput::Release(ViewerKey::Z), ms(0));
         pan.handle(
             GestureInput::Modifiers {
                 shift: false,
@@ -527,26 +731,22 @@ mod tests {
             },
             ms(0),
         );
-        assert_eq!(
-            press_ctrl(&mut pan, ViewerKey::L, ms(0)),
-            Some(GestureAction::Pan(1, 0))
+        let step = pan.handle(
+            GestureInput::Press {
+                key: ViewerKey::J,
+                shift: true,
+                ctrl: true,
+                blocked: false,
+            },
+            ms(1),
         );
-        assert_eq!(
-            press_ctrl(&mut pan, ViewerKey::H, ms(2)),
-            Some(GestureAction::Pan(-1, 0))
-        );
-        pan.handle(GestureInput::Release(ViewerKey::H), ms(10));
-        assert_eq!(pan.active_key(), Some(ViewerKey::L));
-        assert!(pan.poll(ms(24)).is_none());
-        assert_eq!(
-            pan.poll(ms(25)).map(|step| step.action),
-            Some(GestureAction::Pan(1, 0))
-        );
+        assert_eq!(step.map(|step| step.action), Some(GestureAction::Pan(0, 1)));
     }
 
     #[test]
     fn duplicate_press_is_ignored_and_focus_loss_resets_everything() {
         let mut controller = GestureController::default();
+        assert_eq!(press(&mut controller, ViewerKey::A, ms(0)), None);
         assert_eq!(press(&mut controller, ViewerKey::Z, ms(0)), None);
         assert_eq!(
             press(&mut controller, ViewerKey::J, ms(1)),
@@ -555,6 +755,7 @@ mod tests {
         assert_eq!(press(&mut controller, ViewerKey::J, ms(2)), None);
         controller.handle(GestureInput::FocusLost, ms(3));
         assert!(!controller.z_held());
+        assert!(!controller.accelerated());
         assert!(!controller.is_active());
         assert!(controller.poll(ms(100)).is_none());
         // A system repeat after focus loss is filtered by the parser, and the

@@ -170,6 +170,33 @@ impl Session {
         true
     }
 
+    /// Jump to the first or last slice of the requested series in one
+    /// position change, without walking the intermediate slices. Returns true
+    /// only when the target actually changed, so a jump on the boundary does
+    /// not create another request.
+    pub fn navigate_slice_boundary(&mut self, last: bool) -> bool {
+        if self.catalog.series.is_empty() {
+            return false;
+        }
+        let current = self.requested;
+        let Some(series) = self.catalog.series.get(current.series) else {
+            return false;
+        };
+        let len = series.frames.len();
+        if len == 0 {
+            return false;
+        }
+        let slice = if last { len - 1 } else { 0 };
+        if slice == current.slice {
+            return false;
+        }
+        self.set_requested(Position {
+            series: current.series,
+            slice,
+        });
+        true
+    }
+
     /// Switch to the next/previous series starting at its first slice.
     pub fn navigate_series(&mut self, delta: i32) -> bool {
         if delta == 0 || self.catalog.series.is_empty() {
@@ -807,5 +834,96 @@ mod tests {
             ResponseOutcome::Shown { .. }
         ));
         assert_eq!(new.shown().unwrap().sop_instance_uid, "s0f0");
+    }
+    #[test]
+    fn slice_boundary_jump_is_one_position_change_and_uses_requested_series() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().expect("initial request");
+        assert_eq!(
+            first.position,
+            Position {
+                series: 0,
+                slice: 0
+            }
+        );
+        // Already at the first boundary: no change, no extra request id.
+        assert!(!session.navigate_slice_boundary(false));
+        assert!(session.sync().is_none());
+
+        assert!(session.navigate_slice_boundary(true));
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 0,
+                slice: 2
+            }
+        );
+        let last = session.sync().expect("last slice request");
+        assert_eq!(last.id, 2);
+        assert_eq!(
+            last.position,
+            Position {
+                series: 0,
+                slice: 2
+            }
+        );
+        // Already on the last boundary: no repeated request.
+        assert!(!session.navigate_slice_boundary(true));
+        assert!(session.sync().is_none());
+
+        // Jump in the requested series while another series is still shown.
+        let mut session2 = Session::new(catalog());
+        let initial = session2.sync().expect("initial request");
+        apply_shown(&mut session2, initial.id);
+        assert!(session2.navigate_series(1));
+        assert_eq!(
+            session2.requested_position(),
+            Position {
+                series: 1,
+                slice: 0
+            }
+        );
+        assert!(session2.navigate_slice_boundary(true));
+        assert_eq!(
+            session2.requested_position(),
+            Position {
+                series: 1,
+                slice: 1
+            }
+        );
+        let request = session2.sync().expect("last slice of requested series");
+        assert_eq!(
+            request.position,
+            Position {
+                series: 1,
+                slice: 1
+            }
+        );
+    }
+
+    #[test]
+    fn single_slice_series_boundary_jump_does_not_issue_a_request() {
+        let mut session = Session::new(Catalog {
+            series: vec![Series {
+                study_instance_uid: "study.1".to_string(),
+                series_instance_uid: "series.1".to_string(),
+                series_number: Some(1),
+                frames: vec![frame("only")],
+            }],
+            skipped: 0,
+        });
+        assert!(!session.navigate_slice_boundary(false));
+        assert!(!session.navigate_slice_boundary(true));
+        let request = session.sync().expect("initial single request");
+        assert_eq!(
+            request.position,
+            Position {
+                series: 0,
+                slice: 0
+            }
+        );
+        assert!(!session.navigate_slice_boundary(true));
+        assert!(!session.navigate_slice_boundary(false));
+        assert!(session.sync().is_none());
     }
 }

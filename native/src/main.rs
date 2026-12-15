@@ -32,6 +32,9 @@ const SETTINGS_SAVE_ERROR: &str = "Не удалось сохранить нас
 const ZOOM_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(250, 192, 56);
 const MIDDLE_DOUBLE_CLICK_MS: u64 = 300;
 const MIDDLE_CLICK_MAX_DIST: f32 = 6.0;
+/// Two physical G presses within this monotonic interval jump to the first
+/// slice; later presses start a new pair. No timer or repaint is scheduled.
+const GG_PAIR_WINDOW_MS: u64 = 700;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Startup {
@@ -496,6 +499,7 @@ struct KddvApp {
     view_geometry: Option<ViewGeometry>,
     pointer_gesture: Option<PointerGesture>,
     last_middle_click: Option<MiddleClick>,
+    gg_prefix: Option<Duration>,
     scroll_trace: ScrollTrace,
     viewer_settings: ViewerSettings,
     help_modal: Option<HelpDialog>,
@@ -549,6 +553,7 @@ impl KddvApp {
             view_geometry: None,
             pointer_gesture: None,
             last_middle_click: None,
+            gg_prefix: None,
             scroll_trace: ScrollTrace::new(scroll_trace_enabled),
             viewer_settings,
             help_modal: None,
@@ -616,6 +621,7 @@ impl KddvApp {
         self.gestures.reset();
         self.pointer_gesture = None;
         self.last_middle_click = None;
+        self.gg_prefix = None;
     }
 
     fn reset_scroll_abort(&mut self, now: Duration) {
@@ -1130,6 +1136,24 @@ impl KddvApp {
         changed
     }
 
+    /// Jump to the first/last slice of the requested series in one Session
+    /// change. Cancels repetition and pointer capture, finishes the active
+    /// trace hold, and leaves camera, W/C, info row and modifier state alone.
+    fn jump_to_slice_boundary(&mut self, last: bool, now: Duration) -> bool {
+        let was_slice = self.gestures.is_slice_active();
+        self.gestures.cancel_holds();
+        self.pointer_gesture = None;
+        self.last_middle_click = None;
+        if was_slice {
+            self.scroll_trace.end_hold(now, true);
+        }
+        if let ViewState::Directory(directory) = &mut self.state {
+            directory.session.navigate_slice_boundary(last)
+        } else {
+            false
+        }
+    }
+
     fn navigate_series_requested(&mut self, delta: i32) -> bool {
         if let ViewState::Directory(directory) = &mut self.state {
             directory.session.navigate_series(delta)
@@ -1195,6 +1219,7 @@ impl KddvApp {
                     ctrl,
                     blocked,
                 } => {
+                    self.gg_prefix = None;
                     let was_slice = self.gestures.is_slice_active();
                     self.gestures.handle(
                         GestureInput::Modifiers {
@@ -1214,6 +1239,8 @@ impl KddvApp {
                     ctrl,
                     blocked,
                 } => {
+                    // Any other key press breaks a pending `g` prefix.
+                    self.gg_prefix = None;
                     let was_slice = self.gestures.is_slice_active();
                     let step = self.gestures.handle(
                         GestureInput::Press {
@@ -1269,6 +1296,7 @@ impl KddvApp {
                     }
                 }
                 ViewerEvent::Release(key) => {
+                    self.gg_prefix = None;
                     let was_slice = self.gestures.is_slice_active();
                     self.gestures.handle(GestureInput::Release(key), now);
                     if !directory_view && self.gestures.is_slice_active() {
@@ -1286,26 +1314,69 @@ impl KddvApp {
                     self.gestures.handle(GestureInput::FocusLost, now);
                     self.pointer_gesture = None;
                     self.last_middle_click = None;
+                    self.gg_prefix = None;
                     if was_slice && !self.gestures.is_slice_active() {
                         self.scroll_trace.end_hold(now, true);
                     }
                 }
                 ViewerEvent::Series(delta) => {
+                    self.gg_prefix = None;
                     if self.navigate_series_requested(delta) {
                         changed = true;
                         owner = None;
                         let was_slice = self.gestures.is_slice_active();
-                        self.gestures.reset();
-                        self.pointer_gesture = None;
-                        self.last_middle_click = None;
+                        self.reset_gestures();
                         if was_slice {
                             self.scroll_trace.end_hold(now, false);
                         }
                     }
                 }
                 ViewerEvent::WheelSlice(delta) => {
+                    self.gg_prefix = None;
                     if self.navigate_slice_requested(delta) != 0 {
                         changed = true;
+                    }
+                }
+                ViewerEvent::BreakGg => {
+                    self.gg_prefix = None;
+                }
+                ViewerEvent::GKey {
+                    shift,
+                    ctrl,
+                    blocked,
+                } => {
+                    if ctrl
+                        || blocked
+                        || self.gestures.z_held()
+                        || !matches!(self.state, ViewState::Directory(_))
+                    {
+                        self.gg_prefix = None;
+                        continue;
+                    }
+                    if shift {
+                        // Shift+G jumps to the last slice immediately.
+                        self.gg_prefix = None;
+                        if self.jump_to_slice_boundary(true, now) {
+                            changed = true;
+                            owner = None;
+                        }
+                        continue;
+                    }
+                    if let Some(start) = self.gg_prefix {
+                        if now.checked_sub(start).is_some_and(|elapsed| {
+                            elapsed <= Duration::from_millis(GG_PAIR_WINDOW_MS)
+                        }) {
+                            self.gg_prefix = None;
+                            if self.jump_to_slice_boundary(false, now) {
+                                changed = true;
+                                owner = None;
+                            }
+                        } else {
+                            // Expired pair: this G starts a new pair.
+                            self.gg_prefix = Some(now);
+                        }
+                    } else {
+                        self.gg_prefix = Some(now);
                     }
                 }
             }
@@ -1326,6 +1397,9 @@ impl KddvApp {
                     modifiers,
                     ..
                 } => {
+                    if *pressed {
+                        self.gg_prefix = None;
+                    }
                     if !has_image {
                         self.pointer_gesture = None;
                         self.last_middle_click = None;
@@ -1411,6 +1485,9 @@ impl KddvApp {
                         }
                         _ => {}
                     }
+                }
+                egui::Event::MouseWheel { .. } => {
+                    self.gg_prefix = None;
                 }
                 egui::Event::PointerMoved(pos) => {
                     let Some(gesture) = self.pointer_gesture else {
@@ -2136,27 +2213,27 @@ fn draw_scroll_settings_modal(
                         .weak(),
                     );
 
-                    let shift_interval = parse_setting_value(
+                    let accelerated_interval = parse_setting_value(
                         &dialog.interval_text,
                         settings::INTERVAL_MIN_MS,
                         settings::INTERVAL_MAX_MS,
                     )
                     .unwrap_or(dialog.last_interval);
-                    let shift_start = parse_setting_value(
+                    let accelerated_start = parse_setting_value(
                         &dialog.start_text,
                         settings::START_MIN_MS,
                         settings::START_MAX_MS,
                     )
                     .unwrap_or(dialog.last_start);
-                    let shifted = ScrollTiming {
-                        start_ms: shift_start,
-                        interval_ms: shift_interval,
+                    let accelerated = ScrollTiming {
+                        start_ms: accelerated_start,
+                        interval_ms: accelerated_interval,
                     }
                     .effective(true);
                     ui.label(
                         egui::RichText::new(format!(
-                            "С Shift интервал: {} мс",
-                            shifted.interval.as_millis()
+                            "С A интервал: {} мс",
+                            accelerated.interval.as_millis()
                         ))
                         .color(LOADER_PRIMARY),
                     );
@@ -2634,6 +2711,12 @@ enum ViewerEvent {
     FocusLost,
     Series(i32),
     WheelSlice(i32),
+    GKey {
+        shift: bool,
+        ctrl: bool,
+        blocked: bool,
+    },
+    BreakGg,
 }
 
 fn viewer_key_from_key(key: egui::Key) -> Option<ViewerKey> {
@@ -2645,6 +2728,7 @@ fn viewer_key_from_key(key: egui::Key) -> Option<ViewerKey> {
         egui::Key::H => Some(ViewerKey::H),
         egui::Key::L => Some(ViewerKey::L),
         egui::Key::Z => Some(ViewerKey::Z),
+        egui::Key::A => Some(ViewerKey::A),
         egui::Key::Plus | egui::Key::Equals => Some(ViewerKey::ZoomIn),
         egui::Key::Minus => Some(ViewerKey::ZoomOut),
         _ => None,
@@ -2717,6 +2801,17 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                 modifiers,
             } => {
                 let effective_key = physical_key.or(Some(*key));
+                if effective_key == Some(egui::Key::G) {
+                    if *repeat || !*pressed {
+                        continue;
+                    }
+                    parsed.push(ViewerEvent::GKey {
+                        shift: modifiers.shift,
+                        ctrl: ctrl_modifier(*modifiers),
+                        blocked: blocked_modifiers(*modifiers),
+                    });
+                    continue;
+                }
                 if let Some(viewer_key) = effective_key.and_then(viewer_key_from_key) {
                     if *repeat {
                         continue;
@@ -2733,10 +2828,14 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                     }
                     continue;
                 }
-                if *pressed && *modifiers == egui::Modifiers::SHIFT {
-                    if let Some(delta) = effective_key.and_then(series_delta_for_key) {
-                        parsed.push(ViewerEvent::Series(delta));
+                if *pressed {
+                    if *modifiers == egui::Modifiers::SHIFT {
+                        if let Some(delta) = effective_key.and_then(series_delta_for_key) {
+                            parsed.push(ViewerEvent::Series(delta));
+                            continue;
+                        }
                     }
+                    parsed.push(ViewerEvent::BreakGg);
                 }
             }
             egui::Event::ModifiersChanged(modifiers) => {
@@ -2750,10 +2849,17 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
             egui::Event::MouseWheel {
                 delta, modifiers, ..
             } => {
-                if modifiers.is_none() && delta.y != 0.0 {
-                    let direction = if delta.y < 0.0 { 1 } else { -1 };
-                    parsed.push(ViewerEvent::WheelSlice(direction));
+                if delta.y != 0.0 {
+                    if modifiers.is_none() {
+                        let direction = if delta.y < 0.0 { 1 } else { -1 };
+                        parsed.push(ViewerEvent::WheelSlice(direction));
+                    } else {
+                        parsed.push(ViewerEvent::BreakGg);
+                    }
                 }
+            }
+            egui::Event::PointerButton { pressed: true, .. } => {
+                parsed.push(ViewerEvent::BreakGg);
             }
             _ => {}
         }
@@ -3181,7 +3287,15 @@ mod tests {
                 blocked: false
             }]
         );
-        assert!(parsed_viewer_events(&[press(egui::Key::J, Some(egui::Key::A))]).is_empty());
+        assert_eq!(
+            parsed_viewer_events(&[press(egui::Key::J, Some(egui::Key::A))]),
+            vec![ViewerEvent::Press {
+                key: ViewerKey::A,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            }]
+        );
         assert_eq!(
             parsed_viewer_events(&[press(egui::Key::J, None)]),
             vec![ViewerEvent::Press {
@@ -3314,7 +3428,7 @@ mod tests {
                 true,
                 modifiers,
             )];
-            assert!(parsed_viewer_events(&events).is_empty());
+            assert_eq!(parsed_viewer_events(&events), vec![ViewerEvent::BreakGg]);
         }
     }
 
@@ -3328,7 +3442,10 @@ mod tests {
             parsed_viewer_events(&[wheel(1.0, egui::Modifiers::NONE)]),
             vec![ViewerEvent::WheelSlice(-1)]
         );
-        assert!(parsed_viewer_events(&[wheel(-1.0, egui::Modifiers::CTRL)]).is_empty());
+        assert_eq!(
+            parsed_viewer_events(&[wheel(-1.0, egui::Modifiers::CTRL)]),
+            vec![ViewerEvent::BreakGg]
+        );
         assert!(parsed_viewer_events(&[wheel(0.0, egui::Modifiers::NONE)]).is_empty());
     }
 
@@ -3571,6 +3688,7 @@ mod tests {
             view_geometry: None,
             pointer_gesture: None,
             last_middle_click: None,
+            gg_prefix: None,
             scroll_trace: ScrollTrace::new(true),
             viewer_settings: ViewerSettings::default(),
             help_modal: None,
@@ -4306,27 +4424,38 @@ mod tests {
             assert!(close(single.center()[0], app.camera.center()[0]));
             assert!(close(single.center()[1], app.camera.center()[1]));
 
-            // Shift accelerates repeats without changing the per-step factor:
-            // hold + with Shift -> steps at 0 and 8 ms, each the configured base.
+            // A accelerates repeats without changing the per-step factor:
+            // A + hold + -> steps at 0 and 8 ms, each the configured base.
             app.camera.reset_fit(300.0, 400.0);
-            let events = parsed_viewer_events(&[key_event(
-                egui::Key::Equals,
-                Some(egui::Key::Equals),
-                true,
-                egui::Modifiers::SHIFT,
-            )]);
+            let events = parsed_viewer_events(&[
+                press(egui::Key::A, Some(egui::Key::A)),
+                key_event(
+                    egui::Key::Equals,
+                    Some(egui::Key::Equals),
+                    true,
+                    egui::Modifiers::NONE,
+                ),
+            ]);
             app.process_viewer_events(&events, ms(10));
             assert!(close(app.camera.zoom(), 1.0 / base));
             assert_eq!(app.auto_scroll_step(ms(17)), Some(ms(1)));
             assert!(close(app.camera.zoom(), 1.0 / base));
             assert!(app.auto_scroll_step(ms(18)).is_some());
             assert!(close(app.camera.zoom(), (1.0 / base).powi(2)));
-            let events = parsed_viewer_events(&[key_event(
-                egui::Key::Equals,
-                Some(egui::Key::Equals),
-                false,
-                egui::Modifiers::SHIFT,
-            )]);
+            let events = parsed_viewer_events(&[
+                key_event(
+                    egui::Key::Equals,
+                    Some(egui::Key::Equals),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                key_event(
+                    egui::Key::A,
+                    Some(egui::Key::A),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+            ]);
             app.process_viewer_events(&events, ms(19));
             assert_eq!(requested_position(&app).slice, slice_before);
 
@@ -6310,5 +6439,800 @@ mod tests {
                 series: 1
             })
         );
+    }
+
+    fn dispatch_viewer_events(
+        app: &mut KddvApp,
+        events: &[egui::Event],
+        now: Duration,
+    ) -> (bool, Option<u64>) {
+        let parsed = parsed_viewer_events(events);
+        let (changed, owner) = app.process_viewer_events(&parsed, now);
+        if changed && matches!(app.state, ViewState::Directory(_)) {
+            app.sync_directory_now(now, owner);
+        }
+        (changed, owner)
+    }
+
+    fn complete_directory_decode(app: &mut KddvApp) {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not a directory view");
+        };
+        let id = directory
+            .session
+            .outstanding_id()
+            .expect("an outstanding request");
+        let image = kddv_native::frame::Image::new(2, 2, [1.0, 1.0], vec![0.0; 4]).unwrap();
+        let outcome = directory.session.handle_response(
+            DecodeResponse {
+                generation: directory.session.generation(),
+                id,
+                result: Ok(image),
+            },
+            8192,
+        );
+        assert!(matches!(outcome, ResponseOutcome::Shown { .. }));
+    }
+
+    fn outstanding_id(app: &KddvApp) -> Option<u64> {
+        match &app.state {
+            ViewState::Directory(directory) => directory.session.outstanding_id(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn gg_and_shift_g_jump_boundaries_in_one_request_and_keep_view_state() {
+        let mut app = directory_app(5);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        app.sync_directory_now(ms(0), None);
+        let initial_id = outstanding_id(&app).expect("initial in-flight request");
+        assert!(app.zoom_camera(1, 2));
+        assert!(app.pan_camera(1, 0, 1));
+        let camera = app.camera;
+        app.set_preset(WindowPreset::Wide);
+        app.show_info = false;
+
+        // One G does nothing and creates no request.
+        let (changed, owner) = dispatch_viewer_events(
+            &mut app,
+            &[press(egui::Key::G, Some(egui::Key::G))],
+            ms(100),
+        );
+        assert!(!changed);
+        assert!(owner.is_none());
+        assert_eq!(requested_position(&app).slice, 3);
+        assert_eq!(outstanding_id(&app), Some(initial_id));
+        assert!(app.scroll_trace.flush().is_empty());
+
+        // A second G exactly 700 ms later jumps to the first slice in one
+        // Session request, without stepping through the interim slices.
+        let (changed, owner) = dispatch_viewer_events(
+            &mut app,
+            &[press(egui::Key::G, Some(egui::Key::G))],
+            ms(800),
+        );
+        assert!(changed);
+        assert!(owner.is_none());
+        assert_eq!(requested_position(&app).slice, 0);
+        assert_eq!(outstanding_id(&app), Some(initial_id + 1));
+        assert_eq!(app.camera, camera);
+        assert_eq!(app.preset, WindowPreset::Wide);
+        assert!(!app.show_info);
+        assert!(!app.gestures.is_active());
+
+        // Shift+G jumps to the last slice immediately and replaces the one
+        // in-flight request with one more.
+        let (changed, _) = dispatch_viewer_events(
+            &mut app,
+            &[key_event(
+                egui::Key::G,
+                Some(egui::Key::G),
+                true,
+                egui::Modifiers::SHIFT,
+            )],
+            ms(900),
+        );
+        assert!(changed);
+        assert_eq!(requested_position(&app).slice, 4);
+        assert_eq!(outstanding_id(&app), Some(initial_id + 2));
+        complete_directory_decode(&mut app);
+        assert_eq!(outstanding_id(&app), None);
+        // Already on the boundary: another Shift+G does not request anything.
+        let (changed, _) = dispatch_viewer_events(
+            &mut app,
+            &[key_event(
+                egui::Key::G,
+                Some(egui::Key::G),
+                true,
+                egui::Modifiers::SHIFT,
+            )],
+            ms(1000),
+        );
+        assert!(!changed);
+        assert_eq!(outstanding_id(&app), None);
+        assert_eq!(requested_position(&app).slice, 4);
+        assert_eq!(app.camera, camera);
+        assert_eq!(app.preset, WindowPreset::Wide);
+        assert!(!app.show_info);
+    }
+
+    #[test]
+    fn gg_expires_after_window_ignores_repeat_and_physical_layout() {
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        dispatch_viewer_events(
+            &mut app,
+            &[key_event(
+                egui::Key::J,
+                Some(egui::Key::G),
+                true,
+                egui::Modifiers::NONE,
+            )],
+            ms(0),
+        );
+        // Physical G with another logical key, then a system repeat, then G at
+        // 701 ms: expired pair starts anew instead of jumping.
+        assert!(
+            !dispatch_viewer_events(
+                &mut app,
+                &[repeat_key_event(egui::Key::G, Some(egui::Key::G))],
+                ms(100)
+            )
+            .0
+        );
+        let (changed, _) = dispatch_viewer_events(
+            &mut app,
+            &[press(egui::Key::J, Some(egui::Key::G))],
+            ms(701),
+        );
+        assert!(!changed);
+        assert_eq!(requested_position(&app).slice, 3);
+        let (changed, _) = dispatch_viewer_events(
+            &mut app,
+            &[key_event(
+                egui::Key::G,
+                Some(egui::Key::G),
+                true,
+                egui::Modifiers::NONE,
+            )],
+            ms(800),
+        );
+        assert!(changed);
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // A repeat never counts as the second press.
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(0));
+        dispatch_viewer_events(
+            &mut app,
+            &[repeat_key_event(egui::Key::G, Some(egui::Key::G))],
+            ms(100),
+        );
+        let (changed, _) = dispatch_viewer_events(
+            &mut app,
+            &[press(egui::Key::G, Some(egui::Key::G))],
+            ms(200),
+        );
+        assert!(changed);
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // A standalone repeat does not start a pair either.
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        dispatch_viewer_events(
+            &mut app,
+            &[repeat_key_event(egui::Key::G, Some(egui::Key::G))],
+            ms(0),
+        );
+        let (changed, _) = dispatch_viewer_events(
+            &mut app,
+            &[press(egui::Key::G, Some(egui::Key::G))],
+            ms(100),
+        );
+        assert!(!changed);
+        assert_eq!(requested_position(&app).slice, 3);
+    }
+
+    #[test]
+    fn gg_prefix_breaks_on_other_key_wheel_click_focus_series_and_modal() {
+        let g = press(egui::Key::G, Some(egui::Key::G));
+
+        // Other key press.
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(0));
+        dispatch_viewer_events(&mut app, &[press(egui::Key::K, Some(egui::Key::K))], ms(10));
+        assert_eq!(requested_position(&app).slice, 4);
+        let (changed, _) = dispatch_viewer_events(&mut app, &[g.clone()], ms(20));
+        assert!(!changed);
+        assert_eq!(requested_position(&app).slice, 4);
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // Wheel.
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(0));
+        dispatch_viewer_events(&mut app, &[wheel(-1.0, egui::Modifiers::NONE)], ms(10));
+        assert_eq!(requested_position(&app).slice, 4);
+        let (changed, _) = dispatch_viewer_events(&mut app, &[g.clone()], ms(20));
+        assert!(!changed);
+        assert_eq!(requested_position(&app).slice, 4);
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // Click.
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(0));
+        app.process_pointer_events(
+            &[pointer_button(
+                egui::pos2(20.0, 20.0),
+                egui::PointerButton::Primary,
+                true,
+            )],
+            ms(10),
+        );
+        let (changed, _) = dispatch_viewer_events(&mut app, &[g.clone()], ms(20));
+        assert!(!changed);
+        assert_eq!(requested_position(&app).slice, 3);
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // Focus loss.
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(0));
+        dispatch_viewer_events(&mut app, &[egui::Event::WindowFocused(false)], ms(10));
+        let (changed, _) = dispatch_viewer_events(&mut app, &[g.clone()], ms(20));
+        assert!(!changed);
+        assert_eq!(requested_position(&app).slice, 3);
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // Series switch resets the prefix; a later pair works in the new series.
+        let mut app = directory_app_with_series(&[5, 4]);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        dispatch_viewer_events(&mut app, &[g.clone()], ms(0));
+        dispatch_viewer_events(
+            &mut app,
+            &[key_event(
+                egui::Key::Period,
+                Some(egui::Key::Period),
+                true,
+                egui::Modifiers::SHIFT,
+            )],
+            ms(10),
+        );
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(1));
+        }
+        let (changed, _) = dispatch_viewer_events(&mut app, &[g.clone()], ms(20));
+        assert!(!changed);
+        assert_eq!(requested_position(&app).series, 1);
+        assert_eq!(requested_position(&app).slice, 1);
+        let (changed, _) = dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
+        assert!(changed);
+        assert_eq!(requested_position(&app).series, 1);
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // Modal opening resets the prefix and blocks g/G while open.
+        let ctx = egui::Context::default();
+        for (open_key, close_key) in [
+            (egui::Key::F12, egui::Key::Escape),
+            (egui::Key::F1, egui::Key::F1),
+        ] {
+            let mut app = directory_app(6);
+            install_viewer_geometry(&mut app, 300.0, 400.0);
+            if let ViewState::Directory(directory) = &mut app.state {
+                assert!(directory.session.navigate_slice(3));
+            }
+            let early = app.process_early_input(&[g.clone()], ms(0), &ctx);
+            assert!(!early.blocking);
+            assert_eq!(app.gg_prefix, Some(ms(0)));
+            let open = [press(open_key, Some(open_key))];
+            let early = app.process_early_input(&open, ms(10), &ctx);
+            assert!(early.blocking);
+            assert!(app.gg_prefix.is_none());
+            let g_with_shift = [key_event(
+                egui::Key::G,
+                Some(egui::Key::G),
+                true,
+                egui::Modifiers::NONE,
+            )];
+            let early = app.process_early_input(&[g_with_shift[0].clone()], ms(20), &ctx);
+            assert!(early.blocking);
+            assert_eq!(app.gg_prefix, None);
+            let close = [press(close_key, Some(close_key))];
+            app.process_early_input(&close, ms(30), &ctx);
+            assert!(app.help_modal.is_none());
+            assert!(app.settings_modal.is_none());
+            app.process_early_input(&[g.clone()], ms(40), &ctx);
+            assert_eq!(requested_position(&app).slice, 3);
+            app.process_early_input(&[g.clone()], ms(50), &ctx);
+            app.sync_directory_now(ms(50), None);
+            assert_eq!(requested_position(&app).slice, 0);
+        }
+    }
+
+    #[test]
+    fn gg_on_single_slice_single_file_and_unfinished_request_does_not_flood() {
+        // One-slice series: the boundary is already requested, so no new id.
+        let mut app = directory_app(1);
+        app.sync_directory_now(ms(0), None);
+        let id = outstanding_id(&app).expect("initial request");
+        let (changed, _) =
+            dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(0));
+        assert!(!changed);
+        let (changed, _) =
+            dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(10));
+        assert!(!changed);
+        assert_eq!(requested_position(&app).slice, 0);
+        assert_eq!(outstanding_id(&app), Some(id));
+
+        // Single file and synthetic views never track gg at all.
+        let ctx = egui::Context::default();
+        let frame = FrameState::new();
+        let texture = ctx.load_texture(
+            "gg-single-test",
+            gray_image(&frame),
+            egui::TextureOptions::LINEAR,
+        );
+        app.state = ViewState::Image(LoadedView { frame, texture });
+        let parsed = parsed_viewer_events(&[press(egui::Key::G, Some(egui::Key::G))]);
+        app.process_viewer_events(&parsed, ms(20));
+        assert!(app.gg_prefix.is_none());
+        app.process_viewer_events(&parsed, ms(30));
+        assert!(app.gg_prefix.is_none());
+
+        // An in-flight request is replaced by exactly one boundary request.
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(2));
+        }
+        app.sync_directory_now(ms(0), None);
+        let old_id = outstanding_id(&app).expect("old request");
+        let (changed, _) =
+            dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(0));
+        assert!(!changed);
+        let (changed, _) =
+            dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(10));
+        assert!(changed);
+        let new_id = outstanding_id(&app).expect("boundary request");
+        assert_eq!(new_id, old_id + 1);
+        assert_eq!(requested_position(&app).slice, 0);
+        let image = kddv_native::frame::Image::new(2, 2, [1.0, 1.0], vec![1.0; 4]).unwrap();
+        if let ViewState::Directory(directory) = &mut app.state {
+            let stale = directory.session.handle_response(
+                DecodeResponse {
+                    generation: 0,
+                    id: old_id,
+                    result: Ok(image.clone()),
+                },
+                8192,
+            );
+            assert!(matches!(stale, ResponseOutcome::Stale));
+            let shown = directory.session.handle_response(
+                DecodeResponse {
+                    generation: 0,
+                    id: new_id,
+                    result: Ok(image.clone()),
+                },
+                8192,
+            );
+            assert!(matches!(
+                shown,
+                ResponseOutcome::Shown { position, .. } if position == kddv_native::session::Position { series: 0, slice: 0 }
+            ));
+            // A late old frame cannot replace the shown target.
+            let stale = directory.session.handle_response(
+                DecodeResponse {
+                    generation: 0,
+                    id: old_id,
+                    result: Ok(image.clone()),
+                },
+                8192,
+            );
+            assert!(matches!(stale, ResponseOutcome::Stale));
+            assert_eq!(
+                directory.session.shown().map(|shown| shown.position.slice),
+                Some(0)
+            );
+        }
+
+        // A late old success also cannot overwrite a target error.
+        let mut app = directory_app(6);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(2));
+        }
+        app.sync_directory_now(ms(0), None);
+        let old_id = outstanding_id(&app).expect("old request");
+        dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(0));
+        dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(10));
+        let new_id = outstanding_id(&app).expect("boundary request");
+        if let ViewState::Directory(directory) = &mut app.state {
+            let failed = directory.session.handle_response(
+                DecodeResponse {
+                    generation: 0,
+                    id: new_id,
+                    result: Err(LoadError::Corrupt),
+                },
+                8192,
+            );
+            assert!(matches!(failed, ResponseOutcome::Failed { .. }));
+            let stale = directory.session.handle_response(
+                DecodeResponse {
+                    generation: 0,
+                    id: old_id,
+                    result: Ok(image),
+                },
+                8192,
+            );
+            assert!(matches!(stale, ResponseOutcome::Stale));
+            assert_eq!(directory.session.requested_position().slice, 0);
+            assert!(directory.session.error_message().is_some());
+        }
+    }
+
+    #[test]
+    fn gg_jump_cancels_autoscroll_and_pointer_capture_and_finishes_trace() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        app.sync_directory_now(ms(0), None);
+        let parsed = parsed_viewer_events(&[press(egui::Key::J, Some(egui::Key::J))]);
+        let (changed, owner) = app.process_viewer_events(&parsed, ms(0));
+        assert!(changed);
+        app.sync_directory_now(ms(0), owner);
+        assert!(app.gestures.is_slice_active());
+        let start = drag_start(&app);
+        app.process_pointer_events(
+            &[pointer_button(start, egui::PointerButton::Primary, true)],
+            ms(1),
+        );
+        assert!(app.pointer_gesture.is_some());
+        assert!(app.zoom_camera(1, 2));
+        assert!(app.pan_camera(1, 0, 1));
+        let camera = app.camera;
+        app.set_preset(WindowPreset::Wide);
+        app.show_info = false;
+        let slice_before_first_g = requested_position(&app).slice;
+
+        dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(10));
+        // A single g changes nothing: hold, capture, camera and slice stay.
+        assert!(app.gestures.is_active());
+        assert!(app.pointer_gesture.is_some());
+        assert_eq!(requested_position(&app).slice, slice_before_first_g);
+        assert!(app.scroll_trace.flush().is_empty());
+
+        let (changed, _) =
+            dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(20));
+        assert!(changed);
+        assert_eq!(requested_position(&app).slice, 0);
+        assert!(!app.gestures.is_active());
+        assert!(app.gestures.next_due().is_none());
+        assert!(app.pointer_gesture.is_none());
+        assert_eq!(app.camera, camera);
+        assert_eq!(app.preset, WindowPreset::Wide);
+        assert!(!app.show_info);
+        let summaries = app.scroll_trace.flush();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].steps, 1);
+    }
+
+    #[test]
+    fn a_accelerates_slice_hold_in_both_orders_and_releases_to_normal_speed() {
+        // A pressed before the direction key.
+        let mut app = directory_app(10);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(5));
+        }
+        let parsed = parsed_viewer_events(&[
+            press(egui::Key::A, Some(egui::Key::A)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ]);
+        let (changed, _) = app.process_viewer_events(&parsed, ms(0));
+        assert!(changed);
+        assert!(app.gestures.accelerated());
+        assert_eq!(requested_position(&app).slice, 4);
+        assert_eq!(app.auto_scroll_step(ms(7)), Some(ms(1)));
+        assert!(app.auto_scroll_step(ms(8)).is_none());
+        assert_eq!(requested_position(&app).slice, 3);
+        complete_directory_decode(&mut app);
+        let release_a = parsed_viewer_events(&[key_event(
+            egui::Key::A,
+            Some(egui::Key::A),
+            false,
+            egui::Modifiers::NONE,
+        )]);
+        app.process_viewer_events(&release_a, ms(10));
+        assert!(!app.gestures.accelerated());
+        assert_eq!(app.auto_scroll_step(ms(23)), Some(ms(2)));
+        assert_eq!(requested_position(&app).slice, 3);
+        assert!(app.auto_scroll_step(ms(25)).is_none());
+        assert_eq!(requested_position(&app).slice, 2);
+
+        // A pressed while the direction hold is already running.
+        let mut app = directory_app(10);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(5));
+        }
+        let parsed = parsed_viewer_events(&[press(egui::Key::K, Some(egui::Key::K))]);
+        let (changed, _) = app.process_viewer_events(&parsed, ms(0));
+        assert!(changed);
+        assert_eq!(requested_position(&app).slice, 6);
+        let parsed = parsed_viewer_events(&[press(egui::Key::A, Some(egui::Key::A))]);
+        app.process_viewer_events(&parsed, ms(5));
+        assert!(app.gestures.accelerated());
+        assert_eq!(app.auto_scroll_step(ms(12)), Some(ms(1)));
+        assert_eq!(requested_position(&app).slice, 6);
+        assert!(app.auto_scroll_step(ms(13)).is_none());
+        assert_eq!(requested_position(&app).slice, 7);
+    }
+
+    #[test]
+    fn a_works_in_zoom_and_pan_with_ctrl_and_z_and_alone_does_nothing() {
+        // Z + A + J zooms and A speeds up the hold; slice never changes.
+        let mut app = directory_app(4);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        // Physical A on another layout still selects the accelerator.
+        let parsed = parsed_viewer_events(&[
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::A),
+                true,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                true,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ]);
+        let (changed, _) = app.process_viewer_events(&parsed, ms(0));
+        assert!(!changed);
+        assert_eq!(requested_position(&app).slice, 0);
+        assert!(app.camera.zoom() > 1.0);
+        let after_press = app.camera;
+        assert_eq!(app.auto_scroll_step(ms(7)), Some(ms(1)));
+        assert_eq!(app.camera, after_press);
+        assert!(app.auto_scroll_step(ms(8)).is_some());
+        assert_ne!(app.camera, after_press);
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // Ctrl + A + H pans and A accelerates; Ctrl+A alone does nothing.
+        let mut ctrl = directory_app(4);
+        install_viewer_geometry(&mut ctrl, 300.0, 400.0);
+        let before = ctrl.camera;
+        let parsed = parsed_viewer_events(&[key_event(
+            egui::Key::A,
+            Some(egui::Key::A),
+            true,
+            egui::Modifiers::CTRL,
+        )]);
+        let (changed, _) = ctrl.process_viewer_events(&parsed, ms(0));
+        assert!(!changed);
+        assert!(ctrl.gestures.accelerated());
+        assert!(!ctrl.gestures.is_active());
+        assert_eq!(ctrl.camera, before);
+        assert_eq!(requested_position(&ctrl).slice, 0);
+        let parsed = parsed_viewer_events(&[key_event(
+            egui::Key::H,
+            Some(egui::Key::H),
+            true,
+            egui::Modifiers::CTRL,
+        )]);
+        let (changed, _) = ctrl.process_viewer_events(&parsed, ms(1));
+        assert!(!changed);
+        assert_ne!(ctrl.camera.center(), before.center());
+        assert_eq!(requested_position(&ctrl).slice, 0);
+        assert_eq!(ctrl.auto_scroll_step(ms(8)), Some(ms(1)));
+
+        // Z + A alone does not zoom or slice, and A survives Ctrl mode change.
+        let mut z = directory_app(4);
+        install_viewer_geometry(&mut z, 300.0, 400.0);
+        let before = z.camera;
+        let parsed = parsed_viewer_events(&[
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                true,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::A,
+                Some(egui::Key::A),
+                true,
+                egui::Modifiers::NONE,
+            ),
+        ]);
+        let (changed, _) = z.process_viewer_events(&parsed, ms(0));
+        assert!(!changed);
+        assert!(z.gestures.z_held());
+        assert!(z.gestures.accelerated());
+        assert!(!z.gestures.is_active());
+        assert_eq!(z.camera, before);
+        let parsed = parsed_viewer_events(&[egui::Event::ModifiersChanged(egui::Modifiers::CTRL)]);
+        z.process_viewer_events(&parsed, ms(1));
+        assert!(z.gestures.accelerated());
+        assert!(z.gestures.z_held(), "Z stays physically held across Ctrl");
+    }
+
+    #[test]
+    fn shift_h_j_k_l_are_free_and_shift_no_longer_accelerates_others() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(4));
+        }
+        let fit = app.camera;
+        for (at, key) in [
+            (0, egui::Key::H),
+            (1, egui::Key::J),
+            (2, egui::Key::K),
+            (3, egui::Key::L),
+        ] {
+            let events = [
+                key_event(key, Some(key), true, egui::Modifiers::SHIFT),
+                key_event(key, Some(key), false, egui::Modifiers::SHIFT),
+            ];
+            let (changed, _) = app.process_viewer_events(&parsed_viewer_events(&events), ms(at));
+            assert!(!changed, "{key:?}");
+            assert_eq!(requested_position(&app).slice, 4, "{key:?}");
+            assert_eq!(app.camera, fit, "{key:?}");
+            assert!(!app.gestures.is_active(), "{key:?}");
+        }
+
+        // Shift+ArrowDown still slices, but at the normal 15 ms interval.
+        let parsed = parsed_viewer_events(&[key_event(
+            egui::Key::ArrowDown,
+            Some(egui::Key::ArrowDown),
+            true,
+            egui::Modifiers::SHIFT,
+        )]);
+        let (changed, _) = app.process_viewer_events(&parsed, ms(10));
+        assert!(changed);
+        assert_eq!(requested_position(&app).slice, 5);
+        assert_eq!(app.auto_scroll_step(ms(17)), Some(ms(8)));
+        assert_eq!(requested_position(&app).slice, 5);
+        assert!(app.auto_scroll_step(ms(25)).is_none());
+        assert_eq!(requested_position(&app).slice, 6);
+
+        // Shift+= (producing `+`) still zooms; a held + uses the normal rate
+        // until A is also held.
+        let mut zoom = directory_app(4);
+        install_viewer_geometry(&mut zoom, 300.0, 400.0);
+        let parsed = parsed_viewer_events(&[key_event(
+            egui::Key::Plus,
+            Some(egui::Key::Equals),
+            true,
+            egui::Modifiers::SHIFT,
+        )]);
+        let (changed, _) = zoom.process_viewer_events(&parsed, ms(0));
+        assert!(!changed);
+        assert!(zoom.camera.zoom() > 1.0);
+        assert_eq!(zoom.auto_scroll_step(ms(8)), Some(ms(7)));
+        assert_eq!(requested_position(&zoom).slice, 0);
+
+        // Shift+. / Shift+, still switch series with one request.
+        let mut series = directory_app_with_series(&[5, 4]);
+        if let ViewState::Directory(directory) = &mut series.state {
+            assert!(directory.session.navigate_slice(3));
+        }
+        let events = [key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )];
+        let (changed, _) = dispatch_viewer_events(&mut series, &events, ms(0));
+        assert!(changed);
+        assert_eq!(requested_position(&series).series, 1);
+        assert_eq!(requested_position(&series).slice, 0);
+        let events = [key_event(
+            egui::Key::Comma,
+            Some(egui::Key::Comma),
+            true,
+            egui::Modifiers::SHIFT,
+        )];
+        let (changed, _) = dispatch_viewer_events(&mut series, &events, ms(10));
+        assert!(changed);
+        assert_eq!(requested_position(&series).series, 0);
+        assert_eq!(requested_position(&series).slice, 0);
+    }
+
+    #[test]
+    fn a_resets_on_focus_loss_modals_series_and_study_change_but_release_always_clears() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app_with_series(&[6, 6]);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+
+        let press_a = [press(egui::Key::A, Some(egui::Key::A))];
+        let release_a = [key_event(
+            egui::Key::A,
+            Some(egui::Key::A),
+            false,
+            egui::Modifiers::NONE,
+        )];
+        app.process_viewer_events(&parsed_viewer_events(&press_a), ms(0));
+        assert!(app.gestures.accelerated());
+
+        // Opening F12 resets A; input while it is open does not set it.
+        let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+        app.process_early_input(&f12, ms(1), &ctx);
+        assert!(app.settings_modal.is_some());
+        assert!(!app.gestures.accelerated());
+        app.process_early_input(&press_a, ms(2), &ctx);
+        assert!(!app.gestures.accelerated());
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+        app.process_early_input(&esc, ms(3), &ctx);
+        assert!(app.settings_modal.is_none());
+
+        // F1 behaves the same.
+        app.process_viewer_events(&parsed_viewer_events(&press_a), ms(4));
+        assert!(app.gestures.accelerated());
+        let f1 = [press(egui::Key::F1, Some(egui::Key::F1))];
+        app.process_early_input(&f1, ms(5), &ctx);
+        assert!(app.help_modal.is_some());
+        assert!(!app.gestures.accelerated());
+        app.process_early_input(&f1, ms(6), &ctx);
+        assert!(app.help_modal.is_none());
+
+        // Focus loss resets A, and later releases cannot stick.
+        app.process_viewer_events(&parsed_viewer_events(&press_a), ms(7));
+        assert!(app.gestures.accelerated());
+        app.process_viewer_events(
+            &parsed_viewer_events(&[egui::Event::WindowFocused(false)]),
+            ms(8),
+        );
+        assert!(!app.gestures.accelerated());
+        app.process_viewer_events(&parsed_viewer_events(&release_a), ms(9));
+        assert!(!app.gestures.accelerated());
+
+        // Series switch and returning to picker reset A too.
+        app.process_viewer_events(&parsed_viewer_events(&press_a), ms(10));
+        assert!(app.gestures.accelerated());
+        let next = [key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )];
+        dispatch_viewer_events(&mut app, &next, ms(11));
+        assert!(!app.gestures.accelerated());
+        app.process_viewer_events(&parsed_viewer_events(&press_a), ms(12));
+        assert!(app.gestures.accelerated());
+        app.return_to_picker(&ctx);
+        assert!(!app.gestures.accelerated());
     }
 }

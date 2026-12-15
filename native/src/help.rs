@@ -86,6 +86,18 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
+        action: "Перейти на первый срез (два G подряд)",
+        keys: "gg",
+        keywords: "серия серии срезы начало начало серии начало срезов первый первый срез первый срез серии g gg переход jump first beginning start",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Перейти на последний срез",
+        keys: "Shift+G",
+        keywords: "серия серии срезы конец конец серии конец срезов последний последний срез последний срез серии g shift+g переход jump last end",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
         action: "Следующая серия с первого среза (Ю)",
         keys: "Shift+.",
         keywords: "серия серии следующая next series shift+. shift period точка ю реконструкция",
@@ -227,9 +239,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_GENERAL,
-        action: "Ускорение удержаний: интервал вдвое короче, минимум 4 мс",
-        keys: "Shift",
-        keywords: "модификатор shift ускорение повтор интервал быстрее hold acceleration",
+        action: "Ускорение удержаний клавишей A (Ф): интервал вдвое короче, минимум 4 мс",
+        keys: "A",
+        keywords: "клавиша a ф ускоритель ускорение повтор интервал быстрее hold acceleration accelerator",
     },
     HelpEntry {
         section: SECTION_GENERAL,
@@ -381,6 +393,28 @@ mod tests {
         assert!(actions("drag")
             .iter()
             .any(|action| action.contains("перетаскиванием ЛКМ")));
+        for query in ["начало", "первый", "gg"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("первый срез")),
+                "{query:?}"
+            );
+        }
+        for query in ["конец", "последний", "Shift+G"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("последний срез")),
+                "{query:?}"
+            );
+        }
+        assert!(actions("A")
+            .iter()
+            .any(|action| action.contains("Ускорение удержаний клавишей A")));
+        assert!(!actions("Shift")
+            .iter()
+            .any(|action| action.contains("Ускорение удержаний")));
     }
 
     #[test]
