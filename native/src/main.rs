@@ -1,20 +1,23 @@
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use eframe::egui;
 use kddv_native::dicom::{self, LoadError};
-use kddv_native::frame::{FrameState, Image, WindowPreset};
-use kddv_native::series::{self, Catalog, NO_SERIES_MESSAGE};
+use kddv_native::frame::{FrameState, WindowPreset};
+use kddv_native::open::{LoadedTarget, OpenPool};
+use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
+use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
 
 const WINDOW_TITLE: &str = "KDDV Native";
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(20, 20, 22);
+const PICKER_BUTTON_BG: egui::Color32 = egui::Color32::from_rgb(46, 52, 64);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Startup {
+    Picker,
     Synthetic,
     File(PathBuf),
     Error(&'static str),
@@ -32,7 +35,9 @@ where
 {
     let dashdash = OsStr::new("--");
     let trace_flag = OsStr::new("--startup-trace");
+    let synthetic_flag = OsStr::new("--synthetic");
     let mut trace = false;
+    let mut synthetic = false;
     let mut end_of_options = false;
     let mut path: Option<PathBuf> = None;
     let mut error: Option<&'static str> = None;
@@ -45,6 +50,10 @@ where
             }
             if arg.as_os_str() == trace_flag {
                 trace = true;
+                continue;
+            }
+            if arg.as_os_str() == synthetic_flag {
+                synthetic = true;
                 continue;
             }
             if arg.to_str().is_some_and(|text| text.starts_with('-')) {
@@ -65,37 +74,24 @@ where
 
     let startup = if let Some(message) = error {
         Startup::Error(message)
+    } else if synthetic && path.is_some() {
+        Startup::Error("--synthetic не сочетается с путём")
+    } else if synthetic {
+        Startup::Synthetic
     } else if let Some(path) = path {
         Startup::File(path)
     } else {
-        Startup::Synthetic
+        Startup::Picker
     };
     CliArgs { startup, trace }
 }
 
-/// Result of classifying and reading the startup path in the background thread.
-enum Target {
-    File(Result<Image, LoadError>),
-    Directory(Catalog),
-    Failed(LoadError),
-}
-
-fn open_target(path: &Path) -> Target {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => Target::File(dicom::load_path(path)),
-        Ok(metadata) if metadata.is_dir() => match series::index_directory(path) {
-            Ok(catalog) => Target::Directory(catalog),
-            Err(error) => Target::Failed(error),
-        },
-        _ => Target::Failed(LoadError::Io),
-    }
-}
-
-/// Single-slot request/response mailbox shared with the decode worker.
+/// Single-slot request/response mailbox shared with the persistent decode worker.
 struct MailboxState {
     pending: Option<DecodeRequest>,
     result: Option<DecodeResponse>,
     stop: bool,
+    generation: u64,
 }
 
 struct DecodeMailbox {
@@ -106,9 +102,19 @@ struct DecodeMailbox {
 impl DecodeMailbox {
     fn submit(&self, request: DecodeRequest) {
         let mut state = self.state.lock().expect("decode mailbox lock");
+        if request.generation != state.generation {
+            return;
+        }
         // Only the latest waiting request is kept.
         state.pending = Some(request);
         self.condvar.notify_one();
+    }
+
+    fn reset(&self, generation: u64) {
+        let mut state = self.state.lock().expect("decode mailbox lock");
+        state.generation = generation;
+        state.pending = None;
+        state.result = None;
     }
 
     fn take_result(&self) -> Option<DecodeResponse> {
@@ -120,7 +126,7 @@ impl DecodeMailbox {
     }
 }
 
-/// One persistent worker thread; never one thread per key press.
+/// One persistent worker thread; never one thread per study or key press.
 struct DecodeWorker {
     mailbox: Arc<DecodeMailbox>,
 }
@@ -132,6 +138,7 @@ impl DecodeWorker {
                 pending: None,
                 result: None,
                 stop: false,
+                generation: 0,
             }),
             condvar: Condvar::new(),
         });
@@ -141,16 +148,24 @@ impl DecodeWorker {
             .spawn(move || loop {
                 let request = {
                     let mut state = worker_mailbox.state.lock().expect("decode mailbox lock");
-                    while state.pending.is_none() && !state.stop {
+                    loop {
+                        if state.stop {
+                            break None;
+                        }
+                        if let Some(request) = state.pending.take() {
+                            if request.generation == state.generation {
+                                break Some(request);
+                            }
+                            continue;
+                        }
                         state = worker_mailbox
                             .condvar
                             .wait(state)
                             .expect("decode mailbox wait");
                     }
-                    if state.stop && state.pending.is_none() {
-                        break;
-                    }
-                    state.pending.take().expect("pending decode request")
+                };
+                let Some(request) = request else {
+                    break;
                 };
 
                 let result = dicom::load_path(&request.path);
@@ -159,20 +174,28 @@ impl DecodeWorker {
                     if state.stop {
                         break;
                     }
-                    // Bounded response slot: an older result is replaced by a
-                    // newer one instead of growing a queue.
-                    state.result = Some(DecodeResponse {
-                        id: request.id,
-                        result,
-                    });
+                    if request.generation == state.generation {
+                        // Bounded response slot: the newest result replaces an
+                        // older one instead of growing a queue.
+                        state.result = Some(DecodeResponse {
+                            generation: request.generation,
+                            id: request.id,
+                            result,
+                        });
+                        drop(state);
+                        ctx.request_repaint();
+                    }
                 }
-                ctx.request_repaint();
             });
         spawned.ok().map(|_| Self { mailbox })
     }
 
     fn submit(&self, request: DecodeRequest) {
         self.mailbox.submit(request);
+    }
+
+    fn reset(&self, generation: u64) {
+        self.mailbox.reset(generation);
     }
 
     fn take_result(&self) -> Option<DecodeResponse> {
@@ -184,7 +207,8 @@ impl Drop for DecodeWorker {
     fn drop(&mut self) {
         let mut state = self.mailbox.state.lock().expect("decode mailbox lock");
         state.stop = true;
-        self.mailbox.condvar.notify_one();
+        state.pending = None;
+        self.mailbox.condvar.notify_all();
     }
 }
 
@@ -195,24 +219,14 @@ struct LoadedView {
 
 struct DirectoryView {
     session: Session,
-    worker: DecodeWorker,
     shown: Option<LoadedView>,
     skipped: usize,
 }
 
-impl DirectoryView {
-    fn submit_pending(&mut self) {
-        if let Some(request) = self.session.sync() {
-            self.worker.submit(request);
-        }
-    }
-}
-
 enum ViewState {
+    Picker,
     Synthetic(LoadedView),
-    Loading {
-        receiver: Receiver<Target>,
-    },
+    Loading,
     Image(LoadedView),
     Directory(DirectoryView),
     Error {
@@ -221,11 +235,36 @@ enum ViewState {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerInput {
+    Move(i32),
+    Activate,
+    Up,
+    OpenFile,
+    OpenFolder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UiAction {
+    ResetToPicker,
+    PickerInput(PickerInput),
+    PickerSelect(usize),
+    PickerActivate(usize),
+    PickerBack,
+}
+
 struct KddvApp {
     state: ViewState,
+    picker: PickerModel,
+    picker_fallback: Option<PathBuf>,
+    open_pool: Option<OpenPool>,
+    list_pool: Option<ListPool>,
+    decode_worker: Option<DecodeWorker>,
+    generation: u64,
     preset: WindowPreset,
     trace_start: Option<Instant>,
     first_frame_logged: bool,
+    scroll_to_selection: bool,
 }
 
 impl KddvApp {
@@ -235,7 +274,36 @@ impl KddvApp {
         trace_start: Option<Instant>,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let state = match startup {
+        let list_wake = {
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        };
+        let open_wake = {
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        };
+        let list_pool = ListPool::spawn(list_wake);
+        let open_pool = OpenPool::spawn(open_wake);
+        let decode_worker = DecodeWorker::spawn(cc.egui_ctx.clone());
+        let (start_dir, fallback) = picker::start_directories();
+        let mut app = Self {
+            state: ViewState::Picker,
+            picker: PickerModel::new(start_dir.clone()),
+            picker_fallback: fallback,
+            open_pool,
+            list_pool,
+            decode_worker,
+            generation: 0,
+            preset: WindowPreset::default(),
+            trace_start,
+            first_frame_logged: false,
+            scroll_to_selection: false,
+        };
+
+        match startup {
+            Startup::Picker => {
+                app.submit_picker_request(start_dir, true);
+            }
             Startup::Synthetic => {
                 let frame = FrameState::new();
                 let texture = cc.egui_ctx.load_texture(
@@ -243,37 +311,138 @@ impl KddvApp {
                     gray_image(&frame),
                     egui::TextureOptions::LINEAR,
                 );
-                ViewState::Synthetic(LoadedView { frame, texture })
+                app.state = ViewState::Synthetic(LoadedView { frame, texture });
             }
             Startup::File(path) => {
-                let (sender, receiver) = mpsc::channel();
-                let ctx = cc.egui_ctx.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("kddv-target-load".to_string())
-                    .spawn(move || {
-                        let target = open_target(&path);
-                        let _ = sender.send(target);
-                        ctx.request_repaint();
-                    });
-                match spawned {
-                    Ok(_) => ViewState::Loading { receiver },
-                    Err(_) => ViewState::Error {
-                        message: LoadError::Io.message(),
-                        skipped: None,
-                    },
+                app.open_study(path);
+            }
+            Startup::Error(message) => {
+                app.state = ViewState::Error {
+                    message,
+                    skipped: None,
+                };
+            }
+        }
+        app
+    }
+
+    fn submit_picker_request(&mut self, path: PathBuf, keep_fallback: bool) {
+        if !keep_fallback {
+            self.picker_fallback = None;
+        }
+        let id = self.picker.request(path.clone());
+        if let Some(pool) = &self.list_pool {
+            pool.submit(id, path);
+        } else {
+            self.picker.apply_result(id, Err(LoadError::Io));
+            self.picker_fallback = None;
+        }
+        self.scroll_to_selection = true;
+    }
+
+    fn request_picker_directory(&mut self, path: PathBuf) {
+        self.submit_picker_request(path, false);
+    }
+
+    fn ensure_picker_listing(&mut self) {
+        if !self.picker.is_listed() && !self.picker.is_loading() {
+            let path = self.picker.current_folder();
+            self.submit_picker_request(path, true);
+        }
+    }
+
+    fn return_to_picker(&mut self, ctx: &egui::Context) {
+        self.generation += 1;
+        if let Some(pool) = &self.open_pool {
+            pool.reset(self.generation);
+        }
+        if let Some(worker) = &self.decode_worker {
+            worker.reset(self.generation);
+        }
+        self.state = ViewState::Picker;
+        self.ensure_picker_listing();
+        ctx.request_repaint();
+    }
+
+    fn open_study(&mut self, path: PathBuf) {
+        self.generation += 1;
+        let generation = self.generation;
+        if let Some(worker) = &self.decode_worker {
+            worker.reset(generation);
+        }
+        if let Some(pool) = &self.open_pool {
+            pool.submit(generation, path);
+            self.state = ViewState::Loading;
+        } else {
+            self.state = ViewState::Error {
+                message: LoadError::Io.message(),
+                skipped: None,
+            };
+        }
+    }
+
+    fn apply_picker_input(&mut self, input: PickerInput) {
+        match input {
+            PickerInput::Move(delta) => {
+                if self.picker.move_selection(delta) {
+                    self.scroll_to_selection = true;
                 }
             }
-            Startup::Error(message) => ViewState::Error {
-                message,
-                skipped: None,
-            },
-        };
+            PickerInput::Activate => {
+                if let Some(activate) = self.picker.activate_selected() {
+                    match activate {
+                        PickerActivate::OpenFile(path) => self.open_study(path),
+                        PickerActivate::EnterDirectory(path) => self.request_picker_directory(path),
+                    }
+                }
+            }
+            PickerInput::Up => {
+                if let Some(parent) = self.picker.up_target() {
+                    self.request_picker_directory(parent);
+                }
+            }
+            PickerInput::OpenFile => {
+                if let Some(path) = self.picker.selected_file() {
+                    self.open_study(path);
+                }
+            }
+            PickerInput::OpenFolder => {
+                let folder = self.picker.current_folder();
+                self.open_study(folder);
+            }
+        }
+    }
 
-        Self {
-            state,
-            preset: WindowPreset::default(),
-            trace_start,
-            first_frame_logged: false,
+    fn apply_ui_action(&mut self, action: UiAction, ctx: &egui::Context) {
+        match action {
+            UiAction::ResetToPicker => {
+                if !matches!(self.state, ViewState::Picker) {
+                    self.return_to_picker(ctx);
+                }
+            }
+            UiAction::PickerInput(input) => {
+                if matches!(self.state, ViewState::Picker) {
+                    self.apply_picker_input(input);
+                }
+            }
+            UiAction::PickerSelect(index) => {
+                if matches!(self.state, ViewState::Picker) {
+                    self.picker.select(index);
+                }
+            }
+            UiAction::PickerActivate(index) => {
+                if matches!(self.state, ViewState::Picker) {
+                    self.picker.select(index);
+                    self.apply_picker_input(PickerInput::Activate);
+                }
+            }
+            UiAction::PickerBack => {
+                if matches!(self.state, ViewState::Picker) {
+                    if let Some(path) = self.picker.back_target() {
+                        self.request_picker_directory(path);
+                    }
+                }
+            }
         }
     }
 
@@ -297,26 +466,87 @@ impl KddvApp {
                     }
                 }
             }
-            ViewState::Loading { .. } | ViewState::Error { .. } => {}
+            ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => {}
         }
     }
 
-    fn poll_startup(&mut self, ctx: &egui::Context) {
-        let received = match &mut self.state {
-            ViewState::Loading { receiver } => match receiver.try_recv() {
-                Ok(target) => Some(target),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Target::Failed(LoadError::Io)),
-            },
+    fn apply_navigation(&mut self, actions: &[Navigation]) {
+        let mut changed = false;
+        if let ViewState::Directory(directory) = &mut self.state {
+            for action in actions {
+                match *action {
+                    Navigation::Slice(delta) => {
+                        directory.session.navigate_slice(delta);
+                    }
+                    Navigation::Series(delta) => {
+                        directory.session.navigate_series(delta);
+                    }
+                }
+            }
+            changed = !actions.is_empty();
+        }
+        if changed {
+            self.submit_directory_pending();
+        }
+    }
+
+    fn submit_directory_pending(&mut self) {
+        let request = match &mut self.state {
+            ViewState::Directory(directory) => directory.session.sync(),
             _ => None,
         };
-        let Some(target) = received else {
+        if let Some(request) = request {
+            if let Some(worker) = &self.decode_worker {
+                worker.submit(request);
+            }
+        }
+    }
+
+    fn poll_list(&mut self) {
+        loop {
+            let received = self.list_pool.as_ref().and_then(|pool| pool.take_result());
+            let Some((id, result)) = received else {
+                break;
+            };
+            if !self.picker.is_pending(id) {
+                continue;
+            }
+            if result.is_err() {
+                if let Some(fallback) = self.picker_fallback.take() {
+                    if fallback.as_path() != self.picker.current_path() {
+                        let new_id = self.picker.request(fallback.clone());
+                        if let Some(pool) = &self.list_pool {
+                            pool.submit(new_id, fallback);
+                        } else {
+                            self.picker.apply_result(new_id, Err(LoadError::Io));
+                        }
+                        self.scroll_to_selection = true;
+                        continue;
+                    }
+                }
+            }
+            if self.picker.apply_result(id, result) {
+                self.picker_fallback = None;
+                self.scroll_to_selection = true;
+            }
+        }
+    }
+
+    fn poll_open(&mut self, ctx: &egui::Context) {
+        let received = self.open_pool.as_ref().and_then(|pool| pool.take_result());
+        let Some(outcome) = received else {
             return;
         };
+        if outcome.generation != self.generation || !matches!(self.state, ViewState::Loading) {
+            return;
+        }
+        self.apply_loaded_target(ctx, outcome.target);
+    }
 
+    fn apply_loaded_target(&mut self, ctx: &egui::Context, target: LoadedTarget) {
         let max_side = ctx.input(|input| input.max_texture_side);
         match target {
-            Target::File(Ok(image)) => {
+            LoadedTarget::File(Ok(image)) => {
                 if !fits_texture(image.columns(), image.rows(), max_side) {
                     self.state = ViewState::Error {
                         message: "Image exceeds GPU texture size limit",
@@ -329,19 +559,19 @@ impl KddvApp {
                     self.state = ViewState::Image(LoadedView { frame, texture });
                 }
             }
-            Target::File(Err(error)) => {
+            LoadedTarget::File(Err(error)) | LoadedTarget::Failed(error) => {
                 self.state = ViewState::Error {
                     message: error.message(),
                     skipped: None,
                 };
             }
-            Target::Failed(error) => {
+            LoadedTarget::Directory(Err(error)) => {
                 self.state = ViewState::Error {
                     message: error.message(),
                     skipped: None,
                 };
             }
-            Target::Directory(catalog) => {
+            LoadedTarget::Directory(Ok(catalog)) => {
                 if catalog.is_empty() {
                     self.state = ViewState::Error {
                         message: NO_SERIES_MESSAGE,
@@ -349,57 +579,36 @@ impl KddvApp {
                     };
                 } else {
                     let skipped = catalog.skipped;
-                    let session = Session::new(catalog);
-                    match DecodeWorker::spawn(ctx.clone()) {
-                        Some(worker) => {
-                            let mut directory = DirectoryView {
-                                session,
-                                worker,
-                                shown: None,
-                                skipped,
-                            };
-                            directory.submit_pending();
-                            self.state = ViewState::Directory(directory);
-                        }
-                        None => {
-                            self.state = ViewState::Error {
-                                message: LoadError::Io.message(),
-                                skipped: Some(skipped),
-                            };
-                        }
+                    let session = Session::with_generation(catalog, self.generation);
+                    if self.decode_worker.is_some() {
+                        self.state = ViewState::Directory(DirectoryView {
+                            session,
+                            shown: None,
+                            skipped,
+                        });
+                        self.submit_directory_pending();
+                    } else {
+                        self.state = ViewState::Error {
+                            message: LoadError::Io.message(),
+                            skipped: Some(skipped),
+                        };
                     }
                 }
             }
         }
     }
 
-    fn apply_navigation(&mut self, actions: &[Navigation]) {
-        let ViewState::Directory(directory) = &mut self.state else {
-            return;
-        };
-        for action in actions {
-            match *action {
-                Navigation::Slice(delta) => {
-                    directory.session.navigate_slice(delta);
-                }
-                Navigation::Series(delta) => {
-                    directory.session.navigate_series(delta);
-                }
-            }
-        }
-        if !actions.is_empty() {
-            directory.submit_pending();
-        }
-    }
-
     fn poll_decode(&mut self, ctx: &egui::Context) {
-        let response = match &self.state {
-            ViewState::Directory(directory) => directory.worker.take_result(),
-            _ => None,
-        };
+        let response = self
+            .decode_worker
+            .as_ref()
+            .and_then(|worker| worker.take_result());
         let Some(response) = response else {
             return;
         };
+        if response.generation != self.generation {
+            return;
+        }
         let max_side = ctx.input(|input| input.max_texture_side);
         let preset = self.preset;
 
@@ -458,6 +667,148 @@ fn draw_image(ui: &mut egui::Ui, view: &LoadedView) -> bool {
         egui::Color32::WHITE,
     );
     true
+}
+
+fn change_study_button(ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+    if ui.button("Сменить исследование (F5)").clicked() {
+        actions.push(UiAction::ResetToPicker);
+    }
+}
+
+fn draw_picker(
+    ui: &mut egui::Ui,
+    picker: &PickerModel,
+    scroll_to_selection: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Выбор исследования").strong());
+        if picker.is_loading() {
+            ui.label("Загрузка...");
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Папка:");
+        ui.label(picker.current_path().display().to_string());
+    });
+    ui.label(
+        egui::RichText::new(
+            "↑/↓ или J/K — выбор · Enter — открыть · Backspace — наверх · 1 — файл · 2 — текущая папка · Esc — выход",
+        )
+        .small()
+        .weak(),
+    );
+    ui.add_space(4.0);
+
+    if let Some(message) = picker.error_message() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Ошибка").strong());
+            ui.label(message);
+            if ui.button("Наверх").clicked() {
+                actions.push(UiAction::PickerInput(PickerInput::Up));
+            }
+            if picker.back_target().is_some() && ui.button("Назад").clicked() {
+                actions.push(UiAction::PickerBack);
+            }
+        });
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Наверх").clicked() {
+            actions.push(UiAction::PickerInput(PickerInput::Up));
+        }
+        let file_enabled = picker.selected_file().is_some();
+        if ui
+            .add_enabled(file_enabled, egui::Button::new("Открыть файл (1)"))
+            .clicked()
+        {
+            actions.push(UiAction::PickerInput(PickerInput::OpenFile));
+        }
+        if ui.button("Открыть папку (2)").clicked() {
+            actions.push(UiAction::PickerInput(PickerInput::OpenFolder));
+        }
+    });
+    ui.separator();
+
+    let entries = picker.entries();
+    if entries.is_empty() {
+        if picker.is_loading() {
+            ui.label("Загрузка...");
+        } else if picker.error_message().is_none() {
+            ui.label("Папка пуста");
+        }
+        return;
+    }
+
+    let row_height = 22.0;
+    let spacing = ui.spacing().item_spacing.y;
+    let row_with_spacing = row_height + spacing;
+    let selected = picker.selected();
+    let mut clicked: Option<usize> = None;
+    let mut double_clicked: Option<usize> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("kddv-picker-list")
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, entries.len(), |ui, range| {
+            if scroll_to_selection {
+                if let Some(selected) = selected {
+                    if selected < entries.len() {
+                        let top = ui.max_rect().top()
+                            + (selected as f32 - range.start as f32) * row_with_spacing;
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(ui.max_rect().left(), top),
+                            egui::vec2(ui.max_rect().width(), row_height),
+                        );
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                    }
+                }
+            }
+            for index in range {
+                let entry = &entries[index];
+                let width = ui.available_width();
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::click());
+                let is_selected = selected == Some(index);
+                if ui.is_rect_visible(rect) {
+                    let bg = if is_selected {
+                        PICKER_BUTTON_BG
+                    } else if response.hovered() {
+                        egui::Color32::from_rgb(30, 32, 38)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    if bg != egui::Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, 2.0, bg);
+                    }
+                    let marker = match entry.kind {
+                        picker::EntryKind::Directory => "▸ ",
+                        picker::EntryKind::File => "  ",
+                    };
+                    let color = match entry.kind {
+                        picker::EntryKind::Directory => egui::Color32::from_rgb(222, 226, 234),
+                        picker::EntryKind::File => egui::Color32::from_rgb(178, 182, 192),
+                    };
+                    let text = format!("{marker}{}", entry.display_name());
+                    ui.painter().text(
+                        rect.left_center() + egui::vec2(6.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        text,
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        color,
+                    );
+                }
+                if response.double_clicked() {
+                    double_clicked = Some(index);
+                } else if response.clicked() {
+                    clicked = Some(index);
+                }
+            }
+        });
+    if let Some(index) = double_clicked {
+        actions.push(UiAction::PickerActivate(index));
+    } else if let Some(index) = clicked {
+        actions.push(UiAction::PickerSelect(index));
+    }
 }
 
 fn digit_for_key(key: egui::Key) -> Option<u8> {
@@ -569,6 +920,45 @@ fn nav_actions_from_events(events: &[egui::Event]) -> Vec<Navigation> {
     actions
 }
 
+/// Parse picker navigation in event order using physical key positions and
+/// rejecting modified presses. Digit presses here are picker actions only and
+/// must not be treated as W/C presets by the caller.
+fn picker_inputs_from_events(events: &[egui::Event]) -> Vec<PickerInput> {
+    let mut inputs = Vec::new();
+    for event in events {
+        let egui::Event::Key {
+            key,
+            physical_key,
+            pressed,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if !*pressed || modifiers.any() {
+            continue;
+        }
+        let effective_key = physical_key.or(Some(*key));
+        let Some(effective_key) = effective_key else {
+            continue;
+        };
+        let input = match effective_key {
+            egui::Key::J | egui::Key::ArrowDown => Some(PickerInput::Move(1)),
+            egui::Key::K | egui::Key::ArrowUp => Some(PickerInput::Move(-1)),
+            egui::Key::Enter => Some(PickerInput::Activate),
+            egui::Key::Backspace => Some(PickerInput::Up),
+            egui::Key::Num1 => Some(PickerInput::OpenFile),
+            egui::Key::Num2 => Some(PickerInput::OpenFolder),
+            _ => None,
+        };
+        if let Some(input) = input {
+            inputs.push(input);
+        }
+    }
+    inputs
+}
+
 impl eframe::App for KddvApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -577,39 +967,62 @@ impl eframe::App for KddvApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        self.poll_startup(&ctx);
-
-        if let Some(preset) = ctx.input(|input| preset_from_events(&input.events)) {
-            self.set_preset(preset);
+        let initial_picker = matches!(self.state, ViewState::Picker);
+        if initial_picker {
+            let inputs = ctx.input(|input| picker_inputs_from_events(&input.events));
+            for input in inputs {
+                if !matches!(self.state, ViewState::Picker) {
+                    break;
+                }
+                self.apply_picker_input(input);
+            }
+        } else {
+            let f5 = ctx.input(|input| input.key_pressed(egui::Key::F5));
+            if f5 {
+                self.return_to_picker(&ctx);
+            } else {
+                if let Some(preset) = ctx.input(|input| preset_from_events(&input.events)) {
+                    self.set_preset(preset);
+                }
+                let actions = ctx.input(|input| nav_actions_from_events(&input.events));
+                if !actions.is_empty() {
+                    self.apply_navigation(&actions);
+                }
+            }
         }
 
-        let actions = ctx.input(|input| nav_actions_from_events(&input.events));
-        if !actions.is_empty() {
-            self.apply_navigation(&actions);
-        }
-
-        // Input and any new request are processed before applying a worker
-        // response, so a late result can never overwrite a newer target.
+        // Input and any new request are processed before applying worker
+        // responses, so stale results can never overwrite newer targets.
+        self.poll_list();
+        self.poll_open(&ctx);
         self.poll_decode(&ctx);
 
+        let mut ui_actions: Vec<UiAction> = Vec::new();
+        let rendered_picker = matches!(self.state, ViewState::Picker);
+        let scroll_to_selection = self.scroll_to_selection;
         let mut showed_image = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BACKGROUND))
             .show(ui, |ui| match &self.state {
+                ViewState::Picker => {
+                    draw_picker(ui, &self.picker, scroll_to_selection, &mut ui_actions);
+                }
                 ViewState::Synthetic(view) => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("SYNTHETIC").strong());
                         ui.label(format!("W/C {}", view.frame.preset().label()));
+                        change_study_button(ui, &mut ui_actions);
                     });
                     ui.add_space(6.0);
                     showed_image = draw_image(ui, view);
                 }
                 ViewState::Image(view) => {
                     let image = view.frame.image();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("CT").strong());
                         ui.label(format!("{}×{}", image.columns(), image.rows()));
                         ui.label(format!("W/C {}", view.frame.preset().label()));
+                        change_study_button(ui, &mut ui_actions);
                     });
                     ui.add_space(6.0);
                     showed_image = draw_image(ui, view);
@@ -621,7 +1034,7 @@ impl eframe::App for KddvApp {
                         let image = view.frame.image();
                         let slice_count =
                             directory.session.series_frame_count(shown.position.series);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("CT").strong());
                             ui.label(format!(
                                 "Series {}/{} · Slice {}/{}",
@@ -636,37 +1049,51 @@ impl eframe::App for KddvApp {
                             if directory.session.is_loading() {
                                 ui.label("Загрузка...");
                             }
+                            change_study_button(ui, &mut ui_actions);
                         });
                         ui.add_space(6.0);
                         showed_image = draw_image(ui, view);
                     } else if let Some(message) = directory.session.error_message() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("Ошибка").strong());
                             ui.label(message);
                             ui.label(format!("Пропущено: {}", directory.skipped));
+                            change_study_button(ui, &mut ui_actions);
                         });
                     } else {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("CT").strong());
                             ui.label(format!("Пропущено: {}", directory.skipped));
+                            change_study_button(ui, &mut ui_actions);
                         });
                         ui.add_space(6.0);
                         ui.label("Загрузка...");
                     }
                 }
-                ViewState::Loading { .. } => {
-                    ui.label("Загрузка...");
+                ViewState::Loading => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Загрузка...");
+                        change_study_button(ui, &mut ui_actions);
+                    });
                 }
                 ViewState::Error { message, skipped } => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Ошибка").strong());
                         ui.label(*message);
                         if let Some(skipped) = skipped {
                             ui.label(format!("Пропущено: {skipped}"));
                         }
+                        change_study_button(ui, &mut ui_actions);
                     });
                 }
             });
+
+        if rendered_picker {
+            self.scroll_to_selection = false;
+        }
+        for action in ui_actions {
+            self.apply_ui_action(action, &ctx);
+        }
 
         if showed_image && !self.first_frame_logged {
             if let Some(start) = self.trace_start {
@@ -973,11 +1400,84 @@ mod tests {
     }
 
     #[test]
-    fn cli_no_arguments_keeps_synthetic() {
+    fn picker_keys_map_to_navigation_and_actions() {
+        let events = [
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
+            press(egui::Key::K, Some(egui::Key::K)),
+            press(egui::Key::ArrowUp, Some(egui::Key::ArrowUp)),
+            press(egui::Key::Enter, Some(egui::Key::Enter)),
+            press(egui::Key::Backspace, Some(egui::Key::Backspace)),
+            press(egui::Key::Num1, Some(egui::Key::Num1)),
+            press(egui::Key::Num2, Some(egui::Key::Num2)),
+        ];
+        assert_eq!(
+            picker_inputs_from_events(&events),
+            vec![
+                PickerInput::Move(1),
+                PickerInput::Move(1),
+                PickerInput::Move(-1),
+                PickerInput::Move(-1),
+                PickerInput::Activate,
+                PickerInput::Up,
+                PickerInput::OpenFile,
+                PickerInput::OpenFolder,
+            ]
+        );
+        // Physical position wins, and modifiers reject the key.
+        assert_eq!(
+            picker_inputs_from_events(&[press(egui::Key::K, Some(egui::Key::J))]),
+            vec![PickerInput::Move(1)]
+        );
+        assert!(
+            picker_inputs_from_events(&[press(egui::Key::Num1, Some(egui::Key::A))]).is_empty()
+        );
+        for modifiers in [
+            egui::Modifiers::SHIFT,
+            egui::Modifiers::CTRL,
+            egui::Modifiers::ALT,
+        ] {
+            let events = [key_event(
+                egui::Key::Num1,
+                Some(egui::Key::Num1),
+                true,
+                modifiers,
+            )];
+            assert!(picker_inputs_from_events(&events).is_empty());
+        }
+    }
+
+    #[test]
+    fn cli_no_arguments_opens_picker() {
         assert_eq!(
             parse_args(args(&[])),
             CliArgs {
+                startup: Startup::Picker,
+                trace: false
+            }
+        );
+    }
+
+    #[test]
+    fn cli_synthetic_flag_returns_gradient_and_rejects_path() {
+        assert_eq!(
+            parse_args(args(&["--synthetic", "--startup-trace"])),
+            CliArgs {
                 startup: Startup::Synthetic,
+                trace: true
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["--synthetic", "scan.dcm"])),
+            CliArgs {
+                startup: Startup::Error("--synthetic не сочетается с путём"),
+                trace: false
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["--", "--synthetic"])),
+            CliArgs {
+                startup: Startup::File(PathBuf::from("--synthetic")),
                 trace: false
             }
         );

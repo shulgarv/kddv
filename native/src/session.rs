@@ -16,6 +16,7 @@ pub struct Position {
 /// One decode request handed to the single worker thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeRequest {
+    pub generation: u64,
     pub id: u64,
     pub position: Position,
     pub path: PathBuf,
@@ -25,6 +26,7 @@ pub struct DecodeRequest {
 /// One decode response produced by the worker thread.
 #[derive(Debug)]
 pub struct DecodeResponse {
+    pub generation: u64,
     pub id: u64,
     pub result: Result<Image, LoadError>,
 }
@@ -69,6 +71,7 @@ struct Outstanding {
 /// and stale responses are recognized by request id.
 pub struct Session {
     catalog: Catalog,
+    generation: u64,
     requested: Position,
     shown: Option<ShownFrame>,
     outstanding: Option<Outstanding>,
@@ -78,14 +81,25 @@ pub struct Session {
 
 impl Session {
     pub fn new(catalog: Catalog) -> Self {
+        Self::with_generation(catalog, 0)
+    }
+
+    /// New study generation: local request ids start over, and responses from
+    /// another generation are always stale even when their local id matches.
+    pub fn with_generation(catalog: Catalog, generation: u64) -> Self {
         Self {
             catalog,
+            generation,
             requested: Position::default(),
             shown: None,
             outstanding: None,
             error: None,
             next_request_id: 1,
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -230,6 +244,7 @@ impl Session {
             position: self.requested,
         });
         Some(DecodeRequest {
+            generation: self.generation,
             id,
             position: self.requested,
             path: frame.path.clone(),
@@ -244,6 +259,9 @@ impl Session {
         response: DecodeResponse,
         max_texture_side: usize,
     ) -> ResponseOutcome {
+        if response.generation != self.generation {
+            return ResponseOutcome::Stale;
+        }
         let Some(outstanding) = self.outstanding else {
             return ResponseOutcome::Stale;
         };
@@ -331,7 +349,11 @@ mod tests {
     }
 
     fn response(id: u64, result: Result<Image, LoadError>) -> DecodeResponse {
-        DecodeResponse { id, result }
+        DecodeResponse {
+            generation: 0,
+            id,
+            result,
+        }
     }
 
     fn apply_shown(session: &mut Session, id: u64) {
@@ -687,5 +709,57 @@ mod tests {
         assert!(fits_texture(8192, 2, 8192));
         assert!(!fits_texture(32768, 2, 8192));
         assert!(!fits_texture(2, 32768, 8192));
+    }
+
+    #[test]
+    fn generation_change_restarts_local_ids_and_rejects_same_id_old_responses() {
+        let mut old = Session::with_generation(catalog(), 1);
+        let old_request = old.sync().expect("old generation request");
+        assert_eq!(old_request.generation, 1);
+        assert_eq!(old_request.id, 1);
+
+        let mut new = Session::with_generation(catalog(), 2);
+        let new_request = new.sync().expect("new generation request");
+        assert_eq!(new_request.generation, 2);
+        assert_eq!(
+            new_request.id, 1,
+            "local ids start over in a new generation"
+        );
+
+        // Same local id, but from the old generation: late success and error
+        // must not touch the new generation.
+        let late_ok = DecodeResponse {
+            generation: 1,
+            id: new_request.id,
+            result: Ok(image(42.0)),
+        };
+        assert!(matches!(
+            new.handle_response(late_ok, 8192),
+            ResponseOutcome::Stale
+        ));
+        assert!(new.shown().is_none());
+        assert!(new.is_loading());
+        let late_err = DecodeResponse {
+            generation: 1,
+            id: new_request.id,
+            result: Err(LoadError::Corrupt),
+        };
+        assert!(matches!(
+            new.handle_response(late_err, 8192),
+            ResponseOutcome::Stale
+        ));
+        assert_eq!(new.error_message(), None);
+        assert!(new.is_loading());
+
+        let current = DecodeResponse {
+            generation: 2,
+            id: new_request.id,
+            result: Ok(image(7.0)),
+        };
+        assert!(matches!(
+            new.handle_response(current, 8192),
+            ResponseOutcome::Shown { .. }
+        ));
+        assert_eq!(new.shown().unwrap().sop_instance_uid, "s0f0");
     }
 }

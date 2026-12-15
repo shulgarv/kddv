@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::cancel::CancelFlag;
 use crate::dicom::{self, HeaderMeta, LoadError};
 
 /// Tolerance for unit length and orthogonality of ImageOrientationPatient.
@@ -213,10 +214,28 @@ fn build_catalog(mut candidates: Vec<(PathBuf, HeaderMeta)>, mut skipped: usize)
     }
 }
 
-fn walk_entries(entries: std::fs::ReadDir, out: &mut Vec<PathBuf>) {
-    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+fn walk_entries_cancellable(
+    entries: std::fs::ReadDir,
+    out: &mut Vec<PathBuf>,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    if cancelled() {
+        return false;
+    }
+    let mut paths = Vec::new();
+    for entry in entries {
+        if cancelled() {
+            return false;
+        }
+        if let Ok(entry) = entry {
+            paths.push(entry.path());
+        }
+    }
     paths.sort();
     for path in paths {
+        if cancelled() {
+            return false;
+        }
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -225,49 +244,113 @@ fn walk_entries(entries: std::fs::ReadDir, out: &mut Vec<PathBuf>) {
             continue;
         }
         if file_type.is_dir() {
+            if cancelled() {
+                return false;
+            }
             if let Ok(entries) = std::fs::read_dir(&path) {
-                walk_entries(entries, out);
+                if !walk_entries_cancellable(entries, out, cancelled) {
+                    return false;
+                }
             }
         } else if file_type.is_file() {
             out.push(path);
         }
     }
+    true
 }
 
-fn collect_files(root: &Path) -> Result<Vec<PathBuf>, LoadError> {
+fn collect_files_with(
+    root: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Vec<PathBuf>>, LoadError> {
+    if cancelled() {
+        return Ok(None);
+    }
     let metadata = std::fs::metadata(root).map_err(|_| LoadError::Io)?;
     if !metadata.is_dir() {
         return Err(LoadError::Io);
     }
     let entries = std::fs::read_dir(root).map_err(|_| LoadError::Io)?;
     let mut files = Vec::new();
-    walk_entries(entries, &mut files);
+    if !walk_entries_cancellable(entries, &mut files, cancelled) {
+        return Ok(None);
+    }
+    if cancelled() {
+        return Ok(None);
+    }
     files.sort();
-    Ok(files)
+    if cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(files))
+}
+
+#[cfg(test)]
+fn collect_files(root: &Path) -> Result<Vec<PathBuf>, LoadError> {
+    collect_files_with(root, &|| false)?.ok_or(LoadError::Io)
 }
 
 /// Index files using the supplied header reader. Kept separate so tests can
 /// count header calls and prove no frame decoding is performed.
-fn index_files_with<F>(files: &[PathBuf], mut read_header: F) -> Catalog
+fn index_files_with_cancellable<F>(
+    files: &[PathBuf],
+    mut read_header: F,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Catalog>, LoadError>
 where
     F: FnMut(&Path) -> Result<HeaderMeta, LoadError>,
 {
     let mut candidates = Vec::with_capacity(files.len());
     let mut skipped = 0usize;
     for path in files {
+        if cancelled() {
+            return Ok(None);
+        }
         match read_header(path) {
-            Ok(header) => candidates.push((path.clone(), header)),
+            Ok(header) => {
+                if cancelled() {
+                    return Ok(None);
+                }
+                candidates.push((path.clone(), header));
+            }
             Err(_) => skipped += 1,
         }
     }
-    build_catalog(candidates, skipped)
+    if cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(build_catalog(candidates, skipped)))
+}
+
+#[cfg(test)]
+fn index_files_with<F>(files: &[PathBuf], read_header: F) -> Catalog
+where
+    F: FnMut(&Path) -> Result<HeaderMeta, LoadError>,
+{
+    index_files_with_cancellable(files, read_header, &|| false)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Recursively index regular files in a directory without following symlinks.
-/// Files are read only up to (excluding) PixelData.
+/// Files are read only up to (excluding) PixelData. Returns `Ok(None)` when
+/// cancelled before publication.
+pub fn index_directory_with(
+    root: &Path,
+    cancel: &CancelFlag,
+) -> Result<Option<Catalog>, LoadError> {
+    let cancelled = || cancel.is_cancelled();
+    let Some(files) = collect_files_with(root, &cancelled)? else {
+        return Ok(None);
+    };
+    index_files_with_cancellable(&files, dicom::load_header, &cancelled)
+}
+
+/// Non-cancellable wrapper kept for existing callers and tests.
 pub fn index_directory(root: &Path) -> Result<Catalog, LoadError> {
-    let files = collect_files(root)?;
-    Ok(index_files_with(&files, dicom::load_header))
+    let cancel = CancelFlag::new();
+    index_directory_with(root, &cancel)?.ok_or(LoadError::Io)
 }
 
 #[cfg(test)]
@@ -865,5 +948,75 @@ mod tests {
         assert!(invalid.is_empty());
         assert_eq!(invalid.skipped, 1);
         assert_eq!(NO_SERIES_MESSAGE, "Нет доступных серий");
+    }
+
+    #[test]
+    fn pre_cancelled_index_returns_none_without_touching_disk() {
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let result = index_directory_with(Path::new("/definitely/not/here"), &cancel);
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn walk_stops_after_cancellation_check_count() {
+        let temp = TempDir::new("walk-cancel");
+        for index in 0..20 {
+            std::fs::write(temp.0.join(format!("frame-{index:02}.dcm")), b"x").unwrap();
+        }
+        let checks = AtomicUsize::new(0);
+        let result = collect_files_with(&temp.0, &|| checks.fetch_add(1, Ordering::Relaxed) >= 3);
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(checks.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn header_loop_stops_between_headers_when_cancelled() {
+        let files: Vec<PathBuf> = (0..10)
+            .map(|index| PathBuf::from(format!("frame-{index}.dcm")))
+            .collect();
+        let header_calls = AtomicUsize::new(0);
+        let checks = AtomicUsize::new(0);
+        let result = index_files_with_cancellable(
+            &files,
+            |path| {
+                header_calls.fetch_add(1, Ordering::Relaxed);
+                let index = header_calls.load(Ordering::Relaxed);
+                let mut h = header(&format!("sop.{index}"), [0.0, 0.0, index as f64]);
+                h.sop_instance_uid = path.to_string_lossy().into_owned();
+                Ok(h)
+            },
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 3,
+        );
+        assert!(matches!(result, Ok(None)));
+        let calls = header_calls.load(Ordering::Relaxed);
+        assert_eq!(calls, 2, "must stop before reading the remaining headers");
+        assert!(calls < files.len());
+    }
+
+    #[test]
+    fn cancellation_before_publication_discards_completed_headers() {
+        let files: Vec<PathBuf> = (0..4)
+            .map(|index| PathBuf::from(format!("frame-{index}.dcm")))
+            .collect();
+        let cancel = CancelFlag::new();
+        let flag = cancel.clone();
+        let calls = AtomicUsize::new(0);
+        let result = index_files_with_cancellable(
+            &files,
+            |path| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if calls.load(Ordering::Relaxed) == files.len() {
+                    flag.cancel();
+                }
+                let index = calls.load(Ordering::Relaxed);
+                let mut h = header(&format!("sop.{index}"), [0.0, 0.0, index as f64]);
+                h.sop_instance_uid = path.to_string_lossy().into_owned();
+                Ok(h)
+            },
+            &|| cancel.is_cancelled(),
+        );
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(calls.load(Ordering::Relaxed), files.len());
     }
 }
