@@ -12,6 +12,7 @@ use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollController, ScrollInput, ScrollKey, ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
+use kddv_native::settings::{self, SaveError};
 
 const WINDOW_TITLE: &str = "KDDV Native";
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(20, 20, 22);
@@ -20,6 +21,9 @@ const PICKER_BUTTON_BG: egui::Color32 = egui::Color32::from_rgb(46, 52, 64);
 const LOADER_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(11, 19, 17);
 const LOADER_PRIMARY: egui::Color32 = egui::Color32::from_rgb(127, 215, 171);
 const LOADER_REPAINT: Duration = Duration::from_millis(33);
+const SETTINGS_ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(242, 150, 150);
+const SETTINGS_VALIDATION_ERROR: &str = "Проверьте значения: задержка 0-600 мс, интервал 4-120 мс.";
+const SETTINGS_SAVE_ERROR: &str = "Не удалось сохранить настройки. Изменения не применены.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Startup {
@@ -270,6 +274,64 @@ enum UiAction {
     PickerBack,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScrollSettingsDialog {
+    start_text: String,
+    interval_text: String,
+    last_start: u32,
+    last_interval: u32,
+    error: Option<&'static str>,
+}
+
+impl ScrollSettingsDialog {
+    fn new(timing: ScrollTiming) -> Self {
+        Self {
+            start_text: timing.start_ms.to_string(),
+            interval_text: timing.interval_ms.to_string(),
+            last_start: timing.start_ms,
+            last_interval: timing.interval_ms,
+            error: None,
+        }
+    }
+
+    fn reset_defaults(&mut self) {
+        let defaults = ScrollTiming::default();
+        self.start_text = defaults.start_ms.to_string();
+        self.interval_text = defaults.interval_ms.to_string();
+        self.last_start = defaults.start_ms;
+        self.last_interval = defaults.interval_ms;
+        self.error = None;
+    }
+
+    fn parsed(&self) -> Result<ScrollTiming, &'static str> {
+        let start_ms = parse_setting_value(
+            &self.start_text,
+            settings::START_MIN_MS,
+            settings::START_MAX_MS,
+        )
+        .ok_or(SETTINGS_VALIDATION_ERROR)?;
+        let interval_ms = parse_setting_value(
+            &self.interval_text,
+            settings::INTERVAL_MIN_MS,
+            settings::INTERVAL_MAX_MS,
+        )
+        .ok_or(SETTINGS_VALIDATION_ERROR)?;
+        Ok(ScrollTiming {
+            start_ms,
+            interval_ms,
+        })
+    }
+}
+
+fn parse_setting_value(text: &str, min: u32, max: u32) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: u32 = text.parse().ok()?;
+    (min..=max).contains(&value).then_some(value)
+}
+
 struct KddvApp {
     state: ViewState,
     picker: PickerModel,
@@ -286,6 +348,8 @@ struct KddvApp {
     loader_visual: Option<LoadingVisual>,
     scroll: ScrollController,
     scroll_trace: ScrollTrace,
+    settings_modal: Option<ScrollSettingsDialog>,
+    settings_path: Option<PathBuf>,
 }
 
 impl KddvApp {
@@ -308,6 +372,11 @@ impl KddvApp {
         let open_pool = OpenPool::spawn(open_wake);
         let decode_worker = DecodeWorker::spawn(cc.egui_ctx.clone());
         let (start_dir, fallback) = picker::start_directories();
+        let settings_path = settings::config_file_path();
+        let scroll_timing = settings_path
+            .as_deref()
+            .map(settings::load_from)
+            .unwrap_or_default();
         let mut app = Self {
             state: ViewState::Picker,
             picker: PickerModel::new(start_dir.clone()),
@@ -322,8 +391,10 @@ impl KddvApp {
             scroll_to_selection: false,
             animation_clock: Instant::now(),
             loader_visual: None,
-            scroll: ScrollController::new(ScrollTiming::default()),
+            scroll: ScrollController::new(scroll_timing),
             scroll_trace: ScrollTrace::new(scroll_trace_enabled),
+            settings_modal: None,
+            settings_path,
         };
 
         match startup {
@@ -390,6 +461,136 @@ impl KddvApp {
         for summary in self.scroll_trace.flush() {
             eprintln!("{summary}");
         }
+    }
+
+    fn can_open_scroll_settings(&self) -> bool {
+        match &self.state {
+            ViewState::Picker | ViewState::Synthetic(_) | ViewState::Image(_) => true,
+            ViewState::Directory(directory) => directory.shown.is_some(),
+            ViewState::Loading | ViewState::Error { .. } => false,
+        }
+    }
+
+    fn open_scroll_settings(&mut self, now: Duration) {
+        let was_active = self.scroll.is_active();
+        self.scroll.reset();
+        if was_active {
+            // Keep the last in-flight response in the trace and let it finish
+            // normally; only the hold itself is stopped.
+            self.scroll_trace.end_hold(now, true);
+        }
+        self.settings_modal = Some(ScrollSettingsDialog::new(self.scroll.timing()));
+    }
+
+    fn try_apply_scroll_settings(&mut self, now: Duration) -> bool {
+        let parsed = match self.settings_modal.as_mut() {
+            Some(dialog) => dialog.parsed(),
+            None => return false,
+        };
+        let timing = match parsed {
+            Ok(timing) => timing,
+            Err(message) => {
+                if let Some(dialog) = &mut self.settings_modal {
+                    dialog.error = Some(message);
+                }
+                return false;
+            }
+        };
+        let saved = match self.settings_path.as_deref() {
+            Some(path) => settings::save_to(path, timing),
+            None => Err(SaveError::Io),
+        };
+        match saved {
+            Ok(()) => {
+                self.settings_modal = None;
+                self.scroll.set_timing(timing, now);
+                true
+            }
+            Err(_) => {
+                if let Some(dialog) = &mut self.settings_modal {
+                    dialog.error = Some(SETTINGS_SAVE_ERROR);
+                }
+                false
+            }
+        }
+    }
+
+    /// Handle keys that must be decided before egui draws: F12 toggles the
+    /// modal, while it is open Enter applies and Esc/F12 cancel. Underlying
+    /// viewer/picker input is skipped on every modal frame, including the
+    /// opening and closing frames.
+    fn process_early_input(
+        &mut self,
+        events: &[egui::Event],
+        now: Duration,
+        ctx: &egui::Context,
+    ) -> EarlyInput {
+        let f12 = key_pressed_once(events, egui::Key::F12);
+        let escape = key_pressed_once(events, egui::Key::Escape);
+        let enter = key_pressed_once(events, egui::Key::Enter);
+
+        if self.settings_modal.is_some() {
+            if escape || f12 {
+                self.settings_modal = None;
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                };
+            }
+            // Enter is applied after the modal has been drawn, so digits or
+            // edits arriving in the same UI frame are already in the draft.
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: enter,
+            };
+        }
+
+        if f12 && self.can_open_scroll_settings() {
+            self.open_scroll_settings(now);
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+            };
+        }
+
+        if escape {
+            return EarlyInput {
+                blocking: true,
+                close_window: true,
+                apply_settings: false,
+            };
+        }
+
+        let initial_picker = matches!(self.state, ViewState::Picker);
+        if initial_picker {
+            let inputs = picker_inputs_from_events(events);
+            for input in inputs {
+                if !matches!(self.state, ViewState::Picker) {
+                    break;
+                }
+                self.apply_picker_input(input);
+            }
+        } else {
+            let f5 = key_pressed_once(events, egui::Key::F5);
+            if f5 {
+                self.return_to_picker(ctx);
+            } else {
+                if let Some(preset) = preset_from_events(events) {
+                    self.set_preset(preset);
+                }
+                if matches!(self.state, ViewState::Directory(_)) {
+                    let viewer_events = parsed_viewer_events(events);
+                    let (changed, owner) = self.process_viewer_events(&viewer_events, now);
+                    if changed {
+                        self.sync_directory_now(now, owner);
+                    }
+                }
+            }
+        }
+        EarlyInput::none()
     }
 
     fn return_to_picker(&mut self, ctx: &egui::Context) {
@@ -968,6 +1169,232 @@ fn draw_loading_screen(
     visual.is_animating(now)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsModalAction {
+    None,
+    Apply,
+    Cancel,
+}
+
+fn draw_setting_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: &str,
+    text: &mut String,
+    last_valid: &mut u32,
+    min: u32,
+    max: u32,
+    step: u32,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label("мс");
+            let edit = ui.add(
+                egui::TextEdit::singleline(text)
+                    .desired_width(52.0)
+                    .char_limit(3)
+                    .align(egui::Align2::RIGHT_CENTER)
+                    .text_color(egui::Color32::from_rgb(232, 240, 236)),
+            );
+            if edit.changed() {
+                changed = true;
+            }
+        });
+    });
+
+    let parsed = parse_setting_value(text, min, max);
+    if let Some(value) = parsed {
+        *last_valid = value;
+    }
+    let mut slider_value = parsed.unwrap_or(*last_valid).clamp(min, max);
+    ui.spacing_mut().slider_width = ui.available_width();
+    let slider = ui.add(
+        egui::Slider::new(&mut slider_value, min..=max)
+            .integer()
+            .step_by(f64::from(step))
+            .show_value(false)
+            .trailing_fill(true),
+    );
+    if slider.changed() {
+        *text = slider_value.to_string();
+        *last_valid = slider_value;
+        changed = true;
+    }
+    ui.label(egui::RichText::new(hint).small().weak());
+    changed
+}
+
+fn draw_scroll_settings_modal(
+    ctx: &egui::Context,
+    dialog: &mut ScrollSettingsDialog,
+) -> SettingsModalAction {
+    // Full-window backdrop on the middle layer blocks pointers to the picker
+    // or image underneath; the window itself sits on the foreground layer.
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("kddv-settings-backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(0),
+                egui::Color32::from_black_alpha(110),
+            );
+        });
+
+    let mut action = SettingsModalAction::None;
+    let frame = egui::Frame::new()
+        .fill(LOADER_BACKGROUND)
+        .stroke(egui::Stroke::new(1.0, primary_with_alpha(0.55)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(140),
+        });
+
+    egui::Window::new("Прокрутка")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_width(340.0)
+        .max_width(340.0)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.visuals_mut().selection.bg_fill = LOADER_PRIMARY;
+            ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, LOADER_BACKGROUND);
+            ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(7, 12, 11);
+            ui.visuals_mut().widgets.inactive.bg_fill = PICKER_BUTTON_BG;
+            ui.visuals_mut().widgets.hovered.bg_fill = egui::Color32::from_rgb(57, 71, 66);
+            ui.visuals_mut().widgets.active.bg_fill = egui::Color32::from_rgb(48, 84, 71);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Прокрутка")
+                        .heading()
+                        .color(LOADER_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    let color = if response.hovered() {
+                        LOADER_PRIMARY
+                    } else {
+                        egui::Color32::from_gray(155)
+                    };
+                    let stroke = egui::Stroke::new(1.5, color);
+                    let cross = rect.shrink(5.0);
+                    ui.painter()
+                        .line_segment([cross.left_top(), cross.right_bottom()], stroke);
+                    ui.painter()
+                        .line_segment([cross.right_top(), cross.left_bottom()], stroke);
+                    let clicked = response.clicked();
+                    response.on_hover_text("Отменить (Esc)");
+                    if clicked {
+                        action = SettingsModalAction::Cancel;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            let start_changed = draw_setting_row(
+                ui,
+                "Задержка повтора",
+                "Первый шаг — сразу; при 0 повтор через один интервал.",
+                &mut dialog.start_text,
+                &mut dialog.last_start,
+                settings::START_MIN_MS,
+                settings::START_MAX_MS,
+                settings::START_SLIDER_STEP_MS,
+            );
+            ui.add_space(4.0);
+            let interval_changed = draw_setting_row(
+                ui,
+                "Интервал между срезами",
+                "Меньше интервал — быстрее смена срезов.",
+                &mut dialog.interval_text,
+                &mut dialog.last_interval,
+                settings::INTERVAL_MIN_MS,
+                settings::INTERVAL_MAX_MS,
+                settings::INTERVAL_SLIDER_STEP_MS,
+            );
+            if start_changed || interval_changed {
+                dialog.error = None;
+            }
+
+            let shift_interval = parse_setting_value(
+                &dialog.interval_text,
+                settings::INTERVAL_MIN_MS,
+                settings::INTERVAL_MAX_MS,
+            )
+            .unwrap_or(dialog.last_interval);
+            let shift_start = parse_setting_value(
+                &dialog.start_text,
+                settings::START_MIN_MS,
+                settings::START_MAX_MS,
+            )
+            .unwrap_or(dialog.last_start);
+            let shifted = ScrollTiming {
+                start_ms: shift_start,
+                interval_ms: shift_interval,
+            }
+            .effective(true);
+            ui.label(
+                egui::RichText::new(format!(
+                    "С Shift интервал: {} мс",
+                    shifted.interval.as_millis()
+                ))
+                .color(LOADER_PRIMARY),
+            );
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new("По умолчанию")
+                            .fill(PICKER_BUTTON_BG)
+                            .stroke(egui::Stroke::new(1.0, primary_with_alpha(0.35))),
+                    )
+                    .clicked()
+                {
+                    dialog.reset_defaults();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let apply = egui::Button::new(
+                        egui::RichText::new("Применить")
+                            .strong()
+                            .color(LOADER_BACKGROUND),
+                    )
+                    .fill(LOADER_PRIMARY)
+                    .stroke(egui::Stroke::new(1.0, LOADER_PRIMARY));
+                    if ui.add(apply).clicked() {
+                        match dialog.parsed() {
+                            Ok(_) => {
+                                dialog.error = None;
+                                action = SettingsModalAction::Apply;
+                            }
+                            Err(message) => dialog.error = Some(message),
+                        }
+                    }
+                });
+            });
+            if let Some(error) = dialog.error {
+                ui.add_space(4.0);
+                ui.colored_label(SETTINGS_ERROR_COLOR, error);
+            }
+        });
+    action
+}
+
 // Only open_study starts a loader. Retire it on the first frame or error:
 // navigating away from a failed slice clears Session's error before new pixels arrive.
 fn active_loader<'a>(
@@ -1212,6 +1639,37 @@ fn blocked_modifiers(modifiers: egui::Modifiers) -> bool {
     modifiers.ctrl || modifiers.alt || modifiers.mac_cmd || modifiers.command
 }
 
+struct EarlyInput {
+    blocking: bool,
+    close_window: bool,
+    apply_settings: bool,
+}
+
+impl EarlyInput {
+    fn none() -> Self {
+        Self {
+            blocking: false,
+            close_window: false,
+            apply_settings: false,
+        }
+    }
+}
+
+fn key_pressed_once(events: &[egui::Event], wanted: egui::Key) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat: false,
+                ..
+            } if physical_key.unwrap_or(*key) == wanted
+        )
+    })
+}
+
 /// Parse viewer input in event order. Slice keys become press/release input
 /// for the hold controller with system repeats removed; Ctrl/Alt/Command are
 /// carried as a blocked flag so they stop an active hold. Series switching and
@@ -1313,37 +1771,11 @@ fn picker_inputs_from_events(events: &[egui::Event]) -> Vec<PickerInput> {
 impl eframe::App for KddvApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-
         let now = self.animation_clock.elapsed();
-        let initial_picker = matches!(self.state, ViewState::Picker);
-        if initial_picker {
-            let inputs = ctx.input(|input| picker_inputs_from_events(&input.events));
-            for input in inputs {
-                if !matches!(self.state, ViewState::Picker) {
-                    break;
-                }
-                self.apply_picker_input(input);
-            }
-        } else {
-            let f5 = ctx.input(|input| input.key_pressed(egui::Key::F5));
-            if f5 {
-                self.return_to_picker(&ctx);
-            } else {
-                if let Some(preset) = ctx.input(|input| preset_from_events(&input.events)) {
-                    self.set_preset(preset);
-                }
-                if matches!(self.state, ViewState::Directory(_)) {
-                    let events = ctx.input(|input| parsed_viewer_events(&input.events));
-                    let (changed, owner) = self.process_viewer_events(&events, now);
-                    if changed {
-                        self.sync_directory_now(now, owner);
-                    }
-                }
-            }
+        let events = ctx.input(|input| input.events.clone());
+        let early = self.process_early_input(&events, now, &ctx);
+        if early.close_window {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         // Explicit input and any new request are processed before applying
@@ -1353,7 +1785,11 @@ impl eframe::App for KddvApp {
         self.poll_list();
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
-        let scroll_repaint = self.auto_scroll_step(now);
+        let scroll_repaint = if self.settings_modal.is_some() {
+            None
+        } else {
+            self.auto_scroll_step(now)
+        };
 
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
@@ -1454,8 +1890,26 @@ impl eframe::App for KddvApp {
         if rendered_picker {
             self.scroll_to_selection = false;
         }
-        for action in ui_actions {
-            self.apply_ui_action(action, &ctx);
+        if !early.blocking {
+            for action in ui_actions {
+                self.apply_ui_action(action, &ctx);
+            }
+        }
+        let mut apply_after_draw = early.apply_settings;
+        if let Some(dialog) = self.settings_modal.as_mut() {
+            match draw_scroll_settings_modal(&ctx, dialog) {
+                SettingsModalAction::None => {}
+                SettingsModalAction::Cancel => {
+                    self.settings_modal = None;
+                    apply_after_draw = false;
+                }
+                SettingsModalAction::Apply => apply_after_draw = true,
+            }
+        }
+        if apply_after_draw && self.settings_modal.is_some() {
+            if !self.try_apply_scroll_settings(now) {
+                ctx.request_repaint();
+            }
         }
         if loader_animating && self.loader_visual.is_some() {
             ctx.request_repaint_after(LOADER_REPAINT);
@@ -2055,6 +2509,8 @@ mod tests {
             loader_visual: None,
             scroll: ScrollController::default(),
             scroll_trace: ScrollTrace::new(true),
+            settings_modal: None,
+            settings_path: None,
         }
     }
 
@@ -2178,5 +2634,300 @@ mod tests {
             assert!(directory.session.error_message().is_none());
             assert!(active_loader(&state, &mut visual).is_none());
         }
+    }
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    static TEST_TEMP_COUNTER: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let id = TEST_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("kddv-main-{tag}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create test directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn settings_modal_blocks_viewer_input_and_resets_hold() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(16);
+        let press_k = [press(egui::Key::K, Some(egui::Key::K))];
+        let early = app.process_early_input(&press_k, ms(0), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(requested_position(&app).slice, 1);
+        assert!(app.scroll.is_active());
+        let outstanding = match &app.state {
+            ViewState::Directory(directory) => {
+                directory.session.outstanding_id().expect("initial request")
+            }
+            _ => panic!("not in directory"),
+        };
+
+        // Opening the settings stops the hold and lets the last requested frame
+        // finish in the trace instead of dropping it.
+        app.open_scroll_settings(ms(5));
+        assert!(app.settings_modal.is_some());
+        assert!(!app.scroll.is_active());
+        assert!(app.scroll_trace.flush().is_empty());
+
+        let preset_before = app.preset;
+        let blocked_events = [
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
+            wheel(-1.0, egui::Modifiers::NONE),
+            press(egui::Key::Num2, Some(egui::Key::Num2)),
+            press(egui::Key::F5, Some(egui::Key::F5)),
+        ];
+        let early = app.process_early_input(&blocked_events, ms(6), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert_eq!(requested_position(&app).slice, 1);
+        assert_eq!(app.preset, preset_before);
+        assert!(matches!(app.state, ViewState::Directory(_)));
+        assert!(app.settings_modal.is_some());
+
+        // Esc cancels the modal, not the application; the hold stays stopped.
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+        let early = app.process_early_input(&esc, ms(10), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.settings_modal.is_none());
+        assert!(matches!(app.state, ViewState::Directory(_)));
+        assert!(app.auto_scroll_step(ms(100)).is_none());
+        assert_eq!(requested_position(&app).slice, 1);
+
+        app.scroll_trace.response(outstanding, true, ms(30));
+        let summaries = app.scroll_trace.flush();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].steps, 1);
+        assert_eq!(summaries[0].prepared_images, 1);
+        assert!((summaries[0].duration_ms - 5.0).abs() < 0.001);
+
+        // After closing, a fresh press starts scrolling again.
+        let early = app.process_early_input(&press_k, ms(40), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(requested_position(&app).slice, 2);
+        assert!(app.scroll.is_active());
+    }
+
+    #[test]
+    fn settings_modal_intercepts_picker_digits_and_enter() {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new("picker-modal");
+        let file = dir.path().join("one.dcm");
+        std::fs::write(&file, b"not a dicom, only a listing entry").expect("write file");
+        let mut app = directory_app(2);
+        app.state = ViewState::Picker;
+        app.picker = PickerModel::new(dir.path().clone());
+        let id = app.picker.request(dir.path().clone());
+        assert!(app.picker.apply_result(
+            id,
+            Ok(vec![kddv_native::picker::Entry {
+                name: "one.dcm".into(),
+                path: file,
+                kind: kddv_native::picker::EntryKind::File,
+            }])
+        ));
+        assert_eq!(app.picker.selected(), Some(0));
+        let settings_file = dir.path().join("scroll.conf");
+        app.settings_path = Some(settings_file.clone());
+
+        let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+        let early = app.process_early_input(&f12, ms(0), &ctx);
+        assert!(early.blocking);
+        assert!(app.settings_modal.is_some());
+
+        // Digits in the picker would normally open a file/folder; while the
+        // modal is open they must not, and Enter applies settings instead of
+        // activating the selected file.
+        for digit in [egui::Key::Num1, egui::Key::Num2] {
+            let events = [press(digit, Some(digit))];
+            let early = app.process_early_input(&events, ms(1), &ctx);
+            assert!(early.blocking);
+            assert!(matches!(app.state, ViewState::Picker));
+            assert_eq!(app.picker.current_path(), dir.path());
+            assert!(app.settings_modal.is_some());
+        }
+        let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+        let early = app.process_early_input(&enter, ms(2), &ctx);
+        assert!(early.blocking);
+        assert!(early.apply_settings);
+        assert!(app.try_apply_scroll_settings(ms(2)));
+        assert!(matches!(app.state, ViewState::Picker));
+        assert_eq!(app.picker.current_path(), dir.path());
+        assert!(app.settings_modal.is_none());
+        assert_eq!(settings::load_from(&settings_file), ScrollTiming::default());
+
+        // System repeats of F12 neither open nor close the modal.
+        let repeat_f12 = [repeat_key_event(egui::Key::F12, Some(egui::Key::F12))];
+        let early = app.process_early_input(&repeat_f12, ms(3), &ctx);
+        assert!(!early.blocking);
+        assert!(app.settings_modal.is_none());
+        let early = app.process_early_input(&f12, ms(4), &ctx);
+        assert!(early.blocking);
+        assert!(app.settings_modal.is_some());
+        let early = app.process_early_input(&repeat_f12, ms(5), &ctx);
+        assert!(early.blocking);
+        assert!(app.settings_modal.is_some());
+    }
+
+    #[test]
+    fn settings_modal_opens_only_in_picker_or_viewer_not_loading_or_error() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(2);
+        assert!(!app.can_open_scroll_settings());
+        app.state = ViewState::Loading;
+        assert!(!app.can_open_scroll_settings());
+        app.state = ViewState::Error {
+            message: LoadError::Io.message(),
+            skipped: None,
+        };
+        assert!(!app.can_open_scroll_settings());
+        app.state = ViewState::Picker;
+        assert!(app.can_open_scroll_settings());
+        let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+        app.open_scroll_settings(ms(0));
+        app.settings_modal = None;
+        app.state = ViewState::Loading;
+        let early = app.process_early_input(&f12, ms(1), &ctx);
+        assert!(!early.blocking);
+        assert!(app.settings_modal.is_none());
+    }
+
+    #[test]
+    fn settings_apply_reset_cancel_and_write_error() {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new("settings-flow");
+        let settings_file = dir.path().join("scroll.conf");
+        let mut app = directory_app(2);
+        app.state = ViewState::Picker;
+        app.settings_path = Some(settings_file.clone());
+
+        let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+        let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+
+        app.process_early_input(&f12, ms(0), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("dialog open");
+            dialog.start_text = "120".into();
+            dialog.interval_text = "30".into();
+        }
+        let early = app.process_early_input(&enter, ms(1), &ctx);
+        assert!(early.blocking);
+        assert!(early.apply_settings);
+        assert!(app.try_apply_scroll_settings(ms(1)));
+        assert!(app.settings_modal.is_none());
+        let saved = ScrollTiming {
+            start_ms: 120,
+            interval_ms: 30,
+        };
+        assert_eq!(app.scroll.timing(), saved);
+        assert_eq!(settings::load_from(&settings_file), saved);
+
+        // A fresh dialog after restart reads back the saved values.
+        let reopened = ScrollSettingsDialog::new(settings::load_from(&settings_file));
+        assert_eq!(reopened.start_text, "120");
+        assert_eq!(reopened.interval_text, "30");
+
+        // Draft changes and "По умолчанию" do not apply or save until Apply;
+        // Esc discards them.
+        app.process_early_input(&f12, ms(2), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("dialog reopens");
+            assert_eq!(dialog.start_text, "120");
+            assert_eq!(dialog.interval_text, "30");
+            dialog.start_text = "5".into();
+            dialog.interval_text = "7".into();
+            dialog.reset_defaults();
+            assert_eq!(dialog.parsed(), Ok(ScrollTiming::default()));
+        }
+        app.process_early_input(&esc, ms(3), &ctx);
+        assert!(app.settings_modal.is_none());
+        assert_eq!(app.scroll.timing(), saved);
+        assert_eq!(settings::load_from(&settings_file), saved);
+
+        // Invalid input is not saved, and the dialog stays open with an error.
+        app.process_early_input(&f12, ms(4), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("dialog reopens");
+            dialog.start_text = "601".into();
+            dialog.interval_text = "30".into();
+            dialog.last_start = 0;
+        }
+        let early = app.process_early_input(&enter, ms(5), &ctx);
+        assert!(early.blocking);
+        assert!(early.apply_settings);
+        assert!(!app.try_apply_scroll_settings(ms(5)));
+        assert!(app.settings_modal.is_some());
+        assert_eq!(
+            app.settings_modal.as_ref().unwrap().error,
+            Some(SETTINGS_VALIDATION_ERROR)
+        );
+        assert_eq!(app.scroll.timing(), saved);
+        assert_eq!(settings::load_from(&settings_file), saved);
+        app.process_early_input(&esc, ms(6), &ctx);
+
+        // Reset to defaults applies 0/15 and Shift interval is 8 ms.
+        app.process_early_input(&f12, ms(7), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("dialog reopens");
+            dialog.reset_defaults();
+        }
+        let early = app.process_early_input(&enter, ms(8), &ctx);
+        assert!(early.apply_settings);
+        assert!(app.try_apply_scroll_settings(ms(8)));
+        assert!(app.settings_modal.is_none());
+        assert_eq!(app.scroll.timing(), ScrollTiming::default());
+        assert_eq!(
+            app.scroll.timing().effective(true).interval,
+            Duration::from_millis(8)
+        );
+        assert_eq!(settings::load_from(&settings_file), ScrollTiming::default());
+
+        // A write failure is shown without a path and does not apply or close.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        app.settings_path = Some(blocker.join("scroll.conf"));
+        app.process_early_input(&f12, ms(9), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("dialog reopens");
+            dialog.start_text = "120".into();
+            dialog.interval_text = "30".into();
+        }
+        let early = app.process_early_input(&enter, ms(10), &ctx);
+        assert!(early.blocking);
+        assert!(early.apply_settings);
+        assert!(!app.try_apply_scroll_settings(ms(10)));
+        assert!(app.settings_modal.is_some());
+        let error = app
+            .settings_modal
+            .as_ref()
+            .unwrap()
+            .error
+            .expect("save error visible");
+        assert_eq!(error, SETTINGS_SAVE_ERROR);
+        assert!(!error.contains('/'));
+        assert_eq!(app.scroll.timing(), ScrollTiming::default());
+        assert_eq!(settings::load_from(&settings_file), ScrollTiming::default());
     }
 }

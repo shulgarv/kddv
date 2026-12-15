@@ -10,6 +10,7 @@ pub mod pool;
 pub mod scroll;
 pub mod series;
 pub mod session;
+pub mod settings;
 
 /// DICOM PS3.3 C.11.2.1.2 LINEAR window for MONOCHROME2, 8-bit output.
 /// Input is a finite modality value (for CT, HU after rescale), not a stored pixel.

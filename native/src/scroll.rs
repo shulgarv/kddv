@@ -19,7 +19,7 @@ const MAX_LATENCY_SAMPLES: usize = 2048;
 const MAX_ENDED_REPORTS: usize = 16;
 const MAX_PENDING_REQUESTS: usize = 128;
 
-/// User-facing hold timings (N06b will make these configurable).
+/// User-facing hold timings configured through F12 (N06b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollTiming {
     /// Additional pause before the first repeat; zero means only the interval.
@@ -165,6 +165,10 @@ impl ScrollController {
 
     pub fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub fn timing(&self) -> ScrollTiming {
+        self.timing
     }
 
     pub fn active_key(&self) -> Option<ScrollKey> {
@@ -632,6 +636,33 @@ mod tests {
         assert_eq!(shifted.start, ms(0));
         assert_eq!(shifted.interval, ms(8));
         assert_eq!(shifted.first_repeat, ms(8));
+    }
+
+    #[test]
+    fn set_timing_takes_effect_without_restart() {
+        let mut controller = ScrollController::default();
+        press(&mut controller, ScrollKey::J, false, ms(0));
+        assert_eq!(controller.timing(), ScrollTiming::default());
+        controller.set_timing(
+            ScrollTiming {
+                start_ms: 120,
+                interval_ms: 30,
+            },
+            ms(10),
+        );
+        assert_eq!(
+            controller.timing(),
+            ScrollTiming {
+                start_ms: 120,
+                interval_ms: 30
+            }
+        );
+        // The active hold adopts the new interval from the change, not from
+        // the old schedule.
+        assert!(controller.poll(ms(39)).is_none());
+        assert!(controller.poll(ms(40)).is_some());
+        assert!(controller.poll(ms(69)).is_none());
+        assert!(controller.poll(ms(70)).is_some());
     }
 
     #[test]
