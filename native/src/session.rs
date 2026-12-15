@@ -118,6 +118,11 @@ impl Session {
         self.outstanding.is_some()
     }
 
+    /// Request id currently awaited by the session, if any.
+    pub fn outstanding_id(&self) -> Option<u64> {
+        self.outstanding.as_ref().map(|outstanding| outstanding.id)
+    }
+
     pub fn error_message(&self) -> Option<&'static str> {
         self.error.map(|(message, _)| message)
     }

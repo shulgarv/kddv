@@ -7,6 +7,7 @@ pub mod loader;
 pub mod open;
 pub mod picker;
 pub mod pool;
+pub mod scroll;
 pub mod series;
 pub mod session;
 

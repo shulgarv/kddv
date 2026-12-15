@@ -9,6 +9,7 @@ use kddv_native::frame::{FrameState, WindowPreset};
 use kddv_native::loader::{self, LoadingVisual};
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
+use kddv_native::scroll::{ScrollController, ScrollInput, ScrollKey, ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
 
@@ -32,6 +33,7 @@ enum Startup {
 struct CliArgs {
     startup: Startup,
     trace: bool,
+    scroll_trace: bool,
 }
 
 fn parse_args<I>(args: I) -> CliArgs
@@ -40,8 +42,10 @@ where
 {
     let dashdash = OsStr::new("--");
     let trace_flag = OsStr::new("--startup-trace");
+    let scroll_trace_flag = OsStr::new("--scroll-trace");
     let synthetic_flag = OsStr::new("--synthetic");
     let mut trace = false;
+    let mut scroll_trace = false;
     let mut synthetic = false;
     let mut end_of_options = false;
     let mut path: Option<PathBuf> = None;
@@ -55,6 +59,10 @@ where
             }
             if arg.as_os_str() == trace_flag {
                 trace = true;
+                continue;
+            }
+            if arg.as_os_str() == scroll_trace_flag {
+                scroll_trace = true;
                 continue;
             }
             if arg.as_os_str() == synthetic_flag {
@@ -88,7 +96,11 @@ where
     } else {
         Startup::Picker
     };
-    CliArgs { startup, trace }
+    CliArgs {
+        startup,
+        trace,
+        scroll_trace,
+    }
 }
 
 /// Single-slot request/response mailbox shared with the persistent decode worker.
@@ -272,6 +284,8 @@ struct KddvApp {
     scroll_to_selection: bool,
     animation_clock: Instant,
     loader_visual: Option<LoadingVisual>,
+    scroll: ScrollController,
+    scroll_trace: ScrollTrace,
 }
 
 impl KddvApp {
@@ -279,6 +293,7 @@ impl KddvApp {
         cc: &eframe::CreationContext<'_>,
         startup: Startup,
         trace_start: Option<Instant>,
+        scroll_trace_enabled: bool,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let list_wake = {
@@ -307,6 +322,8 @@ impl KddvApp {
             scroll_to_selection: false,
             animation_clock: Instant::now(),
             loader_visual: None,
+            scroll: ScrollController::new(ScrollTiming::default()),
+            scroll_trace: ScrollTrace::new(scroll_trace_enabled),
         };
 
         match startup {
@@ -360,7 +377,24 @@ impl KddvApp {
         }
     }
 
+    fn reset_scroll_abort(&mut self, now: Duration) {
+        let was_active = self.scroll.is_active();
+        self.scroll.reset();
+        if was_active {
+            self.scroll_trace.end_hold(now, false);
+        }
+        self.scroll_trace.discard_pending();
+    }
+
+    fn flush_scroll_trace(&mut self) {
+        for summary in self.scroll_trace.flush() {
+            eprintln!("{summary}");
+        }
+    }
+
     fn return_to_picker(&mut self, ctx: &egui::Context) {
+        let now = self.animation_clock.elapsed();
+        self.reset_scroll_abort(now);
         self.generation += 1;
         if let Some(pool) = &self.open_pool {
             pool.reset(self.generation);
@@ -375,6 +409,8 @@ impl KddvApp {
     }
 
     fn open_study(&mut self, path: PathBuf) {
+        let now = self.animation_clock.elapsed();
+        self.reset_scroll_abort(now);
         self.generation += 1;
         let generation = self.generation;
         if let Some(worker) = &self.decode_worker {
@@ -483,35 +519,184 @@ impl KddvApp {
         }
     }
 
-    fn apply_navigation(&mut self, actions: &[Navigation]) {
-        let mut changed = false;
+    fn navigate_slice_requested(&mut self, delta: i32) -> i32 {
         if let ViewState::Directory(directory) = &mut self.state {
-            for action in actions {
-                match *action {
-                    Navigation::Slice(delta) => {
-                        directory.session.navigate_slice(delta);
-                    }
-                    Navigation::Series(delta) => {
-                        directory.session.navigate_series(delta);
-                    }
-                }
-            }
-            changed = !actions.is_empty();
-        }
-        if changed {
-            self.submit_directory_pending();
+            let before = directory.session.requested_position().slice as i64;
+            directory.session.navigate_slice(delta);
+            let after = directory.session.requested_position().slice as i64;
+            (after - before) as i32
+        } else {
+            0
         }
     }
 
-    fn submit_directory_pending(&mut self) {
-        let request = match &mut self.state {
-            ViewState::Directory(directory) => directory.session.sync(),
-            _ => None,
+    fn navigate_series_requested(&mut self, delta: i32) -> bool {
+        if let ViewState::Directory(directory) = &mut self.state {
+            directory.session.navigate_series(delta)
+        } else {
+            false
+        }
+    }
+
+    /// Submit the session's current target if needed, updating trace counters
+    /// for replaced or cancelled in-flight requests.
+    fn sync_directory_now(&mut self, now: Duration, owner: Option<u64>) {
+        let (old_id, request, still_outstanding) = match &mut self.state {
+            ViewState::Directory(directory) => {
+                let old_id = directory.session.outstanding_id();
+                let request = directory.session.sync();
+                let still_outstanding = directory.session.outstanding_id();
+                (old_id, request, still_outstanding)
+            }
+            _ => return,
         };
+        if let Some(old_id) = old_id {
+            let replaced = request.as_ref().is_some_and(|request| request.id != old_id);
+            if replaced {
+                self.scroll_trace.request_replaced(old_id, owner);
+            } else if request.is_none() && still_outstanding.is_none() {
+                self.scroll_trace.request_cancelled(old_id);
+            }
+        }
         if let Some(request) = request {
+            let id = request.id;
+            self.scroll_trace.request_issued(owner, id, now);
             if let Some(worker) = &self.decode_worker {
                 worker.submit(request);
             }
+        }
+    }
+
+    fn process_viewer_events(
+        &mut self,
+        events: &[ViewerEvent],
+        now: Duration,
+    ) -> (bool, Option<u64>) {
+        let mut changed = false;
+        let mut owner = None;
+        for event in events {
+            match *event {
+                ViewerEvent::Modifiers { shift, blocked } => {
+                    let was_active = self.scroll.is_active();
+                    self.scroll
+                        .handle(ScrollInput::Modifiers { shift, blocked }, now);
+                    if was_active && !self.scroll.is_active() {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                }
+                ViewerEvent::Press {
+                    key,
+                    shift,
+                    blocked,
+                } => {
+                    let was_active = self.scroll.is_active();
+                    let step = self.scroll.handle(
+                        ScrollInput::Press {
+                            key,
+                            shift,
+                            blocked,
+                        },
+                        now,
+                    );
+                    if !was_active && self.scroll.is_active() {
+                        self.scroll_trace.begin_hold(now);
+                    }
+                    if let Some(step) = step {
+                        let delta = step.direction * step.steps as i32;
+                        let moved = self.navigate_slice_requested(delta);
+                        if moved != 0 {
+                            changed = true;
+                            let actual = moved.unsigned_abs();
+                            if let Some(seq) = self.scroll_trace.record_step(actual, 0) {
+                                owner = Some(seq);
+                            }
+                        } else if self.scroll.is_active() {
+                            // Boundary: stop the repeat instead of spinning a
+                            // repaint timer that can never move the target.
+                            self.scroll.clear_active();
+                            self.scroll_trace.end_hold(now, true);
+                        }
+                    } else if was_active && !self.scroll.is_active() {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                }
+                ViewerEvent::Release(key) => {
+                    let was_active = self.scroll.is_active();
+                    self.scroll.handle(ScrollInput::Release(key), now);
+                    if was_active && !self.scroll.is_active() {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                }
+                ViewerEvent::FocusLost => {
+                    let was_active = self.scroll.is_active();
+                    self.scroll.handle(ScrollInput::FocusLost, now);
+                    if was_active && !self.scroll.is_active() {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                }
+                ViewerEvent::Series(delta) => {
+                    if self.navigate_series_requested(delta) {
+                        changed = true;
+                        owner = None;
+                        let was_active = self.scroll.is_active();
+                        self.scroll.reset();
+                        if was_active {
+                            self.scroll_trace.end_hold(now, false);
+                        }
+                    }
+                }
+                ViewerEvent::WheelSlice(delta) => {
+                    if self.navigate_slice_requested(delta) != 0 {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        (changed, owner)
+    }
+
+    /// Automatic scrolling runs after a ready decode response has been shown.
+    /// While a decode is in flight no timer repaint is scheduled, so slow
+    /// decoding is not flooded with target changes or replacement requests.
+    fn auto_scroll_step(&mut self, now: Duration) -> Option<Duration> {
+        if !self.scroll.is_active() {
+            return None;
+        }
+        let (is_directory, ready) = match &self.state {
+            ViewState::Directory(directory) => (true, !directory.session.is_loading()),
+            _ => (false, false),
+        };
+        if !is_directory {
+            self.scroll.clear_active();
+            self.scroll_trace.end_hold(now, true);
+            return None;
+        }
+        if !ready {
+            return None;
+        }
+        let Some(step) = self.scroll.poll(now) else {
+            return self.scroll.next_due().map(|due| due.saturating_sub(now));
+        };
+        let requested = step.direction * step.steps as i32;
+        let moved = self.navigate_slice_requested(requested);
+        if moved == 0 {
+            self.scroll.clear_active();
+            self.scroll_trace.end_hold(now, true);
+            return None;
+        }
+        let actual = moved.unsigned_abs();
+        let owner = self
+            .scroll_trace
+            .record_step(actual, actual.saturating_sub(1));
+        self.sync_directory_now(now, owner);
+        let loading = match &self.state {
+            ViewState::Directory(directory) => directory.session.is_loading(),
+            _ => false,
+        };
+        if loading {
+            None
+        } else {
+            self.scroll.next_due().map(|due| due.saturating_sub(now))
         }
     }
 
@@ -599,7 +784,8 @@ impl KddvApp {
                             shown: None,
                             skipped,
                         });
-                        self.submit_directory_pending();
+                        let now = self.animation_clock.elapsed();
+                        self.sync_directory_now(now, None);
                     } else {
                         self.state = ViewState::Error {
                             message: LoadError::Io.message(),
@@ -611,7 +797,7 @@ impl KddvApp {
         }
     }
 
-    fn poll_decode(&mut self, ctx: &egui::Context) {
+    fn poll_decode(&mut self, ctx: &egui::Context, now: Duration) {
         let response = self
             .decode_worker
             .as_ref()
@@ -622,13 +808,17 @@ impl KddvApp {
         if response.generation != self.generation {
             return;
         }
+        let response_id = response.id;
         let max_side = ctx.input(|input| input.max_texture_side);
         let preset = self.preset;
 
         let ViewState::Directory(directory) = &mut self.state else {
             return;
         };
-        match directory.session.handle_response(response, max_side) {
+        let outcome = directory.session.handle_response(response, max_side);
+        let shown = matches!(outcome, ResponseOutcome::Shown { .. });
+        self.scroll_trace.response(response_id, shown, now);
+        match outcome {
             ResponseOutcome::Stale => {}
             ResponseOutcome::Shown { image, .. } => {
                 let frame = FrameState::from_image_with_preset(image, preset);
@@ -984,15 +1174,28 @@ fn preset_from_events(events: &[egui::Event]) -> Option<WindowPreset> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Navigation {
-    Slice(i32),
+enum ViewerEvent {
+    Press {
+        key: ScrollKey,
+        shift: bool,
+        blocked: bool,
+    },
+    Release(ScrollKey),
+    Modifiers {
+        shift: bool,
+        blocked: bool,
+    },
+    FocusLost,
     Series(i32),
+    WheelSlice(i32),
 }
 
-fn slice_delta_for_key(key: egui::Key) -> Option<i32> {
+fn scroll_key_from_key(key: egui::Key) -> Option<ScrollKey> {
     match key {
-        egui::Key::J | egui::Key::ArrowDown => Some(1),
-        egui::Key::K | egui::Key::ArrowUp => Some(-1),
+        egui::Key::J => Some(ScrollKey::J),
+        egui::Key::ArrowDown => Some(ScrollKey::ArrowDown),
+        egui::Key::K => Some(ScrollKey::K),
+        egui::Key::ArrowUp => Some(ScrollKey::ArrowUp),
         _ => None,
     }
 }
@@ -1005,49 +1208,67 @@ fn series_delta_for_key(key: egui::Key) -> Option<i32> {
     }
 }
 
-/// Parse slice/series navigation in event order. Repeats are accepted
-/// (`repeat` is ignored); extra modifiers are rejected. Wheel down means next
-/// slice, wheel up means previous slice.
-fn nav_actions_from_events(events: &[egui::Event]) -> Vec<Navigation> {
-    let mut actions = Vec::new();
+fn blocked_modifiers(modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.alt || modifiers.mac_cmd || modifiers.command
+}
+
+/// Parse viewer input in event order. Slice keys become press/release input
+/// for the hold controller with system repeats removed; Ctrl/Alt/Command are
+/// carried as a blocked flag so they stop an active hold. Series switching and
+/// wheel navigation keep their existing behaviour.
+fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
+    let mut parsed = Vec::new();
     for event in events {
         match event {
             egui::Event::Key {
                 key,
                 physical_key,
                 pressed,
+                repeat,
                 modifiers,
-                ..
             } => {
-                if !*pressed {
+                let effective_key = physical_key.or(Some(*key));
+                let blocked = blocked_modifiers(*modifiers);
+                if let Some(scroll_key) = effective_key.and_then(scroll_key_from_key) {
+                    if *repeat {
+                        continue;
+                    }
+                    if *pressed {
+                        parsed.push(ViewerEvent::Press {
+                            key: scroll_key,
+                            shift: modifiers.shift,
+                            blocked,
+                        });
+                    } else {
+                        parsed.push(ViewerEvent::Release(scroll_key));
+                    }
                     continue;
                 }
-                let effective_key = physical_key.or(Some(*key));
-                if modifiers.is_none() {
-                    if let Some(delta) = effective_key.and_then(slice_delta_for_key) {
-                        actions.push(Navigation::Slice(delta));
-                    }
-                } else if *modifiers == egui::Modifiers::SHIFT {
+                if *pressed && *modifiers == egui::Modifiers::SHIFT {
                     if let Some(delta) = effective_key.and_then(series_delta_for_key) {
-                        actions.push(Navigation::Series(delta));
+                        parsed.push(ViewerEvent::Series(delta));
                     }
                 }
             }
+            egui::Event::ModifiersChanged(modifiers) => {
+                parsed.push(ViewerEvent::Modifiers {
+                    shift: modifiers.shift,
+                    blocked: blocked_modifiers(*modifiers),
+                });
+            }
+            egui::Event::WindowFocused(false) => parsed.push(ViewerEvent::FocusLost),
             egui::Event::MouseWheel {
                 delta, modifiers, ..
             } => {
                 if modifiers.is_none() && delta.y != 0.0 {
-                    if delta.y < 0.0 {
-                        actions.push(Navigation::Slice(1));
-                    } else {
-                        actions.push(Navigation::Slice(-1));
-                    }
+                    let direction = if delta.y < 0.0 { 1 } else { -1 };
+                    parsed.push(ViewerEvent::WheelSlice(direction));
                 }
             }
             _ => {}
         }
     }
-    actions
+    parsed
 }
 
 /// Parse picker navigation in event order using physical key positions and
@@ -1097,6 +1318,7 @@ impl eframe::App for KddvApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        let now = self.animation_clock.elapsed();
         let initial_picker = matches!(self.state, ViewState::Picker);
         if initial_picker {
             let inputs = ctx.input(|input| picker_inputs_from_events(&input.events));
@@ -1114,18 +1336,24 @@ impl eframe::App for KddvApp {
                 if let Some(preset) = ctx.input(|input| preset_from_events(&input.events)) {
                     self.set_preset(preset);
                 }
-                let actions = ctx.input(|input| nav_actions_from_events(&input.events));
-                if !actions.is_empty() {
-                    self.apply_navigation(&actions);
+                if matches!(self.state, ViewState::Directory(_)) {
+                    let events = ctx.input(|input| parsed_viewer_events(&input.events));
+                    let (changed, owner) = self.process_viewer_events(&events, now);
+                    if changed {
+                        self.sync_directory_now(now, owner);
+                    }
                 }
             }
         }
 
-        // Input and any new request are processed before applying worker
-        // responses, so stale results can never overwrite newer targets.
+        // Explicit input and any new request are processed before applying
+        // worker responses, so stale results can never overwrite newer
+        // targets. The automatic scroll step comes after a ready response has
+        // reached the screen.
         self.poll_list();
         self.poll_open(&ctx);
-        self.poll_decode(&ctx);
+        self.poll_decode(&ctx, now);
+        let scroll_repaint = self.auto_scroll_step(now);
 
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
@@ -1232,6 +1460,12 @@ impl eframe::App for KddvApp {
         if loader_animating && self.loader_visual.is_some() {
             ctx.request_repaint_after(LOADER_REPAINT);
         }
+        if self.scroll.is_active() {
+            if let Some(delay) = scroll_repaint {
+                ctx.request_repaint_after(delay);
+            }
+        }
+        self.flush_scroll_trace();
 
         if showed_image && !self.first_frame_logged {
             if let Some(start) = self.trace_start {
@@ -1251,7 +1485,11 @@ impl eframe::App for KddvApp {
 
 fn main() -> eframe::Result {
     let start = Instant::now();
-    let CliArgs { startup, trace } = parse_args(std::env::args_os().skip(1));
+    let CliArgs {
+        startup,
+        trace,
+        scroll_trace,
+    } = parse_args(std::env::args_os().skip(1));
     let trace_start = trace.then_some(start);
 
     let options = eframe::NativeOptions {
@@ -1272,7 +1510,12 @@ fn main() -> eframe::Result {
             if let Some(start) = trace_start {
                 eprintln!("event=ui_init elapsed_us={}", start.elapsed().as_micros());
             }
-            Ok(Box::new(KddvApp::new(cc, startup, trace_start)))
+            Ok(Box::new(KddvApp::new(
+                cc,
+                startup,
+                trace_start,
+                scroll_trace,
+            )))
         }),
     )
 }
@@ -1417,49 +1660,114 @@ mod tests {
             press(egui::Key::ArrowUp, Some(egui::Key::ArrowUp)),
         ];
         assert_eq!(
-            nav_actions_from_events(&events),
+            parsed_viewer_events(&events),
             vec![
-                Navigation::Slice(1),
-                Navigation::Slice(1),
-                Navigation::Slice(-1),
-                Navigation::Slice(-1),
+                ViewerEvent::Press {
+                    key: ScrollKey::J,
+                    shift: false,
+                    blocked: false
+                },
+                ViewerEvent::Press {
+                    key: ScrollKey::ArrowDown,
+                    shift: false,
+                    blocked: false
+                },
+                ViewerEvent::Press {
+                    key: ScrollKey::K,
+                    shift: false,
+                    blocked: false
+                },
+                ViewerEvent::Press {
+                    key: ScrollKey::ArrowUp,
+                    shift: false,
+                    blocked: false
+                },
             ]
         );
 
-        // Physical key wins over logical key.
+        // Physical position wins over logical key (including other layouts).
         assert_eq!(
-            nav_actions_from_events(&[press(egui::Key::K, Some(egui::Key::J))]),
-            vec![Navigation::Slice(1)]
+            parsed_viewer_events(&[press(egui::Key::K, Some(egui::Key::J))]),
+            vec![ViewerEvent::Press {
+                key: ScrollKey::J,
+                shift: false,
+                blocked: false
+            }]
         );
-        assert!(nav_actions_from_events(&[press(egui::Key::J, Some(egui::Key::A))]).is_empty());
+        assert!(parsed_viewer_events(&[press(egui::Key::J, Some(egui::Key::A))]).is_empty());
         assert_eq!(
-            nav_actions_from_events(&[press(egui::Key::J, None)]),
-            vec![Navigation::Slice(1)]
+            parsed_viewer_events(&[press(egui::Key::J, None)]),
+            vec![ViewerEvent::Press {
+                key: ScrollKey::J,
+                shift: false,
+                blocked: false
+            }]
+        );
+        assert_eq!(
+            parsed_viewer_events(&[key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::NONE
+            )]),
+            vec![ViewerEvent::Release(ScrollKey::J)]
         );
     }
 
     #[test]
-    fn repeat_is_accepted_and_modifiers_are_ignored_for_slice_keys() {
+    fn repeat_is_ignored_and_modifiers_are_carried_for_slice_keys() {
+        // System repeat never reaches the hold controller, even after a reset.
+        assert!(
+            parsed_viewer_events(&[repeat_key_event(egui::Key::J, Some(egui::Key::J))]).is_empty()
+        );
         assert_eq!(
-            nav_actions_from_events(&[repeat_key_event(egui::Key::J, Some(egui::Key::J))]),
-            vec![Navigation::Slice(1)]
+            parsed_viewer_events(&[
+                egui::Event::WindowFocused(false),
+                repeat_key_event(egui::Key::J, Some(egui::Key::J)),
+            ]),
+            vec![ViewerEvent::FocusLost]
+        );
+
+        // Shift accelerates scrolling; Ctrl/Alt/Command block it.
+        assert_eq!(
+            parsed_viewer_events(&[key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                true,
+                egui::Modifiers::SHIFT
+            )]),
+            vec![ViewerEvent::Press {
+                key: ScrollKey::J,
+                shift: true,
+                blocked: false
+            }]
         );
         for modifiers in [
-            egui::Modifiers::SHIFT,
             egui::Modifiers::CTRL,
             egui::Modifiers::ALT,
             egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
         ] {
             let events = [key_event(egui::Key::J, Some(egui::Key::J), true, modifiers)];
-            assert!(nav_actions_from_events(&events).is_empty());
+            assert_eq!(
+                parsed_viewer_events(&events),
+                vec![ViewerEvent::Press {
+                    key: ScrollKey::J,
+                    shift: modifiers.shift,
+                    blocked: true
+                }]
+            );
         }
-        let release = [key_event(
-            egui::Key::J,
-            Some(egui::Key::J),
-            false,
-            egui::Modifiers::NONE,
-        )];
-        assert!(nav_actions_from_events(&release).is_empty());
+        assert_eq!(
+            parsed_viewer_events(&[egui::Event::ModifiersChanged(egui::Modifiers::CTRL)]),
+            vec![ViewerEvent::Modifiers {
+                shift: false,
+                blocked: true
+            }]
+        );
+        assert_eq!(
+            parsed_viewer_events(&[egui::Event::WindowFocused(false)]),
+            vec![ViewerEvent::FocusLost]
+        );
     }
 
     #[test]
@@ -1476,8 +1784,8 @@ mod tests {
             true,
             egui::Modifiers::SHIFT,
         )];
-        assert_eq!(nav_actions_from_events(&next), vec![Navigation::Series(1)]);
-        assert_eq!(nav_actions_from_events(&prev), vec![Navigation::Series(-1)]);
+        assert_eq!(parsed_viewer_events(&next), vec![ViewerEvent::Series(1)]);
+        assert_eq!(parsed_viewer_events(&prev), vec![ViewerEvent::Series(-1)]);
 
         // Physical position wins; extra modifiers are rejected; no-Shift is not
         // a series switch.
@@ -1488,8 +1796,8 @@ mod tests {
             egui::Modifiers::SHIFT,
         )];
         assert_eq!(
-            nav_actions_from_events(&physical),
-            vec![Navigation::Series(1)]
+            parsed_viewer_events(&physical),
+            vec![ViewerEvent::Series(1)]
         );
         for modifiers in [
             egui::Modifiers::NONE,
@@ -1502,22 +1810,22 @@ mod tests {
                 true,
                 modifiers,
             )];
-            assert!(nav_actions_from_events(&events).is_empty());
+            assert!(parsed_viewer_events(&events).is_empty());
         }
     }
 
     #[test]
     fn wheel_down_is_next_slice_and_wheel_up_is_previous() {
         assert_eq!(
-            nav_actions_from_events(&[wheel(-1.0, egui::Modifiers::NONE)]),
-            vec![Navigation::Slice(1)]
+            parsed_viewer_events(&[wheel(-1.0, egui::Modifiers::NONE)]),
+            vec![ViewerEvent::WheelSlice(1)]
         );
         assert_eq!(
-            nav_actions_from_events(&[wheel(1.0, egui::Modifiers::NONE)]),
-            vec![Navigation::Slice(-1)]
+            parsed_viewer_events(&[wheel(1.0, egui::Modifiers::NONE)]),
+            vec![ViewerEvent::WheelSlice(-1)]
         );
-        assert!(nav_actions_from_events(&[wheel(-1.0, egui::Modifiers::CTRL)]).is_empty());
-        assert!(nav_actions_from_events(&[wheel(0.0, egui::Modifiers::NONE)]).is_empty());
+        assert!(parsed_viewer_events(&[wheel(-1.0, egui::Modifiers::CTRL)]).is_empty());
+        assert!(parsed_viewer_events(&[wheel(0.0, egui::Modifiers::NONE)]).is_empty());
     }
 
     #[test]
@@ -1528,11 +1836,23 @@ mod tests {
             press(egui::Key::K, Some(egui::Key::K)),
         ];
         assert_eq!(
-            nav_actions_from_events(&events),
+            parsed_viewer_events(&events),
             vec![
-                Navigation::Slice(1),
-                Navigation::Slice(1),
-                Navigation::Slice(-1),
+                ViewerEvent::Press {
+                    key: ScrollKey::J,
+                    shift: false,
+                    blocked: false
+                },
+                ViewerEvent::Press {
+                    key: ScrollKey::J,
+                    shift: false,
+                    blocked: false
+                },
+                ViewerEvent::Press {
+                    key: ScrollKey::K,
+                    shift: false,
+                    blocked: false
+                },
             ]
         );
     }
@@ -1591,7 +1911,8 @@ mod tests {
             parse_args(args(&[])),
             CliArgs {
                 startup: Startup::Picker,
-                trace: false
+                trace: false,
+                scroll_trace: false
             }
         );
     }
@@ -1602,21 +1923,24 @@ mod tests {
             parse_args(args(&["--synthetic", "--startup-trace"])),
             CliArgs {
                 startup: Startup::Synthetic,
-                trace: true
+                trace: true,
+                scroll_trace: false
             }
         );
         assert_eq!(
             parse_args(args(&["--synthetic", "scan.dcm"])),
             CliArgs {
                 startup: Startup::Error("--synthetic не сочетается с путём"),
-                trace: false
+                trace: false,
+                scroll_trace: false
             }
         );
         assert_eq!(
             parse_args(args(&["--", "--synthetic"])),
             CliArgs {
                 startup: Startup::File(PathBuf::from("--synthetic")),
-                trace: false
+                trace: false,
+                scroll_trace: false
             }
         );
     }
@@ -1627,7 +1951,28 @@ mod tests {
             parse_args(args(&["--startup-trace", "scan.bin"])),
             CliArgs {
                 startup: Startup::File(PathBuf::from("scan.bin")),
-                trace: true
+                trace: true,
+                scroll_trace: false
+            }
+        );
+    }
+
+    #[test]
+    fn cli_scroll_trace_is_independent_of_startup_trace() {
+        assert_eq!(
+            parse_args(args(&["--scroll-trace", "scan.bin"])),
+            CliArgs {
+                startup: Startup::File(PathBuf::from("scan.bin")),
+                trace: false,
+                scroll_trace: true
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["--startup-trace", "--scroll-trace"])),
+            CliArgs {
+                startup: Startup::Picker,
+                trace: true,
+                scroll_trace: true
             }
         );
     }
@@ -1638,7 +1983,8 @@ mod tests {
             parse_args(args(&["--", "--startup-trace"])),
             CliArgs {
                 startup: Startup::File(PathBuf::from("--startup-trace")),
-                trace: false
+                trace: false,
+                scroll_trace: false
             }
         );
     }
@@ -1649,23 +1995,123 @@ mod tests {
             parse_args(args(&["--bogus"])),
             CliArgs {
                 startup: Startup::Error("Неизвестный флаг"),
-                trace: false
+                trace: false,
+                scroll_trace: false
             }
         );
         assert_eq!(
             parse_args(args(&["first.dcm", "second.dcm"])),
             CliArgs {
                 startup: Startup::Error("Лишние аргументы"),
-                trace: false
+                trace: false,
+                scroll_trace: false
             }
         );
         assert_eq!(
             parse_args(args(&["--startup-trace", "first.dcm", "--other"])),
             CliArgs {
                 startup: Startup::Error("Неизвестный флаг"),
-                trace: true
+                trace: true,
+                scroll_trace: false
             }
         );
+    }
+
+    fn directory_app(frames: usize) -> KddvApp {
+        use kddv_native::series::{Catalog, FrameRef, Series};
+
+        let catalog = Catalog {
+            series: vec![Series {
+                study_instance_uid: "study.1".into(),
+                series_instance_uid: "series.1".into(),
+                series_number: Some(1),
+                frames: (0..frames)
+                    .map(|index| FrameRef {
+                        path: PathBuf::from(format!("frame-{index}.dcm")),
+                        sop_instance_uid: format!("sop.{index}"),
+                        projection_mm: index as f64,
+                    })
+                    .collect(),
+            }],
+            skipped: 0,
+        };
+        KddvApp {
+            state: ViewState::Directory(DirectoryView {
+                session: Session::new(catalog),
+                shown: None,
+                skipped: 0,
+            }),
+            picker: PickerModel::new(PathBuf::from("/tmp")),
+            picker_fallback: None,
+            open_pool: None,
+            list_pool: None,
+            decode_worker: None,
+            generation: 0,
+            preset: WindowPreset::default(),
+            trace_start: None,
+            first_frame_logged: false,
+            scroll_to_selection: false,
+            animation_clock: Instant::now(),
+            loader_visual: None,
+            scroll: ScrollController::default(),
+            scroll_trace: ScrollTrace::new(true),
+        }
+    }
+
+    fn requested_position(app: &KddvApp) -> kddv_native::session::Position {
+        match &app.state {
+            ViewState::Directory(directory) => directory.session.requested_position(),
+            _ => panic!("not in a directory view"),
+        }
+    }
+
+    #[test]
+    fn press_and_release_in_one_frame_give_one_step_and_no_repeat() {
+        let mut app = directory_app(4);
+        let parsed = parsed_viewer_events(&[
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                true,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ]);
+        let (changed, owner) = app.process_viewer_events(&parsed, Duration::ZERO);
+        assert!(changed);
+        assert!(owner.is_some());
+        assert!(!app.scroll.is_active());
+        assert_eq!(requested_position(&app).slice, 1);
+        assert!(app.auto_scroll_step(Duration::ZERO).is_none());
+
+        app.sync_directory_now(Duration::ZERO, owner);
+        assert!(app.scroll_trace.flush().is_empty());
+        app.reset_scroll_abort(Duration::from_millis(5));
+        let summaries = app.scroll_trace.flush();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].steps, 1);
+    }
+
+    #[test]
+    fn boundary_hold_stops_without_repaint_timer() {
+        let mut app = directory_app(3);
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(10));
+        }
+        assert_eq!(requested_position(&app).slice, 2);
+        let parsed = parsed_viewer_events(&[press(egui::Key::J, Some(egui::Key::J))]);
+        let (changed, owner) = app.process_viewer_events(&parsed, Duration::ZERO);
+        assert!(!changed);
+        assert!(owner.is_none());
+        assert!(!app.scroll.is_active());
+        assert!(app.scroll.next_due().is_none());
+        assert!(app.auto_scroll_step(Duration::from_millis(100)).is_none());
+        assert_eq!(requested_position(&app).slice, 2);
     }
 
     #[test]
