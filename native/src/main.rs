@@ -2052,11 +2052,62 @@ fn draw_scroll_settings_modal(
 }
 
 fn help_modal_width(screen: egui::Rect) -> f32 {
-    (screen.width() - 24.0).clamp(260.0, 560.0)
+    (screen.width() - 48.0).clamp(200.0, 640.0)
 }
 
 fn help_modal_list_height(screen: egui::Rect) -> f32 {
-    (screen.height() - 150.0).max(72.0)
+    (screen.height() - 180.0).clamp(60.0, 580.0)
+}
+
+fn help_row(ui: &mut egui::Ui, action: &str, keys: &str, heading: bool) {
+    let width = ui.available_width();
+    let split = width * 0.63;
+    let font = if heading {
+        egui::TextStyle::Small
+    } else {
+        egui::TextStyle::Body
+    }
+    .resolve(ui.style());
+    let muted = egui::Color32::from_gray(165);
+    let left = if heading {
+        muted
+    } else {
+        egui::Color32::from_rgb(232, 240, 236)
+    };
+    let right = if heading { muted } else { LOADER_PRIMARY };
+    let action = ui.painter().layout(
+        action.to_owned(),
+        font.clone(),
+        left,
+        (split - 16.0).max(1.0),
+    );
+    let keys = ui.painter().layout(
+        keys.to_owned(),
+        font,
+        right,
+        (width - split - 16.0).max(1.0),
+    );
+    let height = action.size().y.max(keys.size().y) + 10.0;
+    let (row, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    if heading || response.hovered() {
+        painter.rect_filled(row, 3.0, primary_with_alpha(0.07));
+    }
+    painter.hline(
+        row.x_range(),
+        row.bottom(),
+        egui::Stroke::new(1.0, primary_with_alpha(0.12)),
+    );
+    painter.galley(
+        row.left_top() + egui::vec2(8.0, (height - action.size().y) / 2.0),
+        action,
+        left,
+    );
+    painter.galley(
+        row.left_top() + egui::vec2(split + 8.0, (height - keys.size().y) / 2.0),
+        keys,
+        right,
+    );
 }
 
 fn draw_help_modal(ctx: &egui::Context, dialog: &mut HelpDialog) -> HelpModalAction {
@@ -2155,6 +2206,8 @@ fn draw_help_modal(ctx: &egui::Context, dialog: &mut HelpDialog) -> HelpModalAct
             ui.add_space(4.0);
 
             let matches = help::filter(&dialog.query);
+            ui.spacing_mut().scroll.floating = true;
+            help_row(ui, "Действие", "Клавиши / мышь", true);
             let mut area = egui::ScrollArea::vertical()
                 .id_salt("kddv-help-list")
                 .max_height(max_list_height)
@@ -2169,6 +2222,7 @@ fn draw_help_modal(ctx: &egui::Context, dialog: &mut HelpDialog) -> HelpModalAct
                     ui.label("Ничего не найдено. Измените запрос.");
                     return;
                 }
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let mut current_section: Option<&str> = None;
                 for entry in matches {
                     if current_section != Some(entry.section) {
@@ -2183,18 +2237,7 @@ fn draw_help_modal(ctx: &egui::Context, dialog: &mut HelpDialog) -> HelpModalAct
                         );
                         current_section = Some(entry.section);
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(entry.action)
-                                .color(egui::Color32::from_rgb(232, 240, 236)),
-                        );
-                        ui.label(
-                            egui::RichText::new(entry.keys)
-                                .strong()
-                                .color(LOADER_PRIMARY),
-                        );
-                    });
-                    ui.add_space(2.0);
+                    help_row(ui, entry.action, entry.keys, false);
                 }
             });
         });
@@ -4752,6 +4795,24 @@ mod tests {
             app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(4), &ctx);
         assert!(!early.blocking);
         assert_eq!(app.picker.selected(), Some(1));
+    }
+
+    #[test]
+    fn help_table_uses_available_glyphs() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            ui.fonts_mut(|fonts| {
+                for entry in help::HELP_ENTRIES {
+                    for text in [entry.section, entry.action, entry.keys] {
+                        for c in text.chars() {
+                            assert!(fonts.has_glyph(&font, c), "Missing glyph {c} in {text}");
+                        }
+                    }
+                }
+            });
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

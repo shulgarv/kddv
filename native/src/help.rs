@@ -20,7 +20,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_PICKER,
         action: "Переместить выделение в списке",
-        keys: "J / ↓ — вниз · K / ↑ — вверх",
+        keys: "J / Вниз, K / Вверх",
         keywords: "выбор файлов папка список picker navigation выделение стрелки down up j k",
     },
     HelpEntry {
@@ -57,13 +57,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Следующий срез (увеличить номер)",
-        keys: "K / ↓",
+        keys: "K / Вниз",
         keywords: "серия серии срезы следующий вперёд срез slice next k down",
     },
     HelpEntry {
         section: SECTION_SERIES,
         action: "Предыдущий срез (уменьшить номер)",
-        keys: "J / ↑",
+        keys: "J / Вверх",
         keywords: "серия серии срезы предыдущий назад срез slice previous j up",
     },
     HelpEntry {
@@ -80,33 +80,33 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Следующая серия с первого среза (физическая клавиша . — Ю на русской раскладке)",
+        action: "Следующая серия с первого среза (Ю)",
         keys: "Shift+.",
         keywords: "серия серии следующая next series shift+. shift period точка ю реконструкция",
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Предыдущая серия с первого среза (физическая клавиша , — Б на русской раскладке)",
+        action: "Предыдущая серия с первого среза (Б)",
         keys: "Shift+,",
         keywords: "серия серии предыдущая previous series shift+, shift comma запятая б реконструкция",
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Обе реконструкции: войти в общую папку и нажать 2 — обе серии одного исследования; переключать Shift+. (следующая) и Shift+, (предыдущая), всегда с первого среза. Физические . и , (Ю и Б на русской раскладке), не W/C; сейчас видна одна серия.",
-        keys: "2 → Shift+. / Shift+,",
+        action: "Обе реконструкции: открыть общую папку и переключать серии по одной",
+        keys: "2, затем Shift+. / Shift+,",
         keywords: "серия серии реконструкция реконструкции обе реконструкции общая папка следующая предыдущая с первого среза физические клавиши ю б shift+. shift+, series reconstruction одна серия",
     },
     // Масштаб и перемещение
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Удерживая Z, приблизить изображение (якорь — центр)",
-        keys: "Z + J / ↓",
+        keys: "Z + J / Вниз",
         keywords: "зум zoom масштаб приблизить увеличить zoom in z j down",
     },
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Удерживая Z, отдалить изображение (якорь — центр)",
-        keys: "Z + K / ↑",
+        keys: "Z + K / Вверх",
         keywords: "зум zoom масштаб отдалить уменьшить zoom out z k up",
     },
     HelpEntry {
@@ -118,7 +118,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Отдалить без Z (удержание повторяется)",
-        keys: "−",
+        keys: "-",
         keywords: "зум zoom масштаб отдалить zoom out минус minus",
     },
     HelpEntry {
@@ -148,13 +148,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Инверсия клавиатурного панорамирования Ctrl+H/J/K/L",
-        keys: "F12 → Инвертировать Ctrl+H/J/K/L",
+        keys: "F12",
         keywords: "инверсия инвертировать панорамирование pan invert ctrl h j k l настройки f12",
     },
     HelpEntry {
         section: SECTION_ZOOM,
-        action: "ПКМ-перетаскивание: вверх приближает, вниз отдаляет вокруг точки начала; 100 логических точек = 0,9, независимо от шага клавиатурного зума",
-        keys: "ПКМ",
+        action: "Зум относительно курсора: вверх ближе, вниз дальше",
+        keys: "Тянуть ПКМ",
         keywords: "мышь пкм правая кнопка zoom зум drag перетаскивание right mouse drag",
     },
     HelpEntry {
@@ -166,13 +166,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Вернуть вписывание и центр",
-        keys: "Двойной щелчок средней кнопкой",
+        keys: "Двойной клик СКМ",
         keywords: "вписывание сброс камеры fit reset центр middle double click двойной",
     },
     HelpEntry {
         section: SECTION_ZOOM,
-        action: "Шаг клавиатурного зума",
-        keys: "F12 → Шаг зума 1–10% (по умолчанию 2%)",
+        action: "Шаг клавиатурного зума (1-10%, обычно 2%)",
+        keys: "F12",
         keywords: "шаг зума настройки f12 zoom step процент масштаб",
     },
     // Окна W/C
@@ -215,7 +215,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_GENERAL,
-        action: "Закрыть справку или настройки; вне модального окна — закрыть приложение",
+        action: "Закрыть диалог или выйти из приложения",
         keys: "Esc",
         keywords: "закрыть отмена escape esc help settings exit",
     },
@@ -239,13 +239,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_GENERAL,
-        action: "Удержание нескольких клавиш: последнее нажатие побеждает; после отпускания активной ранее зажатая возобновляется через один интервал без стартовой паузы; смена режима Z/Ctrl сбрасывает старый жест",
+        action: "Последняя зажатая клавиша активна. Отпустите её для возврата к предыдущей.",
         keys: "J / K / Z / Ctrl",
         keywords: "удержание перекрытие возобновление repeat overlap hold last press зажатая",
     },
     HelpEntry {
         section: SECTION_GENERAL,
-        action: "Справка доступна в выборе исследования, просмотре и на экране ошибки; во время импорта не открывается. F1, Esc или крестик закрывают только справку",
+        action: "Закрыть справку",
         keys: "F1",
         keywords: "справка f1 help доступность ошибка импорт закрыть",
     },
