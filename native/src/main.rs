@@ -401,6 +401,7 @@ struct KddvApp {
     generation: u64,
     preset: WindowPreset,
     trace_start: Option<Instant>,
+    show_info: bool,
     first_frame_logged: bool,
     scroll_to_selection: bool,
     animation_clock: Instant,
@@ -451,6 +452,7 @@ impl KddvApp {
             generation: 0,
             preset: WindowPreset::default(),
             trace_start,
+            show_info: true,
             first_frame_logged: false,
             scroll_to_selection: false,
             animation_clock: Instant::now(),
@@ -739,6 +741,12 @@ impl KddvApp {
                     self.state,
                     ViewState::Synthetic(_) | ViewState::Image(_) | ViewState::Directory(_)
                 ) {
+                    if events.iter().any(|event| matches!(event,
+                        egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers }
+                        if modifiers.is_none() && physical_key.unwrap_or(*key) == egui::Key::I
+                    )) {
+                        self.show_info = !self.show_info;
+                    }
                     let viewer_events = parsed_viewer_events(events);
                     let (changed, owner) = self.process_viewer_events(&viewer_events, now);
                     if changed && matches!(self.state, ViewState::Directory(_)) {
@@ -1885,6 +1893,18 @@ fn active_loader<'a>(
     visual.as_mut()
 }
 
+fn draw_info(ui: &mut egui::Ui, view: &LoadedView, prefix: Option<&str>) {
+    let image = view.frame.image();
+    ui.horizontal_wrapped(|ui| {
+        if let Some(prefix) = prefix {
+            ui.label(prefix);
+        }
+        ui.label(format!("W/C {}", view.frame.preset().label()));
+        ui.label(format!("{}×{}", image.columns(), image.rows()));
+    });
+    ui.add_space(6.0);
+}
+
 fn change_study_button(ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
     if ui.button("Сменить исследование (F5)").clicked() {
         actions.push(UiAction::ResetToPicker);
@@ -2309,26 +2329,14 @@ impl eframe::App for KddvApp {
                 ViewState::Picker => {
                     draw_picker(ui, &self.picker, scroll_to_selection, &mut ui_actions);
                 }
-                ViewState::Synthetic(view) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("SYNTHETIC").strong());
-                        ui.label(format!("W/C {}", view.frame.preset().label()));
-                        change_study_button(ui, &mut ui_actions);
-                    });
-                    ui.add_space(6.0);
-                    let drawn = draw_image(ui, view, &camera, show_zoom_frame);
-                    showed_image = drawn.showed;
-                    drawn_geometry = drawn.geometry;
-                }
-                ViewState::Image(view) => {
-                    let image = view.frame.image();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("CT").strong());
-                        ui.label(format!("{}×{}", image.columns(), image.rows()));
-                        ui.label(format!("W/C {}", view.frame.preset().label()));
-                        change_study_button(ui, &mut ui_actions);
-                    });
-                    ui.add_space(6.0);
+                ViewState::Synthetic(view) | ViewState::Image(view) => {
+                    if self.show_info {
+                        draw_info(
+                            ui,
+                            view,
+                            matches!(self.state, ViewState::Synthetic(_)).then_some("SYNTHETIC"),
+                        );
+                    }
                     let drawn = draw_image(ui, view, &camera, show_zoom_frame);
                     showed_image = drawn.showed;
                     drawn_geometry = drawn.geometry;
@@ -2337,27 +2345,19 @@ impl eframe::App for KddvApp {
                     let series_count = directory.session.series_count();
                     if let (Some(view), Some(shown)) = (&directory.shown, directory.session.shown())
                     {
-                        let image = view.frame.image();
-                        let slice_count =
-                            directory.session.series_frame_count(shown.position.series);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("CT").strong());
-                            ui.label(format!(
-                                "Series {}/{} · Slice {}/{}",
+                        if self.show_info {
+                            let position = format!(
+                                "Серия {}/{} · Срез {}/{}",
                                 shown.position.series + 1,
                                 series_count,
                                 shown.position.slice + 1,
-                                slice_count
-                            ));
-                            ui.label(format!("{}×{}", image.columns(), image.rows()));
-                            ui.label(format!("W/C {}", view.frame.preset().label()));
-                            ui.label(format!("Пропущено: {}", directory.skipped));
-                            if directory.session.is_loading() {
-                                ui.label("Загрузка...");
-                            }
-                            change_study_button(ui, &mut ui_actions);
-                        });
-                        ui.add_space(6.0);
+                                directory.session.series_frame_count(shown.position.series)
+                            );
+                            draw_info(ui, view, Some(&position));
+                        }
+                        if let Some(message) = directory.session.error_message() {
+                            ui.label(message);
+                        }
                         let drawn = draw_image(ui, view, &camera, show_zoom_frame);
                         showed_image = drawn.showed;
                         drawn_geometry = drawn.geometry;
@@ -3027,6 +3027,7 @@ mod tests {
             generation: 0,
             preset: WindowPreset::default(),
             trace_start: None,
+            show_info: true,
             first_frame_logged: false,
             scroll_to_selection: false,
             animation_clock: Instant::now(),
@@ -3253,6 +3254,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn info_toggle_uses_physical_i_only_once_and_respects_settings() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(16);
+        let toggle = [press(egui::Key::A, Some(egui::Key::I))];
+        assert!(app.show_info);
+        app.process_early_input(&toggle, ms(0), &ctx);
+        assert!(!app.show_info);
+        app.process_early_input(&[repeat_key_event(egui::Key::I, None)], ms(1), &ctx);
+        assert!(!app.show_info);
+        app.process_early_input(&[press(egui::Key::I, None)], ms(2), &ctx);
+        assert!(app.show_info);
+        app.open_scroll_settings(ms(3));
+        app.process_early_input(&toggle, ms(4), &ctx);
+        assert!(app.show_info);
     }
 
     #[test]
