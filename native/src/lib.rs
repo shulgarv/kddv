@@ -1,5 +1,7 @@
 //! Display transforms independent of the window toolkit and DICOM decoder.
 
+pub mod frame;
+
 /// DICOM PS3.3 C.11.2.1.2 LINEAR window for MONOCHROME2, 8-bit output.
 /// Input is a finite modality value (for CT, HU after rescale), not a stored pixel.
 #[derive(Clone, Copy, Debug)]
