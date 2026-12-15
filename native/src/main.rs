@@ -160,7 +160,13 @@ impl KddvApp {
             return;
         };
 
+        let max_side = ctx.input(|input| input.max_texture_side);
         match result {
+            Ok(image) if !fits_texture(image.columns(), image.rows(), max_side) => {
+                self.state = ViewState::Error {
+                    message: "Image exceeds GPU texture size limit",
+                };
+            }
             Ok(image) => {
                 let frame = FrameState::from_image(image);
                 let texture =
@@ -174,6 +180,11 @@ impl KddvApp {
             }
         }
     }
+}
+
+// The decoder's pixel budget does not bound either GPU texture dimension.
+fn fits_texture(columns: usize, rows: usize, max_side: usize) -> bool {
+    columns <= max_side && rows <= max_side
 }
 
 fn gray_image(frame: &FrameState) -> egui::ColorImage {
@@ -359,6 +370,13 @@ mod tests {
 
     fn press(key: egui::Key, physical_key: Option<egui::Key>) -> egui::Event {
         key_event(key, physical_key, true, egui::Modifiers::NONE)
+    }
+
+    #[test]
+    fn texture_limit_applies_to_each_side() {
+        assert!(fits_texture(8192, 2, 8192));
+        assert!(!fits_texture(32768, 2, 8192));
+        assert!(!fits_texture(2, 32768, 8192));
     }
 
     fn args(values: &[&str]) -> Vec<OsString> {
