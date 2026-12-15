@@ -2,11 +2,12 @@
 //! file decoding, with generation-based staleness checks.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, LoadError};
 use crate::frame::Image;
+use crate::loader::lit_count;
 use crate::pool::{JobFn, LatestPool};
 use crate::series::{self, Catalog};
 
@@ -30,8 +31,88 @@ pub enum OpenResult {
     Cancelled,
 }
 
+/// Compact progress of the current open attempt. Generations prevent late
+/// updates from an older open (A) from touching a newer one (B).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenProgressSnapshot {
+    pub generation: u64,
+    pub total: Option<usize>,
+    pub done: usize,
+}
+
+pub struct OpenProgress {
+    state: Mutex<OpenProgressSnapshot>,
+}
+
+impl OpenProgress {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(OpenProgressSnapshot::default()),
+        }
+    }
+
+    pub fn reset(&self, generation: u64) {
+        *self.state.lock().expect("progress lock") = OpenProgressSnapshot {
+            generation,
+            total: None,
+            done: 0,
+        };
+    }
+
+    /// Publish a known file count. Returns true when the indicator should
+    /// leave the wave for the counted progress state.
+    pub fn set_total(&self, generation: u64, total: usize) -> bool {
+        let mut state = self.state.lock().expect("progress lock");
+        if state.generation != generation {
+            return false;
+        }
+        state.total = Some(total);
+        state.done = 0;
+        total > 0
+    }
+
+    /// Count one processed header, including skipped files. Returns true only
+    /// when the rounded lit key count changed, so the UI is woken at key
+    /// boundaries rather than once per file.
+    pub fn advance(&self, generation: u64) -> bool {
+        let mut state = self.state.lock().expect("progress lock");
+        if state.generation != generation {
+            return false;
+        }
+        let Some(total) = state.total else {
+            return false;
+        };
+        let before = lit_count(Some(total), state.done);
+        state.done = state.done.saturating_add(1).min(total);
+        let after = lit_count(Some(total), state.done);
+        after != before
+    }
+
+    pub fn snapshot(&self) -> OpenProgressSnapshot {
+        *self.state.lock().expect("progress lock")
+    }
+}
+
+impl Default for OpenProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Classify and open a path, checking cancellation before publication.
 pub fn open_path(path: &Path, cancel: &CancelFlag) -> OpenResult {
+    let progress = OpenProgress::new();
+    progress.reset(0);
+    open_path_with_progress(path, 0, &progress, &|| {}, cancel)
+}
+
+fn open_path_with_progress(
+    path: &Path,
+    generation: u64,
+    progress: &OpenProgress,
+    notify: &dyn Fn(),
+    cancel: &CancelFlag,
+) -> OpenResult {
     if cancel.is_cancelled() {
         return OpenResult::Cancelled;
     }
@@ -46,7 +127,20 @@ pub fn open_path(path: &Path, cancel: &CancelFlag) -> OpenResult {
             }
             LoadedTarget::File(image)
         }
-        Ok(metadata) if metadata.is_dir() => match series::index_directory_with(path, cancel) {
+        Ok(metadata) if metadata.is_dir() => match series::index_directory_with_progress(
+            path,
+            cancel,
+            |total| {
+                if progress.set_total(generation, total) {
+                    notify();
+                }
+            },
+            || {
+                if progress.advance(generation) {
+                    notify();
+                }
+            },
+        ) {
             Ok(Some(catalog)) => LoadedTarget::Directory(Ok(catalog)),
             Ok(None) => return OpenResult::Cancelled,
             Err(error) => LoadedTarget::Directory(Err(error)),
@@ -59,36 +153,71 @@ pub fn open_path(path: &Path, cancel: &CancelFlag) -> OpenResult {
     OpenResult::Ready(result)
 }
 
+struct OpenRequest {
+    generation: u64,
+    path: PathBuf,
+}
+
 /// Persistent bounded pool for opening studies. Repeated F5/open requests
 /// cancel older work instead of spawning new threads.
 pub struct OpenPool {
-    pool: LatestPool<PathBuf, LoadedTarget>,
+    pool: LatestPool<OpenRequest, LoadedTarget>,
+    progress: Arc<OpenProgress>,
 }
 
 impl OpenPool {
     pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
-        Self::spawn_with_prefix("kddv-open", wake, |path, cancel| open_path(path, cancel))
+        Self::spawn_with_prefix(
+            "kddv-open",
+            wake,
+            |path, generation, progress, notify, cancel| {
+                open_path_with_progress(path, generation, progress, notify, cancel)
+            },
+        )
     }
 
     fn spawn_with_prefix(
         prefix: &str,
         wake: impl Fn() + Send + Sync + 'static,
-        opener: impl Fn(&Path, &CancelFlag) -> OpenResult + Send + Sync + 'static,
+        opener: impl Fn(&Path, u64, &OpenProgress, &dyn Fn(), &CancelFlag) -> OpenResult
+            + Send
+            + Sync
+            + 'static,
     ) -> Option<Self> {
-        let job: JobFn<PathBuf, LoadedTarget> =
-            Arc::new(move |path, cancel| match opener(path, cancel) {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let job_wake = Arc::clone(&wake);
+        let progress = Arc::new(OpenProgress::new());
+        let job_progress = Arc::clone(&progress);
+        let job: JobFn<OpenRequest, LoadedTarget> = Arc::new(move |request, cancel| {
+            let notify = || job_wake();
+            match opener(
+                &request.path,
+                request.generation,
+                &job_progress,
+                &notify,
+                cancel,
+            ) {
                 OpenResult::Ready(target) => Some(target),
                 OpenResult::Cancelled => None,
-            });
-        LatestPool::spawn(prefix, 2, wake, job).map(|pool| Self { pool })
+            }
+        });
+        let pool_wake = Arc::clone(&wake);
+        LatestPool::spawn(prefix, 2, move || pool_wake(), job).map(|pool| Self { pool, progress })
     }
 
     pub fn submit(&self, generation: u64, path: PathBuf) {
-        self.pool.submit(generation, path);
+        self.progress.reset(generation);
+        self.pool
+            .submit(generation, OpenRequest { generation, path });
     }
 
     pub fn reset(&self, generation: u64) {
+        self.progress.reset(generation);
         self.pool.reset(generation);
+    }
+
+    pub fn progress(&self) -> OpenProgressSnapshot {
+        self.progress.snapshot()
     }
 
     pub fn take_result(&self) -> Option<OpenOutcome> {
@@ -135,7 +264,7 @@ mod tests {
             let pool = OpenPool::spawn_with_prefix(
                 "kddv-stub-open",
                 || {},
-                move |path, cancel| {
+                move |path, _generation, _progress, _notify, cancel| {
                     if path == Path::new("A") {
                         if let Some(sender) = opened.started.lock().unwrap().as_ref() {
                             let _ = sender.send(());
@@ -200,6 +329,131 @@ mod tests {
             }
         }
         count
+    }
+
+    #[test]
+    fn late_progress_from_cancelled_open_does_not_affect_new_open() {
+        struct Gate {
+            started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Mutex<bool>,
+            condvar: Condvar,
+        }
+        let gate = Arc::new(Gate {
+            started: Mutex::new(None),
+            release: Mutex::new(false),
+            condvar: Condvar::new(),
+        });
+        let opened = Arc::clone(&gate);
+        let pool = OpenPool::spawn_with_prefix(
+            "kddv-stub-progress",
+            || {},
+            move |path, generation, progress, _notify, cancel| {
+                if path == Path::new("A") {
+                    progress.set_total(generation, 10);
+                    progress.advance(generation);
+                    if let Some(sender) = opened.started.lock().unwrap().as_ref() {
+                        let _ = sender.send(());
+                    }
+                    let mut release = opened.release.lock().unwrap();
+                    while !*release && !cancel.is_cancelled() {
+                        release = opened.condvar.wait(release).unwrap();
+                    }
+                    drop(release);
+                    progress.set_total(generation, 99);
+                    progress.advance(generation);
+                    OpenResult::Ready(LoadedTarget::Failed(LoadError::Io))
+                } else {
+                    progress.set_total(generation, 2);
+                    progress.advance(generation);
+                    OpenResult::Ready(LoadedTarget::File(Ok(one_pixel_image())))
+                }
+            },
+        )
+        .expect("spawn open pool");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        *gate.started.lock().unwrap() = Some(started_tx);
+        pool.submit(1, PathBuf::from("A"));
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+        assert_eq!(
+            pool.progress(),
+            OpenProgressSnapshot {
+                generation: 1,
+                total: Some(10),
+                done: 1,
+            }
+        );
+
+        pool.submit(2, PathBuf::from("B"));
+        let mut result = None;
+        wait_for(|| {
+            if let Some(outcome) = pool.take_result() {
+                result = Some(outcome);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(result.unwrap().generation, 2);
+        let after_b = pool.progress();
+        assert_eq!(after_b.generation, 2);
+        assert_eq!(after_b.total, Some(2));
+        assert_eq!(after_b.done, 1);
+
+        *gate.release.lock().unwrap() = true;
+        gate.condvar.notify_all();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(pool.progress(), after_b);
+        assert!(pool.take_result().is_none());
+    }
+
+    #[test]
+    fn progress_reset_ignores_late_updates_from_older_generation() {
+        let progress = OpenProgress::new();
+        progress.reset(1);
+        assert!(progress.set_total(1, 4));
+        for _ in 0..3 {
+            progress.advance(1);
+        }
+        assert_eq!(
+            progress.snapshot(),
+            OpenProgressSnapshot {
+                generation: 1,
+                total: Some(4),
+                done: 3,
+            }
+        );
+
+        progress.reset(2);
+        assert_eq!(
+            progress.snapshot(),
+            OpenProgressSnapshot {
+                generation: 2,
+                total: None,
+                done: 0,
+            }
+        );
+        assert!(!progress.set_total(1, 10));
+        assert!(!progress.advance(1));
+        assert_eq!(
+            progress.snapshot(),
+            OpenProgressSnapshot {
+                generation: 2,
+                total: None,
+                done: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn progress_notifies_only_when_lit_key_count_changes() {
+        let progress = OpenProgress::new();
+        progress.reset(1);
+        progress.set_total(1, 100);
+        // 42 * 1 / 100 rounds to 0; the first key lights at 2/100.
+        assert!(!progress.advance(1));
+        assert!(progress.advance(1));
+        assert_eq!(progress.snapshot().done, 2);
     }
 
     #[cfg(target_os = "linux")]

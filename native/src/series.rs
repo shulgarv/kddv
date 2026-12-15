@@ -333,6 +333,37 @@ where
         .unwrap_or_default()
 }
 
+/// Recursively index regular files in a directory without following symlinks,
+/// reporting the number of files once discovered and one callback per file
+/// after its header was processed (including skipped files). Files are read
+/// only up to (excluding) PixelData. Returns `Ok(None)` when cancelled before
+/// publication.
+pub fn index_directory_with_progress<F, G>(
+    root: &Path,
+    cancel: &CancelFlag,
+    on_total: F,
+    mut on_file: G,
+) -> Result<Option<Catalog>, LoadError>
+where
+    F: FnOnce(usize),
+    G: FnMut(),
+{
+    let cancelled = || cancel.is_cancelled();
+    let Some(files) = collect_files_with(root, &cancelled)? else {
+        return Ok(None);
+    };
+    on_total(files.len());
+    index_files_with_cancellable(
+        &files,
+        |path| {
+            let header = dicom::load_header(path);
+            on_file();
+            header
+        },
+        &cancelled,
+    )
+}
+
 /// Recursively index regular files in a directory without following symlinks.
 /// Files are read only up to (excluding) PixelData. Returns `Ok(None)` when
 /// cancelled before publication.
@@ -340,11 +371,7 @@ pub fn index_directory_with(
     root: &Path,
     cancel: &CancelFlag,
 ) -> Result<Option<Catalog>, LoadError> {
-    let cancelled = || cancel.is_cancelled();
-    let Some(files) = collect_files_with(root, &cancelled)? else {
-        return Ok(None);
-    };
-    index_files_with_cancellable(&files, dicom::load_header, &cancelled)
+    index_directory_with_progress(root, cancel, |_| {}, || {})
 }
 
 /// Non-cancellable wrapper kept for existing callers and tests.
@@ -948,6 +975,48 @@ mod tests {
         assert!(invalid.is_empty());
         assert_eq!(invalid.skipped, 1);
         assert_eq!(NO_SERIES_MESSAGE, "Нет доступных серий");
+    }
+
+    #[test]
+    fn progress_reports_total_and_counts_skipped_files() {
+        let temp = TempDir::new("progress-skipped");
+        for index in 0..3 {
+            std::fs::write(temp.0.join(format!("bad-{index}.dcm")), b"not dicom").unwrap();
+        }
+        let cancel = CancelFlag::new();
+        let mut total = None;
+        let mut done = 0usize;
+        let catalog = index_directory_with_progress(
+            &temp.0,
+            &cancel,
+            |count| total = Some(count),
+            || done += 1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(total, Some(3));
+        assert_eq!(done, 3, "skipped headers still count as processed");
+        assert!(catalog.is_empty());
+        assert_eq!(catalog.skipped, 3);
+    }
+
+    #[test]
+    fn progress_empty_directory_sets_zero_total_and_no_file_callbacks() {
+        let temp = TempDir::new("progress-empty");
+        let cancel = CancelFlag::new();
+        let mut total = None;
+        let mut done = 0usize;
+        let catalog = index_directory_with_progress(
+            &temp.0,
+            &cancel,
+            |count| total = Some(count),
+            || done += 1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(total, Some(0));
+        assert_eq!(done, 0);
+        assert!(catalog.is_empty());
     }
 
     #[test]

@@ -1,12 +1,13 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use kddv_native::dicom::{self, LoadError};
 use kddv_native::frame::{FrameState, WindowPreset};
-use kddv_native::open::{LoadedTarget, OpenPool};
+use kddv_native::loader::{self, LoadingVisual};
+use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
@@ -14,6 +15,10 @@ use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, Response
 const WINDOW_TITLE: &str = "KDDV Native";
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(20, 20, 22);
 const PICKER_BUTTON_BG: egui::Color32 = egui::Color32::from_rgb(46, 52, 64);
+// `--background: 160 25% 6%` and `--primary: 150 52% 67%` from kddv-theme.css.
+const LOADER_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(11, 19, 17);
+const LOADER_PRIMARY: egui::Color32 = egui::Color32::from_rgb(127, 215, 171);
+const LOADER_REPAINT: Duration = Duration::from_millis(33);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Startup {
@@ -265,6 +270,8 @@ struct KddvApp {
     trace_start: Option<Instant>,
     first_frame_logged: bool,
     scroll_to_selection: bool,
+    animation_clock: Instant,
+    loader_visual: Option<LoadingVisual>,
 }
 
 impl KddvApp {
@@ -298,6 +305,8 @@ impl KddvApp {
             trace_start,
             first_frame_logged: false,
             scroll_to_selection: false,
+            animation_clock: Instant::now(),
+            loader_visual: None,
         };
 
         match startup {
@@ -360,6 +369,7 @@ impl KddvApp {
             worker.reset(self.generation);
         }
         self.state = ViewState::Picker;
+        self.loader_visual = None;
         self.ensure_picker_listing();
         ctx.request_repaint();
     }
@@ -372,6 +382,7 @@ impl KddvApp {
         }
         if let Some(pool) = &self.open_pool {
             pool.submit(generation, path);
+            self.loader_visual = None;
             self.state = ViewState::Loading;
         } else {
             self.state = ViewState::Error {
@@ -667,6 +678,106 @@ fn draw_image(ui: &mut egui::Ui, view: &LoadedView) -> bool {
         egui::Color32::WHITE,
     );
     true
+}
+
+fn primary_with_alpha(opacity: f32) -> egui::Color32 {
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(
+        LOADER_PRIMARY.r(),
+        LOADER_PRIMARY.g(),
+        LOADER_PRIMARY.b(),
+        alpha,
+    )
+}
+
+fn draw_loading_mark(
+    painter: &egui::Painter,
+    area: egui::Rect,
+    visual: &mut LoadingVisual,
+    snapshot: OpenProgressSnapshot,
+    now: f64,
+) {
+    visual.update(snapshot.total, snapshot.done, now);
+    let pad = 8.0;
+    let max_scale = loader::LOGICAL_WIDTH / loader::VIEWBOX_WIDTH;
+    let available_w = (area.width() - 2.0 * pad).max(0.0);
+    let available_h = (area.height() - 2.0 * pad).max(0.0);
+    let scale = max_scale
+        .min(available_w / loader::VIEWBOX_WIDTH)
+        .min(available_h / loader::VIEWBOX_HEIGHT);
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+
+    let mark_size = egui::vec2(
+        loader::VIEWBOX_WIDTH * scale,
+        loader::VIEWBOX_HEIGHT * scale,
+    );
+    let origin = egui::pos2(
+        area.center().x - mark_size.x * 0.5,
+        area.center().y - mark_size.y * 0.5,
+    );
+    let frame = loader::FRAME;
+    let frame_rect = egui::Rect::from_min_size(
+        origin + egui::vec2(frame.x * scale, frame.y * scale),
+        egui::vec2(frame.width * scale, frame.height * scale),
+    );
+    painter.rect_stroke(
+        frame_rect,
+        frame.radius * scale,
+        egui::Stroke::new(
+            loader::FRAME_STROKE_WIDTH * scale,
+            primary_with_alpha(loader::FRAME_STROKE_OPACITY),
+        ),
+        egui::StrokeKind::Middle,
+    );
+    for (index, key) in loader::KEYS.iter().enumerate() {
+        let rect = egui::Rect::from_min_size(
+            origin + egui::vec2(key.x * scale, key.y * scale),
+            egui::vec2(key.width * scale, key.height * scale),
+        );
+        painter.rect_filled(
+            rect,
+            loader::KEY_RADIUS * scale,
+            primary_with_alpha(visual.opacity(index, now)),
+        );
+    }
+}
+
+fn draw_loading_screen(
+    ui: &mut egui::Ui,
+    snapshot: OpenProgressSnapshot,
+    visual_slot: &mut Option<LoadingVisual>,
+    now: f64,
+    actions: &mut Vec<UiAction>,
+) -> bool {
+    let full = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(full, 0.0, LOADER_BACKGROUND);
+    ui.horizontal_wrapped(|ui| {
+        change_study_button(ui, actions);
+    });
+    let (area, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+    let visual = visual_slot.get_or_insert_with(|| LoadingVisual::new(now));
+    draw_loading_mark(ui.painter(), area, visual, snapshot, now);
+    visual.is_animating(now)
+}
+
+fn directory_shows_loader(has_shown: bool, has_error: bool) -> bool {
+    !has_shown && !has_error
+}
+
+fn loading_indicator_needed(state: &ViewState) -> bool {
+    match state {
+        ViewState::Loading => true,
+        ViewState::Directory(directory) => directory_shows_loader(
+            directory.shown.is_some(),
+            directory.session.error_message().is_some(),
+        ),
+        ViewState::Picker
+        | ViewState::Synthetic(_)
+        | ViewState::Image(_)
+        | ViewState::Error { .. } => false,
+    }
 }
 
 fn change_study_button(ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
@@ -1002,6 +1113,22 @@ impl eframe::App for KddvApp {
         self.poll_open(&ctx);
         self.poll_decode(&ctx);
 
+        let loader_needed = loading_indicator_needed(&self.state);
+        if !loader_needed {
+            self.loader_visual = None;
+        }
+        let mut loader_visual = if loader_needed {
+            self.loader_visual.take()
+        } else {
+            None
+        };
+        let progress_snapshot = self
+            .open_pool
+            .as_ref()
+            .map_or_else(OpenProgressSnapshot::default, |pool| pool.progress());
+        let now = self.animation_clock.elapsed().as_secs_f64();
+        let mut loader_animating = false;
+
         let mut ui_actions: Vec<UiAction> = Vec::new();
         let rendered_picker = matches!(self.state, ViewState::Picker);
         let scroll_to_selection = self.scroll_to_selection;
@@ -1066,20 +1193,23 @@ impl eframe::App for KddvApp {
                             change_study_button(ui, &mut ui_actions);
                         });
                     } else {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("CT").strong());
-                            ui.label(format!("Пропущено: {}", directory.skipped));
-                            change_study_button(ui, &mut ui_actions);
-                        });
-                        ui.add_space(6.0);
-                        ui.label("Загрузка...");
+                        loader_animating = draw_loading_screen(
+                            ui,
+                            progress_snapshot,
+                            &mut loader_visual,
+                            now,
+                            &mut ui_actions,
+                        );
                     }
                 }
                 ViewState::Loading => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Загрузка...");
-                        change_study_button(ui, &mut ui_actions);
-                    });
+                    loader_animating = draw_loading_screen(
+                        ui,
+                        progress_snapshot,
+                        &mut loader_visual,
+                        now,
+                        &mut ui_actions,
+                    );
                 }
                 ViewState::Error { message, skipped } => {
                     ui.horizontal_wrapped(|ui| {
@@ -1098,6 +1228,14 @@ impl eframe::App for KddvApp {
         }
         for action in ui_actions {
             self.apply_ui_action(action, &ctx);
+        }
+        if loading_indicator_needed(&self.state) {
+            self.loader_visual = loader_visual;
+        } else {
+            self.loader_visual = None;
+        }
+        if loader_animating && loading_indicator_needed(&self.state) {
+            ctx.request_repaint_after(LOADER_REPAINT);
         }
 
         if showed_image && !self.first_frame_logged {
@@ -1533,5 +1671,68 @@ mod tests {
                 trace: true
             }
         );
+    }
+
+    #[test]
+    fn loading_mark_only_appears_while_waiting_for_first_frame() {
+        use kddv_native::series::{Catalog, FrameRef, Series};
+
+        assert!(loading_indicator_needed(&ViewState::Loading));
+        assert!(!loading_indicator_needed(&ViewState::Picker));
+        assert!(!loading_indicator_needed(&ViewState::Error {
+            message: LoadError::Io.message(),
+            skipped: None,
+        }));
+        assert!(directory_shows_loader(false, false));
+        // Navigation over an already shown frame and a decode error must not
+        // bring the mark back or replace visible pixels.
+        assert!(!directory_shows_loader(true, false));
+        assert!(!directory_shows_loader(false, true));
+        assert!(!directory_shows_loader(true, true));
+
+        // Directory before the first decoded frame shows the mark.
+        let empty_directory = DirectoryView {
+            session: Session::new(Catalog::default()),
+            shown: None,
+            skipped: 0,
+        };
+        assert!(loading_indicator_needed(&ViewState::Directory(
+            empty_directory
+        )));
+
+        // Error returned by the first decode hides the mark.
+        let catalog = Catalog {
+            series: vec![Series {
+                study_instance_uid: "study.1".into(),
+                series_instance_uid: "series.1".into(),
+                series_number: None,
+                frames: vec![FrameRef {
+                    path: PathBuf::from("frame.dcm"),
+                    sop_instance_uid: "sop.1".into(),
+                    projection_mm: 0.0,
+                }],
+            }],
+            skipped: 0,
+        };
+        let mut session = Session::new(catalog);
+        let request = session.sync().expect("initial decode request");
+        let outcome = session.handle_response(
+            DecodeResponse {
+                generation: request.generation,
+                id: request.id,
+                result: Err(LoadError::Corrupt),
+            },
+            8192,
+        );
+        assert!(matches!(outcome, ResponseOutcome::Failed { .. }));
+        assert!(session.error_message().is_some());
+        let failed_directory = DirectoryView {
+            session,
+            shown: None,
+            skipped: 0,
+        };
+        assert!(!loading_indicator_needed(&ViewState::Directory(
+            failed_directory
+        )));
     }
 }

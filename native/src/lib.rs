@@ -3,6 +3,7 @@
 pub mod cancel;
 pub mod dicom;
 pub mod frame;
+pub mod loader;
 pub mod open;
 pub mod picker;
 pub mod pool;
