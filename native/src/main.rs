@@ -2070,14 +2070,14 @@ mod tests {
         let mut app = directory_app(4);
         let parsed = parsed_viewer_events(&[
             key_event(
-                egui::Key::J,
-                Some(egui::Key::J),
+                egui::Key::K,
+                Some(egui::Key::K),
                 true,
                 egui::Modifiers::NONE,
             ),
             key_event(
-                egui::Key::J,
-                Some(egui::Key::J),
+                egui::Key::K,
+                Some(egui::Key::K),
                 false,
                 egui::Modifiers::NONE,
             ),
@@ -2104,7 +2104,7 @@ mod tests {
             assert!(directory.session.navigate_slice(10));
         }
         assert_eq!(requested_position(&app).slice, 2);
-        let parsed = parsed_viewer_events(&[press(egui::Key::J, Some(egui::Key::J))]);
+        let parsed = parsed_viewer_events(&[press(egui::Key::K, Some(egui::Key::K))]);
         let (changed, owner) = app.process_viewer_events(&parsed, Duration::ZERO);
         assert!(!changed);
         assert!(owner.is_none());

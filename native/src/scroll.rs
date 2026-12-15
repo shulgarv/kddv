@@ -87,8 +87,8 @@ pub enum ScrollKey {
 impl ScrollKey {
     pub fn direction(self) -> i32 {
         match self {
-            Self::J | Self::ArrowDown => 1,
-            Self::K | Self::ArrowUp => -1,
+            Self::K | Self::ArrowDown => 1,
+            Self::J | Self::ArrowUp => -1,
         }
     }
 }
@@ -661,6 +661,21 @@ mod tests {
     }
 
     #[test]
+    fn slice_keys_swap_j_k_without_reversing_arrows() {
+        for (key, direction) in [
+            (ScrollKey::J, -1),
+            (ScrollKey::K, 1),
+            (ScrollKey::ArrowDown, 1),
+            (ScrollKey::ArrowUp, -1),
+        ] {
+            assert_eq!(key.direction(), direction);
+            let mut controller = ScrollController::default();
+            press(&mut controller, key, true, ms(0));
+            assert_eq!(controller.poll(ms(8)).unwrap().direction, direction);
+        }
+    }
+
+    #[test]
     fn nonzero_pause_first_repeat_is_max_start_interval() {
         let mut controller = ScrollController::new(ScrollTiming {
             start_ms: 120,
@@ -671,7 +686,7 @@ mod tests {
         assert_eq!(
             controller.poll(ms(120)),
             Some(ScrollStep {
-                direction: 1,
+                direction: -1,
                 steps: 1,
                 coalesced: 0
             })
@@ -698,7 +713,7 @@ mod tests {
             assert_eq!(
                 controller.poll(ms(due)),
                 Some(ScrollStep {
-                    direction: 1,
+                    direction: -1,
                     steps: 1,
                     coalesced: 0
                 })
@@ -801,7 +816,7 @@ mod tests {
         let mut controller = ScrollController::default();
         press(&mut controller, ScrollKey::J, false, ms(0));
         let step = controller.poll(ms(1000)).expect("capped catch-up");
-        assert_eq!(step.direction, 1);
+        assert_eq!(step.direction, -1);
         assert_eq!(step.steps, MAX_CATCHUP_STEPS);
         assert_eq!(step.coalesced, MAX_CATCHUP_STEPS - 1);
         assert!(controller.poll(ms(1000)).is_none());
@@ -944,8 +959,8 @@ mod tests {
         let mut controller = ScrollController::default();
         let mut trace = ScrollTrace::new(true);
         trace.begin_hold(ms(0));
-        press(&mut controller, ScrollKey::J, false, ms(0));
-        let moved = slice_delta(&mut session, 1);
+        press(&mut controller, ScrollKey::K, false, ms(0));
+        let moved = slice_delta(&mut session, ScrollKey::K.direction());
         assert_eq!(moved, 1);
         let owner = trace.record_step(1, 0);
         let request = session.sync().expect("first scroll request");
@@ -983,7 +998,7 @@ mod tests {
                 }
 
                 if release_time.is_none() && now_ms >= 510 {
-                    release(&mut controller, ScrollKey::J, ms(now_ms));
+                    release(&mut controller, ScrollKey::K, ms(now_ms));
                     trace.end_hold(ms(now_ms), true);
                     release_time = Some(now_ms);
                 }
@@ -1168,8 +1183,8 @@ mod tests {
                 ResponseOutcome::Shown { .. }
             ));
             let mut controller = ScrollController::default();
-            press(&mut controller, ScrollKey::J, shift, ms(0));
-            let moved = slice_delta(&mut session, 1);
+            press(&mut controller, ScrollKey::K, shift, ms(0));
+            let moved = slice_delta(&mut session, ScrollKey::K.direction());
             assert_eq!(moved, 1);
             let request = session.sync().unwrap();
             let mut in_flight = Some(request);
@@ -1192,7 +1207,7 @@ mod tests {
                     }
                 }
                 if !released && now >= ms(510) {
-                    release(&mut controller, ScrollKey::J, now);
+                    release(&mut controller, ScrollKey::K, now);
                     released = true;
                 }
                 if controller.is_active() && !session.is_loading() {
