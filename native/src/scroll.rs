@@ -120,31 +120,38 @@ pub struct ScrollStep {
     pub coalesced: u32,
 }
 
+/// One accepted step group of a generic held gesture: `steps` intervals
+/// folded into `action` and how many extra steps were merged
+/// (`coalesced <= steps - 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoldStep<A> {
+    pub action: A,
+    pub steps: u32,
+    pub coalesced: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
-struct ActiveHold {
-    key: ScrollKey,
-    direction: i32,
+struct ActiveHold<K, A> {
+    key: K,
+    action: A,
     interval: Duration,
     next_due: Duration,
 }
 
-pub struct ScrollController {
+/// Timing, held-key order and repeat schedule shared by slice scrolling, zoom
+/// and pan. The caller supplies the key identity and its action on press; mode
+/// changes are handled by clearing the held gesture.
+pub struct HoldMachine<K, A> {
     timing: ScrollTiming,
     shift: bool,
     blocked: bool,
-    // Oldest to newest, at most four distinct keys. At a slice boundary
-    // the timer stops, but the keys are still physically held.
-    held: Vec<ScrollKey>,
-    active: Option<ActiveHold>,
+    // Oldest to newest, distinct keys. A boundary can stop the timer while
+    // the keys are still physically held.
+    held: Vec<(K, A)>,
+    active: Option<ActiveHold<K, A>>,
 }
 
-impl Default for ScrollController {
-    fn default() -> Self {
-        Self::new(ScrollTiming::default())
-    }
-}
-
-impl ScrollController {
+impl<K: Copy + PartialEq, A: Copy> HoldMachine<K, A> {
     pub fn new(timing: ScrollTiming) -> Self {
         Self {
             timing,
@@ -175,15 +182,25 @@ impl ScrollController {
         self.timing
     }
 
-    pub fn active_key(&self) -> Option<ScrollKey> {
-        self.active.map(|active| active.key)
+    pub fn active_key(&self) -> Option<K> {
+        self.active.as_ref().map(|active| active.key)
+    }
+
+    pub fn active_action(&self) -> Option<A> {
+        self.active.as_ref().map(|active| active.action)
     }
 
     pub fn next_due(&self) -> Option<Duration> {
-        self.active.map(|active| active.next_due)
+        self.active.as_ref().map(|active| active.next_due)
     }
 
     pub fn clear_active(&mut self) {
+        self.active = None;
+    }
+
+    /// Forget held keys and the active timer without touching modifiers.
+    pub fn clear_gesture(&mut self) {
+        self.held.clear();
         self.active = None;
     }
 
@@ -198,7 +215,7 @@ impl ScrollController {
         self.timing.effective(self.shift)
     }
 
-    fn set_modifiers(&mut self, shift: bool, blocked: bool, now: Duration) {
+    pub fn set_modifiers(&mut self, shift: bool, blocked: bool, now: Duration) {
         if blocked {
             self.held.clear();
             self.active = None;
@@ -220,6 +237,131 @@ impl ScrollController {
         }
     }
 
+    pub fn press(
+        &mut self,
+        key: K,
+        action: A,
+        shift: bool,
+        blocked: bool,
+        now: Duration,
+    ) -> Option<HoldStep<A>> {
+        self.set_modifiers(shift, blocked, now);
+        if self.blocked || self.held.iter().any(|(held, _)| *held == key) {
+            return None;
+        }
+        self.held.push((key, action));
+        let effective = self.effective();
+        self.active = Some(ActiveHold {
+            key,
+            action,
+            interval: effective.interval,
+            next_due: now + effective.first_repeat,
+        });
+        Some(HoldStep {
+            action,
+            steps: 1,
+            coalesced: 0,
+        })
+    }
+
+    /// Release one key. Releasing the active key resumes the most recently
+    /// pressed key still held, at the current speed and without a start delay.
+    pub fn release(&mut self, key: K, now: Duration) {
+        let was_latest = self.held.last().is_some_and(|(held, _)| *held == key);
+        self.held.retain(|(held, _)| *held != key);
+        if was_latest {
+            let interval = self.effective().interval;
+            self.active = self.held.last().map(|&(key, action)| ActiveHold {
+                key,
+                action,
+                interval,
+                next_due: now + interval,
+            });
+        }
+    }
+
+    pub fn modifiers(&mut self, shift: bool, blocked: bool, now: Duration) {
+        self.set_modifiers(shift, blocked, now);
+    }
+
+    /// Return automatic steps due at `now`. The caller decides whether to
+    /// poll while a decode is in flight; the schedule itself is not touched.
+    pub fn poll(&mut self, now: Duration) -> Option<HoldStep<A>> {
+        let active = self.active.as_ref()?;
+        if now < active.next_due {
+            return None;
+        }
+        let interval_ns = active.interval.as_nanos().max(1);
+        let overdue_ns = now.saturating_sub(active.next_due).as_nanos();
+        let due = overdue_ns / interval_ns + 1;
+        let due_clamped = due.min(u128::from(MAX_CATCHUP_STEPS)) as u32;
+        let action = active.action;
+        let interval = active.interval;
+        let mut next_due = active.next_due;
+        if due > u128::from(MAX_CATCHUP_STEPS) {
+            // Drop the old debt instead of replaying a burst next frame.
+            next_due = now + interval;
+        } else {
+            next_due = next_due
+                .checked_add(interval.saturating_mul(due_clamped))
+                .unwrap_or(now + interval);
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.next_due = next_due;
+        }
+        Some(HoldStep {
+            action,
+            steps: due_clamped,
+            coalesced: due_clamped.saturating_sub(1),
+        })
+    }
+}
+
+pub struct ScrollController {
+    machine: HoldMachine<ScrollKey, i32>,
+}
+
+impl Default for ScrollController {
+    fn default() -> Self {
+        Self::new(ScrollTiming::default())
+    }
+}
+
+impl ScrollController {
+    pub fn new(timing: ScrollTiming) -> Self {
+        Self {
+            machine: HoldMachine::new(timing),
+        }
+    }
+
+    pub fn set_timing(&mut self, timing: ScrollTiming, now: Duration) {
+        self.machine.set_timing(timing, now);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.machine.is_active()
+    }
+
+    pub fn timing(&self) -> ScrollTiming {
+        self.machine.timing()
+    }
+
+    pub fn active_key(&self) -> Option<ScrollKey> {
+        self.machine.active_key()
+    }
+
+    pub fn next_due(&self) -> Option<Duration> {
+        self.machine.next_due()
+    }
+
+    pub fn clear_active(&mut self) {
+        self.machine.clear_active();
+    }
+
+    pub fn reset(&mut self) {
+        self.machine.reset();
+    }
+
     /// Apply one input event at monotonic time `now`. Only a non-repeat press
     /// returns an immediate step; releases and modifier changes never do.
     pub fn handle(&mut self, input: ScrollInput, now: Duration) -> Option<ScrollStep> {
@@ -228,80 +370,34 @@ impl ScrollController {
                 key,
                 shift,
                 blocked,
-            } => {
-                self.set_modifiers(shift, blocked, now);
-                if self.blocked || self.held.contains(&key) {
-                    return None;
-                }
-                self.held.push(key);
-                let effective = self.effective();
-                let direction = key.direction();
-                self.active = Some(ActiveHold {
-                    key,
-                    direction,
-                    interval: effective.interval,
-                    next_due: now + effective.first_repeat,
-                });
-                Some(ScrollStep {
-                    direction,
-                    steps: 1,
-                    coalesced: 0,
-                })
-            }
+            } => self
+                .machine
+                .press(key, key.direction(), shift, blocked, now)
+                .map(|step| ScrollStep {
+                    direction: step.action,
+                    steps: step.steps,
+                    coalesced: step.coalesced,
+                }),
             ScrollInput::Release(key) => {
-                let was_latest = self.held.last() == Some(&key);
-                self.held.retain(|held| *held != key);
-                if was_latest {
-                    // Resume at the current speed, without a new start delay
-                    // or a spurious step if both keys are released together.
-                    let interval = self.effective().interval;
-                    self.active = self.held.last().map(|&key| ActiveHold {
-                        key,
-                        direction: key.direction(),
-                        interval,
-                        next_due: now + interval,
-                    });
-                }
+                self.machine.release(key, now);
                 None
             }
             ScrollInput::Modifiers { shift, blocked } => {
-                self.set_modifiers(shift, blocked, now);
+                self.machine.modifiers(shift, blocked, now);
                 None
             }
             ScrollInput::FocusLost | ScrollInput::Reset => {
-                self.reset();
+                self.machine.reset();
                 None
             }
         }
     }
 
-    /// Return automatic steps that are due at `now`. The caller must only call
-    /// this while the decoder is idle; the schedule is not touched while a
-    /// decode is in flight so slow decoding does not accumulate a replay queue.
     pub fn poll(&mut self, now: Duration) -> Option<ScrollStep> {
-        let active = self.active.as_mut()?;
-        if now < active.next_due {
-            return None;
-        }
-        let interval_ns = active.interval.as_nanos().max(1);
-        let overdue_ns = now.saturating_sub(active.next_due).as_nanos();
-        let due = overdue_ns / interval_ns + 1;
-        let due_clamped = due.min(u128::from(MAX_CATCHUP_STEPS)) as u32;
-        let direction = active.direction;
-        let interval = active.interval;
-        if due > u128::from(MAX_CATCHUP_STEPS) {
-            // Drop the old debt instead of replaying a burst next frame.
-            active.next_due = now + interval;
-        } else {
-            active.next_due = active
-                .next_due
-                .checked_add(interval.saturating_mul(due_clamped))
-                .unwrap_or(now + interval);
-        }
-        Some(ScrollStep {
-            direction,
-            steps: due_clamped,
-            coalesced: due_clamped.saturating_sub(1),
+        self.machine.poll(now).map(|step| ScrollStep {
+            direction: step.action,
+            steps: step.steps,
+            coalesced: step.coalesced,
         })
     }
 }

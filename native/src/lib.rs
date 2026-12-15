@@ -1,8 +1,10 @@
 //! Display transforms and DICOM decoding independent of the window toolkit.
 
+pub mod camera;
 pub mod cancel;
 pub mod dicom;
 pub mod frame;
+pub mod gesture;
 pub mod loader;
 pub mod open;
 pub mod picker;

@@ -4,12 +4,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use kddv_native::camera::{self, Camera};
 use kddv_native::dicom::{self, LoadError};
 use kddv_native::frame::{FrameState, WindowPreset};
+use kddv_native::gesture::{GestureAction, GestureController, GestureInput, ViewerKey};
 use kddv_native::loader::{self, LoadingVisual};
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
-use kddv_native::scroll::{ScrollController, ScrollInput, ScrollKey, ScrollTiming, ScrollTrace};
+use kddv_native::scroll::{ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, SaveError};
@@ -24,6 +26,10 @@ const LOADER_REPAINT: Duration = Duration::from_millis(33);
 const SETTINGS_ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(242, 150, 150);
 const SETTINGS_VALIDATION_ERROR: &str = "Проверьте значения: задержка 0-600 мс, интервал 4-120 мс.";
 const SETTINGS_SAVE_ERROR: &str = "Не удалось сохранить настройки. Изменения не применены.";
+// KDDV holds Z frame highlight: hsl(42 95% 60%) from app-config.js.
+const ZOOM_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(250, 192, 56);
+const MIDDLE_DOUBLE_CLICK_MS: u64 = 300;
+const MIDDLE_CLICK_MAX_DIST: f32 = 6.0;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Startup {
@@ -244,6 +250,59 @@ struct DirectoryView {
     skipped: usize,
 }
 
+/// Last drawn image viewport; input uses it before the next draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewGeometry {
+    area: egui::Rect,
+    image_width: f64,
+    image_height: f64,
+}
+
+impl ViewGeometry {
+    fn viewport_width(&self) -> f64 {
+        f64::from(self.area.width())
+    }
+
+    fn viewport_height(&self) -> f64 {
+        f64::from(self.area.height())
+    }
+
+    fn center_anchor(&self) -> [f64; 2] {
+        [self.viewport_width() * 0.5, self.viewport_height() * 0.5]
+    }
+}
+
+/// Identity of the frame series whose camera is currently active. A reset is
+/// bound to a frame that was actually shown, never to a stale response/error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraKey {
+    Synthetic,
+    File(u64),
+    Series { generation: u64, series: usize },
+}
+
+/// Cursor gesture started on the image viewport. The start camera and pointer
+/// are kept so every move recomputes from the gesture start, not by summing
+/// incremental deltas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PointerGesture {
+    Zoom {
+        anchor: [f64; 2],
+        start_camera: Camera,
+        start_pointer: [f64; 2],
+    },
+    Pan {
+        start_camera: Camera,
+        start_pointer: [f64; 2],
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MiddleClick {
+    at: Duration,
+    pos: egui::Pos2,
+}
+
 enum ViewState {
     Picker,
     Synthetic(LoadedView),
@@ -346,7 +405,12 @@ struct KddvApp {
     scroll_to_selection: bool,
     animation_clock: Instant,
     loader_visual: Option<LoadingVisual>,
-    scroll: ScrollController,
+    gestures: GestureController,
+    camera: Camera,
+    camera_key: Option<CameraKey>,
+    view_geometry: Option<ViewGeometry>,
+    pointer_gesture: Option<PointerGesture>,
+    last_middle_click: Option<MiddleClick>,
     scroll_trace: ScrollTrace,
     settings_modal: Option<ScrollSettingsDialog>,
     settings_path: Option<PathBuf>,
@@ -391,7 +455,12 @@ impl KddvApp {
             scroll_to_selection: false,
             animation_clock: Instant::now(),
             loader_visual: None,
-            scroll: ScrollController::new(scroll_timing),
+            gestures: GestureController::new(scroll_timing),
+            camera: Camera::default(),
+            camera_key: None,
+            view_geometry: None,
+            pointer_gesture: None,
+            last_middle_click: None,
             scroll_trace: ScrollTrace::new(scroll_trace_enabled),
             settings_modal: None,
             settings_path,
@@ -403,6 +472,11 @@ impl KddvApp {
             }
             Startup::Synthetic => {
                 let frame = FrameState::new();
+                app.camera.reset_fit(
+                    frame.image().display_width(),
+                    frame.image().display_height(),
+                );
+                app.camera_key = Some(CameraKey::Synthetic);
                 let texture = cc.egui_ctx.load_texture(
                     "synthetic-frame",
                     gray_image(&frame),
@@ -448,13 +522,93 @@ impl KddvApp {
         }
     }
 
+    fn reset_gestures(&mut self) {
+        self.gestures.reset();
+        self.pointer_gesture = None;
+        self.last_middle_click = None;
+    }
+
     fn reset_scroll_abort(&mut self, now: Duration) {
-        let was_active = self.scroll.is_active();
-        self.scroll.reset();
-        if was_active {
+        let was_slice = self.gestures.is_slice_active();
+        self.reset_gestures();
+        if was_slice {
             self.scroll_trace.end_hold(now, false);
         }
         self.scroll_trace.discard_pending();
+    }
+
+    fn has_viewer_image(&self) -> bool {
+        match &self.state {
+            ViewState::Synthetic(_) | ViewState::Image(_) => true,
+            ViewState::Directory(directory) => directory.shown.is_some(),
+            ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => false,
+        }
+    }
+
+    /// Fit and centre for the frame that is actually shown. Calling this only
+    /// from a successful frame presentation keeps late/error responses from
+    /// resetting an older camera.
+    fn begin_camera_for_frame(
+        &mut self,
+        key: CameraKey,
+        image_width: f64,
+        image_height: f64,
+    ) -> bool {
+        if self.camera_key == Some(key) {
+            return false;
+        }
+        self.camera.reset_fit(image_width, image_height);
+        self.camera_key = Some(key);
+        self.pointer_gesture = None;
+        true
+    }
+
+    fn zoom_camera(&mut self, direction: i32, steps: u32) -> bool {
+        let Some(geometry) = self.view_geometry else {
+            return false;
+        };
+        self.camera.zoom_by_steps(
+            direction,
+            steps,
+            geometry.image_width,
+            geometry.image_height,
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            geometry.center_anchor(),
+        )
+    }
+
+    fn pan_camera(&mut self, dx: i32, dy: i32, steps: u32) -> bool {
+        let Some(geometry) = self.view_geometry else {
+            return false;
+        };
+        let dx_points = f64::from(dx) * camera::PAN_STEP_POINTS * f64::from(steps);
+        let dy_points = f64::from(dy) * camera::PAN_STEP_POINTS * f64::from(steps);
+        self.camera.pan_by_points(
+            dx_points,
+            dy_points,
+            geometry.image_width,
+            geometry.image_height,
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+        )
+    }
+
+    fn apply_camera_action(&mut self, action: GestureAction, steps: u32) -> bool {
+        match action {
+            GestureAction::Zoom(direction) => self.zoom_camera(direction, steps),
+            GestureAction::Pan(dx, dy) => self.pan_camera(dx, dy, steps),
+            GestureAction::Slice(_) => false,
+        }
+    }
+
+    fn reset_camera_to_fit(&mut self) -> bool {
+        let Some(geometry) = self.view_geometry else {
+            return false;
+        };
+        self.camera
+            .reset_fit(geometry.image_width, geometry.image_height);
+        true
     }
 
     fn flush_scroll_trace(&mut self) {
@@ -472,14 +626,14 @@ impl KddvApp {
     }
 
     fn open_scroll_settings(&mut self, now: Duration) {
-        let was_active = self.scroll.is_active();
-        self.scroll.reset();
-        if was_active {
+        let was_slice = self.gestures.is_slice_active();
+        self.reset_gestures();
+        if was_slice {
             // Keep the last in-flight response in the trace and let it finish
             // normally; only the hold itself is stopped.
             self.scroll_trace.end_hold(now, true);
         }
-        self.settings_modal = Some(ScrollSettingsDialog::new(self.scroll.timing()));
+        self.settings_modal = Some(ScrollSettingsDialog::new(self.gestures.timing()));
     }
 
     fn try_apply_scroll_settings(&mut self, now: Duration) -> bool {
@@ -503,7 +657,7 @@ impl KddvApp {
         match saved {
             Ok(()) => {
                 self.settings_modal = None;
-                self.scroll.set_timing(timing, now);
+                self.gestures.set_timing(timing, now);
                 true
             }
             Err(_) => {
@@ -581,12 +735,16 @@ impl KddvApp {
                 if let Some(preset) = preset_from_events(events) {
                     self.set_preset(preset);
                 }
-                if matches!(self.state, ViewState::Directory(_)) {
+                if matches!(
+                    self.state,
+                    ViewState::Synthetic(_) | ViewState::Image(_) | ViewState::Directory(_)
+                ) {
                     let viewer_events = parsed_viewer_events(events);
                     let (changed, owner) = self.process_viewer_events(&viewer_events, now);
-                    if changed {
+                    if changed && matches!(self.state, ViewState::Directory(_)) {
                         self.sync_directory_now(now, owner);
                     }
+                    self.process_pointer_events(events, now);
                 }
             }
         }
@@ -596,6 +754,9 @@ impl KddvApp {
     fn return_to_picker(&mut self, ctx: &egui::Context) {
         let now = self.animation_clock.elapsed();
         self.reset_scroll_abort(now);
+        self.camera = Camera::default();
+        self.camera_key = None;
+        self.view_geometry = None;
         self.generation += 1;
         if let Some(pool) = &self.open_pool {
             pool.reset(self.generation);
@@ -612,6 +773,9 @@ impl KddvApp {
     fn open_study(&mut self, path: PathBuf) {
         let now = self.animation_clock.elapsed();
         self.reset_scroll_abort(now);
+        self.camera = Camera::default();
+        self.camera_key = None;
+        self.view_geometry = None;
         self.generation += 1;
         let generation = self.generation;
         if let Some(worker) = &self.decode_worker {
@@ -768,6 +932,19 @@ impl KddvApp {
         }
     }
 
+    fn apply_slice_step(&mut self, direction: i32, steps: u32) -> (bool, Option<u64>) {
+        let delta = direction.saturating_mul(steps as i32);
+        let moved = self.navigate_slice_requested(delta);
+        if moved == 0 {
+            return (false, None);
+        }
+        let actual = moved.unsigned_abs();
+        let owner = self
+            .scroll_trace
+            .record_step(actual, actual.saturating_sub(1));
+        (true, owner)
+    }
+
     fn process_viewer_events(
         &mut self,
         events: &[ViewerEvent],
@@ -775,66 +952,106 @@ impl KddvApp {
     ) -> (bool, Option<u64>) {
         let mut changed = false;
         let mut owner = None;
+        let directory_view = matches!(self.state, ViewState::Directory(_));
         for event in events {
             match *event {
-                ViewerEvent::Modifiers { shift, blocked } => {
-                    let was_active = self.scroll.is_active();
-                    self.scroll
-                        .handle(ScrollInput::Modifiers { shift, blocked }, now);
-                    if was_active && !self.scroll.is_active() {
+                ViewerEvent::Modifiers {
+                    shift,
+                    ctrl,
+                    blocked,
+                } => {
+                    let was_slice = self.gestures.is_slice_active();
+                    self.gestures.handle(
+                        GestureInput::Modifiers {
+                            shift,
+                            ctrl,
+                            blocked,
+                        },
+                        now,
+                    );
+                    if was_slice && !self.gestures.is_slice_active() {
                         self.scroll_trace.end_hold(now, true);
                     }
                 }
                 ViewerEvent::Press {
                     key,
                     shift,
+                    ctrl,
                     blocked,
                 } => {
-                    let was_active = self.scroll.is_active();
-                    let step = self.scroll.handle(
-                        ScrollInput::Press {
+                    let was_slice = self.gestures.is_slice_active();
+                    let step = self.gestures.handle(
+                        GestureInput::Press {
                             key,
                             shift,
+                            ctrl,
                             blocked,
                         },
                         now,
                     );
-                    if !was_active && self.scroll.is_active() {
+                    if !was_slice && self.gestures.is_slice_active() && directory_view {
                         self.scroll_trace.begin_hold(now);
+                    } else if was_slice && !self.gestures.is_slice_active() {
+                        self.scroll_trace.end_hold(now, true);
                     }
                     if let Some(step) = step {
-                        let delta = step.direction * step.steps as i32;
-                        let moved = self.navigate_slice_requested(delta);
-                        if moved != 0 {
-                            changed = true;
-                            let actual = moved.unsigned_abs();
-                            if let Some(seq) = self.scroll_trace.record_step(actual, 0) {
-                                owner = Some(seq);
+                        match step.action {
+                            GestureAction::Slice(direction) => {
+                                if directory_view {
+                                    let (moved, step_owner) =
+                                        self.apply_slice_step(direction, step.steps);
+                                    if moved {
+                                        changed = true;
+                                        owner = step_owner.or(owner);
+                                    } else if self.gestures.is_active() {
+                                        // Boundary: stop the repeat instead of
+                                        // spinning a repaint timer that can never
+                                        // move the target.
+                                        let was = self.gestures.is_slice_active();
+                                        self.gestures.clear_active();
+                                        if was {
+                                            self.scroll_trace.end_hold(now, true);
+                                        }
+                                    }
+                                } else if self.gestures.is_active() {
+                                    // Slice keys do nothing in a single frame
+                                    // or synthetic view, but camera keys still
+                                    // work there.
+                                    self.gestures.clear_active();
+                                }
                             }
-                        } else if self.scroll.is_active() {
-                            // Boundary: stop the repeat instead of spinning a
-                            // repaint timer that can never move the target.
-                            self.scroll.clear_active();
-                            self.scroll_trace.end_hold(now, true);
+                            action => {
+                                if !self.has_viewer_image()
+                                    || !self.apply_camera_action(action, step.steps)
+                                {
+                                    self.gestures.clear_active();
+                                }
+                            }
                         }
-                    } else if was_active && !self.scroll.is_active() {
-                        self.scroll_trace.end_hold(now, true);
+                    }
+                    if !directory_view && self.gestures.is_slice_active() {
+                        self.gestures.clear_active();
                     }
                 }
                 ViewerEvent::Release(key) => {
-                    let was_active = self.scroll.is_active();
-                    self.scroll.handle(ScrollInput::Release(key), now);
-                    if !was_active && self.scroll.is_active() {
+                    let was_slice = self.gestures.is_slice_active();
+                    self.gestures.handle(GestureInput::Release(key), now);
+                    if !directory_view && self.gestures.is_slice_active() {
+                        self.gestures.clear_active();
+                    }
+                    if !was_slice && self.gestures.is_slice_active() && directory_view {
                         // A boundary stopped the timer, not the underlying hold.
                         self.scroll_trace.begin_hold(now);
-                    } else if was_active && !self.scroll.is_active() {
+                    } else if was_slice && !self.gestures.is_slice_active() {
                         self.scroll_trace.end_hold(now, true);
                     }
                 }
                 ViewerEvent::FocusLost => {
-                    let was_active = self.scroll.is_active();
-                    self.scroll.handle(ScrollInput::FocusLost, now);
-                    if was_active && !self.scroll.is_active() {
+                    let was_slice = self.gestures.is_slice_active();
+                    self.gestures.handle(GestureInput::FocusLost, now);
+                    self.pointer_gesture = None;
+                    self.last_middle_click = None;
+                    if was_slice && !self.gestures.is_slice_active() {
                         self.scroll_trace.end_hold(now, true);
                     }
                 }
@@ -842,9 +1059,11 @@ impl KddvApp {
                     if self.navigate_series_requested(delta) {
                         changed = true;
                         owner = None;
-                        let was_active = self.scroll.is_active();
-                        self.scroll.reset();
-                        if was_active {
+                        let was_slice = self.gestures.is_slice_active();
+                        self.gestures.reset();
+                        self.pointer_gesture = None;
+                        self.last_middle_click = None;
+                        if was_slice {
                             self.scroll_trace.end_hold(now, false);
                         }
                     }
@@ -859,48 +1078,209 @@ impl KddvApp {
         (changed, owner)
     }
 
-    /// Automatic scrolling runs after a ready decode response has been shown.
-    /// While a decode is in flight no timer repaint is scheduled, so slow
-    /// decoding is not flooded with target changes or replacement requests.
+    fn process_pointer_events(&mut self, events: &[egui::Event], now: Duration) {
+        let has_image = self.has_viewer_image();
+        let geometry = self.view_geometry;
+        for event in events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    if !has_image {
+                        self.pointer_gesture = None;
+                        self.last_middle_click = None;
+                        continue;
+                    }
+                    let Some(geometry) = geometry else {
+                        self.pointer_gesture = None;
+                        continue;
+                    };
+                    match (*button, *pressed) {
+                        (egui::PointerButton::Secondary, true) => {
+                            if self.pointer_gesture.is_none() && geometry.area.contains(*pos) {
+                                let anchor = [
+                                    f64::from(pos.x - geometry.area.min.x),
+                                    f64::from(pos.y - geometry.area.min.y),
+                                ];
+                                self.pointer_gesture = Some(PointerGesture::Zoom {
+                                    anchor,
+                                    start_camera: self.camera,
+                                    start_pointer: [f64::from(pos.x), f64::from(pos.y)],
+                                });
+                            }
+                        }
+                        (egui::PointerButton::Secondary, false) => {
+                            if matches!(self.pointer_gesture, Some(PointerGesture::Zoom { .. })) {
+                                self.pointer_gesture = None;
+                            }
+                        }
+                        (egui::PointerButton::Middle, true) => {
+                            let in_area = geometry.area.contains(*pos);
+                            let double = in_area
+                                && self.last_middle_click.is_some_and(|last| {
+                                    now.saturating_sub(last.at)
+                                        <= Duration::from_millis(MIDDLE_DOUBLE_CLICK_MS)
+                                        && last.pos.distance(*pos) <= MIDDLE_CLICK_MAX_DIST
+                                });
+                            if !in_area {
+                                self.last_middle_click = None;
+                            } else if double {
+                                self.last_middle_click = None;
+                                self.pointer_gesture = None;
+                                self.reset_camera_to_fit();
+                            } else if self.pointer_gesture.is_none() {
+                                self.pointer_gesture = Some(PointerGesture::Pan {
+                                    start_camera: self.camera,
+                                    start_pointer: [f64::from(pos.x), f64::from(pos.y)],
+                                });
+                            }
+                        }
+                        (egui::PointerButton::Middle, false) => {
+                            if let Some(PointerGesture::Pan { start_pointer, .. }) =
+                                self.pointer_gesture
+                            {
+                                let dx = f64::from(pos.x) - start_pointer[0];
+                                let dy = f64::from(pos.y) - start_pointer[1];
+                                if dx.hypot(dy) <= f64::from(MIDDLE_CLICK_MAX_DIST)
+                                    && geometry.area.contains(*pos)
+                                {
+                                    self.last_middle_click =
+                                        Some(MiddleClick { at: now, pos: *pos });
+                                } else {
+                                    self.last_middle_click = None;
+                                }
+                                self.pointer_gesture = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    let Some(gesture) = self.pointer_gesture else {
+                        continue;
+                    };
+                    let Some(geometry) = geometry else {
+                        self.pointer_gesture = None;
+                        continue;
+                    };
+                    let pointer = [f64::from(pos.x), f64::from(pos.y)];
+                    match gesture {
+                        PointerGesture::Zoom {
+                            anchor,
+                            start_camera,
+                            start_pointer,
+                        } => {
+                            let dy = pointer[1] - start_pointer[1];
+                            let mut camera = start_camera;
+                            camera.zoom_by_factor(
+                                camera::drag_zoom_factor(dy),
+                                geometry.image_width,
+                                geometry.image_height,
+                                geometry.viewport_width(),
+                                geometry.viewport_height(),
+                                anchor,
+                            );
+                            self.camera = camera;
+                        }
+                        PointerGesture::Pan {
+                            start_camera,
+                            start_pointer,
+                        } => {
+                            let dx = pointer[0] - start_pointer[0];
+                            let dy = pointer[1] - start_pointer[1];
+                            let mut camera = start_camera;
+                            camera.pan_by_points(
+                                dx,
+                                dy,
+                                geometry.image_width,
+                                geometry.image_height,
+                                geometry.viewport_width(),
+                                geometry.viewport_height(),
+                            );
+                            self.camera = camera;
+                        }
+                    }
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    self.pointer_gesture = None;
+                    self.last_middle_click = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Automatic repeating steps run after a ready decode response has been
+    /// shown. While a slice decode is in flight no timer repaint is scheduled,
+    /// so slow decoding is not flooded with target changes or replacement
+    /// requests; camera gestures do not wait for the decoder.
     fn auto_scroll_step(&mut self, now: Duration) -> Option<Duration> {
-        if !self.scroll.is_active() {
+        if !self.gestures.is_active() {
             return None;
         }
-        let (is_directory, ready) = match &self.state {
-            ViewState::Directory(directory) => (true, !directory.session.is_loading()),
-            _ => (false, false),
+        let Some(action) = self.gestures.active_action() else {
+            return None;
         };
-        if !is_directory {
-            self.scroll.reset();
-            self.scroll_trace.end_hold(now, true);
-            return None;
+        match action {
+            GestureAction::Slice(_) => {
+                let (is_directory, ready) = match &self.state {
+                    ViewState::Directory(directory) => (true, !directory.session.is_loading()),
+                    _ => (false, false),
+                };
+                if !is_directory {
+                    let was_slice = self.gestures.is_slice_active();
+                    self.gestures.reset();
+                    if was_slice {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                    return None;
+                }
+                if !ready {
+                    return None;
+                }
+            }
+            GestureAction::Zoom(_) | GestureAction::Pan(..) => {
+                if !self.has_viewer_image() {
+                    self.gestures.reset();
+                    return None;
+                }
+            }
         }
-        if !ready {
-            return None;
-        }
-        let Some(step) = self.scroll.poll(now) else {
-            return self.scroll.next_due().map(|due| due.saturating_sub(now));
+        let Some(step) = self.gestures.poll(now) else {
+            return self.gestures.next_due().map(|due| due.saturating_sub(now));
         };
-        let requested = step.direction * step.steps as i32;
-        let moved = self.navigate_slice_requested(requested);
-        if moved == 0 {
-            self.scroll.clear_active();
-            self.scroll_trace.end_hold(now, true);
-            return None;
-        }
-        let actual = moved.unsigned_abs();
-        let owner = self
-            .scroll_trace
-            .record_step(actual, actual.saturating_sub(1));
-        self.sync_directory_now(now, owner);
-        let loading = match &self.state {
-            ViewState::Directory(directory) => directory.session.is_loading(),
-            _ => false,
-        };
-        if loading {
-            None
-        } else {
-            self.scroll.next_due().map(|due| due.saturating_sub(now))
+        match step.action {
+            GestureAction::Slice(direction) => {
+                let (moved, step_owner) = self.apply_slice_step(direction, step.steps);
+                if !moved {
+                    let was_slice = self.gestures.is_slice_active();
+                    self.gestures.clear_active();
+                    if was_slice {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                    return None;
+                }
+                self.sync_directory_now(now, step_owner);
+                let loading = match &self.state {
+                    ViewState::Directory(directory) => directory.session.is_loading(),
+                    _ => false,
+                };
+                if loading {
+                    None
+                } else {
+                    self.gestures.next_due().map(|due| due.saturating_sub(now))
+                }
+            }
+            action => {
+                if !self.apply_camera_action(action, step.steps) {
+                    self.gestures.clear_active();
+                    return None;
+                }
+                self.gestures.next_due().map(|due| due.saturating_sub(now))
+            }
         }
     }
 
@@ -955,9 +1335,12 @@ impl KddvApp {
                         skipped: None,
                     };
                 } else {
+                    let width = image.display_width();
+                    let height = image.display_height();
                     let frame = FrameState::from_image_with_preset(image, self.preset);
                     let texture =
                         ctx.load_texture("frame", gray_image(&frame), egui::TextureOptions::LINEAR);
+                    self.begin_camera_for_frame(CameraKey::File(self.generation), width, height);
                     self.state = ViewState::Image(LoadedView { frame, texture });
                 }
             }
@@ -983,6 +1366,7 @@ impl KddvApp {
                     let skipped = catalog.skipped;
                     let session = Session::with_generation(catalog, self.generation);
                     if self.decode_worker.is_some() {
+                        self.camera_key = None;
                         self.state = ViewState::Directory(DirectoryView {
                             session,
                             shown: None,
@@ -1016,32 +1400,59 @@ impl KddvApp {
         let max_side = ctx.input(|input| input.max_texture_side);
         let preset = self.preset;
 
-        let ViewState::Directory(directory) = &mut self.state else {
-            return;
+        let outcome = {
+            let ViewState::Directory(directory) = &mut self.state else {
+                return;
+            };
+            directory.session.handle_response(response, max_side)
         };
-        let outcome = directory.session.handle_response(response, max_side);
+        self.apply_decode_outcome(ctx, response_id, outcome, preset, now);
+    }
+
+    fn apply_decode_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        response_id: u64,
+        outcome: ResponseOutcome,
+        preset: WindowPreset,
+        now: Duration,
+    ) {
         let shown = matches!(outcome, ResponseOutcome::Shown { .. });
         self.scroll_trace.response(response_id, shown, now);
         match outcome {
             ResponseOutcome::Stale => {}
-            ResponseOutcome::Shown { image, .. } => {
+            ResponseOutcome::Shown {
+                image, position, ..
+            } => {
+                let key = CameraKey::Series {
+                    generation: self.generation,
+                    series: position.series,
+                };
+                self.begin_camera_for_frame(key, image.display_width(), image.display_height());
                 let frame = FrameState::from_image_with_preset(image, preset);
                 let colors = gray_image(&frame);
-                match &mut directory.shown {
-                    Some(view) => {
-                        view.frame = frame;
-                        view.texture.set(colors, egui::TextureOptions::LINEAR);
-                    }
-                    None => {
-                        let texture =
-                            ctx.load_texture("frame", colors, egui::TextureOptions::LINEAR);
-                        directory.shown = Some(LoadedView { frame, texture });
+                if let ViewState::Directory(directory) = &mut self.state {
+                    match &mut directory.shown {
+                        Some(view) => {
+                            view.frame = frame;
+                            view.texture.set(colors, egui::TextureOptions::LINEAR);
+                        }
+                        None => {
+                            let texture =
+                                ctx.load_texture("frame", colors, egui::TextureOptions::LINEAR);
+                            directory.shown = Some(LoadedView { frame, texture });
+                        }
                     }
                 }
             }
             ResponseOutcome::Failed { .. } => {
-                // Old pixels must not be presented as the failed slice.
-                directory.shown = None;
+                // Old pixels must not be presented as the failed slice. The
+                // camera is deliberately kept: an error does not recentre it.
+                self.pointer_gesture = None;
+                self.last_middle_click = None;
+                if let ViewState::Directory(directory) = &mut self.state {
+                    directory.shown = None;
+                }
             }
         }
     }
@@ -1052,28 +1463,88 @@ fn gray_image(frame: &FrameState) -> egui::ColorImage {
     egui::ColorImage::from_gray([image.columns(), image.rows()], frame.pixels())
 }
 
-fn draw_image(ui: &mut egui::Ui, view: &LoadedView) -> bool {
+struct ImageDraw {
+    showed: bool,
+    geometry: Option<ViewGeometry>,
+}
+
+fn draw_image(
+    ui: &mut egui::Ui,
+    view: &LoadedView,
+    camera: &Camera,
+    show_zoom_frame: bool,
+) -> ImageDraw {
     let available = ui.available_size();
     let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
     let image = view.frame.image();
     let width = image.display_width();
     let height = image.display_height();
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return false;
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || !area.width().is_finite()
+        || !area.height().is_finite()
+        || area.width() <= 0.0
+        || area.height() <= 0.0
+    {
+        return ImageDraw {
+            showed: false,
+            geometry: None,
+        };
     }
-    let scale = (f64::from(area.width()) / width).min(f64::from(area.height()) / height);
-    if !scale.is_finite() || scale <= 0.0 {
-        return false;
-    }
-    let size = egui::vec2((width * scale) as f32, (height * scale) as f32);
-    let rect = egui::Rect::from_center_size(area.center(), size);
-    ui.painter().image(
-        view.texture.id(),
-        rect,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
+    let geometry = ViewGeometry {
+        area,
+        image_width: width,
+        image_height: height,
+    };
+    let Some(screen) = camera.screen_rect(
+        f64::from(area.width()),
+        f64::from(area.height()),
+        width,
+        height,
+    ) else {
+        return ImageDraw {
+            showed: false,
+            geometry: Some(geometry),
+        };
+    };
+    let min = egui::pos2(
+        area.min.x + screen.min[0] as f32,
+        area.min.y + screen.min[1] as f32,
     );
-    true
+    let max = egui::pos2(
+        area.min.x + screen.max[0] as f32,
+        area.min.y + screen.max[1] as f32,
+    );
+    if !min.x.is_finite() || !min.y.is_finite() || !max.x.is_finite() || !max.y.is_finite() {
+        return ImageDraw {
+            showed: false,
+            geometry: Some(geometry),
+        };
+    }
+    let draw_rect = egui::Rect::from_min_max(min, max);
+    let clip = area.intersect(ui.clip_rect());
+    if clip.width() > 0.0 && clip.height() > 0.0 {
+        ui.painter().with_clip_rect(clip).image(
+            view.texture.id(),
+            draw_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    if show_zoom_frame {
+        ui.painter().rect_stroke(
+            area,
+            0.0,
+            egui::Stroke::new(2.0, ZOOM_FRAME_COLOR),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ImageDraw {
+        showed: true,
+        geometry: Some(geometry),
+    }
 }
 
 fn primary_with_alpha(opacity: f32) -> egui::Color32 {
@@ -1606,13 +2077,15 @@ fn preset_from_events(events: &[egui::Event]) -> Option<WindowPreset> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewerEvent {
     Press {
-        key: ScrollKey,
+        key: ViewerKey,
         shift: bool,
+        ctrl: bool,
         blocked: bool,
     },
-    Release(ScrollKey),
+    Release(ViewerKey),
     Modifiers {
         shift: bool,
+        ctrl: bool,
         blocked: bool,
     },
     FocusLost,
@@ -1620,12 +2093,17 @@ enum ViewerEvent {
     WheelSlice(i32),
 }
 
-fn scroll_key_from_key(key: egui::Key) -> Option<ScrollKey> {
+fn viewer_key_from_key(key: egui::Key) -> Option<ViewerKey> {
     match key {
-        egui::Key::J => Some(ScrollKey::J),
-        egui::Key::ArrowDown => Some(ScrollKey::ArrowDown),
-        egui::Key::K => Some(ScrollKey::K),
-        egui::Key::ArrowUp => Some(ScrollKey::ArrowUp),
+        egui::Key::J => Some(ViewerKey::J),
+        egui::Key::K => Some(ViewerKey::K),
+        egui::Key::ArrowDown => Some(ViewerKey::ArrowDown),
+        egui::Key::ArrowUp => Some(ViewerKey::ArrowUp),
+        egui::Key::H => Some(ViewerKey::H),
+        egui::Key::L => Some(ViewerKey::L),
+        egui::Key::Z => Some(ViewerKey::Z),
+        egui::Key::Plus | egui::Key::Equals => Some(ViewerKey::ZoomIn),
+        egui::Key::Minus => Some(ViewerKey::ZoomOut),
         _ => None,
     }
 }
@@ -1638,8 +2116,15 @@ fn series_delta_for_key(key: egui::Key) -> Option<i32> {
     }
 }
 
+/// Ctrl (and the platform command alias) selects panning instead of blocking.
+fn ctrl_modifier(modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.command
+}
+
+/// Alt/Meta are hard blocks for every gesture; Ctrl is handled separately so
+/// Ctrl+H/J/K/L can pan while Ctrl has priority over Z.
 fn blocked_modifiers(modifiers: egui::Modifiers) -> bool {
-    modifiers.ctrl || modifiers.alt || modifiers.mac_cmd || modifiers.command
+    modifiers.alt || modifiers.mac_cmd
 }
 
 struct EarlyInput {
@@ -1673,10 +2158,10 @@ fn key_pressed_once(events: &[egui::Event], wanted: egui::Key) -> bool {
     })
 }
 
-/// Parse viewer input in event order. Slice keys become press/release input
-/// for the hold controller with system repeats removed; Ctrl/Alt/Command are
-/// carried as a blocked flag so they stop an active hold. Series switching and
-/// wheel navigation keep their existing behaviour.
+/// Parse viewer input in event order. Gesture keys become press/release input
+/// for the gesture controller with system repeats removed; Ctrl selects pan
+/// and Alt/Meta blocks gestures. Series switching and wheel navigation keep
+/// their existing behaviour.
 fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
     let mut parsed = Vec::new();
     for event in events {
@@ -1689,19 +2174,19 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                 modifiers,
             } => {
                 let effective_key = physical_key.or(Some(*key));
-                let blocked = blocked_modifiers(*modifiers);
-                if let Some(scroll_key) = effective_key.and_then(scroll_key_from_key) {
+                if let Some(viewer_key) = effective_key.and_then(viewer_key_from_key) {
                     if *repeat {
                         continue;
                     }
                     if *pressed {
                         parsed.push(ViewerEvent::Press {
-                            key: scroll_key,
+                            key: viewer_key,
                             shift: modifiers.shift,
-                            blocked,
+                            ctrl: ctrl_modifier(*modifiers),
+                            blocked: blocked_modifiers(*modifiers),
                         });
                     } else {
-                        parsed.push(ViewerEvent::Release(scroll_key));
+                        parsed.push(ViewerEvent::Release(viewer_key));
                     }
                     continue;
                 }
@@ -1714,6 +2199,7 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
             egui::Event::ModifiersChanged(modifiers) => {
                 parsed.push(ViewerEvent::Modifiers {
                     shift: modifiers.shift,
+                    ctrl: ctrl_modifier(*modifiers),
                     blocked: blocked_modifiers(*modifiers),
                 });
             }
@@ -1813,6 +2299,9 @@ impl eframe::App for KddvApp {
         let mut ui_actions: Vec<UiAction> = Vec::new();
         let rendered_picker = matches!(self.state, ViewState::Picker);
         let scroll_to_selection = self.scroll_to_selection;
+        let camera = self.camera;
+        let show_zoom_frame = self.gestures.z_held();
+        let mut drawn_geometry: Option<ViewGeometry> = None;
         let mut showed_image = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BACKGROUND))
@@ -1827,7 +2316,9 @@ impl eframe::App for KddvApp {
                         change_study_button(ui, &mut ui_actions);
                     });
                     ui.add_space(6.0);
-                    showed_image = draw_image(ui, view);
+                    let drawn = draw_image(ui, view, &camera, show_zoom_frame);
+                    showed_image = drawn.showed;
+                    drawn_geometry = drawn.geometry;
                 }
                 ViewState::Image(view) => {
                     let image = view.frame.image();
@@ -1838,7 +2329,9 @@ impl eframe::App for KddvApp {
                         change_study_button(ui, &mut ui_actions);
                     });
                     ui.add_space(6.0);
-                    showed_image = draw_image(ui, view);
+                    let drawn = draw_image(ui, view, &camera, show_zoom_frame);
+                    showed_image = drawn.showed;
+                    drawn_geometry = drawn.geometry;
                 }
                 ViewState::Directory(directory) => {
                     let series_count = directory.session.series_count();
@@ -1865,7 +2358,9 @@ impl eframe::App for KddvApp {
                             change_study_button(ui, &mut ui_actions);
                         });
                         ui.add_space(6.0);
-                        showed_image = draw_image(ui, view);
+                        let drawn = draw_image(ui, view, &camera, show_zoom_frame);
+                        showed_image = drawn.showed;
+                        drawn_geometry = drawn.geometry;
                     } else if let Some(message) = directory.session.error_message() {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("Ошибка").strong());
@@ -1890,6 +2385,7 @@ impl eframe::App for KddvApp {
                 }
             });
 
+        self.view_geometry = drawn_geometry;
         if rendered_picker {
             self.scroll_to_selection = false;
         }
@@ -1917,7 +2413,7 @@ impl eframe::App for KddvApp {
         if loader_animating && self.loader_visual.is_some() {
             ctx.request_repaint_after(LOADER_REPAINT);
         }
-        if self.scroll.is_active() {
+        if self.gestures.is_active() {
             if let Some(delay) = scroll_repaint {
                 ctx.request_repaint_after(delay);
             }
@@ -2120,23 +2616,27 @@ mod tests {
             parsed_viewer_events(&events),
             vec![
                 ViewerEvent::Press {
-                    key: ScrollKey::J,
+                    key: ViewerKey::J,
                     shift: false,
+                    ctrl: false,
                     blocked: false
                 },
                 ViewerEvent::Press {
-                    key: ScrollKey::ArrowDown,
+                    key: ViewerKey::ArrowDown,
                     shift: false,
+                    ctrl: false,
                     blocked: false
                 },
                 ViewerEvent::Press {
-                    key: ScrollKey::K,
+                    key: ViewerKey::K,
                     shift: false,
+                    ctrl: false,
                     blocked: false
                 },
                 ViewerEvent::Press {
-                    key: ScrollKey::ArrowUp,
+                    key: ViewerKey::ArrowUp,
                     shift: false,
+                    ctrl: false,
                     blocked: false
                 },
             ]
@@ -2146,8 +2646,9 @@ mod tests {
         assert_eq!(
             parsed_viewer_events(&[press(egui::Key::K, Some(egui::Key::J))]),
             vec![ViewerEvent::Press {
-                key: ScrollKey::J,
+                key: ViewerKey::J,
                 shift: false,
+                ctrl: false,
                 blocked: false
             }]
         );
@@ -2155,8 +2656,9 @@ mod tests {
         assert_eq!(
             parsed_viewer_events(&[press(egui::Key::J, None)]),
             vec![ViewerEvent::Press {
-                key: ScrollKey::J,
+                key: ViewerKey::J,
                 shift: false,
+                ctrl: false,
                 blocked: false
             }]
         );
@@ -2167,7 +2669,7 @@ mod tests {
                 false,
                 egui::Modifiers::NONE
             )]),
-            vec![ViewerEvent::Release(ScrollKey::J)]
+            vec![ViewerEvent::Release(ViewerKey::J)]
         );
     }
 
@@ -2185,7 +2687,7 @@ mod tests {
             vec![ViewerEvent::FocusLost]
         );
 
-        // Shift accelerates scrolling; Ctrl/Alt/Command block it.
+        // Shift accelerates gestures; Ctrl selects panning; Alt blocks them.
         assert_eq!(
             parsed_viewer_events(&[key_event(
                 egui::Key::J,
@@ -2194,23 +2696,30 @@ mod tests {
                 egui::Modifiers::SHIFT
             )]),
             vec![ViewerEvent::Press {
-                key: ScrollKey::J,
+                key: ViewerKey::J,
                 shift: true,
+                ctrl: false,
                 blocked: false
             }]
         );
-        for modifiers in [
-            egui::Modifiers::CTRL,
-            egui::Modifiers::ALT,
-            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        for (modifiers, shift, ctrl, blocked) in [
+            (egui::Modifiers::CTRL, false, true, false),
+            (egui::Modifiers::ALT, false, false, true),
+            (
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                true,
+                true,
+                false,
+            ),
         ] {
             let events = [key_event(egui::Key::J, Some(egui::Key::J), true, modifiers)];
             assert_eq!(
                 parsed_viewer_events(&events),
                 vec![ViewerEvent::Press {
-                    key: ScrollKey::J,
-                    shift: modifiers.shift,
-                    blocked: true
+                    key: ViewerKey::J,
+                    shift,
+                    ctrl,
+                    blocked
                 }]
             );
         }
@@ -2218,6 +2727,15 @@ mod tests {
             parsed_viewer_events(&[egui::Event::ModifiersChanged(egui::Modifiers::CTRL)]),
             vec![ViewerEvent::Modifiers {
                 shift: false,
+                ctrl: true,
+                blocked: false
+            }]
+        );
+        assert_eq!(
+            parsed_viewer_events(&[egui::Event::ModifiersChanged(egui::Modifiers::ALT)]),
+            vec![ViewerEvent::Modifiers {
+                shift: false,
+                ctrl: false,
                 blocked: true
             }]
         );
@@ -2296,18 +2814,21 @@ mod tests {
             parsed_viewer_events(&events),
             vec![
                 ViewerEvent::Press {
-                    key: ScrollKey::J,
+                    key: ViewerKey::J,
                     shift: false,
+                    ctrl: false,
                     blocked: false
                 },
                 ViewerEvent::Press {
-                    key: ScrollKey::J,
+                    key: ViewerKey::J,
                     shift: false,
+                    ctrl: false,
                     blocked: false
                 },
                 ViewerEvent::Press {
-                    key: ScrollKey::K,
+                    key: ViewerKey::K,
                     shift: false,
+                    ctrl: false,
                     blocked: false
                 },
             ]
@@ -2510,7 +3031,12 @@ mod tests {
             scroll_to_selection: false,
             animation_clock: Instant::now(),
             loader_visual: None,
-            scroll: ScrollController::default(),
+            gestures: GestureController::default(),
+            camera: Camera::default(),
+            camera_key: None,
+            view_geometry: None,
+            pointer_gesture: None,
+            last_middle_click: None,
             scroll_trace: ScrollTrace::new(true),
             settings_modal: None,
             settings_path: None,
@@ -2522,6 +3048,46 @@ mod tests {
             ViewState::Directory(directory) => directory.session.requested_position(),
             _ => panic!("not in a directory view"),
         }
+    }
+
+    fn install_viewer_geometry(app: &mut KddvApp, image_width: f64, image_height: f64) {
+        let ctx = egui::Context::default();
+        let frame = FrameState::new();
+        let texture = ctx.load_texture(
+            "viewer-geometry-test",
+            gray_image(&frame),
+            egui::TextureOptions::LINEAR,
+        );
+        if let ViewState::Directory(directory) = &mut app.state {
+            directory.shown = Some(LoadedView { frame, texture });
+        }
+        app.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),
+            image_width,
+            image_height,
+        });
+        app.camera.reset_fit(image_width, image_height);
+        app.camera_key = Some(CameraKey::Series {
+            generation: app.generation,
+            series: 0,
+        });
+    }
+
+    fn pointer_button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn pointer_moved(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(pos)
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
     }
 
     #[test]
@@ -2544,7 +3110,7 @@ mod tests {
         let (changed, owner) = app.process_viewer_events(&parsed, Duration::ZERO);
         assert!(changed);
         assert!(owner.is_some());
-        assert!(!app.scroll.is_active());
+        assert!(!app.gestures.is_active());
         assert_eq!(requested_position(&app).slice, 1);
         assert!(app.auto_scroll_step(Duration::ZERO).is_none());
 
@@ -2566,12 +3132,12 @@ mod tests {
         app.process_viewer_events(&events, Duration::ZERO);
         assert_eq!(requested_position(&app).slice, 1);
         app.auto_scroll_step(Duration::from_millis(15));
-        assert!(!app.scroll.is_active());
+        assert!(!app.gestures.is_active());
         app.process_viewer_events(
-            &[ViewerEvent::Release(ScrollKey::K)],
+            &[ViewerEvent::Release(ViewerKey::K)],
             Duration::from_millis(50),
         );
-        assert_eq!(app.scroll.active_key(), Some(ScrollKey::J));
+        assert_eq!(app.gestures.active_key(), Some(ViewerKey::J));
         app.auto_scroll_step(Duration::from_millis(65));
         assert_eq!(requested_position(&app).slice, 0);
     }
@@ -2587,8 +3153,8 @@ mod tests {
         let (changed, owner) = app.process_viewer_events(&parsed, Duration::ZERO);
         assert!(!changed);
         assert!(owner.is_none());
-        assert!(!app.scroll.is_active());
-        assert!(app.scroll.next_due().is_none());
+        assert!(!app.gestures.is_active());
+        assert!(app.gestures.next_due().is_none());
         assert!(app.auto_scroll_step(Duration::from_millis(100)).is_none());
         assert_eq!(requested_position(&app).slice, 2);
     }
@@ -2697,7 +3263,7 @@ mod tests {
         let early = app.process_early_input(&press_k, ms(0), &ctx);
         assert!(!early.blocking);
         assert_eq!(requested_position(&app).slice, 1);
-        assert!(app.scroll.is_active());
+        assert!(app.gestures.is_active());
         let outstanding = match &app.state {
             ViewState::Directory(directory) => {
                 directory.session.outstanding_id().expect("initial request")
@@ -2709,7 +3275,7 @@ mod tests {
         // finish in the trace instead of dropping it.
         app.open_scroll_settings(ms(5));
         assert!(app.settings_modal.is_some());
-        assert!(!app.scroll.is_active());
+        assert!(!app.gestures.is_active());
         assert!(app.scroll_trace.flush().is_empty());
 
         let preset_before = app.preset;
@@ -2749,7 +3315,7 @@ mod tests {
         let early = app.process_early_input(&press_k, ms(40), &ctx);
         assert!(!early.blocking);
         assert_eq!(requested_position(&app).slice, 2);
-        assert!(app.scroll.is_active());
+        assert!(app.gestures.is_active());
     }
 
     #[test]
@@ -2864,7 +3430,7 @@ mod tests {
             start_ms: 120,
             interval_ms: 30,
         };
-        assert_eq!(app.scroll.timing(), saved);
+        assert_eq!(app.gestures.timing(), saved);
         assert_eq!(settings::load_from(&settings_file), saved);
 
         // A fresh dialog after restart reads back the saved values.
@@ -2886,7 +3452,7 @@ mod tests {
         }
         app.process_early_input(&esc, ms(3), &ctx);
         assert!(app.settings_modal.is_none());
-        assert_eq!(app.scroll.timing(), saved);
+        assert_eq!(app.gestures.timing(), saved);
         assert_eq!(settings::load_from(&settings_file), saved);
 
         // Invalid input is not saved, and the dialog stays open with an error.
@@ -2906,7 +3472,7 @@ mod tests {
             app.settings_modal.as_ref().unwrap().error,
             Some(SETTINGS_VALIDATION_ERROR)
         );
-        assert_eq!(app.scroll.timing(), saved);
+        assert_eq!(app.gestures.timing(), saved);
         assert_eq!(settings::load_from(&settings_file), saved);
         app.process_early_input(&esc, ms(6), &ctx);
 
@@ -2920,9 +3486,9 @@ mod tests {
         assert!(early.apply_settings);
         assert!(app.try_apply_scroll_settings(ms(8)));
         assert!(app.settings_modal.is_none());
-        assert_eq!(app.scroll.timing(), ScrollTiming::default());
+        assert_eq!(app.gestures.timing(), ScrollTiming::default());
         assert_eq!(
-            app.scroll.timing().effective(true).interval,
+            app.gestures.timing().effective(true).interval,
             Duration::from_millis(8)
         );
         assert_eq!(settings::load_from(&settings_file), ScrollTiming::default());
@@ -2950,7 +3516,631 @@ mod tests {
             .expect("save error visible");
         assert_eq!(error, SETTINGS_SAVE_ERROR);
         assert!(!error.contains('/'));
-        assert_eq!(app.scroll.timing(), ScrollTiming::default());
+        assert_eq!(app.gestures.timing(), ScrollTiming::default());
         assert_eq!(settings::load_from(&settings_file), ScrollTiming::default());
+    }
+
+    #[test]
+    fn zoom_and_pan_key_parsing_uses_physical_positions() {
+        assert_eq!(
+            parsed_viewer_events(&[key_event(
+                egui::Key::A,
+                Some(egui::Key::H),
+                true,
+                egui::Modifiers::CTRL
+            )]),
+            vec![ViewerEvent::Press {
+                key: ViewerKey::H,
+                shift: false,
+                ctrl: true,
+                blocked: false
+            }]
+        );
+        assert_eq!(
+            parsed_viewer_events(&[press(egui::Key::A, Some(egui::Key::J))]),
+            vec![ViewerEvent::Press {
+                key: ViewerKey::J,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            }]
+        );
+        assert_eq!(
+            parsed_viewer_events(&[press(egui::Key::A, Some(egui::Key::Z))]),
+            vec![ViewerEvent::Press {
+                key: ViewerKey::Z,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            }]
+        );
+        assert_eq!(
+            parsed_viewer_events(&[press(egui::Key::Plus, Some(egui::Key::Equals))]),
+            vec![ViewerEvent::Press {
+                key: ViewerKey::ZoomIn,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            }]
+        );
+        assert_eq!(
+            parsed_viewer_events(&[press(egui::Key::Minus, Some(egui::Key::Minus))]),
+            vec![ViewerEvent::Press {
+                key: ViewerKey::ZoomOut,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            }]
+        );
+        // System repeat never starts or resumes a zoom/pan hold.
+        assert!(
+            parsed_viewer_events(&[repeat_key_event(egui::Key::Z, Some(egui::Key::Z))]).is_empty()
+        );
+        assert!(
+            parsed_viewer_events(&[repeat_key_event(egui::Key::J, Some(egui::Key::J))]).is_empty()
+        );
+    }
+
+    #[test]
+    fn z_and_ctrl_gestures_change_camera_but_never_slices_or_trace() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let slice_before = requested_position(&app).slice;
+        let fit = Camera::fit_scale(800.0, 600.0, 300.0, 400.0).unwrap();
+        assert!(close(fit, 1.5));
+
+        // Z + J zooms in immediately around the viewport centre.
+        let events = parsed_viewer_events(&[
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ]);
+        let (changed, owner) = app.process_viewer_events(&events, ms(0));
+        assert!(!changed);
+        assert!(owner.is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert!(app.gestures.z_held());
+        assert_eq!(app.gestures.active_key(), Some(ViewerKey::J));
+        assert!(matches!(
+            app.gestures.active_action(),
+            Some(GestureAction::Zoom(1))
+        ));
+        assert!(close(app.camera.zoom(), 1.0 / 0.9));
+        assert_eq!(app.camera.center(), [150.0, 200.0]);
+
+        // Automatic repeat zooms further, still without touching slices.
+        let due = app.auto_scroll_step(ms(15)).expect("repeat scheduled");
+        assert!(due > Duration::ZERO);
+        assert!(close(app.camera.zoom(), (1.0_f64 / 0.9).powi(2)));
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        // Releasing keys leaves no hold and no slice step.
+        let events = parsed_viewer_events(&[
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ]);
+        app.process_viewer_events(&events, ms(20));
+        assert!(!app.gestures.is_active());
+        assert!(!app.gestures.z_held());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        // Ctrl + J pans the image down by 24 logical points, not slices.
+        let camera_before = app.camera;
+        let events = parsed_viewer_events(&[
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                true,
+                egui::Modifiers::CTRL,
+            ),
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::CTRL,
+            ),
+        ]);
+        let (changed, owner) = app.process_viewer_events(&events, ms(30));
+        assert!(!changed);
+        assert!(owner.is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+        let scale = fit * camera_before.zoom();
+        assert!(close(
+            app.camera.center()[1],
+            camera_before.center()[1] - 24.0 / scale
+        ));
+        assert_eq!(app.camera.center()[0], camera_before.center()[0]);
+
+        // Plain +/- zoom without Z and without changing slices.
+        let zoom_before = app.camera.zoom();
+        let events = parsed_viewer_events(&[press(egui::Key::Equals, Some(egui::Key::Equals))]);
+        app.process_viewer_events(&events, ms(40));
+        assert!(close(app.camera.zoom(), zoom_before / 0.9));
+        let events = parsed_viewer_events(&[key_event(
+            egui::Key::Equals,
+            Some(egui::Key::Equals),
+            false,
+            egui::Modifiers::NONE,
+        )]);
+        app.process_viewer_events(&events, ms(41));
+        let events = parsed_viewer_events(&[press(egui::Key::Minus, Some(egui::Key::Minus))]);
+        app.process_viewer_events(&events, ms(42));
+        assert!(close(app.camera.zoom(), zoom_before));
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert!(app.scroll_trace.flush().is_empty());
+    }
+
+    #[test]
+    fn mode_switch_resets_slice_hold_without_stray_step() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let events = parsed_viewer_events(&[press(egui::Key::K, Some(egui::Key::K))]);
+        app.process_viewer_events(&events, ms(0));
+        assert_eq!(requested_position(&app).slice, 1);
+        assert!(app.gestures.is_slice_active());
+
+        // Z changes the mode: old slice gesture is cancelled immediately.
+        let events = parsed_viewer_events(&[press(egui::Key::Z, Some(egui::Key::Z))]);
+        app.process_viewer_events(&events, ms(2));
+        assert!(!app.gestures.is_active());
+        let events = parsed_viewer_events(&[
+            key_event(
+                egui::Key::K,
+                Some(egui::Key::K),
+                false,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ]);
+        app.process_viewer_events(&events, ms(4));
+        assert!(app.auto_scroll_step(ms(100)).is_none());
+        assert_eq!(requested_position(&app).slice, 1);
+
+        // Same when Ctrl arrives during a zoom hold.
+        let events = parsed_viewer_events(&[
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ]);
+        app.process_viewer_events(&events, ms(10));
+        assert!(app.gestures.is_active());
+        let events = parsed_viewer_events(&[egui::Event::ModifiersChanged(egui::Modifiers::CTRL)]);
+        app.process_viewer_events(&events, ms(12));
+        assert!(!app.gestures.is_active());
+        let events = parsed_viewer_events(&[
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::CTRL,
+            ),
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                false,
+                egui::Modifiers::CTRL,
+            ),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ]);
+        app.process_viewer_events(&events, ms(14));
+        assert!(!app.gestures.is_active());
+        assert!(app.auto_scroll_step(ms(200)).is_none());
+        assert_eq!(requested_position(&app).slice, 1);
+    }
+
+    #[test]
+    fn right_drag_zooms_about_start_anchor_and_middle_drag_pans_from_start() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let area_min = app.view_geometry.unwrap().area.min;
+        let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
+        let start_camera = app.camera;
+        let slice_before = requested_position(&app).slice;
+
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Secondary, true)],
+            ms(0),
+        );
+        assert!(matches!(
+            app.pointer_gesture,
+            Some(PointerGesture::Zoom { .. })
+        ));
+        // Drag 100 points up: one keyboard step, anchor at the centre.
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(centre.x, centre.y - 100.0))],
+            ms(1),
+        );
+        assert!(close(app.camera.zoom(), 1.0 / 0.9));
+        assert_eq!(app.camera.center(), start_camera.center());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        // Dragging back to the start restores the start camera, not a sum.
+        app.process_pointer_events(&[pointer_moved(centre)], ms(2));
+        assert_eq!(app.camera, start_camera);
+
+        // Downward drag zooms out from the original gesture anchor.
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(centre.x, centre.y + 100.0))],
+            ms(3),
+        );
+        assert!(close(app.camera.zoom(), 0.9));
+        assert_eq!(app.camera.center(), start_camera.center());
+        app.process_pointer_events(
+            &[
+                pointer_moved(centre),
+                pointer_button(centre, egui::PointerButton::Secondary, false),
+            ],
+            ms(4),
+        );
+        assert!(app.pointer_gesture.is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        // Middle drag moves the image with the cursor by exactly 24 points.
+        app.camera.reset_fit(300.0, 400.0);
+        let pan_start = app.camera;
+        let pan_rect = pan_start.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Middle, true)],
+            ms(10),
+        );
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(centre.x + 24.0, centre.y))],
+            ms(11),
+        );
+        let once = app.camera;
+        let once_rect = once.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+        assert!(close(once_rect.min[0], pan_rect.min[0] + 24.0));
+        assert!(close(once_rect.min[1], pan_rect.min[1]));
+
+        // Move further and back to +24: recomputed from start, same camera.
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(centre.x + 48.0, centre.y))],
+            ms(12),
+        );
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(centre.x + 24.0, centre.y))],
+            ms(13),
+        );
+        assert_eq!(app.camera, once);
+        app.process_pointer_events(
+            &[
+                pointer_moved(egui::pos2(centre.x + 24.0, centre.y)),
+                pointer_button(
+                    egui::pos2(centre.x + 24.0, centre.y),
+                    egui::PointerButton::Middle,
+                    false,
+                ),
+            ],
+            ms(14),
+        );
+        assert!(app.pointer_gesture.is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        // Left click on the image is deliberately ignored.
+        let before_left = app.camera;
+        app.process_pointer_events(
+            &[
+                pointer_button(centre, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(centre.x + 40.0, centre.y + 40.0)),
+                pointer_button(
+                    egui::pos2(centre.x + 40.0, centre.y + 40.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(15),
+        );
+        assert_eq!(app.camera, before_left);
+        assert!(app.pointer_gesture.is_none());
+
+        // Gestures started above the image (on controls) are not captured.
+        app.process_pointer_events(
+            &[
+                pointer_button(egui::pos2(20.0, 10.0), egui::PointerButton::Secondary, true),
+                pointer_moved(egui::pos2(20.0, -50.0)),
+            ],
+            ms(16),
+        );
+        assert_eq!(app.camera, before_left);
+        assert!(app.pointer_gesture.is_none());
+    }
+
+    #[test]
+    fn middle_double_click_resets_fit_and_centre() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let area_min = app.view_geometry.unwrap().area.min;
+        let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
+        assert!(app.zoom_camera(1, 3));
+        assert!(app.pan_camera(1, 1, 2));
+        assert_ne!(app.camera.zoom(), 1.0);
+
+        // First middle click (press+release without movement) prepares double.
+        app.process_pointer_events(
+            &[
+                pointer_button(centre, egui::PointerButton::Middle, true),
+                pointer_button(centre, egui::PointerButton::Middle, false),
+            ],
+            ms(100),
+        );
+        assert_ne!(app.camera.zoom(), 1.0);
+        assert!(app.last_middle_click.is_some());
+
+        // Second press within the double-click window resets fit and centre.
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Middle, true)],
+            ms(200),
+        );
+        assert!(close(app.camera.zoom(), 1.0));
+        assert_eq!(app.camera.center(), [150.0, 200.0]);
+        assert!(app.pointer_gesture.is_none());
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Middle, false)],
+            ms(201),
+        );
+        assert!(app.last_middle_click.is_none());
+
+        // A double click on a control outside the image does nothing.
+        assert!(app.zoom_camera(1, 2));
+        let outside = egui::pos2(20.0, 10.0);
+        for at in [300, 350] {
+            app.process_pointer_events(
+                &[
+                    pointer_button(outside, egui::PointerButton::Middle, true),
+                    pointer_button(outside, egui::PointerButton::Middle, false),
+                ],
+                ms(at),
+            );
+        }
+        assert_ne!(app.camera.zoom(), 1.0);
+    }
+
+    #[test]
+    fn pointer_capture_resets_on_focus_loss_f12_and_f5() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let area_min = app.view_geometry.unwrap().area.min;
+        let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
+        let ctx = egui::Context::default();
+
+        // Focus loss clears a drag started on the image.
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Secondary, true)],
+            ms(0),
+        );
+        assert!(app.pointer_gesture.is_some());
+        let focus_lost = parsed_viewer_events(&[egui::Event::WindowFocused(false)]);
+        app.process_viewer_events(&focus_lost, ms(1));
+        assert!(app.pointer_gesture.is_none());
+        let camera_after_loss = app.camera;
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(centre.x, centre.y - 100.0))],
+            ms(2),
+        );
+        assert_eq!(app.camera, camera_after_loss);
+
+        // Opening F12 drops both pointer capture and held keyboard gestures.
+        let events = parsed_viewer_events(&[
+            pointer_button(centre, egui::PointerButton::Middle, true),
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ]);
+        app.process_viewer_events(&events, ms(3));
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Middle, true)],
+            ms(3),
+        );
+        assert!(app.pointer_gesture.is_some());
+        let camera_before_modal = app.camera;
+        app.open_scroll_settings(ms(4));
+        assert!(app.pointer_gesture.is_none());
+        assert!(!app.gestures.is_active());
+        assert!(!app.gestures.z_held());
+        // While F12 is open, keyboard and mouse events cannot move the camera.
+        let blocked = [
+            pointer_button(centre, egui::PointerButton::Secondary, true),
+            pointer_moved(egui::pos2(centre.x, centre.y - 200.0)),
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ];
+        let early = app.process_early_input(&blocked, ms(5), &ctx);
+        assert!(early.blocking);
+        assert_eq!(app.camera, camera_before_modal);
+        assert!(app.pointer_gesture.is_none());
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+        app.process_early_input(&esc, ms(6), &ctx);
+
+        // F5 drops capture, camera identity and returns to the picker.
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Middle, true)],
+            ms(7),
+        );
+        assert!(app.pointer_gesture.is_some());
+        let f5 = [press(egui::Key::F5, Some(egui::Key::F5))];
+        app.process_early_input(&f5, ms(8), &ctx);
+        assert!(matches!(app.state, ViewState::Picker));
+        assert!(app.pointer_gesture.is_none());
+        assert!(app.camera_key.is_none());
+        assert!(app.view_geometry.is_none());
+    }
+
+    #[test]
+    fn synthetic_and_single_file_support_zoom_and_pan_without_slices() {
+        let ctx = egui::Context::default();
+        let mut synthetic = directory_app(4);
+        let frame = FrameState::new();
+        let width = frame.image().display_width();
+        let height = frame.image().display_height();
+        let texture = ctx.load_texture(
+            "synthetic-camera-test",
+            gray_image(&frame),
+            egui::TextureOptions::LINEAR,
+        );
+        synthetic.state = ViewState::Synthetic(LoadedView { frame, texture });
+        synthetic.camera.reset_fit(width, height);
+        synthetic.camera_key = Some(CameraKey::Synthetic);
+        synthetic.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0)),
+            image_width: width,
+            image_height: height,
+        });
+
+        // Plain slice key does nothing in a synthetic view and leaves no hold.
+        let events = parsed_viewer_events(&[press(egui::Key::J, Some(egui::Key::J))]);
+        let (changed, _) = synthetic.process_viewer_events(&events, ms(0));
+        assert!(!changed);
+        assert!(!synthetic.gestures.is_active());
+        let events = parsed_viewer_events(&[key_event(
+            egui::Key::J,
+            Some(egui::Key::J),
+            false,
+            egui::Modifiers::NONE,
+        )]);
+        synthetic.process_viewer_events(&events, ms(1));
+
+        // Z+J and Ctrl+K work on the synthetic camera.
+        let zoom_before = synthetic.camera.zoom();
+        let events = parsed_viewer_events(&[
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ]);
+        synthetic.process_viewer_events(&events, ms(2));
+        assert!(close(synthetic.camera.zoom(), zoom_before / 0.9));
+        let events = parsed_viewer_events(&[
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ]);
+        synthetic.process_viewer_events(&events, ms(3));
+        let center_before = synthetic.camera.center();
+        let events = parsed_viewer_events(&[key_event(
+            egui::Key::K,
+            Some(egui::Key::K),
+            true,
+            egui::Modifiers::CTRL,
+        )]);
+        synthetic.process_viewer_events(&events, ms(4));
+        assert_ne!(synthetic.camera.center(), center_before);
+
+        // Single file: apply_loaded_target fits the camera, keys still move it.
+        let mut single = directory_app(4);
+        let image = kddv_native::frame::Image::new(40, 30, [1.0, 1.0], vec![0.0; 1200]).unwrap();
+        single.apply_loaded_target(&ctx, LoadedTarget::File(Ok(image)));
+        assert!(matches!(single.state, ViewState::Image(_)));
+        assert!(close(single.camera.zoom(), 1.0));
+        assert_eq!(single.camera.center(), [20.0, 15.0]);
+        assert_eq!(single.camera_key, Some(CameraKey::File(single.generation)));
+    }
+
+    #[test]
+    fn camera_survives_slices_and_wc_but_resets_on_new_shown_series_only() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(4);
+        install_viewer_geometry(&mut app, 30.0, 40.0);
+
+        let outcome = |series: usize, slice: usize, width: usize, height: usize| {
+            let image = kddv_native::frame::Image::new(
+                width,
+                height,
+                [1.0, 1.0],
+                vec![0.0; width * height],
+            )
+            .unwrap();
+            ResponseOutcome::Shown {
+                image,
+                position: kddv_native::session::Position { series, slice },
+                sop_instance_uid: format!("sop-{series}-{slice}"),
+            }
+        };
+
+        // First actually shown frame: fit, camera key tied to this series.
+        app.apply_decode_outcome(
+            &ctx,
+            1,
+            outcome(0, 0, 30, 40),
+            WindowPreset::SoftTissue,
+            ms(0),
+        );
+        assert!(close(app.camera.zoom(), 1.0));
+        assert_eq!(app.camera.center(), [15.0, 20.0]);
+        assert_eq!(
+            app.camera_key,
+            Some(CameraKey::Series {
+                generation: 0,
+                series: 0
+            })
+        );
+
+        // Zoom + pan, then a later slice of the same series preserves both.
+        assert!(app.zoom_camera(1, 2));
+        assert!(app.pan_camera(1, 0, 2));
+        let moved = app.camera;
+        assert_ne!(moved.zoom(), 1.0);
+        app.apply_decode_outcome(&ctx, 2, outcome(0, 1, 30, 40), WindowPreset::Wide, ms(1));
+        assert_eq!(app.camera, moved);
+
+        // An error and a stale response leave the old frame camera untouched.
+        app.apply_decode_outcome(
+            &ctx,
+            3,
+            ResponseOutcome::Failed {
+                position: kddv_native::session::Position {
+                    series: 0,
+                    slice: 2,
+                },
+                message: LoadError::Corrupt.message(),
+            },
+            WindowPreset::SoftTissue,
+            ms(2),
+        );
+        assert_eq!(app.camera, moved);
+        app.apply_decode_outcome(
+            &ctx,
+            4,
+            ResponseOutcome::Stale,
+            WindowPreset::SoftTissue,
+            ms(3),
+        );
+        assert_eq!(app.camera, moved);
+
+        // A frame of another series that is actually shown fits anew.
+        app.apply_decode_outcome(
+            &ctx,
+            5,
+            outcome(1, 0, 60, 30),
+            WindowPreset::SoftTissue,
+            ms(4),
+        );
+        assert!(close(app.camera.zoom(), 1.0));
+        assert_eq!(app.camera.center(), [30.0, 15.0]);
+        assert_eq!(
+            app.camera_key,
+            Some(CameraKey::Series {
+                generation: 0,
+                series: 1
+            })
+        );
     }
 }
