@@ -824,7 +824,10 @@ impl KddvApp {
                 ViewerEvent::Release(key) => {
                     let was_active = self.scroll.is_active();
                     self.scroll.handle(ScrollInput::Release(key), now);
-                    if was_active && !self.scroll.is_active() {
+                    if !was_active && self.scroll.is_active() {
+                        // A boundary stopped the timer, not the underlying hold.
+                        self.scroll_trace.begin_hold(now);
+                    } else if was_active && !self.scroll.is_active() {
                         self.scroll_trace.end_hold(now, true);
                     }
                 }
@@ -868,7 +871,7 @@ impl KddvApp {
             _ => (false, false),
         };
         if !is_directory {
-            self.scroll.clear_active();
+            self.scroll.reset();
             self.scroll_trace.end_hold(now, true);
             return None;
         }
@@ -2551,6 +2554,26 @@ mod tests {
         let summaries = app.scroll_trace.flush();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].steps, 1);
+    }
+
+    #[test]
+    fn releasing_at_boundary_resumes_the_still_held_key() {
+        let mut app = directory_app(2);
+        let events = parsed_viewer_events(&[
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::K, Some(egui::Key::K)),
+        ]);
+        app.process_viewer_events(&events, Duration::ZERO);
+        assert_eq!(requested_position(&app).slice, 1);
+        app.auto_scroll_step(Duration::from_millis(15));
+        assert!(!app.scroll.is_active());
+        app.process_viewer_events(
+            &[ViewerEvent::Release(ScrollKey::K)],
+            Duration::from_millis(50),
+        );
+        assert_eq!(app.scroll.active_key(), Some(ScrollKey::J));
+        app.auto_scroll_step(Duration::from_millis(65));
+        assert_eq!(requested_position(&app).slice, 0);
     }
 
     #[test]

@@ -132,6 +132,9 @@ pub struct ScrollController {
     timing: ScrollTiming,
     shift: bool,
     blocked: bool,
+    // Oldest to newest, at most four distinct keys. At a slice boundary
+    // the timer stops, but the keys are still physically held.
+    held: Vec<ScrollKey>,
     active: Option<ActiveHold>,
 }
 
@@ -147,6 +150,7 @@ impl ScrollController {
             timing,
             shift: false,
             blocked: false,
+            held: Vec::new(),
             active: None,
         }
     }
@@ -184,6 +188,7 @@ impl ScrollController {
     }
 
     pub fn reset(&mut self) {
+        self.held.clear();
         self.active = None;
         self.shift = false;
         self.blocked = false;
@@ -195,6 +200,7 @@ impl ScrollController {
 
     fn set_modifiers(&mut self, shift: bool, blocked: bool, now: Duration) {
         if blocked {
+            self.held.clear();
             self.active = None;
             self.shift = shift;
             self.blocked = true;
@@ -224,9 +230,10 @@ impl ScrollController {
                 blocked,
             } => {
                 self.set_modifiers(shift, blocked, now);
-                if self.blocked {
+                if self.blocked || self.held.contains(&key) {
                     return None;
                 }
+                self.held.push(key);
                 let effective = self.effective();
                 let direction = key.direction();
                 self.active = Some(ActiveHold {
@@ -242,8 +249,18 @@ impl ScrollController {
                 })
             }
             ScrollInput::Release(key) => {
-                if self.active.is_some_and(|active| active.key == key) {
-                    self.active = None;
+                let was_latest = self.held.last() == Some(&key);
+                self.held.retain(|held| *held != key);
+                if was_latest {
+                    // Resume at the current speed, without a new start delay
+                    // or a spurious step if both keys are released together.
+                    let interval = self.effective().interval;
+                    self.active = self.held.last().map(|&key| ActiveHold {
+                        key,
+                        direction: key.direction(),
+                        interval,
+                        next_due: now + interval,
+                    });
                 }
                 None
             }
@@ -802,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn last_pressed_key_wins_and_release_has_no_fallback() {
+    fn releasing_older_key_does_not_interrupt_latest() {
         let mut controller = ScrollController::default();
         press(&mut controller, ScrollKey::J, false, ms(0));
         press(&mut controller, ScrollKey::K, false, ms(5));
@@ -813,6 +830,26 @@ mod tests {
         release(&mut controller, ScrollKey::K, ms(21));
         assert!(controller.poll(ms(100)).is_none());
         assert!(!controller.is_active());
+    }
+
+    #[test]
+    fn release_resumes_last_held_key_at_current_speed_without_start_delay() {
+        let mut controller = ScrollController::new(ScrollTiming {
+            start_ms: 300,
+            interval_ms: 15,
+        });
+        press(&mut controller, ScrollKey::J, false, ms(0));
+        press(&mut controller, ScrollKey::K, true, ms(10));
+        press(&mut controller, ScrollKey::ArrowUp, true, ms(20));
+        release(&mut controller, ScrollKey::ArrowUp, ms(30));
+        assert_eq!(controller.active_key(), Some(ScrollKey::K));
+        assert!(controller.poll(ms(37)).is_none());
+        assert_eq!(controller.poll(ms(38)).unwrap().direction, 1);
+        release(&mut controller, ScrollKey::K, ms(40));
+        assert_eq!(controller.active_key(), Some(ScrollKey::J));
+        assert_eq!(controller.poll(ms(48)).unwrap().direction, -1);
+        release(&mut controller, ScrollKey::J, ms(50));
+        assert!(controller.poll(ms(500)).is_none());
     }
 
     #[test]
@@ -827,7 +864,9 @@ mod tests {
         ] {
             let mut controller = ScrollController::default();
             press(&mut controller, ScrollKey::J, false, ms(0));
+            press(&mut controller, ScrollKey::K, false, ms(2));
             controller.handle(input, ms(5));
+            release(&mut controller, ScrollKey::K, ms(6));
             assert!(!controller.is_active());
             assert!(controller.poll(ms(100)).is_none());
             controller.handle(
