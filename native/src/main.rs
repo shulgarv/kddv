@@ -8,6 +8,7 @@ use kddv_native::camera::{self, Camera};
 use kddv_native::dicom::{self, LoadError};
 use kddv_native::frame::{FrameState, WindowPreset};
 use kddv_native::gesture::{GestureAction, GestureController, GestureInput, ViewerKey};
+use kddv_native::help;
 use kddv_native::loader::{self, LoadingVisual};
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
@@ -411,6 +412,33 @@ fn parse_setting_value(text: &str, min: u32, max: u32) -> Option<u32> {
     (min..=max).contains(&value).then_some(value)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HelpDialog {
+    query: String,
+    focus_search: bool,
+    scroll_to_top: bool,
+}
+
+impl HelpDialog {
+    fn new() -> Self {
+        Self {
+            query: String::new(),
+            focus_search: true,
+            scroll_to_top: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpModalAction {
+    None,
+    Close,
+}
+
+fn help_search_id() -> egui::Id {
+    egui::Id::unique("kddv-help-search")
+}
+
 struct KddvApp {
     state: ViewState,
     picker: PickerModel,
@@ -434,6 +462,7 @@ struct KddvApp {
     last_middle_click: Option<MiddleClick>,
     scroll_trace: ScrollTrace,
     viewer_settings: ViewerSettings,
+    help_modal: Option<HelpDialog>,
     settings_modal: Option<ScrollSettingsDialog>,
     settings_path: Option<PathBuf>,
 }
@@ -486,6 +515,7 @@ impl KddvApp {
             last_middle_click: None,
             scroll_trace: ScrollTrace::new(scroll_trace_enabled),
             viewer_settings,
+            help_modal: None,
             settings_modal: None,
             settings_path,
         };
@@ -656,7 +686,20 @@ impl KddvApp {
         }
     }
 
-    fn open_scroll_settings(&mut self, now: Duration) {
+    fn can_open_help(&self) -> bool {
+        match &self.state {
+            ViewState::Picker
+            | ViewState::Synthetic(_)
+            | ViewState::Image(_)
+            | ViewState::Error { .. } => true,
+            ViewState::Directory(directory) => {
+                directory.shown.is_some() || directory.session.error_message().is_some()
+            }
+            ViewState::Loading => false,
+        }
+    }
+
+    fn stop_gestures_for_modal(&mut self, now: Duration) {
         let was_slice = self.gestures.is_slice_active();
         self.reset_gestures();
         if was_slice {
@@ -664,7 +707,29 @@ impl KddvApp {
             // normally; only the hold itself is stopped.
             self.scroll_trace.end_hold(now, true);
         }
+    }
+
+    fn open_scroll_settings(&mut self, now: Duration) {
+        if self.help_modal.is_some() {
+            return;
+        }
+        self.stop_gestures_for_modal(now);
         self.settings_modal = Some(ScrollSettingsDialog::new(self.viewer_settings));
+    }
+
+    fn open_help(&mut self, now: Duration) {
+        if self.settings_modal.is_some() || self.help_modal.is_some() {
+            return;
+        }
+        self.stop_gestures_for_modal(now);
+        self.help_modal = Some(HelpDialog::new());
+    }
+
+    fn close_help(&mut self, ctx: &egui::Context) {
+        if self.help_modal.take().is_some() {
+            self.reset_gestures();
+            ctx.memory_mut(|memory| memory.surrender_focus(help_search_id()));
+        }
     }
 
     fn try_apply_scroll_settings(&mut self, now: Duration) -> bool {
@@ -701,19 +766,31 @@ impl KddvApp {
         }
     }
 
-    /// Handle keys that must be decided before egui draws: F12 toggles the
-    /// modal, while it is open Enter applies and Esc/F12 cancel. Underlying
-    /// viewer/picker input is skipped on every modal frame, including the
-    /// opening and closing frames.
+    /// Handle keys that must be decided before egui draws: F1 and F12 own the
+    /// modal frames (including their opening and closing frames), so no input
+    /// leaks to the picker or viewer underneath. F12 opens the settings modal,
+    /// F1 opens help; they never stack and Esc closes only the open modal.
     fn process_early_input(
         &mut self,
         events: &[egui::Event],
         now: Duration,
         ctx: &egui::Context,
     ) -> EarlyInput {
+        let f1 = key_pressed_once(events, egui::Key::F1);
         let f12 = key_pressed_once(events, egui::Key::F12);
         let escape = key_pressed_once(events, egui::Key::Escape);
         let enter = key_pressed_once(events, egui::Key::Enter);
+
+        if self.help_modal.is_some() {
+            if escape || f1 {
+                self.close_help(ctx);
+            }
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+            };
+        }
 
         if self.settings_modal.is_some() {
             if escape || f12 {
@@ -730,6 +807,15 @@ impl KddvApp {
                 blocking: true,
                 close_window: false,
                 apply_settings: enter,
+            };
+        }
+
+        if f1 && self.can_open_help() {
+            self.open_help(now);
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
             };
         }
 
@@ -1965,6 +2051,156 @@ fn draw_scroll_settings_modal(
     action
 }
 
+fn help_modal_width(screen: egui::Rect) -> f32 {
+    (screen.width() - 24.0).clamp(260.0, 560.0)
+}
+
+fn help_modal_list_height(screen: egui::Rect) -> f32 {
+    (screen.height() - 150.0).max(72.0)
+}
+
+fn draw_help_modal(ctx: &egui::Context, dialog: &mut HelpDialog) -> HelpModalAction {
+    // Full-window backdrop on the middle layer blocks pointers to the picker
+    // or image underneath; the window itself sits on the foreground layer.
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("kddv-help-backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(0),
+                egui::Color32::from_black_alpha(110),
+            );
+        });
+
+    let modal_width = help_modal_width(screen);
+    let max_list_height = help_modal_list_height(screen);
+    let mut action = HelpModalAction::None;
+    let frame = egui::Frame::new()
+        .fill(LOADER_BACKGROUND)
+        .stroke(egui::Stroke::new(1.0, primary_with_alpha(0.55)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(140),
+        });
+
+    egui::Window::new("Управление")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_width(modal_width)
+        .max_width(modal_width)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.visuals_mut().selection.bg_fill = LOADER_PRIMARY;
+            ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, LOADER_BACKGROUND);
+            ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(7, 12, 11);
+            ui.visuals_mut().widgets.inactive.bg_fill = PICKER_BUTTON_BG;
+            ui.visuals_mut().widgets.hovered.bg_fill = egui::Color32::from_rgb(57, 71, 66);
+            ui.visuals_mut().widgets.active.bg_fill = egui::Color32::from_rgb(48, 84, 71);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Управление")
+                        .heading()
+                        .color(LOADER_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    let color = if response.hovered() {
+                        LOADER_PRIMARY
+                    } else {
+                        egui::Color32::from_gray(155)
+                    };
+                    let stroke = egui::Stroke::new(1.5, color);
+                    let cross = rect.shrink(5.0);
+                    ui.painter()
+                        .line_segment([cross.left_top(), cross.right_bottom()], stroke);
+                    ui.painter()
+                        .line_segment([cross.right_top(), cross.left_bottom()], stroke);
+                    let clicked = response.clicked();
+                    response.on_hover_text("Закрыть (F1 или Esc)");
+                    if clicked {
+                        action = HelpModalAction::Close;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut dialog.query)
+                    .id(help_search_id())
+                    .hint_text("Поиск: действие, клавиша или синоним")
+                    .desired_width(ui.available_width())
+                    .text_color(egui::Color32::from_rgb(232, 240, 236)),
+            );
+            if dialog.focus_search {
+                search.request_focus();
+                dialog.focus_search = false;
+            }
+            if search.changed() {
+                dialog.scroll_to_top = true;
+            }
+            ui.add_space(4.0);
+
+            let matches = help::filter(&dialog.query);
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt("kddv-help-list")
+                .max_height(max_list_height)
+                .auto_shrink([false, true]);
+            if dialog.scroll_to_top {
+                area = area.vertical_scroll_offset(0.0);
+                dialog.scroll_to_top = false;
+            }
+            area.show(ui, |ui| {
+                if matches.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label("Ничего не найдено. Измените запрос.");
+                    return;
+                }
+                let mut current_section: Option<&str> = None;
+                for entry in matches {
+                    if current_section != Some(entry.section) {
+                        if current_section.is_some() {
+                            ui.add_space(6.0);
+                        }
+                        ui.label(
+                            egui::RichText::new(entry.section)
+                                .small()
+                                .strong()
+                                .color(LOADER_PRIMARY),
+                        );
+                        current_section = Some(entry.section);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(entry.action)
+                                .color(egui::Color32::from_rgb(232, 240, 236)),
+                        );
+                        ui.label(
+                            egui::RichText::new(entry.keys)
+                                .strong()
+                                .color(LOADER_PRIMARY),
+                        );
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+        });
+    action
+}
+
 // Only open_study starts a loader. Retire it on the first frame or error:
 // navigating away from a failed slice clears Session's error before new pixels arrive.
 fn active_loader<'a>(
@@ -2382,7 +2618,7 @@ impl eframe::App for KddvApp {
         self.poll_list();
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
-        let scroll_repaint = if self.settings_modal.is_some() {
+        let scroll_repaint = if self.settings_modal.is_some() || self.help_modal.is_some() {
             None
         } else {
             self.auto_scroll_step(now)
@@ -2496,6 +2732,12 @@ impl eframe::App for KddvApp {
         if apply_after_draw && self.settings_modal.is_some() {
             if !self.try_apply_scroll_settings(now) {
                 ctx.request_repaint();
+            }
+        }
+        if let Some(dialog) = self.help_modal.as_mut() {
+            match draw_help_modal(&ctx, dialog) {
+                HelpModalAction::None => {}
+                HelpModalAction::Close => self.close_help(&ctx),
             }
         }
         if loader_animating && self.loader_visual.is_some() {
@@ -3128,6 +3370,7 @@ mod tests {
             last_middle_click: None,
             scroll_trace: ScrollTrace::new(true),
             viewer_settings: ViewerSettings::default(),
+            help_modal: None,
             settings_modal: None,
             settings_path: None,
         }
@@ -4077,6 +4320,473 @@ mod tests {
         assert!(screen.width() >= 260.0);
         assert!(scroll_settings_modal_width(screen) <= screen.width());
         assert!(scroll_settings_modal_body_height(screen) > 0.0);
+    }
+
+    #[test]
+    fn help_opens_in_allowed_states_and_not_while_loading() {
+        let ctx = egui::Context::default();
+        let f1 = [press(egui::Key::F1, Some(egui::Key::F1))];
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+
+        // Picker: F1 opens, Esc closes only help, system repeat is ignored.
+        let mut app = directory_app(2);
+        app.state = ViewState::Picker;
+        let repeat_f1 = [repeat_key_event(egui::Key::F1, Some(egui::Key::F1))];
+        let early = app.process_early_input(&repeat_f1, ms(0), &ctx);
+        assert!(!early.blocking);
+        assert!(app.help_modal.is_none());
+        let early = app.process_early_input(&f1, ms(1), &ctx);
+        assert!(early.blocking);
+        assert!(app.help_modal.is_some());
+        let early = app.process_early_input(&repeat_f1, ms(2), &ctx);
+        assert!(early.blocking);
+        assert!(app.help_modal.is_some());
+        let early = app.process_early_input(&esc, ms(3), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.help_modal.is_none());
+
+        // Loading / first-frame import does not open help.
+        app.state = ViewState::Loading;
+        let early = app.process_early_input(&f1, ms(4), &ctx);
+        assert!(!early.blocking);
+        assert!(app.help_modal.is_none());
+
+        // Error screen opens help.
+        app.state = ViewState::Error {
+            message: LoadError::Io.message(),
+            skipped: None,
+        };
+        assert!(app.can_open_help());
+        let early = app.process_early_input(&f1, ms(5), &ctx);
+        assert!(early.blocking);
+        assert!(app.help_modal.is_some());
+        app.process_early_input(&f1, ms(6), &ctx);
+        assert!(app.help_modal.is_none());
+
+        // Synthetic and single-file views open help.
+        let frame = FrameState::new();
+        let texture = ctx.load_texture(
+            "help-synthetic-test",
+            gray_image(&frame),
+            egui::TextureOptions::LINEAR,
+        );
+        app.state = ViewState::Synthetic(LoadedView { frame, texture });
+        app.process_early_input(&f1, ms(7), &ctx);
+        assert!(app.help_modal.is_some());
+        app.process_early_input(&esc, ms(8), &ctx);
+        assert!(app.help_modal.is_none());
+
+        let image = kddv_native::frame::Image::new(40, 30, [1.0, 1.0], vec![0.0; 1200]).unwrap();
+        app.apply_loaded_target(&ctx, LoadedTarget::File(Ok(image)));
+        assert!(matches!(app.state, ViewState::Image(_)));
+        app.process_early_input(&f1, ms(9), &ctx);
+        assert!(app.help_modal.is_some());
+        app.process_early_input(&esc, ms(10), &ctx);
+        assert!(app.help_modal.is_none());
+
+        // Directory view with a shown frame opens help; a pending directory
+        // (first slice still importing) does not, while a first-slice decode
+        // error screen does.
+        let mut pending = directory_app(2);
+        assert!(!pending.can_open_help());
+        let early = pending.process_early_input(&f1, ms(11), &ctx);
+        assert!(!early.blocking);
+        assert!(pending.help_modal.is_none());
+
+        let mut failed = directory_app(2);
+        let request = match &mut failed.state {
+            ViewState::Directory(directory) => directory.session.sync().expect("initial request"),
+            _ => panic!("not in directory"),
+        };
+        let outcome = match &mut failed.state {
+            ViewState::Directory(directory) => directory.session.handle_response(
+                DecodeResponse {
+                    generation: request.generation,
+                    id: request.id,
+                    result: Err(LoadError::Corrupt),
+                },
+                8192,
+            ),
+            _ => panic!("not in directory"),
+        };
+        assert!(matches!(outcome, ResponseOutcome::Failed { .. }));
+        assert!(failed.can_open_help());
+        let early = failed.process_early_input(&f1, ms(12), &ctx);
+        assert!(early.blocking);
+        assert!(failed.help_modal.is_some());
+
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        if let ViewState::Directory(directory) = &mut app.state {
+            directory.shown = Some(LoadedView {
+                frame: FrameState::new(),
+                texture: ctx.load_texture(
+                    "help-directory-test",
+                    gray_image(&FrameState::new()),
+                    egui::TextureOptions::LINEAR,
+                ),
+            });
+        }
+        assert!(app.can_open_help());
+        app.process_early_input(&f1, ms(12), &ctx);
+        assert!(app.help_modal.is_some());
+    }
+
+    #[test]
+    fn help_and_settings_modals_never_stack_and_esc_closes_only_the_modal() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(4);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let f1 = [press(egui::Key::F1, Some(egui::Key::F1))];
+        let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+
+        let early = app.process_early_input(&f12, ms(0), &ctx);
+        assert!(early.blocking);
+        assert!(app.settings_modal.is_some());
+        assert!(app.help_modal.is_none());
+
+        // F1 is swallowed by the open settings modal and does not stack.
+        let early = app.process_early_input(&f1, ms(1), &ctx);
+        assert!(early.blocking);
+        assert!(app.settings_modal.is_some());
+        assert!(app.help_modal.is_none());
+
+        let early = app.process_early_input(&esc, ms(2), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.settings_modal.is_none());
+        assert!(app.help_modal.is_none());
+
+        let early = app.process_early_input(&f1, ms(3), &ctx);
+        assert!(early.blocking);
+        assert!(app.help_modal.is_some());
+        assert!(app.settings_modal.is_none());
+
+        // F12 is swallowed by the open help modal and does not stack.
+        let early = app.process_early_input(&f12, ms(4), &ctx);
+        assert!(early.blocking);
+        assert!(app.help_modal.is_some());
+        assert!(app.settings_modal.is_none());
+
+        let early = app.process_early_input(&esc, ms(5), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.help_modal.is_none());
+        assert!(app.settings_modal.is_none());
+
+        // With no modal, Esc returns to the normal close-window path.
+        let early = app.process_early_input(&esc, ms(6), &ctx);
+        assert!(early.blocking);
+        assert!(early.close_window);
+    }
+
+    #[test]
+    fn help_modal_blocks_input_stops_gestures_and_finishes_trace() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(16);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let area_min = app.view_geometry.unwrap().area.min;
+        let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
+
+        let early =
+            app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(0), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(requested_position(&app).slice, 1);
+        assert!(app.gestures.is_active());
+        let outstanding = match &app.state {
+            ViewState::Directory(directory) => {
+                directory.session.outstanding_id().expect("initial request")
+            }
+            _ => panic!("not in directory"),
+        };
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Secondary, true)],
+            ms(1),
+        );
+        assert!(app.pointer_gesture.is_some());
+
+        // Opening help stops the hold and pointer capture like F12, while the
+        // in-flight request can finish in diagnostics.
+        let f1 = [press(egui::Key::F1, Some(egui::Key::F1))];
+        let early = app.process_early_input(&f1, ms(2), &ctx);
+        assert!(early.blocking);
+        assert!(app.help_modal.is_some());
+        assert!(!app.gestures.is_active());
+        assert!(app.pointer_gesture.is_none());
+        assert!(app.scroll_trace.flush().is_empty());
+
+        let preset_before = app.preset;
+        let slice_before = requested_position(&app).slice;
+        let camera_before = app.camera;
+        let blocked_events = [
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::K, Some(egui::Key::K)),
+            press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
+            press(egui::Key::Num1, Some(egui::Key::Num1)),
+            press(egui::Key::Num2, Some(egui::Key::Num2)),
+            press(egui::Key::Space, Some(egui::Key::Space)),
+            press(egui::Key::Enter, Some(egui::Key::Enter)),
+            press(egui::Key::F5, Some(egui::Key::F5)),
+            wheel(-1.0, egui::Modifiers::NONE),
+            pointer_button(centre, egui::PointerButton::Secondary, true),
+            pointer_moved(egui::pos2(centre.x, centre.y - 100.0)),
+        ];
+        let early = app.process_early_input(&blocked_events, ms(3), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(matches!(app.state, ViewState::Directory(_)));
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert_eq!(app.preset, preset_before);
+        assert_eq!(app.camera, camera_before);
+        assert!(app.pointer_gesture.is_none());
+        assert!(!app.gestures.is_active());
+        assert!(app.help_modal.is_some());
+
+        // Esc closes only help; old holds are not resumed after closing.
+        let early = app.process_early_input(
+            &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+            ms(4),
+            &ctx,
+        );
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.help_modal.is_none());
+        assert!(app.pointer_gesture.is_none());
+        assert!(!app.gestures.is_active());
+        assert!(app.auto_scroll_step(ms(120)).is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        app.scroll_trace.response(outstanding, true, ms(30));
+        let summaries = app.scroll_trace.flush();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].steps, 1);
+        assert_eq!(summaries[0].prepared_images, 1);
+
+        // A fresh press after closing works normally.
+        let early =
+            app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(40), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(requested_position(&app).slice, slice_before + 1);
+        assert!(app.gestures.is_active());
+    }
+
+    #[test]
+    fn help_modal_focuses_search_types_and_releases_focus_on_close() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 720.0));
+        let f1 = [press(egui::Key::F1, Some(egui::Key::F1))];
+        app.process_early_input(&f1, ms(0), &ctx);
+        assert!(app.help_modal.is_some());
+
+        let draw = |events: Vec<egui::Event>, app: &mut KddvApp| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let action = match app.help_modal.as_mut() {
+                        Some(dialog) => draw_help_modal(ui.ctx(), dialog),
+                        None => HelpModalAction::None,
+                    };
+                    assert_eq!(action, HelpModalAction::None);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        // First frame requests focus for the search field.
+        draw(Vec::new(), &mut app);
+        assert!(ctx.memory(|memory| memory.has_focus(help_search_id())));
+
+        // Keys that normally navigate or set W/C are swallowed by help.
+        let slice_before = requested_position(&app).slice;
+        let preset_before = app.preset;
+        let keys = [
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::K, Some(egui::Key::K)),
+            press(egui::Key::Num1, Some(egui::Key::Num1)),
+            press(egui::Key::Num2, Some(egui::Key::Num2)),
+            press(egui::Key::Space, Some(egui::Key::Space)),
+            press(egui::Key::Enter, Some(egui::Key::Enter)),
+        ];
+        let early = app.process_early_input(&keys, ms(1), &ctx);
+        assert!(early.blocking);
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert_eq!(app.preset, preset_before);
+
+        // Text typed goes into the search field, not the viewer.
+        let text = vec![egui::Event::Text("jk12".into())];
+        assert!(app.process_early_input(&text, ms(2), &ctx).blocking);
+        draw(text, &mut app);
+        assert_eq!(app.help_modal.as_ref().unwrap().query, "jk12");
+        assert!(help::filter("jk12").is_empty());
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert_eq!(app.preset, preset_before);
+
+        // Clearing via Backspace returns the full list.
+        for step in 0..4 {
+            let backspace = vec![egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: Some(egui::Key::Backspace),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            assert!(
+                app.process_early_input(&backspace, ms(3 + step), &ctx)
+                    .blocking
+            );
+            draw(backspace, &mut app);
+        }
+        assert_eq!(app.help_modal.as_ref().unwrap().query, "");
+        assert_eq!(help::filter("").len(), help::HELP_ENTRIES.len());
+
+        // Closing releases focus, resets the draft and lets navigation resume.
+        let early = app.process_early_input(
+            &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+            ms(10),
+            &ctx,
+        );
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.help_modal.is_none());
+        assert!(!ctx.memory(|memory| memory.has_focus(help_search_id())));
+        let early =
+            app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(11), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(requested_position(&app).slice, slice_before + 1);
+
+        // Reopening starts with an empty query and focus requested again.
+        app.process_early_input(&f1, ms(12), &ctx);
+        let dialog = app.help_modal.as_ref().expect("help reopens");
+        assert_eq!(dialog.query, "");
+        assert!(dialog.focus_search);
+    }
+
+    #[test]
+    fn help_modal_blocks_picker_navigation_and_search_types_over_picker() {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new("help-picker");
+        let one = dir.path().join("one.dcm");
+        let two = dir.path().join("two.dcm");
+        std::fs::write(&one, b"not a dicom, only a listing entry").expect("write one");
+        std::fs::write(&two, b"not a dicom, only a listing entry").expect("write two");
+        let mut app = directory_app(2);
+        app.state = ViewState::Picker;
+        app.picker = PickerModel::new(dir.path().clone());
+        let id = app.picker.request(dir.path().clone());
+        assert!(app.picker.apply_result(
+            id,
+            Ok(vec![
+                kddv_native::picker::Entry {
+                    name: "one.dcm".into(),
+                    path: one,
+                    kind: kddv_native::picker::EntryKind::File,
+                },
+                kddv_native::picker::Entry {
+                    name: "two.dcm".into(),
+                    path: two,
+                    kind: kddv_native::picker::EntryKind::File,
+                },
+            ])
+        ));
+        app.picker.select(0);
+        assert_eq!(app.picker.selected(), Some(0));
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 480.0));
+        app.process_early_input(&[press(egui::Key::F1, Some(egui::Key::F1))], ms(0), &ctx);
+        assert!(app.help_modal.is_some());
+        let draw = |events: Vec<egui::Event>, app: &mut KddvApp| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let action = match app.help_modal.as_mut() {
+                        Some(dialog) => draw_help_modal(ui.ctx(), dialog),
+                        None => HelpModalAction::None,
+                    };
+                    assert_eq!(action, HelpModalAction::None);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        draw(Vec::new(), &mut app);
+        assert!(ctx.memory(|memory| memory.has_focus(help_search_id())));
+
+        let path_before = app.picker.current_path().to_path_buf();
+        let blocked = [
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::K, Some(egui::Key::K)),
+            press(egui::Key::Num1, Some(egui::Key::Num1)),
+            press(egui::Key::Num2, Some(egui::Key::Num2)),
+            press(egui::Key::Enter, Some(egui::Key::Enter)),
+        ];
+        let early = app.process_early_input(&blocked, ms(1), &ctx);
+        assert!(early.blocking);
+        assert!(matches!(app.state, ViewState::Picker));
+        assert_eq!(app.picker.selected(), Some(0));
+        assert_eq!(app.picker.current_path(), path_before.as_path());
+
+        let text = vec![egui::Event::Text("jk12".into())];
+        assert!(app.process_early_input(&text, ms(2), &ctx).blocking);
+        draw(text, &mut app);
+        assert_eq!(app.help_modal.as_ref().unwrap().query, "jk12");
+        assert_eq!(app.picker.selected(), Some(0));
+        assert_eq!(app.picker.current_path(), path_before.as_path());
+
+        app.process_early_input(
+            &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+            ms(3),
+            &ctx,
+        );
+        assert!(app.help_modal.is_none());
+        assert!(matches!(app.state, ViewState::Picker));
+        let early =
+            app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(4), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(app.picker.selected(), Some(1));
+    }
+
+    #[test]
+    fn help_modal_renders_in_small_window_and_high_dpi() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.5);
+        let mut dialog = HelpDialog::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 260.0));
+        let input = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input(), |ui| {
+                assert_eq!(
+                    draw_help_modal(ui.ctx(), &mut dialog),
+                    HelpModalAction::None
+                );
+            });
+            output.textures_delta.clear();
+        }
+        assert!(ctx.memory(|memory| memory.has_focus(help_search_id())));
+        assert!(help_modal_width(screen) <= screen.width());
+        assert!(help_modal_list_height(screen) > 0.0);
+        // An empty result still draws without panicking and shows the message.
+        dialog.query = "нет-такого-сочетания".into();
+        dialog.scroll_to_top = true;
+        let mut output = ctx.run_ui(input(), |ui| {
+            assert_eq!(
+                draw_help_modal(ui.ctx(), &mut dialog),
+                HelpModalAction::None
+            );
+        });
+        output.textures_delta.clear();
+        assert!(!dialog.query.is_empty());
     }
 
     #[test]

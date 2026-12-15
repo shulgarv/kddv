@@ -5,6 +5,7 @@ pub mod cancel;
 pub mod dicom;
 pub mod frame;
 pub mod gesture;
+pub mod help;
 pub mod loader;
 pub mod open;
 pub mod picker;
