@@ -14,7 +14,7 @@ use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
-use kddv_native::settings::{self, SaveError};
+use kddv_native::settings::{self, SaveError, ViewerSettings};
 
 const WINDOW_TITLE: &str = "KDDV Native";
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(20, 20, 22);
@@ -24,7 +24,8 @@ const LOADER_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(11, 19, 17);
 const LOADER_PRIMARY: egui::Color32 = egui::Color32::from_rgb(127, 215, 171);
 const LOADER_REPAINT: Duration = Duration::from_millis(33);
 const SETTINGS_ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(242, 150, 150);
-const SETTINGS_VALIDATION_ERROR: &str = "Проверьте значения: задержка 0-600 мс, интервал 4-120 мс.";
+const SETTINGS_VALIDATION_ERROR: &str =
+    "Проверьте значения: задержка 0-600 мс, интервал 4-120 мс, шаг зума 1-10 %.";
 const SETTINGS_SAVE_ERROR: &str = "Не удалось сохранить настройки. Изменения не применены.";
 // KDDV holds Z frame highlight: hsl(42 95% 60%) from app-config.js.
 const ZOOM_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(250, 192, 56);
@@ -337,32 +338,41 @@ enum UiAction {
 struct ScrollSettingsDialog {
     start_text: String,
     interval_text: String,
+    zoom_text: String,
+    invert_pan: bool,
     last_start: u32,
     last_interval: u32,
+    last_zoom: u32,
     error: Option<&'static str>,
 }
 
 impl ScrollSettingsDialog {
-    fn new(timing: ScrollTiming) -> Self {
+    fn new(settings: ViewerSettings) -> Self {
         Self {
-            start_text: timing.start_ms.to_string(),
-            interval_text: timing.interval_ms.to_string(),
-            last_start: timing.start_ms,
-            last_interval: timing.interval_ms,
+            start_text: settings.timing.start_ms.to_string(),
+            interval_text: settings.timing.interval_ms.to_string(),
+            zoom_text: settings.zoom_step_percent.to_string(),
+            invert_pan: settings.invert_pan,
+            last_start: settings.timing.start_ms,
+            last_interval: settings.timing.interval_ms,
+            last_zoom: settings.zoom_step_percent,
             error: None,
         }
     }
 
     fn reset_defaults(&mut self) {
-        let defaults = ScrollTiming::default();
-        self.start_text = defaults.start_ms.to_string();
-        self.interval_text = defaults.interval_ms.to_string();
-        self.last_start = defaults.start_ms;
-        self.last_interval = defaults.interval_ms;
+        let defaults = ViewerSettings::default();
+        self.start_text = defaults.timing.start_ms.to_string();
+        self.interval_text = defaults.timing.interval_ms.to_string();
+        self.zoom_text = defaults.zoom_step_percent.to_string();
+        self.invert_pan = defaults.invert_pan;
+        self.last_start = defaults.timing.start_ms;
+        self.last_interval = defaults.timing.interval_ms;
+        self.last_zoom = defaults.zoom_step_percent;
         self.error = None;
     }
 
-    fn parsed(&self) -> Result<ScrollTiming, &'static str> {
+    fn parsed(&self) -> Result<ViewerSettings, &'static str> {
         let start_ms = parse_setting_value(
             &self.start_text,
             settings::START_MIN_MS,
@@ -375,9 +385,19 @@ impl ScrollSettingsDialog {
             settings::INTERVAL_MAX_MS,
         )
         .ok_or(SETTINGS_VALIDATION_ERROR)?;
-        Ok(ScrollTiming {
-            start_ms,
-            interval_ms,
+        let zoom_step_percent = parse_setting_value(
+            &self.zoom_text,
+            settings::ZOOM_STEP_MIN_PERCENT,
+            settings::ZOOM_STEP_MAX_PERCENT,
+        )
+        .ok_or(SETTINGS_VALIDATION_ERROR)?;
+        Ok(ViewerSettings {
+            timing: ScrollTiming {
+                start_ms,
+                interval_ms,
+            },
+            zoom_step_percent,
+            invert_pan: self.invert_pan,
         })
     }
 }
@@ -413,6 +433,7 @@ struct KddvApp {
     pointer_gesture: Option<PointerGesture>,
     last_middle_click: Option<MiddleClick>,
     scroll_trace: ScrollTrace,
+    viewer_settings: ViewerSettings,
     settings_modal: Option<ScrollSettingsDialog>,
     settings_path: Option<PathBuf>,
 }
@@ -438,7 +459,7 @@ impl KddvApp {
         let decode_worker = DecodeWorker::spawn(cc.egui_ctx.clone());
         let (start_dir, fallback) = picker::start_directories();
         let settings_path = settings::config_file_path();
-        let scroll_timing = settings_path
+        let viewer_settings = settings_path
             .as_deref()
             .map(settings::load_from)
             .unwrap_or_default();
@@ -457,13 +478,14 @@ impl KddvApp {
             scroll_to_selection: false,
             animation_clock: Instant::now(),
             loader_visual: None,
-            gestures: GestureController::new(scroll_timing),
+            gestures: GestureController::new(viewer_settings.timing),
             camera: Camera::default(),
             camera_key: None,
             view_geometry: None,
             pointer_gesture: None,
             last_middle_click: None,
             scroll_trace: ScrollTrace::new(scroll_trace_enabled),
+            viewer_settings,
             settings_modal: None,
             settings_path,
         };
@@ -572,6 +594,7 @@ impl KddvApp {
         self.camera.zoom_by_steps(
             direction,
             steps,
+            self.viewer_settings.zoom_step_percent,
             geometry.image_width,
             geometry.image_height,
             geometry.viewport_width(),
@@ -584,8 +607,14 @@ impl KddvApp {
         let Some(geometry) = self.view_geometry else {
             return false;
         };
-        let dx_points = f64::from(dx) * camera::PAN_STEP_POINTS * f64::from(steps);
-        let dy_points = f64::from(dy) * camera::PAN_STEP_POINTS * f64::from(steps);
+        let mut dx_points = f64::from(dx) * camera::PAN_STEP_POINTS * f64::from(steps);
+        let mut dy_points = f64::from(dy) * camera::PAN_STEP_POINTS * f64::from(steps);
+        // Invert only keyboard panning, immediately before applying the
+        // movement; middle-button dragging and zoom keep their own directions.
+        if self.viewer_settings.invert_pan {
+            dx_points = -dx_points;
+            dy_points = -dy_points;
+        }
         self.camera.pan_by_points(
             dx_points,
             dy_points,
@@ -635,7 +664,7 @@ impl KddvApp {
             // normally; only the hold itself is stopped.
             self.scroll_trace.end_hold(now, true);
         }
-        self.settings_modal = Some(ScrollSettingsDialog::new(self.gestures.timing()));
+        self.settings_modal = Some(ScrollSettingsDialog::new(self.viewer_settings));
     }
 
     fn try_apply_scroll_settings(&mut self, now: Duration) -> bool {
@@ -643,8 +672,8 @@ impl KddvApp {
             Some(dialog) => dialog.parsed(),
             None => return false,
         };
-        let timing = match parsed {
-            Ok(timing) => timing,
+        let settings = match parsed {
+            Ok(settings) => settings,
             Err(message) => {
                 if let Some(dialog) = &mut self.settings_modal {
                     dialog.error = Some(message);
@@ -653,13 +682,14 @@ impl KddvApp {
             }
         };
         let saved = match self.settings_path.as_deref() {
-            Some(path) => settings::save_to(path, timing),
+            Some(path) => settings::save_to(path, settings),
             None => Err(SaveError::Io),
         };
         match saved {
             Ok(()) => {
                 self.settings_modal = None;
-                self.gestures.set_timing(timing, now);
+                self.viewer_settings = settings;
+                self.gestures.set_timing(settings.timing, now);
                 true
             }
             Err(_) => {
@@ -1658,9 +1688,12 @@ enum SettingsModalAction {
     Cancel,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_setting_row(
     ui: &mut egui::Ui,
     label: &str,
+    unit: &str,
+    char_limit: usize,
     hint: &str,
     text: &mut String,
     last_valid: &mut u32,
@@ -1672,11 +1705,11 @@ fn draw_setting_row(
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(label).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label("мс");
+            ui.label(unit);
             let edit = ui.add(
                 egui::TextEdit::singleline(text)
                     .desired_width(52.0)
-                    .char_limit(3)
+                    .char_limit(char_limit)
                     .align(egui::Align2::RIGHT_CENTER)
                     .text_color(egui::Color32::from_rgb(232, 240, 236)),
             );
@@ -1708,6 +1741,14 @@ fn draw_setting_row(
     changed
 }
 
+fn scroll_settings_modal_width(screen: egui::Rect) -> f32 {
+    (screen.width() - 24.0).clamp(260.0, 340.0)
+}
+
+fn scroll_settings_modal_body_height(screen: egui::Rect) -> f32 {
+    (screen.height() - 170.0).max(72.0)
+}
+
 fn draw_scroll_settings_modal(
     ctx: &egui::Context,
     dialog: &mut ScrollSettingsDialog,
@@ -1728,6 +1769,8 @@ fn draw_scroll_settings_modal(
             );
         });
 
+    let modal_width = scroll_settings_modal_width(screen);
+    let max_body_height = scroll_settings_modal_body_height(screen);
     let mut action = SettingsModalAction::None;
     let frame = egui::Frame::new()
         .fill(LOADER_BACKGROUND)
@@ -1741,15 +1784,15 @@ fn draw_scroll_settings_modal(
             color: egui::Color32::from_black_alpha(140),
         });
 
-    egui::Window::new("Прокрутка")
+    egui::Window::new("Управление")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .movable(false)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .min_width(340.0)
-        .max_width(340.0)
+        .min_width(modal_width)
+        .max_width(modal_width)
         .frame(frame)
         .show(ctx, |ui| {
             ui.visuals_mut().selection.bg_fill = LOADER_PRIMARY;
@@ -1761,7 +1804,7 @@ fn draw_scroll_settings_modal(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Прокрутка")
+                    egui::RichText::new("Управление")
                         .heading()
                         .color(LOADER_PRIMARY),
                 );
@@ -1788,55 +1831,100 @@ fn draw_scroll_settings_modal(
             });
             ui.add_space(4.0);
 
-            let start_changed = draw_setting_row(
-                ui,
-                "Задержка повтора",
-                "Первый шаг — сразу; при 0 повтор через один интервал.",
-                &mut dialog.start_text,
-                &mut dialog.last_start,
-                settings::START_MIN_MS,
-                settings::START_MAX_MS,
-                settings::START_SLIDER_STEP_MS,
-            );
-            ui.add_space(4.0);
-            let interval_changed = draw_setting_row(
-                ui,
-                "Интервал между срезами",
-                "Меньше интервал — быстрее смена срезов.",
-                &mut dialog.interval_text,
-                &mut dialog.last_interval,
-                settings::INTERVAL_MIN_MS,
-                settings::INTERVAL_MAX_MS,
-                settings::INTERVAL_SLIDER_STEP_MS,
-            );
-            if start_changed || interval_changed {
+            let changed = egui::ScrollArea::vertical()
+                .id_salt("kddv-settings-body")
+                .max_height(max_body_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let mut changed = false;
+                    changed |= draw_setting_row(
+                        ui,
+                        "Задержка повтора",
+                        "мс",
+                        3,
+                        "Первый шаг — сразу; при 0 повтор через один интервал.",
+                        &mut dialog.start_text,
+                        &mut dialog.last_start,
+                        settings::START_MIN_MS,
+                        settings::START_MAX_MS,
+                        settings::START_SLIDER_STEP_MS,
+                    );
+                    ui.add_space(4.0);
+                    changed |= draw_setting_row(
+                        ui,
+                        "Интервал между срезами",
+                        "мс",
+                        3,
+                        "Меньше интервал — быстрее смена срезов.",
+                        &mut dialog.interval_text,
+                        &mut dialog.last_interval,
+                        settings::INTERVAL_MIN_MS,
+                        settings::INTERVAL_MAX_MS,
+                        settings::INTERVAL_SLIDER_STEP_MS,
+                    );
+                    ui.add_space(4.0);
+                    changed |= draw_setting_row(
+                        ui,
+                        "Шаг зума",
+                        "%",
+                        2,
+                        "Только Z+J/K, Z+стрелки и +/−. Меньше шаг — медленнее изменение масштаба; 10% возвращают прежнюю скорость. Зум ПКМ не зависит от шага (0,9 на 100 точек).",
+                        &mut dialog.zoom_text,
+                        &mut dialog.last_zoom,
+                        settings::ZOOM_STEP_MIN_PERCENT,
+                        settings::ZOOM_STEP_MAX_PERCENT,
+                        settings::ZOOM_STEP_SLIDER_STEP,
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+                    if ui
+                        .checkbox(
+                            &mut dialog.invert_pan,
+                            "Инвертировать Ctrl+H/J/K/L",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "H двигает изображение вправо вместо влево; средняя кнопка мыши и зум не меняются.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+
+                    let shift_interval = parse_setting_value(
+                        &dialog.interval_text,
+                        settings::INTERVAL_MIN_MS,
+                        settings::INTERVAL_MAX_MS,
+                    )
+                    .unwrap_or(dialog.last_interval);
+                    let shift_start = parse_setting_value(
+                        &dialog.start_text,
+                        settings::START_MIN_MS,
+                        settings::START_MAX_MS,
+                    )
+                    .unwrap_or(dialog.last_start);
+                    let shifted = ScrollTiming {
+                        start_ms: shift_start,
+                        interval_ms: shift_interval,
+                    }
+                    .effective(true);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "С Shift интервал: {} мс",
+                            shifted.interval.as_millis()
+                        ))
+                        .color(LOADER_PRIMARY),
+                    );
+                    changed
+                })
+                .inner;
+            if changed {
                 dialog.error = None;
             }
 
-            let shift_interval = parse_setting_value(
-                &dialog.interval_text,
-                settings::INTERVAL_MIN_MS,
-                settings::INTERVAL_MAX_MS,
-            )
-            .unwrap_or(dialog.last_interval);
-            let shift_start = parse_setting_value(
-                &dialog.start_text,
-                settings::START_MIN_MS,
-                settings::START_MAX_MS,
-            )
-            .unwrap_or(dialog.last_start);
-            let shifted = ScrollTiming {
-                start_ms: shift_start,
-                interval_ms: shift_interval,
-            }
-            .effective(true);
-            ui.label(
-                egui::RichText::new(format!(
-                    "С Shift интервал: {} мс",
-                    shifted.interval.as_millis()
-                ))
-                .color(LOADER_PRIMARY),
-            );
             ui.add_space(6.0);
             ui.separator();
             ui.horizontal(|ui| {
@@ -3039,6 +3127,7 @@ mod tests {
             pointer_gesture: None,
             last_middle_click: None,
             scroll_trace: ScrollTrace::new(true),
+            viewer_settings: ViewerSettings::default(),
             settings_modal: None,
             settings_path: None,
         }
@@ -3382,7 +3471,10 @@ mod tests {
         assert!(matches!(app.state, ViewState::Picker));
         assert_eq!(app.picker.current_path(), dir.path());
         assert!(app.settings_modal.is_none());
-        assert_eq!(settings::load_from(&settings_file), ScrollTiming::default());
+        assert_eq!(
+            settings::load_from(&settings_file),
+            ViewerSettings::default()
+        );
 
         // System repeats of F12 neither open nor close the modal.
         let repeat_f12 = [repeat_key_event(egui::Key::F12, Some(egui::Key::F12))];
@@ -3438,39 +3530,64 @@ mod tests {
             let dialog = app.settings_modal.as_mut().expect("dialog open");
             dialog.start_text = "120".into();
             dialog.interval_text = "30".into();
+            dialog.zoom_text = "10".into();
+            dialog.invert_pan = true;
         }
         let early = app.process_early_input(&enter, ms(1), &ctx);
         assert!(early.blocking);
         assert!(early.apply_settings);
         assert!(app.try_apply_scroll_settings(ms(1)));
         assert!(app.settings_modal.is_none());
-        let saved = ScrollTiming {
-            start_ms: 120,
-            interval_ms: 30,
+        let saved = ViewerSettings {
+            timing: ScrollTiming {
+                start_ms: 120,
+                interval_ms: 30,
+            },
+            zoom_step_percent: 10,
+            invert_pan: true,
         };
-        assert_eq!(app.gestures.timing(), saved);
+        assert_eq!(app.viewer_settings, saved);
+        assert_eq!(app.gestures.timing(), saved.timing);
         assert_eq!(settings::load_from(&settings_file), saved);
 
         // A fresh dialog after restart reads back the saved values.
         let reopened = ScrollSettingsDialog::new(settings::load_from(&settings_file));
         assert_eq!(reopened.start_text, "120");
         assert_eq!(reopened.interval_text, "30");
+        assert_eq!(reopened.zoom_text, "10");
+        assert!(reopened.invert_pan);
 
         // Draft changes and "По умолчанию" do not apply or save until Apply;
-        // Esc discards them.
+        // Esc discards them without writing the config.
         app.process_early_input(&f12, ms(2), &ctx);
         {
             let dialog = app.settings_modal.as_mut().expect("dialog reopens");
             assert_eq!(dialog.start_text, "120");
             assert_eq!(dialog.interval_text, "30");
+            assert_eq!(dialog.zoom_text, "10");
+            assert!(dialog.invert_pan);
             dialog.start_text = "5".into();
             dialog.interval_text = "7".into();
+            dialog.zoom_text = "3".into();
+            dialog.invert_pan = false;
+            assert_eq!(
+                dialog.parsed(),
+                Ok(ViewerSettings {
+                    timing: ScrollTiming {
+                        start_ms: 5,
+                        interval_ms: 7,
+                    },
+                    zoom_step_percent: 3,
+                    invert_pan: false,
+                })
+            );
             dialog.reset_defaults();
-            assert_eq!(dialog.parsed(), Ok(ScrollTiming::default()));
+            assert_eq!(dialog.parsed(), Ok(ViewerSettings::default()));
         }
         app.process_early_input(&esc, ms(3), &ctx);
         assert!(app.settings_modal.is_none());
-        assert_eq!(app.gestures.timing(), saved);
+        assert_eq!(app.viewer_settings, saved);
+        assert_eq!(app.gestures.timing(), saved.timing);
         assert_eq!(settings::load_from(&settings_file), saved);
 
         // Invalid input is not saved, and the dialog stays open with an error.
@@ -3490,11 +3607,26 @@ mod tests {
             app.settings_modal.as_ref().unwrap().error,
             Some(SETTINGS_VALIDATION_ERROR)
         );
-        assert_eq!(app.gestures.timing(), saved);
+        assert_eq!(app.viewer_settings, saved);
+        assert_eq!(app.gestures.timing(), saved.timing);
+        assert_eq!(settings::load_from(&settings_file), saved);
+
+        // Invalid zoom step is rejected the same way.
+        {
+            let dialog = app.settings_modal.as_mut().expect("dialog reopens");
+            dialog.start_text = "120".into();
+            dialog.interval_text = "30".into();
+            dialog.zoom_text = "11".into();
+        }
+        assert!(!app.try_apply_scroll_settings(ms(6)));
+        assert_eq!(
+            app.settings_modal.as_ref().unwrap().error,
+            Some(SETTINGS_VALIDATION_ERROR)
+        );
         assert_eq!(settings::load_from(&settings_file), saved);
         app.process_early_input(&esc, ms(6), &ctx);
 
-        // Reset to defaults applies 0/15 and Shift interval is 8 ms.
+        // Reset to defaults applies 0/15, 2% and no inversion; Shift is 8 ms.
         app.process_early_input(&f12, ms(7), &ctx);
         {
             let dialog = app.settings_modal.as_mut().expect("dialog reopens");
@@ -3504,12 +3636,16 @@ mod tests {
         assert!(early.apply_settings);
         assert!(app.try_apply_scroll_settings(ms(8)));
         assert!(app.settings_modal.is_none());
+        assert_eq!(app.viewer_settings, ViewerSettings::default());
         assert_eq!(app.gestures.timing(), ScrollTiming::default());
         assert_eq!(
             app.gestures.timing().effective(true).interval,
             Duration::from_millis(8)
         );
-        assert_eq!(settings::load_from(&settings_file), ScrollTiming::default());
+        assert_eq!(
+            settings::load_from(&settings_file),
+            ViewerSettings::default()
+        );
 
         // A write failure is shown without a path and does not apply or close.
         let blocker = dir.path().join("blocker");
@@ -3520,6 +3656,8 @@ mod tests {
             let dialog = app.settings_modal.as_mut().expect("dialog reopens");
             dialog.start_text = "120".into();
             dialog.interval_text = "30".into();
+            dialog.zoom_text = "5".into();
+            dialog.invert_pan = true;
         }
         let early = app.process_early_input(&enter, ms(10), &ctx);
         assert!(early.blocking);
@@ -3534,8 +3672,411 @@ mod tests {
             .expect("save error visible");
         assert_eq!(error, SETTINGS_SAVE_ERROR);
         assert!(!error.contains('/'));
+        assert_eq!(app.viewer_settings, ViewerSettings::default());
         assert_eq!(app.gestures.timing(), ScrollTiming::default());
-        assert_eq!(settings::load_from(&settings_file), ScrollTiming::default());
+        assert_eq!(
+            settings::load_from(&settings_file),
+            ViewerSettings::default()
+        );
+    }
+
+    #[test]
+    fn zoom_percent_setting_changes_keyboard_gestures_only() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let slice_before = requested_position(&app).slice;
+
+        for percent in [1u32, 2, 10] {
+            let base = 1.0 - f64::from(percent) / 100.0;
+            app.viewer_settings.zoom_step_percent = percent;
+            app.camera.reset_fit(300.0, 400.0);
+            let center_before = app.camera.center();
+
+            // Z+J, Z+K, Z+ArrowDown and Z+ArrowUp all use the configured base.
+            let events = parsed_viewer_events(&[
+                press(egui::Key::Z, Some(egui::Key::Z)),
+                press(egui::Key::J, Some(egui::Key::J)),
+            ]);
+            app.process_viewer_events(&events, ms(0));
+            assert!(close(app.camera.zoom(), 1.0 / base), "{percent}% Z+J");
+            assert!(close(app.camera.center()[0], center_before[0]));
+            assert!(close(app.camera.center()[1], center_before[1]));
+            let events = parsed_viewer_events(&[
+                key_event(
+                    egui::Key::J,
+                    Some(egui::Key::J),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                key_event(
+                    egui::Key::Z,
+                    Some(egui::Key::Z),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                press(egui::Key::Z, Some(egui::Key::Z)),
+                press(egui::Key::K, Some(egui::Key::K)),
+            ]);
+            app.process_viewer_events(&events, ms(1));
+            assert!(close(app.camera.zoom(), 1.0), "{percent}% Z+K back");
+            let events = parsed_viewer_events(&[
+                key_event(
+                    egui::Key::K,
+                    Some(egui::Key::K),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                key_event(
+                    egui::Key::Z,
+                    Some(egui::Key::Z),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                press(egui::Key::Z, Some(egui::Key::Z)),
+                press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
+            ]);
+            app.process_viewer_events(&events, ms(2));
+            assert!(
+                close(app.camera.zoom(), 1.0 / base),
+                "{percent}% Z+ArrowDown"
+            );
+            let events = parsed_viewer_events(&[
+                key_event(
+                    egui::Key::ArrowDown,
+                    Some(egui::Key::ArrowDown),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                key_event(
+                    egui::Key::Z,
+                    Some(egui::Key::Z),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                press(egui::Key::Z, Some(egui::Key::Z)),
+                press(egui::Key::ArrowUp, Some(egui::Key::ArrowUp)),
+            ]);
+            app.process_viewer_events(&events, ms(3));
+            assert!(close(app.camera.zoom(), 1.0), "{percent}% Z+ArrowUp back");
+            let events = parsed_viewer_events(&[
+                key_event(
+                    egui::Key::ArrowUp,
+                    Some(egui::Key::ArrowUp),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                key_event(
+                    egui::Key::Z,
+                    Some(egui::Key::Z),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+            ]);
+            app.process_viewer_events(&events, ms(4));
+
+            // Plain +/- use the same base.
+            app.camera.reset_fit(300.0, 400.0);
+            let events = parsed_viewer_events(&[press(egui::Key::Equals, Some(egui::Key::Equals))]);
+            app.process_viewer_events(&events, ms(5));
+            assert!(close(app.camera.zoom(), 1.0 / base), "{percent}% +");
+            let events = parsed_viewer_events(&[
+                key_event(
+                    egui::Key::Equals,
+                    Some(egui::Key::Equals),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                press(egui::Key::Minus, Some(egui::Key::Minus)),
+            ]);
+            app.process_viewer_events(&events, ms(6));
+            assert!(close(app.camera.zoom(), 1.0), "{percent}% - back");
+            let events = parsed_viewer_events(&[key_event(
+                egui::Key::Minus,
+                Some(egui::Key::Minus),
+                false,
+                egui::Modifiers::NONE,
+            )]);
+            app.process_viewer_events(&events, ms(7));
+
+            // Several individual steps match one coalesced step.
+            app.camera.reset_fit(300.0, 400.0);
+            for _ in 0..5 {
+                assert!(app.zoom_camera(1, 1));
+            }
+            let single = app.camera;
+            app.camera.reset_fit(300.0, 400.0);
+            let events = parsed_viewer_events(&[
+                press(egui::Key::Z, Some(egui::Key::Z)),
+                press(egui::Key::J, Some(egui::Key::J)),
+            ]);
+            app.process_viewer_events(&events, ms(8));
+            let events = parsed_viewer_events(&[
+                key_event(
+                    egui::Key::J,
+                    Some(egui::Key::J),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+                key_event(
+                    egui::Key::Z,
+                    Some(egui::Key::Z),
+                    false,
+                    egui::Modifiers::NONE,
+                ),
+            ]);
+            app.process_viewer_events(&events, ms(9));
+            app.camera.reset_fit(300.0, 400.0);
+            assert!(app.apply_camera_action(GestureAction::Zoom(1), 5));
+            assert!(close(single.zoom(), app.camera.zoom()));
+            assert!(close(single.center()[0], app.camera.center()[0]));
+            assert!(close(single.center()[1], app.camera.center()[1]));
+
+            // Shift accelerates repeats without changing the per-step factor:
+            // hold + with Shift -> steps at 0 and 8 ms, each the configured base.
+            app.camera.reset_fit(300.0, 400.0);
+            let events = parsed_viewer_events(&[key_event(
+                egui::Key::Equals,
+                Some(egui::Key::Equals),
+                true,
+                egui::Modifiers::SHIFT,
+            )]);
+            app.process_viewer_events(&events, ms(10));
+            assert!(close(app.camera.zoom(), 1.0 / base));
+            assert_eq!(app.auto_scroll_step(ms(17)), Some(ms(1)));
+            assert!(close(app.camera.zoom(), 1.0 / base));
+            assert!(app.auto_scroll_step(ms(18)).is_some());
+            assert!(close(app.camera.zoom(), (1.0 / base).powi(2)));
+            let events = parsed_viewer_events(&[key_event(
+                egui::Key::Equals,
+                Some(egui::Key::Equals),
+                false,
+                egui::Modifiers::SHIFT,
+            )]);
+            app.process_viewer_events(&events, ms(19));
+            assert_eq!(requested_position(&app).slice, slice_before);
+
+            // Right-button drag remains the fixed 0.9 per 100 points even
+            // with 1% or 10% keyboard step and inversion enabled.
+            app.viewer_settings.invert_pan = true;
+            let area_min = app.view_geometry.unwrap().area.min;
+            let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
+            let start_camera = Camera::fit(300.0, 400.0);
+            app.camera = start_camera;
+            app.process_pointer_events(
+                &[pointer_button(centre, egui::PointerButton::Secondary, true)],
+                ms(20),
+            );
+            app.process_pointer_events(
+                &[pointer_moved(egui::pos2(centre.x, centre.y - 100.0))],
+                ms(21),
+            );
+            assert!(close(app.camera.zoom(), 1.0 / 0.9), "{percent}% drag in");
+            app.process_pointer_events(
+                &[pointer_moved(egui::pos2(centre.x, centre.y + 100.0))],
+                ms(22),
+            );
+            assert!(close(app.camera.zoom(), 0.9), "{percent}% drag out");
+            app.process_pointer_events(
+                &[pointer_button(
+                    centre,
+                    egui::PointerButton::Secondary,
+                    false,
+                )],
+                ms(23),
+            );
+            app.process_viewer_events(
+                &parsed_viewer_events(&[egui::Event::WindowFocused(false)]),
+                ms(24),
+            );
+            app.viewer_settings.invert_pan = false;
+        }
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert!(app.scroll_trace.flush().is_empty());
+    }
+
+    #[test]
+    fn inverted_pan_flips_keyboard_directions_only() {
+        let mut app = directory_app(8);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let slice_before = requested_position(&app).slice;
+        let cases = [
+            (egui::Key::H, ViewerKey::H, (-24.0, 0.0)),
+            (egui::Key::J, ViewerKey::J, (0.0, 24.0)),
+            (egui::Key::K, ViewerKey::K, (0.0, -24.0)),
+            (egui::Key::L, ViewerKey::L, (24.0, 0.0)),
+        ];
+        for invert in [false, true] {
+            app.viewer_settings.invert_pan = invert;
+            for (key, viewer_key, (dx, dy)) in cases {
+                app.camera.reset_fit(300.0, 400.0);
+                let before = app.camera.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+                let expected = if invert { (-dx, -dy) } else { (dx, dy) };
+                let events = parsed_viewer_events(&[
+                    key_event(key, Some(key), true, egui::Modifiers::CTRL),
+                    key_event(key, Some(key), false, egui::Modifiers::CTRL),
+                ]);
+                let (changed, owner) = app.process_viewer_events(&events, ms(0));
+                assert!(!changed);
+                assert!(owner.is_none());
+                assert_eq!(app.gestures.active_key(), None);
+                // The helper identifies the same expected direction.
+                let _ = viewer_key;
+                let after = app.camera.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+                assert!(
+                    close(after.min[0], before.min[0] + expected.0)
+                        && close(after.min[1], before.min[1] + expected.1),
+                    "{invert} {viewer_key:?}: {:?} -> {:?}",
+                    before,
+                    after
+                );
+            }
+        }
+
+        // Middle-button dragging still moves the image with the pointer when
+        // keyboard panning is inverted.
+        app.viewer_settings.invert_pan = true;
+        app.camera.reset_fit(300.0, 400.0);
+        let area_min = app.view_geometry.unwrap().area.min;
+        let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
+        let before = app.camera.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Middle, true)],
+            ms(10),
+        );
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(centre.x + 24.0, centre.y + 24.0))],
+            ms(11),
+        );
+        let after = app.camera.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+        assert!(close(after.min[0], before.min[0] + 24.0));
+        assert!(close(after.min[1], before.min[1] + 24.0));
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Middle, false)],
+            ms(12),
+        );
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert!(app.scroll_trace.flush().is_empty());
+    }
+
+    #[test]
+    fn applying_settings_preserves_camera_and_writes_only_on_apply() {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new("settings-camera");
+        let settings_file = dir.path().join("scroll.conf");
+        let mut app = directory_app(8);
+        app.state = ViewState::Picker;
+        app.settings_path = Some(settings_file.clone());
+        app.state = ViewState::Synthetic(LoadedView {
+            frame: FrameState::new(),
+            texture: ctx.load_texture(
+                "settings-camera-test",
+                gray_image(&FrameState::new()),
+                egui::TextureOptions::LINEAR,
+            ),
+        });
+        app.camera.reset_fit(
+            FrameState::new().image().display_width(),
+            FrameState::new().image().display_height(),
+        );
+        app.camera_key = Some(CameraKey::Synthetic);
+        app.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0)),
+            image_width: FrameState::new().image().display_width(),
+            image_height: FrameState::new().image().display_height(),
+        });
+        assert!(app.zoom_camera(1, 4));
+        assert!(app.pan_camera(1, 1, 2));
+        let camera_before = app.camera;
+
+        let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+        let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+        app.process_early_input(&f12, ms(0), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("dialog opens");
+            dialog.start_text = "120".into();
+            dialog.interval_text = "30".into();
+            dialog.zoom_text = "1".into();
+            dialog.invert_pan = true;
+        }
+        // Draft edits alone do not write the config file.
+        assert!(!settings_file.exists());
+        let early = app.process_early_input(&enter, ms(1), &ctx);
+        assert!(early.apply_settings);
+        assert!(app.try_apply_scroll_settings(ms(1)));
+        assert!(app.settings_modal.is_none());
+        assert_eq!(app.camera, camera_before, "apply keeps the image position");
+        assert_eq!(app.viewer_settings.zoom_step_percent, 1);
+        assert!(app.viewer_settings.invert_pan);
+        assert_eq!(app.gestures.timing().start_ms, 120);
+        assert_eq!(app.gestures.timing().interval_ms, 30);
+        assert_eq!(
+            settings::load_from(&settings_file),
+            app.viewer_settings,
+            "explicit apply writes the whole v2 config"
+        );
+
+        // The next gesture uses the newly applied 1% step and inverted pan.
+        let events = parsed_viewer_events(&[
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ]);
+        app.process_viewer_events(&events, ms(2));
+        assert!(close(app.camera.zoom(), camera_before.zoom() / 0.99));
+        let events = parsed_viewer_events(&[
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                false,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::H,
+                Some(egui::Key::H),
+                true,
+                egui::Modifiers::CTRL,
+            ),
+            key_event(
+                egui::Key::H,
+                Some(egui::Key::H),
+                false,
+                egui::Modifiers::CTRL,
+            ),
+        ]);
+        app.process_viewer_events(&events, ms(3));
+        let after_pan = app.camera;
+        assert_ne!(after_pan.center(), camera_before.center());
+    }
+
+    #[test]
+    fn settings_modal_renders_in_small_window() {
+        let ctx = egui::Context::default();
+        let mut dialog = ScrollSettingsDialog::new(ViewerSettings::default());
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320.0, 260.0),
+            )),
+            ..Default::default()
+        };
+        // First frame builds fonts/layout, second frame uses the layout.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input(), |ui| {
+                let action = draw_scroll_settings_modal(ui.ctx(), &mut dialog);
+                assert_eq!(action, SettingsModalAction::None);
+            });
+            output.textures_delta.clear();
+        }
+        // The window fits inside the minimum window client area.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 260.0));
+        assert!(screen.width() >= 260.0);
+        assert!(scroll_settings_modal_width(screen) <= screen.width());
+        assert!(scroll_settings_modal_body_height(screen) > 0.0);
     }
 
     #[test]
@@ -3622,13 +4163,13 @@ mod tests {
             app.gestures.active_action(),
             Some(GestureAction::Zoom(1))
         ));
-        assert!(close(app.camera.zoom(), 1.0 / 0.9));
+        assert!(close(app.camera.zoom(), 1.0 / 0.98));
         assert_eq!(app.camera.center(), [150.0, 200.0]);
 
         // Automatic repeat zooms further, still without touching slices.
         let due = app.auto_scroll_step(ms(15)).expect("repeat scheduled");
         assert!(due > Duration::ZERO);
-        assert!(close(app.camera.zoom(), (1.0_f64 / 0.9).powi(2)));
+        assert!(close(app.camera.zoom(), (1.0_f64 / 0.98).powi(2)));
         assert_eq!(requested_position(&app).slice, slice_before);
 
         // Releasing keys leaves no hold and no slice step.
@@ -3682,7 +4223,7 @@ mod tests {
         let zoom_before = app.camera.zoom();
         let events = parsed_viewer_events(&[press(egui::Key::Equals, Some(egui::Key::Equals))]);
         app.process_viewer_events(&events, ms(40));
-        assert!(close(app.camera.zoom(), zoom_before / 0.9));
+        assert!(close(app.camera.zoom(), zoom_before / 0.98));
         let events = parsed_viewer_events(&[key_event(
             egui::Key::Equals,
             Some(egui::Key::Equals),
@@ -4036,7 +4577,7 @@ mod tests {
             press(egui::Key::J, Some(egui::Key::J)),
         ]);
         synthetic.process_viewer_events(&events, ms(2));
-        assert!(close(synthetic.camera.zoom(), zoom_before / 0.9));
+        assert!(close(synthetic.camera.zoom(), zoom_before / 0.98));
         let events = parsed_viewer_events(&[
             key_event(
                 egui::Key::J,

@@ -9,12 +9,18 @@
 pub const MIN_ZOOM: f64 = 0.1;
 /// Largest zoom relative to fit.
 pub const MAX_ZOOM: f64 = 32.0;
-/// Zoom-out factor of one keyboard/drag step; zoom-in is its reciprocal.
-pub const ZOOM_STEP: f64 = 0.9;
+/// Keyboard zoom step in percent of the current scale: `1..=10`.
+pub const KEYBOARD_ZOOM_MIN_PERCENT: u32 = 1;
+pub const KEYBOARD_ZOOM_MAX_PERCENT: u32 = 10;
+/// Default keyboard zoom step (2%).
+pub const KEYBOARD_ZOOM_DEFAULT_PERCENT: u32 = 2;
+/// Right-drag zoom sensitivity is independent of the keyboard percentage:
+/// every 100 logical points of drag changes the scale by this base (0.9).
+pub const DRAG_ZOOM_BASE: f64 = 0.9;
+/// Vertical right-drag distance that equals one 10% absolute sensitivity step.
+pub const DRAG_ZOOM_STEP_POINTS: f64 = 100.0;
 /// Pan step in logical screen points per key press.
 pub const PAN_STEP_POINTS: f64 = 24.0;
-/// Vertical right-drag distance that equals one keyboard zoom step.
-pub const DRAG_ZOOM_STEP_POINTS: f64 = 100.0;
 
 /// Screen rectangle in viewport-local logical points (origin top-left, y down).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,32 +70,36 @@ fn valid_point(point: [f64; 2]) -> bool {
     point[0].is_finite() && point[1].is_finite()
 }
 
-fn zoom_factor_for(direction: i32, steps: u32) -> f64 {
+fn zoom_factor_for(direction: i32, steps: u32, step_percent: u32) -> f64 {
     if steps == 0 || direction == 0 {
         return 1.0;
     }
+    let percent = step_percent.clamp(KEYBOARD_ZOOM_MIN_PERCENT, KEYBOARD_ZOOM_MAX_PERCENT);
+    let base = 1.0 - f64::from(percent) / 100.0;
     let exponent = f64::from(steps);
     if direction > 0 {
-        (1.0 / ZOOM_STEP).powf(exponent)
+        (1.0 / base).powf(exponent)
     } else {
-        ZOOM_STEP.powf(exponent)
+        base.powf(exponent)
     }
 }
 
-/// Geometric factor for one or more zoom gesture steps: positive zooms in,
-/// negative zooms out.
-pub fn zoom_factor(direction: i32, steps: u32) -> f64 {
-    zoom_factor_for(direction, steps)
+/// Geometric factor for one or more keyboard zoom gesture steps at
+/// `step_percent` percent: `b = 1 - p/100`, zoom-in is `b^-steps`, zoom-out
+/// `b^steps`. Positive direction zooms in, negative zooms out.
+pub fn zoom_factor(direction: i32, steps: u32, step_percent: u32) -> f64 {
+    zoom_factor_for(direction, steps, step_percent)
 }
 
 /// Factor for a vertical right-button drag: upward (negative delta) zooms in,
-/// downward zooms out. Non-finite input is neutral.
+/// downward zooms out. Non-finite input is neutral. Deliberately uses the
+/// fixed `DRAG_ZOOM_BASE` and never the keyboard step setting.
 pub fn drag_zoom_factor(vertical_delta_points: f64) -> f64 {
     if !vertical_delta_points.is_finite() {
         return 1.0;
     }
     let steps = -vertical_delta_points / DRAG_ZOOM_STEP_POINTS;
-    (1.0 / ZOOM_STEP).powf(steps)
+    (1.0 / DRAG_ZOOM_BASE).powf(steps)
 }
 
 impl Camera {
@@ -286,6 +296,7 @@ impl Camera {
         &mut self,
         direction: i32,
         steps: u32,
+        step_percent: u32,
         image_width: f64,
         image_height: f64,
         viewport_width: f64,
@@ -293,7 +304,7 @@ impl Camera {
         anchor: [f64; 2],
     ) -> bool {
         self.zoom_by_factor(
-            zoom_factor_for(direction, steps),
+            zoom_factor_for(direction, steps, step_percent),
             image_width,
             image_height,
             viewport_width,
@@ -386,6 +397,7 @@ mod tests {
         assert!(camera.zoom_by_steps(
             1,
             1,
+            KEYBOARD_ZOOM_DEFAULT_PERCENT,
             image.0,
             image.1,
             view.0,
@@ -414,6 +426,7 @@ mod tests {
         assert!(camera.zoom_by_steps(
             -1,
             1,
+            KEYBOARD_ZOOM_DEFAULT_PERCENT,
             image.0,
             image.1,
             view.0,
@@ -429,14 +442,41 @@ mod tests {
         let view = (800.0, 600.0);
         let mut camera = Camera::fit(image.0, image.1);
         let known = camera.center();
-        assert!(camera.zoom_by_steps(1, 1, image.0, image.1, view.0, view.1, [400.0, 300.0]));
-        assert!(close(camera.zoom(), 1.0 / ZOOM_STEP, 1e-12));
+        let base = 1.0 - f64::from(KEYBOARD_ZOOM_DEFAULT_PERCENT) / 100.0;
+        assert!(camera.zoom_by_steps(
+            1,
+            1,
+            KEYBOARD_ZOOM_DEFAULT_PERCENT,
+            image.0,
+            image.1,
+            view.0,
+            view.1,
+            [400.0, 300.0]
+        ));
+        assert!(close(camera.zoom(), 1.0 / base, 1e-12));
         assert!(close_point(camera.center(), known, 1e-9));
-        assert!(camera.zoom_by_steps(-1, 1, image.0, image.1, view.0, view.1, [400.0, 300.0]));
+        assert!(camera.zoom_by_steps(
+            -1,
+            1,
+            KEYBOARD_ZOOM_DEFAULT_PERCENT,
+            image.0,
+            image.1,
+            view.0,
+            view.1,
+            [400.0, 300.0]
+        ));
         assert!(close(camera.zoom(), 1.0, 1e-12));
         assert!(close_point(camera.center(), known, 1e-9));
-        assert!(close(zoom_factor(1, 2), (1.0 / ZOOM_STEP).powi(2), 1e-12));
-        assert!(close(zoom_factor(-1, 2), ZOOM_STEP.powi(2), 1e-12));
+        assert!(close(
+            zoom_factor(1, 2, KEYBOARD_ZOOM_DEFAULT_PERCENT),
+            (1.0 / base).powi(2),
+            1e-12
+        ));
+        assert!(close(
+            zoom_factor(-1, 2, KEYBOARD_ZOOM_DEFAULT_PERCENT),
+            base.powi(2),
+            1e-12
+        ));
     }
 
     #[test]
@@ -511,7 +551,16 @@ mod tests {
         assert!(close(moved.min[1], initial.min[1] + 24.0, 1e-9));
 
         // Zoomed in, the same 24-point pan still moves the image by 24 points.
-        assert!(camera.zoom_by_steps(1, 3, image.0, image.1, view.0, view.1, [200.0, 200.0]));
+        assert!(camera.zoom_by_steps(
+            1,
+            3,
+            KEYBOARD_ZOOM_DEFAULT_PERCENT,
+            image.0,
+            image.1,
+            view.0,
+            view.1,
+            [200.0, 200.0]
+        ));
         let before = camera
             .screen_rect(view.0, view.1, image.0, image.1)
             .unwrap();
@@ -609,12 +658,107 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_zoom_percent_values_are_numeric_and_reversible() {
+        let image = (1000.0, 800.0);
+        let view = (800.0, 600.0);
+        for percent in [KEYBOARD_ZOOM_MIN_PERCENT, 2, KEYBOARD_ZOOM_MAX_PERCENT] {
+            let base = 1.0 - f64::from(percent) / 100.0;
+            let in_factor = zoom_factor(1, 1, percent);
+            let out_factor = zoom_factor(-1, 1, percent);
+            assert!(in_factor > 1.0, "{percent}% zooms in");
+            assert!(out_factor < 1.0, "{percent}% zooms out");
+            assert!(close(in_factor, 1.0 / base, 1e-12));
+            assert!(close(out_factor, base, 1e-12));
+            assert!(close(in_factor * out_factor, 1.0, 1e-12));
+
+            let mut camera = Camera::fit(image.0, image.1);
+            let known = camera.center();
+            assert!(camera.zoom_by_steps(
+                1,
+                1,
+                percent,
+                image.0,
+                image.1,
+                view.0,
+                view.1,
+                [view.0 * 0.5, view.1 * 0.5]
+            ));
+            assert!(close(camera.zoom(), in_factor, 1e-12));
+            assert!(close_point(camera.center(), known, 1e-9));
+            assert!(camera.zoom_by_steps(
+                -1,
+                1,
+                percent,
+                image.0,
+                image.1,
+                view.0,
+                view.1,
+                [view.0 * 0.5, view.1 * 0.5]
+            ));
+            assert!(close(camera.zoom(), 1.0, 1e-12));
+            assert!(close_point(camera.center(), known, 1e-9));
+        }
+        // 10% equals the historical 0.9 base.
+        assert!(close(zoom_factor(1, 1, 10), 1.0 / 0.9, 1e-12));
+        assert!(close(zoom_factor(-1, 1, 10), 0.9, 1e-12));
+    }
+
+    #[test]
+    fn several_keyboard_steps_equal_one_coalesced_step() {
+        let image = (1000.0, 800.0);
+        let view = (800.0, 600.0);
+        let anchor = [view.0 * 0.5, view.1 * 0.5];
+        for percent in [1, 2, 5, 10] {
+            for direction in [1, -1] {
+                let one = zoom_factor(direction, 1, percent);
+                let combined = zoom_factor(direction, 7, percent);
+                assert!(close(combined, one.powi(7), 1e-12));
+
+                let mut single = Camera::fit(image.0, image.1);
+                for _ in 0..7 {
+                    assert!(single.zoom_by_steps(
+                        direction, 1, percent, image.0, image.1, view.0, view.1, anchor
+                    ));
+                }
+                let mut coalesced = Camera::fit(image.0, image.1);
+                assert!(coalesced.zoom_by_steps(
+                    direction, 7, percent, image.0, image.1, view.0, view.1, anchor
+                ));
+                assert!(close(single.zoom(), coalesced.zoom(), 1e-10));
+                assert!(close_point(single.center(), coalesced.center(), 1e-9));
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_percent_does_not_scale_anchor_or_pointer_zoom() {
+        let image = (1000.0, 800.0);
+        let view = (800.0, 600.0);
+        let anchor = [610.0, 170.0];
+        for percent in [1, 2, 10] {
+            let mut camera = Camera::fit(image.0, image.1);
+            assert!(camera.pan_by_points(25.0, -35.0, image.0, image.1, view.0, view.1));
+            let image_under_anchor = camera
+                .image_point_at(anchor, view.0, view.1, image.0, image.1)
+                .unwrap();
+            assert!(camera.zoom_by_steps(1, 1, percent, image.0, image.1, view.0, view.1, anchor));
+            let after = camera
+                .image_point_at(anchor, view.0, view.1, image.0, image.1)
+                .unwrap();
+            assert!(close_point(after, image_under_anchor, 1e-9));
+        }
+        // Pointer drag remains the fixed 0.9 per 100 points regardless of p.
+        assert!(close(drag_zoom_factor(-100.0), 1.0 / 0.9, 1e-12));
+        assert!(close(drag_zoom_factor(100.0), 0.9, 1e-12));
+    }
+
+    #[test]
     fn drag_zoom_factor_sign_and_non_finite_guard() {
         assert!(drag_zoom_factor(-100.0) > 1.0);
         assert!(drag_zoom_factor(100.0) < 1.0);
         assert!(close(drag_zoom_factor(0.0), 1.0, 1e-12));
-        assert!(close(drag_zoom_factor(-100.0), 1.0 / ZOOM_STEP, 1e-12));
-        assert!(close(drag_zoom_factor(100.0), ZOOM_STEP, 1e-12));
+        assert!(close(drag_zoom_factor(-100.0), 1.0 / DRAG_ZOOM_BASE, 1e-12));
+        assert!(close(drag_zoom_factor(100.0), DRAG_ZOOM_BASE, 1e-12));
         assert_eq!(drag_zoom_factor(f64::NAN), 1.0);
         assert_eq!(drag_zoom_factor(f64::INFINITY), 1.0);
     }
