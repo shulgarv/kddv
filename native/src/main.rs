@@ -780,19 +780,24 @@ fn draw_picker(
                     if bg != egui::Color32::TRANSPARENT {
                         ui.painter().rect_filled(rect, 2.0, bg);
                     }
-                    let marker = match entry.kind {
-                        picker::EntryKind::Directory => "▸ ",
-                        picker::EntryKind::File => "  ",
-                    };
+                    // Draw the folder chevron independently of font coverage.
+                    if entry.kind == picker::EntryKind::Directory {
+                        let center = rect.left_center() + egui::vec2(11.0, 0.0);
+                        let tip = center + egui::vec2(2.0, 0.0);
+                        let stroke = egui::Stroke::new(1.5, egui::Color32::from_gray(170));
+                        for y in [-3.5, 3.5] {
+                            ui.painter()
+                                .line_segment([center + egui::vec2(-1.5, y), tip], stroke);
+                        }
+                    }
                     let color = match entry.kind {
                         picker::EntryKind::Directory => egui::Color32::from_rgb(222, 226, 234),
                         picker::EntryKind::File => egui::Color32::from_rgb(178, 182, 192),
                     };
-                    let text = format!("{marker}{}", entry.display_name());
                     ui.painter().text(
-                        rect.left_center() + egui::vec2(6.0, 0.0),
+                        rect.left_center() + egui::vec2(22.0, 0.0),
                         egui::Align2::LEFT_CENTER,
-                        text,
+                        entry.display_name(),
                         egui::TextStyle::Body.resolve(ui.style()),
                         color,
                     );
