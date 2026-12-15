@@ -23,6 +23,9 @@
         kddv-server = pkgs.callPackage ./nix/kddv-server.nix { };
         kddv-local = pkgs.callPackage ./nix/kddv-local.nix { inherit (self.packages.${system}) kddv-server; };
         kddv-desktop = pkgs.callPackage ./nix/kddv-desktop.nix { inherit (self.packages.${system}) kddv-server; };
+        # Экспериментальный Rust-просмотрщик: отдельный пакет, Electron и
+        # сервер не затрагивает.
+        kddv-native = pkgs.callPackage ./nix/kddv-native.nix { };
       });
 
       # apps.<system>.default → `nix run` / `nix run .#`
@@ -36,6 +39,11 @@
           type = "app";
           program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-desktop}/bin/kddv-desktop";
           meta.description = "Открыть KDDV в отдельном окне (Electron)";
+        };
+        kddv-native = {
+          type = "app";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.kddv-native}/bin/kddv-native";
+          meta.description = "Открыть KDDV Native (Rust, синтетический кадр)";
         };
       });
 

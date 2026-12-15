@@ -11,6 +11,69 @@ cargo test --locked
 cargo build --release --locked
 ```
 
+## NixOS
+
+Из корня репозитория:
+
+```sh
+nix flake check --no-build --no-write-lock-file
+nix eval .#packages.x86_64-linux.kddv-native.drvPath
+nix eval .#packages.aarch64-linux.kddv-native.drvPath
+nix build .#kddv-native --out-link result-native
+./result-native/bin/kddv-native
+nix run .#kddv-native
+nix run .#kddv-native -- --startup-trace
+```
+
+`packages.<system>.kddv-native` и `apps.<system>.kddv-native` объявлены для
+`x86_64-linux` и `aarch64-linux`. Сборка идёт через
+`rustPlatform.buildRustPackage` по `native/Cargo.lock`, тесты запускаются без
+дисплея (`doCheck = true`), установленный пользователем Rust не нужен. В `src`
+попадают только `Cargo.toml`, `Cargo.lock` и `src/` крейта. Pinned nixpkgs из
+`flake.lock` даёт `rustc 1.95.0`; максимальный MSRV всего `native/Cargo.lock` —
+1.95 (`eframe`/`egui` 0.38.0), то есть lock с этим nixpkgs совместим.
+
+winit и wgpu открывают оконные библиотеки и Vulkan loader динамически, поэтому
+обёртка только для `bin/kddv-native` добавляет в `LD_LIBRARY_PATH` пути Wayland,
+X11/XCB, `libxkbcommon` и `vulkan-loader` из nixpkgs, сохраняя остальное
+окружение. Обёртка не выбирает X11 или Wayland, не задаёт `VK_ICD_FILENAMES`,
+конкретный ICD и не включает программный рендеринг: графическая сессия и
+драйверы (Mesa/Vulkan ICD) — со стороны хоста.
+
+Необязательный пример подключения пакета к существующему флаку или Home Manager
+(системные настройки в репозиторий не добавляются):
+
+```nix
+# NixOS configuration.nix, если KDDV подключён как input `kddv`
+environment.systemPackages = [
+  inputs.kddv.packages.${pkgs.stdenv.hostPlatform.system}.kddv-native
+];
+# или Home Manager:
+home.packages = [
+  inputs.kddv.packages.${pkgs.stdenv.hostPlatform.system}.kddv-native
+];
+```
+
+Если окно не открывается, сначала проверить сессию и Vulkan на хосте:
+
+```sh
+echo "$XDG_SESSION_TYPE"
+nix shell nixpkgs#vulkan-tools -c vulkaninfo --summary
+ls /run/opengl-driver/share/vulkan/icd.d
+```
+
+Для NixOS нужны включённые графика и Vulkan-драйвер со стороны хоста
+(`hardware.graphics` и Mesa/драйвер GPU); ошибка загрузки `libvulkan.so.1` или
+отсутствие ICD — это настройка хоста, а не репозитория.
+
+Проверено реально: сборка и unit-тесты `cargo fmt --check`, `cargo test
+--locked`, `cargo build --release --locked` и запуск под Xvfb с программным
+Vulkan (`lavapipe`) на Debian 13 aarch64 с rustc 1.100.1, включая
+`--startup-trace` (обе метки). Сборка и проверка Nix-пакета на NixOS
+(`nix build`, `nix eval`, запуск в настоящей X11/Wayland-сессии) на машине
+разработки не выполнялась: там нет `nix` — это нужно проверить на хосте
+командами выше.
+
 ## Итерации
 
 | ID | Результат и критерий приёмки |
