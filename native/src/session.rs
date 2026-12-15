@@ -257,6 +257,21 @@ impl Session {
         })
     }
 
+    /// A continuous drag can advance its target faster than decoding. Keep
+    /// exactly one useful request, never one beyond the target or behind us.
+    pub fn pending_on_drag_path(&self) -> bool {
+        let (Some(shown), Some(pending)) = (&self.shown, self.outstanding) else {
+            return false;
+        };
+        let from = shown.position;
+        let via = pending.position;
+        let to = self.requested;
+        from.series == to.series
+            && via.series == to.series
+            && ((from.slice < via.slice && via.slice < to.slice)
+                || (from.slice > via.slice && via.slice > to.slice))
+    }
+
     /// Apply a worker response. Only the response matching the newest request
     /// and current target can change the displayed frame or error.
     pub fn handle_response(
@@ -264,13 +279,39 @@ impl Session {
         response: DecodeResponse,
         max_texture_side: usize,
     ) -> ResponseOutcome {
+        self.apply_response(response, max_texture_side, false)
+    }
+
+    /// Only during a held drag, present a successful intermediate frame under
+    /// its own identity. The caller must sync the latest target afterwards.
+    pub fn handle_drag_response(
+        &mut self,
+        response: DecodeResponse,
+        max_texture_side: usize,
+    ) -> ResponseOutcome {
+        let intermediate = self.pending_on_drag_path()
+            && response
+                .result
+                .as_ref()
+                .is_ok_and(|image| fits_texture(image.columns(), image.rows(), max_texture_side));
+        self.apply_response(response, max_texture_side, intermediate)
+    }
+
+    fn apply_response(
+        &mut self,
+        response: DecodeResponse,
+        max_texture_side: usize,
+        intermediate: bool,
+    ) -> ResponseOutcome {
         if response.generation != self.generation {
             return ResponseOutcome::Stale;
         }
         let Some(outstanding) = self.outstanding else {
             return ResponseOutcome::Stale;
         };
-        if outstanding.id != response.id || outstanding.position != self.requested {
+        if outstanding.id != response.id
+            || (!intermediate && outstanding.position != self.requested)
+        {
             return ResponseOutcome::Stale;
         }
         self.outstanding = None;

@@ -1470,9 +1470,13 @@ impl KddvApp {
                 _ => {}
             }
         }
-        if slice_changed {
-            // One final request per frame for the whole drag; intermediate
-            // pointer events only move the requested slice.
+        // Keep accumulating movement in requested_position, but let the
+        // decoder finish a useful frame before submitting the newest target.
+        // Reversal or release can supersede that frame immediately.
+        let dragging = matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. }));
+        let on_path =
+            matches!(&self.state, ViewState::Directory(d) if d.session.pending_on_drag_path());
+        if (on_path && !dragging) || (slice_changed && !on_path) {
             self.sync_directory_now(now, None);
         }
     }
@@ -1657,6 +1661,10 @@ impl KddvApp {
         let Some(response) = response else {
             return;
         };
+        self.finish_decode(ctx, now, response);
+    }
+
+    fn finish_decode(&mut self, ctx: &egui::Context, now: Duration, response: DecodeResponse) {
         if response.generation != self.generation {
             return;
         }
@@ -1664,13 +1672,21 @@ impl KddvApp {
         let max_side = ctx.input(|input| input.max_texture_side);
         let preset = self.preset;
 
-        let outcome = {
-            let ViewState::Directory(directory) = &mut self.state else {
-                return;
-            };
-            directory.session.handle_response(response, max_side)
+        let ViewState::Directory(directory) = &mut self.state else {
+            return;
         };
+        let deferred = directory.session.pending_on_drag_path();
+        let outcome =
+            if deferred && matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. })) {
+                directory.session.handle_drag_response(response, max_side)
+            } else {
+                directory.session.handle_response(response, max_side)
+            };
         self.apply_decode_outcome(ctx, response_id, outcome, preset, now);
+        if deferred {
+            // Also advance past a failed intermediate frame or lost capture.
+            self.sync_directory_now(now, None);
+        }
     }
 
     fn apply_decode_outcome(
@@ -5635,6 +5651,64 @@ mod tests {
             ms(0),
         );
         assert!(single.pointer_gesture.is_none());
+    }
+
+    #[test]
+    fn fast_drag_shows_progress_without_chasing_every_pointer_event() {
+        let mut app = directory_app(64);
+        let ctx = egui::Context::default();
+        let response = |id| DecodeResponse {
+            generation: 0,
+            id,
+            result: Ok(kddv_native::frame::Image::new(1, 1, [1.0, 1.0], vec![0.0]).unwrap()),
+        };
+        let state = |app: &KddvApp| {
+            let ViewState::Directory(d) = &app.state else {
+                unreachable!()
+            };
+            (
+                d.session.shown().unwrap().position.slice,
+                d.session.outstanding_id(),
+                d.session.requested_position().slice,
+            )
+        };
+        app.sync_directory_now(ms(0), None);
+        app.finish_decode(&ctx, ms(1), response(1));
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        set_view_area_height(&mut app, 640.0);
+        let start = drag_start(&app);
+        let pos = |slice: u32| start + egui::vec2(0.0, slice as f32 * 10.0);
+        app.process_pointer_events(
+            &[pointer_button(start, egui::PointerButton::Primary, true)],
+            ms(2),
+        );
+        // Ten separate UI frames arrive before a single decode completes.
+        for slice in 1..=10 {
+            app.process_pointer_events(&[pointer_moved(pos(slice))], ms(2 + u64::from(slice)));
+            assert_eq!(state(&app), (0, Some(2), slice as usize));
+        }
+        app.finish_decode(&ctx, ms(13), response(2));
+        assert_eq!(state(&app), (1, Some(3), 10));
+        app.process_pointer_events(&[pointer_moved(pos(20))], ms(14));
+        app.finish_decode(&ctx, ms(15), response(3));
+        assert_eq!(state(&app), (10, Some(4), 20));
+        // Reverse past the pending frame: it is no longer useful.
+        app.process_pointer_events(&[pointer_moved(pos(6))], ms(16));
+        app.finish_decode(&ctx, ms(17), response(4));
+        assert_eq!(state(&app), (10, Some(5), 6));
+        app.process_pointer_events(&[pointer_moved(pos(4))], ms(18));
+        app.finish_decode(&ctx, ms(19), response(5));
+        assert_eq!(state(&app), (6, Some(6), 4));
+        // Release without further motion must commit the exact final target.
+        app.process_pointer_events(&[pointer_moved(pos(2))], ms(20));
+        app.process_pointer_events(
+            &[pointer_button(pos(2), egui::PointerButton::Primary, false)],
+            ms(21),
+        );
+        app.finish_decode(&ctx, ms(22), response(6));
+        assert_eq!(state(&app), (6, Some(7), 2));
+        app.finish_decode(&ctx, ms(23), response(7));
+        assert_eq!(state(&app), (2, None, 2));
     }
 
     #[test]
