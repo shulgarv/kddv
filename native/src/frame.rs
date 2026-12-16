@@ -8,48 +8,191 @@ pub const FRAME_SIDE: usize = 512;
 /// Number of pixels in the synthetic frame.
 pub const FRAME_PIXELS: usize = FRAME_SIDE * FRAME_SIDE;
 
-/// Window presets bound to the physical number keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowPreset {
-    /// Key `1`: width 400, center 40.
-    SoftTissue,
-    /// Key `2`: width 2000, center 300.
-    Wide,
+/// Number of editable window slots bound to the physical digit keys 1–4.
+pub const WINDOW_SLOT_COUNT: usize = 4;
+/// Maximum name length in Unicode scalar values.
+pub const WINDOW_NAME_MAX_CHARS: usize = 40;
+/// Allowed window width range.
+pub const WINDOW_WIDTH_MIN: u32 = 1;
+pub const WINDOW_WIDTH_MAX: u32 = 32000;
+/// Allowed window center range.
+pub const WINDOW_CENTER_MIN: i32 = -32000;
+pub const WINDOW_CENTER_MAX: i32 = 32000;
+
+/// Identifier of a window slot, independent from its width, center and name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WindowSlot {
+    One,
+    Two,
+    Three,
+    Four,
 }
 
-impl Default for WindowPreset {
+impl Default for WindowSlot {
     fn default() -> Self {
-        Self::SoftTissue
+        Self::One
     }
 }
 
-impl WindowPreset {
-    /// Map a physical digit key to its preset.
+impl WindowSlot {
+    pub const ALL: [Self; WINDOW_SLOT_COUNT] = [Self::One, Self::Two, Self::Three, Self::Four];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::One => 0,
+            Self::Two => 1,
+            Self::Three => 2,
+            Self::Four => 3,
+        }
+    }
+
+    pub const fn number(self) -> u8 {
+        self.index() as u8 + 1
+    }
+
+    pub const fn key_label(self) -> &'static str {
+        match self {
+            Self::One => "1",
+            Self::Two => "2",
+            Self::Three => "3",
+            Self::Four => "4",
+        }
+    }
+
+    /// Map a physical digit key to its slot.
     pub const fn for_key_number(number: u8) -> Option<Self> {
         match number {
-            1 => Some(Self::SoftTissue),
-            2 => Some(Self::Wide),
+            1 => Some(Self::One),
+            2 => Some(Self::Two),
+            3 => Some(Self::Three),
+            4 => Some(Self::Four),
             _ => None,
         }
     }
+}
 
-    pub const fn width_center(self) -> (f64, f64) {
-        match self {
-            Self::SoftTissue => (400.0, 40.0),
-            Self::Wide => (2000.0, 300.0),
-        }
+/// Names must be non-empty after trimming, single-line and control-free.
+pub fn window_name_is_valid(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= WINDOW_NAME_MAX_CHARS
+        && !name.chars().any(char::is_control)
+}
+
+pub const fn window_width_is_valid(width: u32) -> bool {
+    width >= WINDOW_WIDTH_MIN && width <= WINDOW_WIDTH_MAX
+}
+
+pub const fn window_center_is_valid(center: i32) -> bool {
+    center >= WINDOW_CENTER_MIN && center <= WINDOW_CENTER_MAX
+}
+
+/// Width and center of one window. Slot identity is kept separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowValues {
+    width: u32,
+    center: i32,
+}
+
+impl WindowValues {
+    pub fn new(width: u32, center: i32) -> Option<Self> {
+        (window_width_is_valid(width) && window_center_is_valid(center))
+            .then_some(Self { width, center })
     }
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SoftTissue => "400/40",
-            Self::Wide => "2000/300",
-        }
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn center(self) -> i32 {
+        self.center
+    }
+
+    pub fn label(self) -> String {
+        format!("{}/{}", self.width, self.center)
     }
 
     pub fn window(self) -> LinearWindow {
-        let (width, center) = self.width_center();
-        LinearWindow::new(width, center).expect("synthetic window presets are valid")
+        LinearWindow::new(f64::from(self.width), f64::from(self.center))
+            .expect("validated window values are accepted by LinearWindow")
+    }
+}
+
+/// Editable row of the F2 window table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowLevel {
+    name: String,
+    values: WindowValues,
+}
+
+impl WindowLevel {
+    pub fn new(name: impl Into<String>, width: u32, center: i32) -> Option<Self> {
+        let name = name.into();
+        if !window_name_is_valid(&name) {
+            return None;
+        }
+        let values = WindowValues::new(width, center)?;
+        Some(Self {
+            name: name.trim().to_string(),
+            values,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn values(&self) -> WindowValues {
+        self.values
+    }
+
+    pub fn width(&self) -> u32 {
+        self.values.width()
+    }
+
+    pub fn center(&self) -> i32 {
+        self.values.center()
+    }
+
+    pub fn label(&self) -> String {
+        self.values.label()
+    }
+
+    pub fn window(&self) -> LinearWindow {
+        self.values.window()
+    }
+}
+
+/// Four window rows in slot order. Values are validated on construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowLevels {
+    levels: [WindowLevel; WINDOW_SLOT_COUNT],
+}
+
+impl Default for WindowLevels {
+    fn default() -> Self {
+        Self {
+            levels: [
+                WindowLevel::new("Мягкие ткани", 400, 40).expect("default window is valid"),
+                WindowLevel::new("Лёгкие", 1500, -600).expect("default window is valid"),
+                WindowLevel::new("Кости", 2500, 480).expect("default window is valid"),
+                WindowLevel::new("Ангио", 600, 300).expect("default window is valid"),
+            ],
+        }
+    }
+}
+
+impl WindowLevels {
+    pub fn from_array(levels: [WindowLevel; WINDOW_SLOT_COUNT]) -> Self {
+        Self { levels }
+    }
+
+    pub fn level(&self, slot: WindowSlot) -> &WindowLevel {
+        &self.levels[slot.index()]
+    }
+
+    pub fn levels(&self) -> &[WindowLevel; WINDOW_SLOT_COUNT] {
+        &self.levels
     }
 }
 
@@ -152,10 +295,11 @@ pub fn render_frame(window: LinearWindow) -> Vec<u8> {
     synthetic_image().render(window)
 }
 
-/// Current preset and its cached grayscale pixels for one image.
+/// Active slot, its current window values and cached grayscale pixels for one image.
 #[derive(Clone, Debug)]
 pub struct FrameState {
-    preset: WindowPreset,
+    slot: WindowSlot,
+    values: WindowValues,
     image: Image,
     pixels: Vec<u8>,
 }
@@ -167,29 +311,38 @@ impl Default for FrameState {
 }
 
 impl FrameState {
-    /// Synthetic frame with the default preset.
+    /// Synthetic frame with the default slot and its default values.
     pub fn new() -> Self {
-        Self::from_image(synthetic_image())
+        let defaults = WindowLevels::default();
+        let slot = WindowSlot::default();
+        Self::from_image_with_window(synthetic_image(), slot, defaults.level(slot).values())
     }
 
-    /// Decoded image with the default preset.
+    /// Decoded image with the default slot and its default values.
     pub fn from_image(image: Image) -> Self {
-        Self::from_image_with_preset(image, WindowPreset::default())
+        let defaults = WindowLevels::default();
+        let slot = WindowSlot::default();
+        Self::from_image_with_window(image, slot, defaults.level(slot).values())
     }
 
-    /// Decoded image rendered through the currently selected preset. Used when
-    /// a new slice arrives while the user already changed W/C.
-    pub fn from_image_with_preset(image: Image, preset: WindowPreset) -> Self {
-        let pixels = image.render(preset.window());
+    /// Decoded image rendered through the given slot and current window values.
+    /// Used when a new slice arrives while the user already changed W/C.
+    pub fn from_image_with_window(image: Image, slot: WindowSlot, values: WindowValues) -> Self {
+        let pixels = image.render(values.window());
         Self {
-            preset,
+            slot,
+            values,
             image,
             pixels,
         }
     }
 
-    pub fn preset(&self) -> WindowPreset {
-        self.preset
+    pub fn slot(&self) -> WindowSlot {
+        self.slot
+    }
+
+    pub fn values(&self) -> WindowValues {
+        self.values
     }
 
     pub fn image(&self) -> &Image {
@@ -200,14 +353,17 @@ impl FrameState {
         &self.pixels
     }
 
-    /// Switch presets. Returns `true` only when the window actually changed.
+    /// Switch slots and/or update the numbers under the same slot. Returns
+    /// `true` only when the slot or the actual window values changed, so a
+    /// rename or an edit of another slot never re-renders the cached frame.
     #[must_use]
-    pub fn set_preset(&mut self, preset: WindowPreset) -> bool {
-        if self.preset == preset {
+    pub fn set_preset(&mut self, slot: WindowSlot, values: WindowValues) -> bool {
+        if self.slot == slot && self.values == values {
             return false;
         }
-        self.preset = preset;
-        self.pixels = self.image.render(preset.window());
+        self.slot = slot;
+        self.values = values;
+        self.pixels = self.image.render(values.window());
         true
     }
 }
@@ -218,6 +374,28 @@ mod tests {
 
     fn pixel(pixels: &[u8], x: usize, y: usize) -> u8 {
         pixels[y * FRAME_SIDE + x]
+    }
+
+    fn default_values(slot: WindowSlot) -> WindowValues {
+        WindowLevels::default().level(slot).values()
+    }
+
+    #[test]
+    fn defaults_match_app_config_window_levels() {
+        let levels = WindowLevels::default();
+        let expected = [
+            (WindowSlot::One, "Мягкие ткани", 400, 40),
+            (WindowSlot::Two, "Лёгкие", 1500, -600),
+            (WindowSlot::Three, "Кости", 2500, 480),
+            (WindowSlot::Four, "Ангио", 600, 300),
+        ];
+        for (slot, name, width, center) in expected {
+            let level = levels.level(slot);
+            assert_eq!(level.name(), name);
+            assert_eq!(level.width(), width);
+            assert_eq!(level.center(), center);
+            assert_eq!(level.label(), format!("{width}/{center}"));
+        }
     }
 
     #[test]
@@ -238,11 +416,55 @@ mod tests {
     #[test]
     fn default_window_columns_match_expected_gray() {
         let frame = FrameState::new();
-        assert_eq!(frame.preset(), WindowPreset::SoftTissue);
+        assert_eq!(frame.slot(), WindowSlot::One);
+        assert_eq!(frame.values(), default_values(WindowSlot::One));
         let pixels = frame.pixels();
         assert_eq!(pixel(pixels, 0, 0), 0);
         assert_eq!(pixel(pixels, 266, 0), 128);
         assert_eq!(pixel(pixels, 511, 0), 255);
+    }
+
+    #[test]
+    fn all_four_slots_select_their_numeric_windows() {
+        let start = WindowValues::new(1, 0).expect("valid window");
+        let mut frame =
+            FrameState::from_image_with_window(synthetic_image(), WindowSlot::Four, start);
+        for slot in WindowSlot::ALL {
+            let values = default_values(slot);
+            assert!(frame.set_preset(slot, values), "{slot:?}");
+            assert_eq!(frame.slot(), slot);
+            assert_eq!(frame.values(), values);
+            assert_eq!(
+                pixel(frame.pixels(), 266, 0),
+                values.window().gray(column_hu(266))
+            );
+            assert!(!frame.set_preset(slot, values));
+        }
+        let one = default_values(WindowSlot::One);
+        assert!(frame.set_preset(WindowSlot::One, one));
+        assert_eq!(pixel(frame.pixels(), 266, 0), 128);
+    }
+
+    #[test]
+    fn same_slot_with_new_numbers_rerenders_and_w1_negative_center_thresholds() {
+        let mut frame = FrameState::new();
+        let threshold = WindowValues::new(1, -2).expect("valid W=1 C<0");
+        assert!(frame.set_preset(WindowSlot::One, threshold));
+        assert_eq!(frame.slot(), WindowSlot::One);
+        assert_eq!(frame.values(), threshold);
+        // Column 266 is 40 HU; column 265 is 36 HU. With W=1, C=-2 the
+        // threshold is between -2.5 and -2.49, so both are white.
+        assert_eq!(pixel(frame.pixels(), 265, 0), 255);
+        // Synthetic column 0 is -1024 HU, still below threshold.
+        assert_eq!(pixel(frame.pixels(), 0, 0), 0);
+
+        let image =
+            Image::new(4, 1, [1.0, 1.0], vec![-2.5, -2.49, -2.0, 0.0]).expect("valid image");
+        let mut frame = FrameState::from_image_with_window(image, WindowSlot::Three, threshold);
+        assert_eq!(frame.slot(), WindowSlot::Three);
+        assert_eq!(frame.pixels(), &[0, 255, 255, 255]);
+        assert!(frame.set_preset(WindowSlot::Three, default_values(WindowSlot::Three)));
+        assert_ne!(frame.values(), threshold);
     }
 
     #[test]
@@ -251,16 +473,57 @@ mod tests {
         let initial = pixel(frame.pixels(), 266, 0);
         assert_eq!(initial, 128);
 
-        let key_two = WindowPreset::for_key_number(2).expect("preset for key 2");
-        assert!(frame.set_preset(key_two));
+        let key_two = WindowSlot::for_key_number(2).expect("slot for key 2");
+        assert!(frame.set_preset(key_two, default_values(key_two)));
         let changed = pixel(frame.pixels(), 266, 0);
         assert_ne!(changed, initial);
-        assert_eq!(changed, key_two.window().gray(column_hu(266)));
-        assert!(!frame.set_preset(key_two));
+        assert_eq!(
+            changed,
+            default_values(key_two).window().gray(column_hu(266))
+        );
+        assert!(!frame.set_preset(key_two, default_values(key_two)));
 
-        let key_one = WindowPreset::for_key_number(1).expect("preset for key 1");
-        assert!(frame.set_preset(key_one));
+        let key_one = WindowSlot::for_key_number(1).expect("slot for key 1");
+        assert!(frame.set_preset(key_one, default_values(key_one)));
         assert_eq!(pixel(frame.pixels(), 266, 0), initial);
+        assert_eq!(WindowSlot::for_key_number(0), None);
+        assert_eq!(WindowSlot::for_key_number(5), None);
+    }
+
+    #[test]
+    fn slot_numbers_are_separate_from_names_and_ranges() {
+        assert_eq!(WindowSlot::ALL.map(WindowSlot::number), [1, 2, 3, 4]);
+        assert_eq!(
+            WindowSlot::ALL.map(WindowSlot::key_label),
+            ["1", "2", "3", "4"]
+        );
+        assert_eq!(WindowSlot::for_key_number(1), Some(WindowSlot::One));
+        assert_eq!(WindowSlot::for_key_number(2), Some(WindowSlot::Two));
+        assert_eq!(WindowSlot::for_key_number(3), Some(WindowSlot::Three));
+        assert_eq!(WindowSlot::for_key_number(4), Some(WindowSlot::Four));
+    }
+
+    #[test]
+    fn window_validation_bounds_and_names() {
+        assert!(WindowValues::new(1, -32000).is_some());
+        assert!(WindowValues::new(32000, 32000).is_some());
+        assert!(WindowValues::new(0, 0).is_none());
+        assert!(WindowValues::new(32001, 0).is_none());
+        assert!(WindowValues::new(1, -32001).is_none());
+        assert!(WindowValues::new(1, 32001).is_none());
+
+        assert!(WindowLevel::new("Мягкие ткани, 1/2", 400, 40).is_some());
+        assert!(WindowLevel::new("  с пробелами  ", 400, 40)
+            .map(|level| level.name() == "с пробелами")
+            .unwrap_or(false));
+        let forty = "ж".repeat(WINDOW_NAME_MAX_CHARS);
+        assert!(WindowLevel::new(forty.clone(), 400, 40).is_some());
+        assert!(WindowLevel::new("ж".repeat(WINDOW_NAME_MAX_CHARS + 1), 400, 40).is_none());
+        assert!(WindowLevel::new("", 400, 40).is_none());
+        assert!(WindowLevel::new("   ", 400, 40).is_none());
+        assert!(WindowLevel::new("две\nстроки", 400, 40).is_none());
+        assert!(WindowLevel::new("табуляция\tвнутри", 400, 40).is_none());
+        assert!(WindowLevel::new("управляющий\u{0007}", 400, 40).is_none());
     }
 
     #[test]
@@ -299,16 +562,22 @@ mod tests {
     }
 
     #[test]
-    fn arriving_image_keeps_preset_selected_during_decode() {
+    fn arriving_image_keeps_slot_and_values_selected_during_decode() {
         let image = Image::new(3, 1, [1.0, 1.0], vec![-1000.0, 40.0, 500.0]).expect("valid image");
-        let frame = FrameState::from_image_with_preset(image, WindowPreset::Wide);
-        assert_eq!(frame.preset(), WindowPreset::Wide);
-        assert_eq!(frame.pixels(), &[0, 94, 153]);
+        let values = default_values(WindowSlot::Two);
+        let frame = FrameState::from_image_with_window(image.clone(), WindowSlot::Two, values);
+        assert_eq!(frame.slot(), WindowSlot::Two);
+        assert_eq!(frame.values(), values);
+        assert_eq!(
+            frame.pixels(),
+            &[-1000.0, 40.0, 500.0].map(|value| values.window().gray(value))
+        );
 
         let mut old =
             FrameState::from_image(Image::new(1, 1, [1.0, 1.0], vec![40.0]).expect("valid image"));
-        assert!(old.set_preset(WindowPreset::Wide));
-        assert_eq!(old.preset(), WindowPreset::Wide);
+        assert!(old.set_preset(WindowSlot::Two, values));
+        assert_eq!(old.slot(), WindowSlot::Two);
+        assert_eq!(old.values(), values);
     }
 
     #[test]
@@ -318,11 +587,16 @@ mod tests {
         let mut frame = FrameState::from_image(image);
         assert_eq!(frame.pixels(), &[0, 128, 255]);
 
-        assert!(frame.set_preset(WindowPreset::Wide));
-        assert_eq!(frame.pixels(), &[0, 94, 153]);
-        assert!(!frame.set_preset(WindowPreset::Wide));
+        let two = default_values(WindowSlot::Two);
+        assert!(frame.set_preset(WindowSlot::Two, two));
+        assert_eq!(
+            frame.pixels(),
+            &[-1000.0, 40.0, 500.0].map(|value| two.window().gray(value))
+        );
+        assert!(!frame.set_preset(WindowSlot::Two, two));
 
-        assert!(frame.set_preset(WindowPreset::SoftTissue));
+        let one = default_values(WindowSlot::One);
+        assert!(frame.set_preset(WindowSlot::One, one));
         assert_eq!(frame.pixels(), &[0, 128, 255]);
     }
 }

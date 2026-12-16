@@ -556,7 +556,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{FrameState, WindowPreset};
+    use crate::frame::{FrameState, WindowLevels, WindowSlot};
     use std::path::PathBuf;
 
     const IMPLEMENTATION_CLASS_UID: &str = "1.2.826.0.1.3680043.10.543.9.2";
@@ -851,10 +851,16 @@ mod tests {
 
         let mut frame = FrameState::from_image(image);
         assert_eq!(frame.pixels(), &[0, 128, 255]);
-        assert!(frame.set_preset(WindowPreset::Wide));
-        assert_eq!(frame.pixels(), &[0, 94, 153]);
-        assert!(!frame.set_preset(WindowPreset::Wide));
-        assert!(frame.set_preset(WindowPreset::SoftTissue));
+        let defaults = WindowLevels::default();
+        let two = defaults.level(WindowSlot::Two).values();
+        let one = defaults.level(WindowSlot::One).values();
+        assert!(frame.set_preset(WindowSlot::Two, two));
+        assert_eq!(
+            frame.pixels(),
+            &[-1000.0, 40.0, 500.0].map(|value| two.window().gray(value))
+        );
+        assert!(!frame.set_preset(WindowSlot::Two, two));
+        assert!(frame.set_preset(WindowSlot::One, one));
         assert_eq!(frame.pixels(), &[0, 128, 255]);
     }
 

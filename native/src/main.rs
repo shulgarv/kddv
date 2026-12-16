@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use kddv_native::camera::{self, Camera};
 use kddv_native::dicom::{self, LoadError};
-use kddv_native::frame::{FrameState, WindowPreset};
+use kddv_native::frame::{self, FrameState, WindowLevel, WindowLevels, WindowSlot, WindowValues};
 use kddv_native::gesture::{GestureAction, GestureController, GestureInput, ViewerKey};
 use kddv_native::help;
 use kddv_native::loader::{self, LoadingVisual};
@@ -28,6 +28,10 @@ const SETTINGS_ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(242, 150, 15
 const SETTINGS_VALIDATION_ERROR: &str =
     "Проверьте значения: задержка 0-600 мс, интервал 4-120 мс, шаг зума 1-10 %.";
 const SETTINGS_SAVE_ERROR: &str = "Не удалось сохранить настройки. Изменения не применены.";
+const WINDOWS_SAVE_ERROR: &str = "Не удалось сохранить окна. Изменения не применены.";
+const WINDOW_NAME_ERROR: &str = "Название: 1-40 символов, одна строка без управляющих символов.";
+const WINDOW_WIDTH_ERROR: &str = "Ширина W: целое число 1-32000.";
+const WINDOW_CENTER_ERROR: &str = "Центр C: целое число от -32000 до 32000.";
 // KDDV holds Z frame highlight: hsl(42 95% 60%) from app-config.js.
 const ZOOM_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(250, 192, 56);
 const MIDDLE_DOUBLE_CLICK_MS: u64 = 300;
@@ -451,6 +455,182 @@ fn parse_setting_value(text: &str, min: u32, max: u32) -> Option<u32> {
     (min..=max).contains(&value).then_some(value)
 }
 
+fn parse_window_width(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: u32 = text.parse().ok()?;
+    frame::window_width_is_valid(value).then_some(value)
+}
+
+fn parse_window_center(text: &str) -> Option<i32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: i32 = text.parse().ok()?;
+    frame::window_center_is_valid(value).then_some(value)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum WindowField {
+    Name,
+    Width,
+    Center,
+}
+
+impl WindowField {
+    const ALL: [Self; 3] = [Self::Name, Self::Width, Self::Center];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "название",
+            Self::Width => "ширина W",
+            Self::Center => "центр C",
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Name => WINDOW_NAME_ERROR,
+            Self::Width => WINDOW_WIDTH_ERROR,
+            Self::Center => WINDOW_CENTER_ERROR,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowDraftIssue {
+    slot: WindowSlot,
+    field: WindowField,
+}
+
+impl WindowDraftIssue {
+    fn text(self) -> String {
+        format!(
+            "Строка {} — {}: {}",
+            self.slot.number(),
+            self.field.label(),
+            self.field.message()
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsDialogError {
+    Field(WindowDraftIssue),
+    Save,
+}
+
+impl WindowsDialogError {
+    fn text(self) -> String {
+        match self {
+            Self::Field(issue) => issue.text(),
+            Self::Save => WINDOWS_SAVE_ERROR.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowRowDraft {
+    name: String,
+    width: String,
+    center: String,
+}
+
+impl WindowRowDraft {
+    fn from_level(level: &WindowLevel) -> Self {
+        Self {
+            name: level.name().to_string(),
+            width: level.width().to_string(),
+            center: level.center().to_string(),
+        }
+    }
+
+    fn cell_issue(&self, slot: WindowSlot, field: WindowField) -> Option<WindowDraftIssue> {
+        let invalid = match field {
+            WindowField::Name => !frame::window_name_is_valid(&self.name),
+            WindowField::Width => parse_window_width(&self.width).is_none(),
+            WindowField::Center => parse_window_center(&self.center).is_none(),
+        };
+        invalid.then_some(WindowDraftIssue { slot, field })
+    }
+
+    fn parsed(&self, slot: WindowSlot) -> Result<WindowLevel, WindowDraftIssue> {
+        for field in WindowField::ALL {
+            if let Some(issue) = self.cell_issue(slot, field) {
+                return Err(issue);
+            }
+        }
+        let width = parse_window_width(&self.width).expect("validated width");
+        let center = parse_window_center(&self.center).expect("validated center");
+        WindowLevel::new(self.name.as_str(), width, center).ok_or(WindowDraftIssue {
+            slot,
+            field: WindowField::Name,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowsDialog {
+    rows: [WindowRowDraft; 4],
+    error: Option<WindowsDialogError>,
+}
+
+impl WindowsDialog {
+    fn new(levels: &WindowLevels) -> Self {
+        Self {
+            rows: WindowSlot::ALL.map(|slot| WindowRowDraft::from_level(levels.level(slot))),
+            error: None,
+        }
+    }
+
+    fn reset_defaults(&mut self) {
+        let defaults = WindowLevels::default();
+        for slot in WindowSlot::ALL {
+            self.rows[slot.index()] = WindowRowDraft::from_level(defaults.level(slot));
+        }
+        self.error = None;
+    }
+
+    #[cfg(test)]
+    fn cell_issue(&self, slot: WindowSlot, field: WindowField) -> Option<WindowDraftIssue> {
+        self.rows[slot.index()].cell_issue(slot, field)
+    }
+
+    fn parsed(&self) -> Result<WindowLevels, WindowDraftIssue> {
+        let mut levels = Vec::with_capacity(WindowSlot::ALL.len());
+        for slot in WindowSlot::ALL {
+            levels.push(self.rows[slot.index()].parsed(slot)?);
+        }
+        let levels: [WindowLevel; 4] = levels.try_into().expect("four window slots");
+        Ok(WindowLevels::from_array(levels))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsModalAction {
+    None,
+    Apply,
+    Cancel,
+}
+
+fn window_field_id(slot: WindowSlot, field: WindowField) -> egui::Id {
+    egui::Id::unique(("kddv-window-cell", slot, field))
+}
+
+fn release_windows_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| {
+        for slot in WindowSlot::ALL {
+            for field in WindowField::ALL {
+                memory.surrender_focus(window_field_id(slot, field));
+            }
+        }
+    });
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HelpDialog {
     query: String,
@@ -486,7 +666,8 @@ struct KddvApp {
     list_pool: Option<ListPool>,
     decode_worker: Option<DecodeWorker>,
     generation: u64,
-    preset: WindowPreset,
+    window_slot: WindowSlot,
+    window_levels: WindowLevels,
     trace_start: Option<Instant>,
     show_info: bool,
     first_frame_logged: bool,
@@ -505,6 +686,8 @@ struct KddvApp {
     help_modal: Option<HelpDialog>,
     settings_modal: Option<ScrollSettingsDialog>,
     settings_path: Option<PathBuf>,
+    windows_modal: Option<WindowsDialog>,
+    windows_path: Option<PathBuf>,
 }
 
 impl KddvApp {
@@ -532,6 +715,11 @@ impl KddvApp {
             .as_deref()
             .map(settings::load_from)
             .unwrap_or_default();
+        let windows_path = settings::windows_config_file_path();
+        let window_levels = windows_path
+            .as_deref()
+            .map(settings::load_windows_from)
+            .unwrap_or_default();
         let mut app = Self {
             state: ViewState::Picker,
             picker: PickerModel::new(start_dir.clone()),
@@ -540,7 +728,8 @@ impl KddvApp {
             list_pool,
             decode_worker,
             generation: 0,
-            preset: WindowPreset::default(),
+            window_slot: WindowSlot::default(),
+            window_levels,
             trace_start,
             show_info: true,
             first_frame_logged: false,
@@ -559,6 +748,8 @@ impl KddvApp {
             help_modal: None,
             settings_modal: None,
             settings_path,
+            windows_modal: None,
+            windows_path,
         };
 
         match startup {
@@ -566,7 +757,11 @@ impl KddvApp {
                 app.submit_picker_request(start_dir, true);
             }
             Startup::Synthetic => {
-                let frame = FrameState::new();
+                let frame = FrameState::from_image_with_window(
+                    frame::synthetic_image(),
+                    app.window_slot,
+                    app.current_window_values(),
+                );
                 app.camera.reset_fit(
                     frame.image().display_width(),
                     frame.image().display_height(),
@@ -741,6 +936,51 @@ impl KddvApp {
         }
     }
 
+    /// F2 is available in the picker and wherever an image/series is shown,
+    /// but not during loading or on the error screen, same as F12.
+    fn can_open_windows(&self) -> bool {
+        self.can_open_scroll_settings()
+    }
+
+    fn current_window_values(&self) -> WindowValues {
+        self.window_levels.level(self.window_slot).values()
+    }
+
+    fn current_window_display(&self) -> String {
+        let level = self.window_levels.level(self.window_slot);
+        format!("{} {}", level.name(), level.values().label())
+    }
+
+    fn apply_window_to_views(&mut self, slot: WindowSlot, values: WindowValues) -> bool {
+        let mut changed = false;
+        match &mut self.state {
+            ViewState::Synthetic(view) | ViewState::Image(view) => {
+                if view.frame.set_preset(slot, values) {
+                    view.texture
+                        .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
+                    changed = true;
+                }
+            }
+            ViewState::Directory(directory) => {
+                if let Some(view) = &mut directory.shown {
+                    if view.frame.set_preset(slot, values) {
+                        view.texture
+                            .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
+                        changed = true;
+                    }
+                }
+            }
+            ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => {}
+        }
+        changed
+    }
+
+    fn set_window_slot(&mut self, slot: WindowSlot) {
+        let values = self.window_levels.level(slot).values();
+        self.window_slot = slot;
+        self.apply_window_to_views(slot, values);
+    }
+
     fn stop_gestures_for_modal(&mut self, now: Duration) {
         let was_slice = self.gestures.is_slice_active();
         self.reset_gestures();
@@ -752,7 +992,7 @@ impl KddvApp {
     }
 
     fn open_scroll_settings(&mut self, now: Duration) {
-        if self.help_modal.is_some() {
+        if self.help_modal.is_some() || self.windows_modal.is_some() {
             return;
         }
         self.stop_gestures_for_modal(now);
@@ -760,11 +1000,31 @@ impl KddvApp {
     }
 
     fn open_help(&mut self, now: Duration) {
-        if self.settings_modal.is_some() || self.help_modal.is_some() {
+        if self.settings_modal.is_some()
+            || self.help_modal.is_some()
+            || self.windows_modal.is_some()
+        {
             return;
         }
         self.stop_gestures_for_modal(now);
         self.help_modal = Some(HelpDialog::new());
+    }
+
+    fn open_windows_dialog(&mut self, now: Duration) {
+        if self.settings_modal.is_some()
+            || self.help_modal.is_some()
+            || self.windows_modal.is_some()
+        {
+            return;
+        }
+        self.stop_gestures_for_modal(now);
+        self.windows_modal = Some(WindowsDialog::new(&self.window_levels));
+    }
+
+    fn close_windows_dialog(&mut self, ctx: &egui::Context) {
+        if self.windows_modal.take().is_some() {
+            release_windows_focus(ctx);
+        }
     }
 
     fn close_help(&mut self, ctx: &egui::Context) {
@@ -808,6 +1068,45 @@ impl KddvApp {
         }
     }
 
+    fn try_apply_windows(&mut self) -> bool {
+        let parsed = match self.windows_modal.as_ref() {
+            Some(dialog) => dialog.parsed(),
+            None => return false,
+        };
+        let levels = match parsed {
+            Ok(levels) => levels,
+            Err(issue) => {
+                if let Some(dialog) = &mut self.windows_modal {
+                    dialog.error = Some(WindowsDialogError::Field(issue));
+                }
+                return false;
+            }
+        };
+        let saved = match self.windows_path.as_deref() {
+            Some(path) => settings::save_windows_to(path, &levels),
+            None => Err(SaveError::Io),
+        };
+        match saved {
+            Ok(()) => {
+                self.windows_modal = None;
+                self.window_levels = levels;
+                let slot = self.window_slot;
+                let values = self.window_levels.level(slot).values();
+                // Re-renders the shown frame from cached HU only if the active
+                // slot's numbers actually changed; renaming or editing another
+                // slot leaves the texture untouched.
+                self.apply_window_to_views(slot, values);
+                true
+            }
+            Err(_) => {
+                if let Some(dialog) = &mut self.windows_modal {
+                    dialog.error = Some(WindowsDialogError::Save);
+                }
+                false
+            }
+        }
+    }
+
     /// Handle keys that must be decided before egui draws: F1 and F12 own the
     /// modal frames (including their opening and closing frames), so no input
     /// leaks to the picker or viewer underneath. F12 opens the settings modal,
@@ -820,6 +1119,7 @@ impl KddvApp {
     ) -> EarlyInput {
         let f1 = key_pressed_once(events, egui::Key::F1);
         let f12 = key_pressed_once(events, egui::Key::F12);
+        let f2 = key_pressed_once(events, egui::Key::F2);
         let escape = key_pressed_once(events, egui::Key::Escape);
         let enter = key_pressed_once(events, egui::Key::Enter);
 
@@ -831,6 +1131,7 @@ impl KddvApp {
                 blocking: true,
                 close_window: false,
                 apply_settings: false,
+                apply_windows: false,
             };
         }
 
@@ -841,6 +1142,7 @@ impl KddvApp {
                     blocking: true,
                     close_window: false,
                     apply_settings: false,
+                    apply_windows: false,
                 };
             }
             // Enter is applied after the modal has been drawn, so digits or
@@ -849,6 +1151,26 @@ impl KddvApp {
                 blocking: true,
                 close_window: false,
                 apply_settings: enter,
+                apply_windows: false,
+            };
+        }
+
+        if self.windows_modal.is_some() {
+            if escape || f2 {
+                self.close_windows_dialog(ctx);
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
+            // Apply after drawing so the last edit in this frame is included.
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: enter,
             };
         }
 
@@ -858,6 +1180,7 @@ impl KddvApp {
                 blocking: true,
                 close_window: false,
                 apply_settings: false,
+                apply_windows: false,
             };
         }
 
@@ -867,6 +1190,17 @@ impl KddvApp {
                 blocking: true,
                 close_window: false,
                 apply_settings: false,
+                apply_windows: false,
+            };
+        }
+
+        if f2 && self.can_open_windows() {
+            self.open_windows_dialog(now);
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
             };
         }
 
@@ -875,6 +1209,7 @@ impl KddvApp {
                 blocking: true,
                 close_window: true,
                 apply_settings: false,
+                apply_windows: false,
             };
         }
 
@@ -892,8 +1227,8 @@ impl KddvApp {
             if f5 {
                 self.return_to_picker(ctx);
             } else {
-                if let Some(preset) = preset_from_events(events) {
-                    self.set_preset(preset);
+                if let Some(slot) = window_slot_from_events(events) {
+                    self.set_window_slot(slot);
                 }
                 if matches!(
                     self.state,
@@ -1023,30 +1358,6 @@ impl KddvApp {
                     }
                 }
             }
-        }
-    }
-
-    fn set_preset(&mut self, preset: WindowPreset) {
-        if self.preset == preset {
-            return;
-        }
-        self.preset = preset;
-        match &mut self.state {
-            ViewState::Synthetic(view) | ViewState::Image(view) => {
-                if view.frame.set_preset(preset) {
-                    view.texture
-                        .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
-                }
-            }
-            ViewState::Directory(directory) => {
-                if let Some(view) = &mut directory.shown {
-                    if view.frame.set_preset(preset) {
-                        view.texture
-                            .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
-                    }
-                }
-            }
-            ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => {}
         }
     }
 
@@ -1676,7 +1987,9 @@ impl KddvApp {
                 } else {
                     let width = image.display_width();
                     let height = image.display_height();
-                    let frame = FrameState::from_image_with_preset(image, self.preset);
+                    let slot = self.window_slot;
+                    let values = self.window_levels.level(slot).values();
+                    let frame = FrameState::from_image_with_window(image, slot, values);
                     let texture =
                         ctx.load_texture("frame", gray_image(&frame), egui::TextureOptions::LINEAR);
                     self.begin_camera_for_frame(CameraKey::File(self.generation), width, height);
@@ -1741,7 +2054,8 @@ impl KddvApp {
         }
         let response_id = response.id;
         let max_side = ctx.input(|input| input.max_texture_side);
-        let preset = self.preset;
+        let slot = self.window_slot;
+        let values = self.window_levels.level(slot).values();
 
         let ViewState::Directory(directory) = &mut self.state else {
             return;
@@ -1753,7 +2067,7 @@ impl KddvApp {
             } else {
                 directory.session.handle_response(response, max_side)
             };
-        self.apply_decode_outcome(ctx, response_id, outcome, preset, now);
+        self.apply_decode_outcome(ctx, response_id, outcome, slot, values, now);
         if deferred {
             // Also advance past a failed intermediate frame or lost capture.
             self.sync_directory_now(now, None);
@@ -1765,7 +2079,8 @@ impl KddvApp {
         ctx: &egui::Context,
         response_id: u64,
         outcome: ResponseOutcome,
-        preset: WindowPreset,
+        slot: WindowSlot,
+        values: WindowValues,
         now: Duration,
     ) {
         let shown = matches!(outcome, ResponseOutcome::Shown { .. });
@@ -1780,7 +2095,7 @@ impl KddvApp {
                     series: position.series,
                 };
                 self.begin_camera_for_frame(key, image.display_width(), image.display_height());
-                let frame = FrameState::from_image_with_preset(image, preset);
+                let frame = FrameState::from_image_with_window(image, slot, values);
                 let colors = gray_image(&frame);
                 if let ViewState::Directory(directory) = &mut self.state {
                     match &mut directory.shown {
@@ -2278,6 +2593,261 @@ fn draw_scroll_settings_modal(
     action
 }
 
+fn windows_modal_width(screen: egui::Rect) -> f32 {
+    (screen.width() - 24.0).clamp(280.0, 460.0)
+}
+
+fn windows_modal_body_height(screen: egui::Rect) -> f32 {
+    (screen.height() - 180.0).max(72.0)
+}
+
+struct WindowsColumns {
+    key: f32,
+    name: f32,
+    width: f32,
+    center: f32,
+}
+
+fn windows_columns(available_width: f32) -> WindowsColumns {
+    let spacing = 6.0;
+    let key = 20.0;
+    let number = ((available_width - key - spacing * 3.0) * 0.20).clamp(50.0, 72.0);
+    let name = (available_width - key - number * 2.0 - spacing * 3.0).max(48.0);
+    WindowsColumns {
+        key,
+        name,
+        width: number,
+        center: number,
+    }
+}
+
+fn draw_window_text_cell(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &mut String,
+    width: f32,
+    align: egui::Align2,
+    invalid: bool,
+) -> bool {
+    let response = ui.add(
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .desired_width(width)
+            .align(align)
+            .text_color(egui::Color32::from_rgb(232, 240, 236)),
+    );
+    if invalid {
+        ui.painter().rect_stroke(
+            response.rect.expand(1.0),
+            2.0,
+            egui::Stroke::new(1.0, SETTINGS_ERROR_COLOR),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.changed()
+}
+
+fn draw_windows_modal(ctx: &egui::Context, dialog: &mut WindowsDialog) -> WindowsModalAction {
+    // Full-window backdrop on the middle layer blocks pointers to the picker
+    // or image underneath; the window itself sits on the foreground layer.
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("kddv-windows-backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(0),
+                egui::Color32::from_black_alpha(110),
+            );
+        });
+
+    let modal_width = windows_modal_width(screen);
+    let max_body_height = windows_modal_body_height(screen);
+    let mut action = WindowsModalAction::None;
+    let frame = egui::Frame::new()
+        .fill(LOADER_BACKGROUND)
+        .stroke(egui::Stroke::new(1.0, primary_with_alpha(0.55)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(140),
+        });
+
+    egui::Window::new("Окна W/C")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_width(modal_width)
+        .max_width(modal_width)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.visuals_mut().selection.bg_fill = LOADER_PRIMARY;
+            ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0, LOADER_BACKGROUND);
+            ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(7, 12, 11);
+            ui.visuals_mut().widgets.inactive.bg_fill = PICKER_BUTTON_BG;
+            ui.visuals_mut().widgets.hovered.bg_fill = egui::Color32::from_rgb(57, 71, 66);
+            ui.visuals_mut().widgets.active.bg_fill = egui::Color32::from_rgb(48, 84, 71);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Окна W/C")
+                        .heading()
+                        .color(LOADER_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    let color = if response.hovered() {
+                        LOADER_PRIMARY
+                    } else {
+                        egui::Color32::from_gray(155)
+                    };
+                    let stroke = egui::Stroke::new(1.5, color);
+                    let cross = rect.shrink(5.0);
+                    ui.painter()
+                        .line_segment([cross.left_top(), cross.right_bottom()], stroke);
+                    ui.painter()
+                        .line_segment([cross.right_top(), cross.left_bottom()], stroke);
+                    let clicked = response.clicked();
+                    response.on_hover_text("Отменить (Esc или F2)");
+                    if clicked {
+                        action = WindowsModalAction::Cancel;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            let mut changed = false;
+            egui::ScrollArea::vertical()
+                .id_salt("kddv-windows-body")
+                .max_height(max_body_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let columns = windows_columns(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_sized(
+                            [columns.key, 20.0],
+                            egui::Label::new(egui::RichText::new("Кл.").small().weak()),
+                        );
+                        ui.add_sized(
+                            [columns.name, 20.0],
+                            egui::Label::new(egui::RichText::new("Название").small().weak()),
+                        );
+                        ui.add_sized(
+                            [columns.width, 20.0],
+                            egui::Label::new(egui::RichText::new("W").small().weak()),
+                        );
+                        ui.add_sized(
+                            [columns.center, 20.0],
+                            egui::Label::new(egui::RichText::new("C").small().weak()),
+                        );
+                    });
+                    ui.separator();
+                    for slot in WindowSlot::ALL {
+                        let row = &mut dialog.rows[slot.index()];
+                        let name_issue = row.cell_issue(slot, WindowField::Name);
+                        let width_issue = row.cell_issue(slot, WindowField::Width);
+                        let center_issue = row.cell_issue(slot, WindowField::Center);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add_sized(
+                                [columns.key, 24.0],
+                                egui::Label::new(
+                                    egui::RichText::new(slot.key_label())
+                                        .strong()
+                                        .color(LOADER_PRIMARY),
+                                ),
+                            );
+                            changed |= draw_window_text_cell(
+                                ui,
+                                window_field_id(slot, WindowField::Name),
+                                &mut row.name,
+                                columns.name,
+                                egui::Align2::LEFT_CENTER,
+                                name_issue.is_some(),
+                            );
+                            changed |= draw_window_text_cell(
+                                ui,
+                                window_field_id(slot, WindowField::Width),
+                                &mut row.width,
+                                columns.width,
+                                egui::Align2::RIGHT_CENTER,
+                                width_issue.is_some(),
+                            );
+                            changed |= draw_window_text_cell(
+                                ui,
+                                window_field_id(slot, WindowField::Center),
+                                &mut row.center,
+                                columns.center,
+                                egui::Align2::RIGHT_CENTER,
+                                center_issue.is_some(),
+                            );
+                        });
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "W: целое 1-32000, C: целое -32000…32000; название до 40 символов.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+            if changed {
+                dialog.error = None;
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new("По умолчанию")
+                            .fill(PICKER_BUTTON_BG)
+                            .stroke(egui::Stroke::new(1.0, primary_with_alpha(0.35))),
+                    )
+                    .clicked()
+                {
+                    dialog.reset_defaults();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let apply = egui::Button::new(
+                        egui::RichText::new("Применить")
+                            .strong()
+                            .color(LOADER_BACKGROUND),
+                    )
+                    .fill(LOADER_PRIMARY)
+                    .stroke(egui::Stroke::new(1.0, LOADER_PRIMARY));
+                    if ui.add(apply).clicked() {
+                        match dialog.parsed() {
+                            Ok(_) => {
+                                dialog.error = None;
+                                action = WindowsModalAction::Apply;
+                            }
+                            Err(issue) => {
+                                dialog.error = Some(WindowsDialogError::Field(issue));
+                            }
+                        }
+                    }
+                });
+            });
+            if let Some(error) = dialog.error {
+                ui.add_space(4.0);
+                ui.colored_label(SETTINGS_ERROR_COLOR, error.text());
+            }
+        });
+    action
+}
+
 fn help_modal_width(screen: egui::Rect) -> f32 {
     (screen.width() - 48.0).clamp(200.0, 640.0)
 }
@@ -2487,13 +3057,13 @@ fn active_loader<'a>(
     visual.as_mut()
 }
 
-fn draw_info(ui: &mut egui::Ui, view: &LoadedView, prefix: Option<&str>) {
+fn draw_info(ui: &mut egui::Ui, view: &LoadedView, prefix: Option<&str>, window_display: &str) {
     let image = view.frame.image();
     ui.horizontal_wrapped(|ui| {
         if let Some(prefix) = prefix {
             ui.label(prefix);
         }
-        ui.label(format!("W/C {}", view.frame.preset().label()));
+        ui.label(format!("W/C {window_display}"));
         ui.label(format!("{}×{}", image.columns(), image.rows()));
     });
     ui.add_space(6.0);
@@ -2650,18 +3220,21 @@ fn digit_for_key(key: egui::Key) -> Option<u8> {
     match key {
         egui::Key::Num1 => Some(1),
         egui::Key::Num2 => Some(2),
+        egui::Key::Num3 => Some(3),
+        egui::Key::Num4 => Some(4),
         _ => None,
     }
 }
 
-/// Pick the preset from key events only, using the state carried by each event.
+/// Pick the window slot from key events only, using the state carried by each
+/// event.
 ///
 /// Physical key position wins; the logical key is a fallback only when the
 /// event has no physical key. Modifiers are taken from the event, not from the
 /// frame's current input state, so a modifier released in the same frame cannot
 /// turn a modified press into a preset switch. The last matching press in the
-/// frame wins. Release events and key numbers without a preset are ignored.
-fn preset_from_events(events: &[egui::Event]) -> Option<WindowPreset> {
+/// frame wins. Release events and key numbers without a slot are ignored.
+fn window_slot_from_events(events: &[egui::Event]) -> Option<WindowSlot> {
     let mut selected = None;
     for event in events {
         let egui::Event::Key {
@@ -2678,11 +3251,11 @@ fn preset_from_events(events: &[egui::Event]) -> Option<WindowPreset> {
             continue;
         }
         let effective_key = physical_key.or(Some(*key));
-        if let Some(preset) = effective_key
+        if let Some(slot) = effective_key
             .and_then(digit_for_key)
-            .and_then(WindowPreset::for_key_number)
+            .and_then(WindowSlot::for_key_number)
         {
-            selected = Some(preset);
+            selected = Some(slot);
         }
     }
     selected
@@ -2752,6 +3325,7 @@ struct EarlyInput {
     blocking: bool,
     close_window: bool,
     apply_settings: bool,
+    apply_windows: bool,
 }
 
 impl EarlyInput {
@@ -2760,6 +3334,7 @@ impl EarlyInput {
             blocking: false,
             close_window: false,
             apply_settings: false,
+            apply_windows: false,
         }
     }
 }
@@ -2915,12 +3490,16 @@ impl eframe::App for KddvApp {
         self.poll_list();
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
-        let scroll_repaint = if self.settings_modal.is_some() || self.help_modal.is_some() {
+        let scroll_repaint = if self.settings_modal.is_some()
+            || self.help_modal.is_some()
+            || self.windows_modal.is_some()
+        {
             None
         } else {
             self.auto_scroll_step(now)
         };
 
+        let window_display = self.current_window_display();
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
         let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
@@ -2956,6 +3535,7 @@ impl eframe::App for KddvApp {
                             ui,
                             view,
                             matches!(self.state, ViewState::Synthetic(_)).then_some("SYNTHETIC"),
+                            &window_display,
                         );
                     }
                     let drawn = draw_image(ui, view, &camera, show_zoom_frame);
@@ -2974,7 +3554,7 @@ impl eframe::App for KddvApp {
                                 shown.position.slice + 1,
                                 directory.session.series_frame_count(shown.position.series)
                             );
-                            draw_info(ui, view, Some(&position));
+                            draw_info(ui, view, Some(&position), &window_display);
                         }
                         if let Some(message) = directory.session.error_message() {
                             ui.label(message);
@@ -3028,6 +3608,25 @@ impl eframe::App for KddvApp {
         }
         if apply_after_draw && self.settings_modal.is_some() {
             if !self.try_apply_scroll_settings(now) {
+                ctx.request_repaint();
+            }
+        }
+        let mut apply_windows_after_draw = early.apply_windows;
+        if let Some(dialog) = self.windows_modal.as_mut() {
+            match draw_windows_modal(&ctx, dialog) {
+                WindowsModalAction::None => {}
+                WindowsModalAction::Cancel => {
+                    self.windows_modal = None;
+                    release_windows_focus(&ctx);
+                    apply_windows_after_draw = false;
+                }
+                WindowsModalAction::Apply => apply_windows_after_draw = true,
+            }
+        }
+        if apply_windows_after_draw && self.windows_modal.is_some() {
+            if self.try_apply_windows() {
+                release_windows_focus(&ctx);
+            } else {
                 ctx.request_repaint();
             }
         }
@@ -3155,21 +3754,21 @@ mod tests {
     }
 
     #[test]
-    fn physical_num2_with_logical_num1_selects_wide() {
+    fn physical_num2_with_logical_num1_selects_second_slot() {
         let events = [press(egui::Key::Num1, Some(egui::Key::Num2))];
-        assert_eq!(preset_from_events(&events), Some(WindowPreset::Wide));
+        assert_eq!(window_slot_from_events(&events), Some(WindowSlot::Two));
     }
 
     #[test]
     fn physical_a_with_logical_num2_selects_nothing() {
         let events = [press(egui::Key::Num2, Some(egui::Key::A))];
-        assert_eq!(preset_from_events(&events), None);
+        assert_eq!(window_slot_from_events(&events), None);
     }
 
     #[test]
     fn missing_physical_key_falls_back_to_logical_digit() {
         let events = [press(egui::Key::Num2, None)];
-        assert_eq!(preset_from_events(&events), Some(WindowPreset::Wide));
+        assert_eq!(window_slot_from_events(&events), Some(WindowSlot::Two));
     }
 
     #[test]
@@ -3180,7 +3779,7 @@ mod tests {
             false,
             egui::Modifiers::NONE,
         )];
-        assert_eq!(preset_from_events(&events), None);
+        assert_eq!(window_slot_from_events(&events), None);
     }
 
     #[test]
@@ -3196,7 +3795,7 @@ mod tests {
                 true,
                 modifiers,
             )];
-            assert_eq!(preset_from_events(&events), None);
+            assert_eq!(window_slot_from_events(&events), None);
         }
     }
 
@@ -3219,7 +3818,7 @@ mod tests {
                 egui::Modifiers::NONE,
             ),
         ];
-        assert_eq!(preset_from_events(&events), None);
+        assert_eq!(window_slot_from_events(&events), None);
     }
 
     #[test]
@@ -3228,7 +3827,7 @@ mod tests {
             press(egui::Key::Num2, Some(egui::Key::Num2)),
             press(egui::Key::Num1, Some(egui::Key::Num1)),
         ];
-        assert_eq!(preset_from_events(&events), Some(WindowPreset::SoftTissue));
+        assert_eq!(window_slot_from_events(&events), Some(WindowSlot::One));
     }
 
     #[test]
@@ -3667,7 +4266,8 @@ mod tests {
             list_pool: None,
             decode_worker: None,
             generation: 0,
-            preset: WindowPreset::default(),
+            window_slot: WindowSlot::default(),
+            window_levels: WindowLevels::default(),
             trace_start: None,
             show_info: true,
             first_frame_logged: false,
@@ -3686,11 +4286,17 @@ mod tests {
             help_modal: None,
             settings_modal: None,
             settings_path: None,
+            windows_modal: None,
+            windows_path: None,
         }
     }
 
     fn directory_app(frames: usize) -> KddvApp {
         directory_app_with_series(&[frames])
+    }
+
+    fn default_window_values(slot: WindowSlot) -> WindowValues {
+        WindowLevels::default().level(slot).values()
     }
 
     fn requested_position(app: &KddvApp) -> kddv_native::session::Position {
@@ -3970,7 +4576,7 @@ mod tests {
         assert!(!app.gestures.is_active());
         assert!(app.scroll_trace.flush().is_empty());
 
-        let preset_before = app.preset;
+        let preset_before = app.window_slot;
         let blocked_events = [
             press(egui::Key::J, Some(egui::Key::J)),
             press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
@@ -3982,7 +4588,7 @@ mod tests {
         assert!(early.blocking);
         assert!(!early.close_window);
         assert_eq!(requested_position(&app).slice, 1);
-        assert_eq!(app.preset, preset_before);
+        assert_eq!(app.window_slot, preset_before);
         assert!(matches!(app.state, ViewState::Directory(_)));
         assert!(app.settings_modal.is_some());
 
@@ -4869,7 +5475,7 @@ mod tests {
         assert!(app.pointer_gesture.is_none());
         assert!(app.scroll_trace.flush().is_empty());
 
-        let preset_before = app.preset;
+        let preset_before = app.window_slot;
         let slice_before = requested_position(&app).slice;
         let camera_before = app.camera;
         let blocked_events = [
@@ -4890,7 +5496,7 @@ mod tests {
         assert!(!early.close_window);
         assert!(matches!(app.state, ViewState::Directory(_)));
         assert_eq!(requested_position(&app).slice, slice_before);
-        assert_eq!(app.preset, preset_before);
+        assert_eq!(app.window_slot, preset_before);
         assert_eq!(app.camera, camera_before);
         assert!(app.pointer_gesture.is_none());
         assert!(!app.gestures.is_active());
@@ -4957,7 +5563,7 @@ mod tests {
 
         // Keys that normally navigate or set W/C are swallowed by help.
         let slice_before = requested_position(&app).slice;
-        let preset_before = app.preset;
+        let preset_before = app.window_slot;
         let keys = [
             press(egui::Key::J, Some(egui::Key::J)),
             press(egui::Key::K, Some(egui::Key::K)),
@@ -4969,7 +5575,7 @@ mod tests {
         let early = app.process_early_input(&keys, ms(1), &ctx);
         assert!(early.blocking);
         assert_eq!(requested_position(&app).slice, slice_before);
-        assert_eq!(app.preset, preset_before);
+        assert_eq!(app.window_slot, preset_before);
 
         // Text typed goes into the search field, not the viewer.
         let text = vec![egui::Event::Text("jk12".into())];
@@ -4978,7 +5584,7 @@ mod tests {
         assert_eq!(app.help_modal.as_ref().unwrap().query, "jk12");
         assert!(help::filter("jk12").is_empty());
         assert_eq!(requested_position(&app).slice, slice_before);
-        assert_eq!(app.preset, preset_before);
+        assert_eq!(app.window_slot, preset_before);
 
         // Clearing via Backspace returns the full list.
         for step in 0..4 {
@@ -6369,7 +6975,8 @@ mod tests {
             &ctx,
             1,
             outcome(0, 0, 30, 40),
-            WindowPreset::SoftTissue,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
             ms(0),
         );
         assert!(close(app.camera.zoom(), 1.0));
@@ -6387,7 +6994,14 @@ mod tests {
         assert!(app.pan_camera(1, 0, 2));
         let moved = app.camera;
         assert_ne!(moved.zoom(), 1.0);
-        app.apply_decode_outcome(&ctx, 2, outcome(0, 1, 30, 40), WindowPreset::Wide, ms(1));
+        app.apply_decode_outcome(
+            &ctx,
+            2,
+            outcome(0, 1, 30, 40),
+            WindowSlot::Two,
+            default_window_values(WindowSlot::Two),
+            ms(1),
+        );
         assert_eq!(app.camera, moved);
 
         // An error and a stale response leave the old frame camera untouched.
@@ -6401,7 +7015,8 @@ mod tests {
                 },
                 message: LoadError::Corrupt.message(),
             },
-            WindowPreset::SoftTissue,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
             ms(2),
         );
         assert_eq!(app.camera, moved);
@@ -6409,7 +7024,8 @@ mod tests {
             &ctx,
             4,
             ResponseOutcome::Stale,
-            WindowPreset::SoftTissue,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
             ms(3),
         );
         assert_eq!(app.camera, moved);
@@ -6419,7 +7035,8 @@ mod tests {
             &ctx,
             5,
             outcome(1, 0, 60, 30),
-            WindowPreset::SoftTissue,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
             ms(4),
         );
         assert!(close(app.camera.zoom(), 1.0));
@@ -6485,7 +7102,7 @@ mod tests {
         assert!(app.zoom_camera(1, 2));
         assert!(app.pan_camera(1, 0, 1));
         let camera = app.camera;
-        app.set_preset(WindowPreset::Wide);
+        app.set_window_slot(WindowSlot::Two);
         app.show_info = false;
 
         // One G does nothing and creates no request.
@@ -6512,7 +7129,7 @@ mod tests {
         assert_eq!(requested_position(&app).slice, 0);
         assert_eq!(outstanding_id(&app), Some(initial_id + 1));
         assert_eq!(app.camera, camera);
-        assert_eq!(app.preset, WindowPreset::Wide);
+        assert_eq!(app.window_slot, WindowSlot::Two);
         assert!(!app.show_info);
         assert!(!app.gestures.is_active());
 
@@ -6548,7 +7165,7 @@ mod tests {
         assert_eq!(outstanding_id(&app), None);
         assert_eq!(requested_position(&app).slice, 4);
         assert_eq!(app.camera, camera);
-        assert_eq!(app.preset, WindowPreset::Wide);
+        assert_eq!(app.window_slot, WindowSlot::Two);
         assert!(!app.show_info);
     }
 
@@ -6929,7 +7546,7 @@ mod tests {
         assert!(app.zoom_camera(1, 2));
         assert!(app.pan_camera(1, 0, 1));
         let camera = app.camera;
-        app.set_preset(WindowPreset::Wide);
+        app.set_window_slot(WindowSlot::Two);
         app.show_info = false;
         let slice_before_first_g = requested_position(&app).slice;
 
@@ -6948,7 +7565,7 @@ mod tests {
         assert!(app.gestures.next_due().is_none());
         assert!(app.pointer_gesture.is_none());
         assert_eq!(app.camera, camera);
-        assert_eq!(app.preset, WindowPreset::Wide);
+        assert_eq!(app.window_slot, WindowSlot::Two);
         assert!(!app.show_info);
         let summaries = app.scroll_trace.flush();
         assert_eq!(summaries.len(), 1);
@@ -7246,5 +7863,667 @@ mod tests {
         assert!(app.gestures.accelerated());
         app.return_to_picker(&ctx);
         assert!(!app.gestures.accelerated());
+    }
+
+    #[test]
+    fn windows_dialog_validates_all_cells_and_resets_draft_only() {
+        let defaults = WindowLevels::default();
+        let mut dialog = WindowsDialog::new(&defaults);
+        assert_eq!(dialog.parsed(), Ok(defaults.clone()));
+
+        // Width bounds and temporary empty/minus input.
+        for bad in ["", " ", "-", "-1", "0", "32001", "+10", "1.5"] {
+            dialog.rows[1].width = bad.into();
+            let issue = dialog.parsed().expect_err(bad);
+            assert_eq!(issue.slot, WindowSlot::Two);
+            assert_eq!(issue.field, WindowField::Width);
+            assert!(dialog.rows[1]
+                .cell_issue(WindowSlot::Two, WindowField::Width)
+                .is_some());
+        }
+        for good in ["1", "32000", " 400 "] {
+            dialog.rows[1].width = good.into();
+            assert!(dialog.parsed().is_ok(), "{good:?}");
+        }
+
+        // Center bounds including W=1, C<0.
+        dialog.rows[0].width = "1".into();
+        for bad in ["", " ", "-", "--1", "32001", "-32001", "+5", "1.5"] {
+            dialog.rows[0].center = bad.into();
+            let issue = dialog.parsed().expect_err(bad);
+            assert_eq!(issue.slot, WindowSlot::One);
+            assert_eq!(issue.field, WindowField::Center);
+        }
+        for good in ["-32000", "32000", "-1", "-2", "0"] {
+            dialog.rows[0].center = good.into();
+            let parsed = dialog.parsed().expect(good);
+            assert_eq!(parsed.level(WindowSlot::One).width(), 1);
+            assert_eq!(
+                parsed.level(WindowSlot::One).center(),
+                good.trim().parse::<i32>().unwrap()
+            );
+        }
+
+        // Names: trimmed non-empty, at most 40 Unicode chars, single line,
+        // no control characters; spaces and punctuation stay inside.
+        dialog.rows[0].name = "  Мягкие ткани, 1/2 = тест  ".into();
+        dialog.rows[0].width = "400".into();
+        dialog.rows[0].center = "40".into();
+        assert_eq!(
+            dialog.parsed().unwrap().level(WindowSlot::One).name(),
+            "Мягкие ткани, 1/2 = тест"
+        );
+        dialog.rows[0].name = "ж".repeat(40);
+        assert!(dialog.parsed().is_ok());
+        for bad in [
+            String::new(),
+            "   ".into(),
+            "ж".repeat(41),
+            "две\nстроки".into(),
+            "\r".into(),
+            "таб\tвнутри".into(),
+            "звонок\u{0007}".into(),
+        ] {
+            dialog.rows[0].name = bad.clone();
+            let issue = dialog.parsed().expect_err(&bad);
+            assert_eq!(issue.field, WindowField::Name);
+            assert_eq!(issue.slot, WindowSlot::One);
+            assert!(issue.text().contains("Строка 1"));
+        }
+
+        // "По умолчанию" replaces only the draft; no partial apply happens.
+        dialog.rows[0].name = "ошибка\n".into();
+        dialog.rows[1].width = "0".into();
+        dialog.rows[2].center = "-".into();
+        assert!(dialog.parsed().is_err());
+        assert!(dialog
+            .cell_issue(WindowSlot::One, WindowField::Name)
+            .is_some());
+        assert!(dialog
+            .cell_issue(WindowSlot::Two, WindowField::Width)
+            .is_some());
+        assert!(dialog
+            .cell_issue(WindowSlot::Three, WindowField::Center)
+            .is_some());
+        dialog.reset_defaults();
+        assert_eq!(dialog.parsed(), Ok(defaults.clone()));
+
+        let custom = WindowLevels::from_array([
+            WindowLevel::new("Своё окно", 1600, -550).unwrap(),
+            defaults.level(WindowSlot::Two).clone(),
+            defaults.level(WindowSlot::Three).clone(),
+            defaults.level(WindowSlot::Four).clone(),
+        ]);
+        dialog = WindowsDialog::new(&custom);
+        dialog.reset_defaults();
+        assert_eq!(dialog.parsed(), Ok(defaults));
+        assert_ne!(dialog.parsed(), Ok(custom));
+    }
+
+    #[test]
+    fn f2_opens_in_allowed_states_ignores_repeat_and_not_loading() {
+        let ctx = egui::Context::default();
+        let f2 = [press(egui::Key::F2, Some(egui::Key::F2))];
+        let repeat_f2 = [repeat_key_event(egui::Key::F2, Some(egui::Key::F2))];
+
+        let mut pending = directory_app(2);
+        // Directory with only a pending first slice is loading-like: no F2.
+        assert!(!pending.can_open_windows());
+        let early = pending.process_early_input(&f2, ms(0), &ctx);
+        assert!(!early.blocking);
+        assert!(pending.windows_modal.is_none());
+
+        // Shown series opens, repeat neither opens nor closes, press toggles.
+        let mut app = directory_app(2);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        assert!(app.can_open_windows());
+        let early = app.process_early_input(&repeat_f2, ms(1), &ctx);
+        assert!(!early.blocking);
+        assert!(app.windows_modal.is_none());
+        let early = app.process_early_input(&f2, ms(2), &ctx);
+        assert!(early.blocking);
+        assert!(app.windows_modal.is_some());
+        let early = app.process_early_input(&repeat_f2, ms(3), &ctx);
+        assert!(early.blocking);
+        assert!(app.windows_modal.is_some());
+        let early = app.process_early_input(&f2, ms(4), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.windows_modal.is_none());
+
+        // Picker, synthetic and single CT open F2; loading and error do not.
+        app.state = ViewState::Picker;
+        assert!(app.can_open_windows());
+        app.process_early_input(&f2, ms(5), &ctx);
+        assert!(app.windows_modal.is_some());
+        app.close_windows_dialog(&ctx);
+
+        let frame = FrameState::new();
+        let width = frame.image().display_width();
+        let height = frame.image().display_height();
+        app.state = ViewState::Synthetic(LoadedView {
+            frame: frame.clone(),
+            texture: ctx.load_texture("f2-syn", gray_image(&frame), egui::TextureOptions::LINEAR),
+        });
+        app.camera.reset_fit(width, height);
+        assert!(app.can_open_windows());
+        app.process_early_input(&f2, ms(6), &ctx);
+        assert!(app.windows_modal.is_some());
+        app.close_windows_dialog(&ctx);
+
+        let image = kddv_native::frame::Image::new(2, 2, [1.0, 1.0], vec![0.0; 4]).unwrap();
+        app.apply_loaded_target(&ctx, LoadedTarget::File(Ok(image)));
+        assert!(matches!(app.state, ViewState::Image(_)));
+        app.process_early_input(&f2, ms(7), &ctx);
+        assert!(app.windows_modal.is_some());
+        app.close_windows_dialog(&ctx);
+
+        app.state = ViewState::Loading;
+        assert!(!app.can_open_windows());
+        let early = app.process_early_input(&f2, ms(8), &ctx);
+        assert!(!early.blocking);
+        assert!(app.windows_modal.is_none());
+        app.state = ViewState::Error {
+            message: LoadError::Io.message(),
+            skipped: None,
+        };
+        assert!(!app.can_open_windows());
+        let early = app.process_early_input(&f2, ms(9), &ctx);
+        assert!(!early.blocking);
+        assert!(app.windows_modal.is_none());
+    }
+
+    #[test]
+    fn windows_modal_blocks_viewer_and_picker_input_and_never_stacks() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(16);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let frame = FrameState::new();
+        if let ViewState::Directory(directory) = &mut app.state {
+            directory.shown = Some(LoadedView {
+                frame: frame.clone(),
+                texture: ctx.load_texture(
+                    "f2-block-dir",
+                    gray_image(&frame),
+                    egui::TextureOptions::LINEAR,
+                ),
+            });
+        }
+        let area_min = app.view_geometry.unwrap().area.min;
+        let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
+
+        let press_k = [press(egui::Key::K, Some(egui::Key::K))];
+        let early = app.process_early_input(&press_k, ms(0), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(requested_position(&app).slice, 1);
+        assert!(app.gestures.is_active());
+        app.process_pointer_events(
+            &[pointer_button(centre, egui::PointerButton::Secondary, true)],
+            ms(1),
+        );
+        assert!(app.pointer_gesture.is_some());
+
+        let f2 = [press(egui::Key::F2, Some(egui::Key::F2))];
+        let early = app.process_early_input(&f2, ms(2), &ctx);
+        assert!(early.blocking);
+        assert!(app.windows_modal.is_some());
+        assert!(!app.gestures.is_active());
+        assert!(app.pointer_gesture.is_none());
+        assert!(app.scroll_trace.flush().is_empty());
+
+        let slot_before = app.window_slot;
+        let slice_before = requested_position(&app).slice;
+        let camera_before = app.camera;
+        let blocked = [
+            press(egui::Key::J, Some(egui::Key::J)),
+            press(egui::Key::K, Some(egui::Key::K)),
+            press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
+            press(egui::Key::Num1, Some(egui::Key::Num1)),
+            press(egui::Key::Num2, Some(egui::Key::Num2)),
+            press(egui::Key::Num3, Some(egui::Key::Num3)),
+            press(egui::Key::Num4, Some(egui::Key::Num4)),
+            press(egui::Key::F1, Some(egui::Key::F1)),
+            press(egui::Key::F12, Some(egui::Key::F12)),
+            press(egui::Key::F5, Some(egui::Key::F5)),
+            wheel(-1.0, egui::Modifiers::NONE),
+            pointer_button(centre, egui::PointerButton::Secondary, true),
+            pointer_moved(egui::pos2(centre.x, centre.y - 100.0)),
+        ];
+        let early = app.process_early_input(&blocked, ms(3), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert_eq!(app.window_slot, slot_before);
+        assert_eq!(app.camera, camera_before);
+        assert!(app.pointer_gesture.is_none());
+        assert!(!app.gestures.is_active());
+        assert!(app.windows_modal.is_some());
+        assert!(app.help_modal.is_none());
+        assert!(app.settings_modal.is_none());
+        assert_eq!(app.auto_scroll_step(ms(120)), None);
+
+        // Closing via F2 still blocks the closing frame and does not exit.
+        let early = app.process_early_input(&f2, ms(4), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.windows_modal.is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert!(!app.gestures.is_active());
+
+        // F2 is swallowed while F1/F12 is open, and F1/F12 are swallowed by F2.
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+        for opener in [egui::Key::F1, egui::Key::F12] {
+            let event = [press(opener, Some(opener))];
+            let early = app.process_early_input(&event, ms(5), &ctx);
+            assert!(early.blocking);
+            let early = app.process_early_input(&f2, ms(6), &ctx);
+            assert!(early.blocking);
+            assert!(app.windows_modal.is_none());
+            if opener == egui::Key::F1 {
+                assert!(app.help_modal.is_some());
+                assert!(app.settings_modal.is_none());
+            } else {
+                assert!(app.settings_modal.is_some());
+                assert!(app.help_modal.is_none());
+            }
+            app.process_early_input(&esc, ms(7), &ctx);
+            assert!(app.help_modal.is_none());
+            assert!(app.settings_modal.is_none());
+
+            let early = app.process_early_input(&f2, ms(8), &ctx);
+            assert!(early.blocking);
+            assert!(app.windows_modal.is_some());
+            let other = if opener == egui::Key::F1 {
+                [press(egui::Key::F12, Some(egui::Key::F12))]
+            } else {
+                [press(egui::Key::F1, Some(egui::Key::F1))]
+            };
+            let early = app.process_early_input(&other, ms(9), &ctx);
+            assert!(early.blocking);
+            assert!(app.windows_modal.is_some());
+            assert!(app.help_modal.is_none());
+            assert!(app.settings_modal.is_none());
+            app.process_early_input(&esc, ms(10), &ctx);
+            assert!(app.windows_modal.is_none());
+        }
+        assert!(!matches!(app.state, ViewState::Picker));
+        assert_eq!(requested_position(&app).slice, slice_before);
+    }
+
+    #[test]
+    fn f2_in_picker_blocks_digits_and_enter_without_opening_files() {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new("windows-picker");
+        let file = dir.path().join("one.dcm");
+        std::fs::write(&file, b"not a dicom, only a listing entry").expect("write file");
+        let mut app = directory_app(2);
+        app.state = ViewState::Picker;
+        app.picker = PickerModel::new(dir.path().clone());
+        let id = app.picker.request(dir.path().clone());
+        assert!(app.picker.apply_result(
+            id,
+            Ok(vec![kddv_native::picker::Entry {
+                name: "one.dcm".into(),
+                path: file,
+                kind: kddv_native::picker::EntryKind::File,
+            }])
+        ));
+        assert_eq!(app.picker.selected(), Some(0));
+        let windows_file = dir.path().join("windows.conf");
+        app.windows_path = Some(windows_file.clone());
+
+        let f2 = [press(egui::Key::F2, Some(egui::Key::F2))];
+        let early = app.process_early_input(&f2, ms(0), &ctx);
+        assert!(early.blocking);
+        assert!(app.windows_modal.is_some());
+
+        for digit in [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+        ] {
+            let events = [press(digit, Some(digit))];
+            let early = app.process_early_input(&events, ms(1), &ctx);
+            assert!(early.blocking);
+            assert!(!early.close_window);
+            assert!(matches!(app.state, ViewState::Picker));
+            assert_eq!(app.picker.current_path(), dir.path());
+            assert!(app.windows_modal.is_some());
+        }
+
+        // Enter is saved as an apply flag, not as picker activation, and the
+        // post-draw apply includes the last draft edit.
+        let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+        let early = app.process_early_input(&enter, ms(2), &ctx);
+        assert!(early.blocking);
+        assert!(early.apply_windows);
+        assert!(!early.apply_settings);
+        {
+            let dialog = app.windows_modal.as_mut().expect("dialog open");
+            dialog.rows[1].width = "1600".into();
+            dialog.rows[1].center = "-550".into();
+        }
+        assert!(app.try_apply_windows());
+        assert!(matches!(app.state, ViewState::Picker));
+        assert_eq!(app.picker.current_path(), dir.path());
+        assert!(app.windows_modal.is_none());
+        let saved = settings::load_windows_from(&windows_file);
+        assert_eq!(saved.level(WindowSlot::Two).width(), 1600);
+        assert_eq!(saved.level(WindowSlot::Two).center(), -550);
+
+        // Invalid draft is rejected as a whole: no file write, old values stay.
+        let previous = app.window_levels.clone();
+        let before = std::fs::read(&windows_file).expect("saved file");
+        app.process_early_input(&f2, ms(3), &ctx);
+        {
+            let dialog = app.windows_modal.as_mut().expect("dialog open");
+            dialog.rows[0].name = "новое имя".into();
+            dialog.rows[2].width = "0".into();
+        }
+        let early = app.process_early_input(&enter, ms(4), &ctx);
+        assert!(early.apply_windows);
+        assert!(!app.try_apply_windows());
+        assert!(app.windows_modal.is_some());
+        let error = app.windows_modal.as_ref().unwrap().error.unwrap();
+        assert!(
+            matches!(error, WindowsDialogError::Field(issue) if issue.slot == WindowSlot::Three && issue.field == WindowField::Width)
+        );
+        assert_eq!(app.window_levels, previous);
+        assert_eq!(std::fs::read(&windows_file).expect("file"), before);
+        app.process_early_input(
+            &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+            ms(5),
+            &ctx,
+        );
+        assert!(app.windows_modal.is_none());
+    }
+
+    #[test]
+    fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new("windows-apply");
+        let windows_file = dir.path().join("windows.conf");
+        let scroll_file = dir.path().join("scroll.conf");
+        let mut app = directory_app_with_series(&[4, 3]);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        app.windows_path = Some(windows_file.clone());
+        app.settings_path = Some(scroll_file.clone());
+
+        let image =
+            kddv_native::frame::Image::new(4, 1, [1.0, 1.0], vec![-1000.0, -2.5, 40.0, 500.0])
+                .unwrap();
+        let one = default_window_values(WindowSlot::One);
+        let frame = FrameState::from_image_with_window(image.clone(), WindowSlot::One, one);
+        let pixels_one = frame.pixels().to_vec();
+        if let ViewState::Directory(directory) = &mut app.state {
+            directory.shown = Some(LoadedView {
+                frame,
+                texture: ctx.load_texture(
+                    "windows-apply-dir",
+                    egui::ColorImage::from_gray([4, 1], &pixels_one),
+                    egui::TextureOptions::LINEAR,
+                ),
+            });
+        }
+        let request = match &mut app.state {
+            ViewState::Directory(directory) => directory.session.sync().expect("initial request"),
+            _ => panic!("not directory"),
+        };
+        let outstanding = match &app.state {
+            ViewState::Directory(directory) => directory.session.outstanding_id(),
+            _ => None,
+        };
+        assert!(outstanding.is_some());
+        if let ViewState::Directory(directory) = &mut app.state {
+            // Keep the session from being touched by window edits.
+            assert!(directory.session.is_loading());
+        }
+
+        // Camera is not fit; applying W/C must not reset it.
+        app.camera.reset_fit(4.0, 1.0);
+        app.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0)),
+            image_width: 4.0,
+            image_height: 1.0,
+        });
+        assert!(app.zoom_camera(1, 2));
+        assert!(app.pan_camera(1, 0, 1));
+        let camera = app.camera;
+        assert_eq!(app.current_window_display(), "Мягкие ткани 400/40");
+
+        // Active slot edit on Enter: post-draw last edit is applied and all
+        // rows are saved; shown pixels are recomputed from cached HU.
+        let f2 = [press(egui::Key::F2, Some(egui::Key::F2))];
+        app.process_early_input(&f2, ms(0), &ctx);
+        let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+        let early = app.process_early_input(&enter, ms(1), &ctx);
+        assert!(early.apply_windows);
+        {
+            let dialog = app.windows_modal.as_mut().expect("dialog open");
+            dialog.rows[0].name = "  Моё окно W=1,C<0  ".into();
+            dialog.rows[0].width = "1".into();
+            dialog.rows[0].center = "-2".into();
+            dialog.rows[1].name = "Лёгкие 2".into();
+            dialog.rows[1].width = "1600".into();
+            dialog.rows[1].center = "-550".into();
+        }
+        assert!(app.try_apply_windows());
+        assert!(app.windows_modal.is_none());
+        assert_eq!(app.window_slot, WindowSlot::One);
+        assert_eq!(
+            app.window_levels.level(WindowSlot::One).name(),
+            "Моё окно W=1,C<0"
+        );
+        assert_eq!(app.window_levels.level(WindowSlot::Two).width(), 1600);
+        assert_eq!(app.window_levels.level(WindowSlot::Two).center(), -550);
+        assert_eq!(
+            settings::load_windows_from(&windows_file),
+            app.window_levels
+        );
+        assert!(!scroll_file.exists(), "F2 must not touch scroll.conf");
+        assert_eq!(app.camera, camera);
+        assert_eq!(app.current_window_display(), "Моё окно W=1,C<0 1/-2");
+        let expected_pixels = image.render(WindowValues::new(1, -2).unwrap().window());
+        if let ViewState::Directory(directory) = &app.state {
+            let shown = directory.shown.as_ref().unwrap();
+            assert_eq!(shown.frame.slot(), WindowSlot::One);
+            assert_eq!(shown.frame.values(), WindowValues::new(1, -2).unwrap());
+            assert_eq!(shown.frame.pixels(), expected_pixels.as_slice());
+            assert_ne!(shown.frame.pixels(), pixels_one.as_slice());
+            assert_eq!(directory.session.outstanding_id(), outstanding);
+            assert_eq!(directory.session.requested_position().slice, 0);
+        }
+        assert_eq!(
+            match &app.state {
+                ViewState::Directory(directory) => directory.session.generation(),
+                _ => 0,
+            },
+            request.generation
+        );
+
+        // Changing only a name does not re-render the active frame.
+        let pixels_before = match &app.state {
+            ViewState::Directory(directory) => {
+                directory.shown.as_ref().unwrap().frame.pixels().to_vec()
+            }
+            _ => panic!("directory"),
+        };
+        app.process_early_input(&f2, ms(2), &ctx);
+        {
+            let dialog = app.windows_modal.as_mut().expect("dialog open");
+            dialog.rows[0].name = "Только имя".into();
+        }
+        let early = app.process_early_input(&enter, ms(3), &ctx);
+        assert!(early.apply_windows);
+        assert!(app.try_apply_windows());
+        assert_eq!(app.current_window_display(), "Только имя 1/-2");
+        if let ViewState::Directory(directory) = &app.state {
+            let shown = directory.shown.as_ref().unwrap();
+            assert_eq!(shown.frame.pixels(), pixels_before.as_slice());
+            assert!(!app.apply_window_to_views(WindowSlot::One, app.current_window_values()));
+        }
+
+        // Changing only an inactive slot also leaves the active frame alone.
+        app.process_early_input(&f2, ms(4), &ctx);
+        {
+            let dialog = app.windows_modal.as_mut().expect("dialog open");
+            dialog.rows[2].width = "2600".into();
+            dialog.rows[2].center = "400".into();
+        }
+        let early = app.process_early_input(&enter, ms(5), &ctx);
+        assert!(early.apply_windows);
+        assert!(app.try_apply_windows());
+        if let ViewState::Directory(directory) = &app.state {
+            let shown = directory.shown.as_ref().unwrap();
+            assert_eq!(shown.frame.slot(), WindowSlot::One);
+            assert_eq!(shown.frame.pixels(), pixels_before.as_slice());
+        }
+
+        // A pending late frame arrives with the currently active slot/numbers,
+        // and selecting another slot recomputes from cached HU without decode.
+        app.set_window_slot(WindowSlot::Three);
+        assert_eq!(app.window_slot, WindowSlot::Three);
+        assert_eq!(app.camera, camera);
+        if let ViewState::Directory(directory) = &app.state {
+            let shown = directory.shown.as_ref().unwrap();
+            assert_eq!(shown.frame.slot(), WindowSlot::Three);
+            assert_eq!(shown.frame.values(), WindowValues::new(2600, 400).unwrap());
+            assert_eq!(directory.session.outstanding_id(), outstanding);
+        }
+        let response = DecodeResponse {
+            generation: request.generation,
+            id: request.id,
+            result: Ok(image.clone()),
+        };
+        app.finish_decode(&ctx, ms(6), response);
+        let three_values = WindowValues::new(2600, 400).unwrap();
+        if let ViewState::Directory(directory) = &app.state {
+            let shown = directory.shown.as_ref().unwrap();
+            assert_eq!(shown.frame.slot(), WindowSlot::Three);
+            assert_eq!(shown.frame.values(), three_values);
+            assert_eq!(
+                shown.frame.pixels(),
+                image.render(three_values.window()).as_slice()
+            );
+        }
+        assert_eq!(app.camera, camera);
+
+        // A series switch keeps the slot and numbers; camera resets only for
+        // the new shown series as before.
+        let next = parsed_viewer_events(&[key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )]);
+        let (changed, _) = app.process_viewer_events(&next, ms(7));
+        assert!(changed);
+        assert_eq!(requested_position(&app).series, 1);
+        assert_eq!(app.window_slot, WindowSlot::Three);
+        app.set_window_slot(WindowSlot::Three);
+        if let ViewState::Directory(directory) = &app.state {
+            assert_eq!(
+                directory.shown.as_ref().unwrap().frame.slot(),
+                WindowSlot::Three
+            );
+            assert_eq!(
+                directory.shown.as_ref().unwrap().frame.values(),
+                three_values
+            );
+        }
+
+        // "По умолчанию" changes only the draft; cancel leaves the file alone.
+        let saved_custom = app.window_levels.clone();
+        let file_before = std::fs::read(&windows_file).expect("file");
+        app.process_early_input(&f2, ms(8), &ctx);
+        app.windows_modal.as_mut().unwrap().reset_defaults();
+        assert_eq!(
+            app.windows_modal.as_ref().unwrap().parsed(),
+            Ok(WindowLevels::default())
+        );
+        assert_eq!(app.window_levels, saved_custom);
+        app.process_early_input(
+            &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+            ms(9),
+            &ctx,
+        );
+        assert!(app.windows_modal.is_none());
+        assert_eq!(app.window_levels, saved_custom);
+        assert_eq!(std::fs::read(&windows_file).expect("file"), file_before);
+
+        // Reset + Apply writes defaults and updates the active frame.
+        app.process_early_input(&f2, ms(10), &ctx);
+        app.windows_modal.as_mut().unwrap().reset_defaults();
+        let early = app.process_early_input(&enter, ms(11), &ctx);
+        assert!(early.apply_windows);
+        assert!(app.try_apply_windows());
+        assert_eq!(app.window_levels, WindowLevels::default());
+        assert_eq!(
+            settings::load_windows_from(&windows_file),
+            WindowLevels::default()
+        );
+        assert_eq!(app.window_slot, WindowSlot::Three);
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::Three)
+        );
+
+        // Write failure keeps the existing file and active values, shows a
+        // path-free error and keeps the modal open; F12 config is independent.
+        let saved = app.window_levels.clone();
+        let file_before = std::fs::read(&windows_file).expect("file");
+        save_scroll_only(&scroll_file);
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("blocker");
+        app.process_early_input(&f2, ms(12), &ctx);
+        {
+            let dialog = app.windows_modal.as_mut().expect("dialog open");
+            dialog.rows[0].width = "500".into();
+        }
+        app.windows_path = Some(blocker.join("windows.conf"));
+        let early = app.process_early_input(&enter, ms(13), &ctx);
+        assert!(early.apply_windows);
+        assert!(!app.try_apply_windows());
+        let dialog = app.windows_modal.as_ref().expect("still open");
+        let error = dialog.error.expect("save error").text();
+        assert_eq!(error, WINDOWS_SAVE_ERROR);
+        assert!(!error.contains('/'));
+        assert!(!error.contains('\\'));
+        assert_eq!(app.window_levels, saved);
+        assert_eq!(std::fs::read(&windows_file).expect("old file"), file_before);
+        assert_eq!(settings::load_from(&scroll_file), ViewerSettings::default());
+    }
+
+    fn save_scroll_only(path: &std::path::Path) {
+        settings::save_to(path, ViewerSettings::default()).expect("save scroll");
+    }
+
+    #[test]
+    fn windows_modal_renders_in_small_window() {
+        let ctx = egui::Context::default();
+        let mut dialog = WindowsDialog::new(&WindowLevels::default());
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320.0, 260.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input(), |ui| {
+                let action = draw_windows_modal(ui.ctx(), &mut dialog);
+                assert_eq!(action, WindowsModalAction::None);
+            });
+            output.textures_delta.clear();
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 260.0));
+        assert!(windows_modal_width(screen) <= screen.width());
+        assert!(windows_modal_body_height(screen) > 0.0);
+        let columns = windows_columns(240.0);
+        assert!(columns.name > 0.0);
+        assert!(columns.width > 0.0);
+        assert!(columns.center > 0.0);
+        assert!(columns.key + columns.name + columns.width + columns.center + 18.0 <= 240.0 + 0.01);
     }
 }

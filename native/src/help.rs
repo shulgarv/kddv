@@ -196,15 +196,33 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     // Окна W/C
     HelpEntry {
         section: SECTION_WC,
-        action: "Окно W/C 400/40 (мягкие ткани) в просмотре",
+        action: "Окно 1 (название и W/C настраиваются по F2)",
         keys: "1",
-        keywords: "окно w/c wc пресет window soft tissue 400 40 1",
+        keywords: "окно w/c wc пресет window windows 1",
     },
     HelpEntry {
         section: SECTION_WC,
-        action: "Окно W/C 2000/300 (широкое) в просмотре",
+        action: "Окно 2 (название и W/C настраиваются по F2)",
         keys: "2",
-        keywords: "окно w/c wc пресет window wide 2000 300 2",
+        keywords: "окно w/c wc пресет window windows 2",
+    },
+    HelpEntry {
+        section: SECTION_WC,
+        action: "Окно 3 (название и W/C настраиваются по F2)",
+        keys: "3",
+        keywords: "окно w/c wc пресет window windows 3",
+    },
+    HelpEntry {
+        section: SECTION_WC,
+        action: "Окно 4 (название и W/C настраиваются по F2)",
+        keys: "4",
+        keywords: "окно w/c wc пресет window windows 4",
+    },
+    HelpEntry {
+        section: SECTION_WC,
+        action: "Настроить окна W/C — F2",
+        keys: "F2",
+        keywords: "настроить окна w/c wc названия ширина центр пресеты f2 windows edit",
     },
     // Общее
     HelpEntry {
@@ -378,12 +396,20 @@ mod tests {
         assert!(actions("Ctrl J")
             .iter()
             .any(|action| action.contains("Сдвинуть изображение вниз")));
-        assert!(actions("окно")
+        for slot in 1..=4 {
+            assert!(actions("окно")
+                .iter()
+                .any(|action| action.contains(&format!("Окно {slot}"))));
+            assert!(actions("W/C")
+                .iter()
+                .any(|action| action.contains(&format!("Окно {slot}"))));
+        }
+        assert!(actions("F2")
             .iter()
-            .any(|action| action.contains("Окно W/C 400/40")));
-        assert!(actions("W/C")
+            .any(|action| action.contains("Настроить окна")));
+        assert!(actions("настроить окна")
             .iter()
-            .any(|action| action.contains("Окно W/C 2000/300")));
+            .any(|action| action.contains("Настроить окна")));
         assert!(actions("F5")
             .iter()
             .any(|action| action.contains("Вернуться к выбору")));

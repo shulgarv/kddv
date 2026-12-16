@@ -1,19 +1,25 @@
-//! Persisted viewer settings (N06b/N06c1).
+//! Persisted viewer settings (N06b/N06c1) and F2 window presets (N06d).
 //!
-//! The file is deliberately tiny and dependency-free: a version line and five
-//! parameters. Version 1 files (`start_ms`/`interval_ms`) are still read and
-//! get defaults for the N06c1 fields; anything missing, corrupt, out-of-range
-//! or of an unknown version falls back to safe defaults instead of failing
-//! startup.
+//! `scroll.conf` is deliberately tiny and dependency-free: a version line and
+//! five parameters. Version 1 files (`start_ms`/`interval_ms`) are still read
+//! and get defaults for the N06c1 fields; anything missing, corrupt,
+//! out-of-range or of an unknown version falls back to safe defaults instead
+//! of failing startup.
+//!
+//! `windows.conf` lives next to it and uses the same path and atomic-replace
+//! helpers. It is a separate versioned UTF-8 file with four `name/width/center`
+//! rows; malformed, oversized or unknown-version files load defaults without
+//! being rewritten.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::camera::{
     KEYBOARD_ZOOM_DEFAULT_PERCENT, KEYBOARD_ZOOM_MAX_PERCENT, KEYBOARD_ZOOM_MIN_PERCENT,
 };
+use crate::frame::{WindowLevel, WindowLevels, WindowSlot, WindowValues};
 use crate::scroll::ScrollTiming;
 
 pub const START_MIN_MS: u32 = 0;
@@ -31,6 +37,11 @@ const VERSION_V1: u32 = 1;
 const VERSION: u32 = 2;
 const APP_DIR: &str = "kddv-native";
 const FILE_NAME: &str = "scroll.conf";
+const WINDOWS_FILE_NAME: &str = "windows.conf";
+const WINDOWS_VERSION: u32 = 1;
+/// Upper bound for `windows.conf`, enough for four 40-character UTF-8 names
+/// plus numbers and headers while rejecting absurd files before parsing.
+pub const WINDOWS_FILE_MAX_BYTES: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveError {
@@ -167,19 +178,27 @@ fn env_non_empty(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-pub fn config_file_path() -> Option<PathBuf> {
+fn platform_config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
-    let dir = {
+    {
         let appdata = env_non_empty("APPDATA");
         windows_config_dir(appdata.as_deref())
-    };
+    }
     #[cfg(not(windows))]
-    let dir = {
+    {
         let xdg = env_non_empty("XDG_CONFIG_HOME");
         let home = env_non_empty("HOME");
         linux_config_dir(xdg.as_deref(), home.as_deref())
-    };
-    dir.map(|dir| dir.join(FILE_NAME))
+    }
+}
+
+pub fn config_file_path() -> Option<PathBuf> {
+    platform_config_dir().map(|dir| dir.join(FILE_NAME))
+}
+
+/// Path of the separate F2 window presets file, next to `scroll.conf`.
+pub fn windows_config_file_path() -> Option<PathBuf> {
+    platform_config_dir().map(|dir| dir.join(WINDOWS_FILE_NAME))
 }
 
 /// Load settings from the platform config location without creating anything.
@@ -209,6 +228,12 @@ pub fn save_to(path: &Path, settings: ViewerSettings) -> Result<(), SaveError> {
     if !valid(settings) {
         return Err(SaveError::Invalid);
     }
+    save_atomic(path, &format(settings))
+}
+
+/// Shared safe replacement for `scroll.conf` and `windows.conf`: write a
+/// sibling temp file, sync it, rename over the target and clean up on failure.
+fn save_atomic(path: &Path, text: &str) -> Result<(), SaveError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
@@ -224,7 +249,6 @@ pub fn save_to(path: &Path, settings: ViewerSettings) -> Result<(), SaveError> {
     temp_name.push(format!(".tmp.{}", std::process::id()));
     let temp_path = parent.join(temp_name);
 
-    let text = format(settings);
     let write_result = (|| -> std::io::Result<()> {
         let mut file = File::create(&temp_path)?;
         file.write_all(text.as_bytes())?;
@@ -238,6 +262,119 @@ pub fn save_to(path: &Path, settings: ViewerSettings) -> Result<(), SaveError> {
         return Err(SaveError::Io);
     }
     Ok(())
+}
+
+fn read_limited_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Parse one unsigned decimal field with its exact key prefix.
+fn parse_windows_uint(line: &str, key: &str) -> Option<u32> {
+    let value = line.strip_prefix(key)?;
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Parse a signed decimal field with its exact key prefix. Only an optional
+/// leading `-` is accepted; `+`, spaces and empty values are rejected.
+fn parse_windows_int(line: &str, key: &str) -> Option<i32> {
+    let value = line.strip_prefix(key)?;
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn parse_windows_checked(text: &str) -> Option<WindowLevels> {
+    let mut lines = text.lines();
+    let version = parse_windows_uint(lines.next()?, "version=")?;
+    if version != WINDOWS_VERSION {
+        return None;
+    }
+    let mut levels = Vec::with_capacity(WindowSlot::ALL.len());
+    for slot in WindowSlot::ALL {
+        let number = slot.number();
+        let name_key = format!("name{number}=");
+        let width_key = format!("width{number}=");
+        let center_key = format!("center{number}=");
+        let name = lines.next()?.strip_prefix(&name_key)?;
+        let width = parse_windows_uint(lines.next()?, &width_key)?;
+        let center = parse_windows_int(lines.next()?, &center_key)?;
+        let level = WindowLevel::new(name, width, center)?;
+        levels.push(level);
+    }
+    if lines.next().is_some() {
+        return None;
+    }
+    let levels: [WindowLevel; 4] = levels.try_into().ok()?;
+    Some(WindowLevels::from_array(levels))
+}
+
+/// Parse saved `windows.conf`; malformed or unknown-version data becomes defaults.
+pub fn parse_windows(text: &str) -> WindowLevels {
+    parse_windows_checked(text).unwrap_or_default()
+}
+
+/// Serialize four window rows in the small versioned line format. Names are
+/// single-line control-free UTF-8, so everything after `nameN=` is the name
+/// verbatim, including spaces and punctuation such as `=` or `/`.
+pub fn format_windows(levels: &WindowLevels) -> String {
+    let mut out = format!("version={WINDOWS_VERSION}\n");
+    for slot in WindowSlot::ALL {
+        let level = levels.level(slot);
+        let number = slot.number();
+        out.push_str(&format!("name{number}={}\n", level.name()));
+        out.push_str(&format!("width{number}={}\n", level.width()));
+        out.push_str(&format!("center{number}={}\n", level.center()));
+    }
+    out
+}
+
+/// Load window presets from the platform config location without creating
+/// anything or rewriting a damaged file.
+pub fn load_windows() -> WindowLevels {
+    windows_config_file_path()
+        .map(|path| load_windows_from(&path))
+        .unwrap_or_default()
+}
+
+/// Load window presets from an explicit path, falling back to safe defaults.
+pub fn load_windows_from(path: &Path) -> WindowLevels {
+    read_limited_utf8(path, WINDOWS_FILE_MAX_BYTES)
+        .map(|text| parse_windows(&text))
+        .unwrap_or_default()
+}
+
+/// Save window presets next to `scroll.conf` via the shared atomic replace.
+pub fn save_windows(levels: &WindowLevels) -> Result<(), SaveError> {
+    let path = windows_config_file_path().ok_or(SaveError::Io)?;
+    save_windows_to(&path, levels)
+}
+
+/// Save window presets to an explicit path using the same safe replacement as
+/// F12 settings. Invalid rows or an I/O failure leave any existing file intact.
+pub fn save_windows_to(path: &Path, levels: &WindowLevels) -> Result<(), SaveError> {
+    for slot in WindowSlot::ALL {
+        let level = levels.level(slot);
+        if WindowLevel::new(level.name(), level.width(), level.center()).as_ref() != Some(level) {
+            return Err(SaveError::Invalid);
+        }
+        if WindowValues::new(level.width(), level.center()) != Some(level.values()) {
+            return Err(SaveError::Invalid);
+        }
+    }
+    save_atomic(path, &format_windows(levels))
 }
 
 #[cfg(test)]
@@ -518,6 +655,151 @@ mod tests {
             fs::read(target.join("marker")).expect("marker intact"),
             b"old"
         );
+        let leftovers: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    fn custom_windows() -> WindowLevels {
+        WindowLevels::from_array([
+            WindowLevel::new("Мягкие ткани, 1/2 = тест", 1, -32000).unwrap(),
+            WindowLevel::new("Лёгкие (проверка)  ", 32000, 32000).unwrap(),
+            WindowLevel::new("Кости / 4", 2500, 480).unwrap(),
+            WindowLevel::new("Ангио: A=B", 600, -1).unwrap(),
+        ])
+    }
+
+    #[test]
+    fn windows_conf_roundtrip_keeps_spaces_punctuation_and_cyrillic() {
+        let levels = custom_windows();
+        let text = format_windows(&levels);
+        assert_eq!(
+            text,
+            "version=1\n\
+             name1=Мягкие ткани, 1/2 = тест\n\
+             width1=1\n\
+             center1=-32000\n\
+             name2=Лёгкие (проверка)\n\
+             width2=32000\n\
+             center2=32000\n\
+             name3=Кости / 4\n\
+             width3=2500\n\
+             center3=480\n\
+             name4=Ангио: A=B\n\
+             width4=600\n\
+             center4=-1\n"
+        );
+        assert_eq!(parse_windows(&text), levels);
+        assert_eq!(
+            parse_windows(&format_windows(&WindowLevels::default())),
+            WindowLevels::default()
+        );
+        // Standard CRLF line endings are accepted.
+        let crlf = text.replace('\n', "\r\n");
+        assert_eq!(parse_windows(&crlf), levels);
+    }
+
+    #[test]
+    fn windows_conf_corrupt_unknown_or_oversized_uses_defaults_without_rewrite() {
+        let cases = [
+            "",
+            "garbage",
+            "version=2\nname1=А\nwidth1=400\ncenter1=40\n",
+            "version=1\nname1=А\nwidth1=400\ncenter1=40\n",
+            "version=1\nname1=\nwidth1=400\ncenter1=40\n",
+            "version=1\nname1=   \nwidth1=400\ncenter1=40\n",
+            "version=1\nname1=А\nwidth1=0\ncenter1=40\n",
+            "version=1\nname1=А\nwidth1=32001\ncenter1=40\n",
+            "version=1\nname1=А\nwidth1=400\ncenter1=-32001\n",
+            "version=1\nname1=А\nwidth1=400\ncenter1=+40\n",
+            "version=1\nname1=А\nwidth1=400\ncenter1=-\n",
+            "version=1\nname1=А\nwidth1=400\ncenter1=40\nextra=1\n",
+            "version=1\nname1=две\nстроки\nwidth1=400\ncenter1=40\n",
+            "version=1\nname1=таб\tвнутри\nwidth1=400\ncenter1=40\n",
+        ];
+        for text in cases {
+            assert_eq!(parse_windows(text), WindowLevels::default(), "{text:?}");
+        }
+
+        let dir = TempDir::new("windows-corrupt");
+        let path = dir.0.join("windows.conf");
+        let bad = b"version=99\nbroken".to_vec();
+        fs::write(&path, &bad).expect("write corrupt file");
+        assert_eq!(load_windows_from(&path), WindowLevels::default());
+        assert_eq!(fs::read(&path).expect("file still there"), bad);
+
+        let oversized = vec![b'a'; WINDOWS_FILE_MAX_BYTES + 1];
+        fs::write(&path, &oversized).expect("write oversized");
+        assert_eq!(load_windows_from(&path), WindowLevels::default());
+        assert_eq!(fs::read(&path).expect("file still there"), oversized);
+
+        fs::write(&path, [0xff, 0xfe]).expect("write non-utf8");
+        assert_eq!(load_windows_from(&path), WindowLevels::default());
+        assert_eq!(
+            load_windows_from(&dir.0.join("missing.conf")),
+            WindowLevels::default()
+        );
+    }
+
+    #[test]
+    fn windows_conf_save_uses_separate_atomic_file_and_keeps_old_on_error() {
+        let dir = TempDir::new("windows-save");
+        let scroll = dir.0.join("scroll.conf");
+        let windows = dir.0.join("windows.conf");
+        let settings = sample();
+        let levels = custom_windows();
+        save_to(&scroll, settings).expect("save scroll");
+        save_windows_to(&windows, &levels).expect("save windows");
+        assert_eq!(load_from(&scroll), settings);
+        assert_eq!(load_windows_from(&windows), levels);
+        assert_eq!(
+            fs::read_to_string(&windows).expect("read windows"),
+            format_windows(&levels)
+        );
+        let mut names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                std::ffi::OsString::from("scroll.conf"),
+                std::ffi::OsString::from("windows.conf"),
+            ]
+        );
+
+        // Saving F12 settings does not touch windows.conf, and vice versa.
+        let before_windows = fs::read(&windows).expect("windows bytes");
+        save_to(&scroll, ViewerSettings::default()).expect("replace scroll");
+        assert_eq!(fs::read(&windows).expect("windows intact"), before_windows);
+        let before_scroll = fs::read(&scroll).expect("scroll bytes");
+        let defaults = WindowLevels::default();
+        save_windows_to(&windows, &defaults).expect("replace windows");
+        assert_eq!(fs::read(&scroll).expect("scroll intact"), before_scroll);
+        assert_eq!(load_windows_from(&windows), defaults);
+
+        // A failed write keeps the previous file and leaves no temp files.
+        let before = fs::read(&windows).expect("old file");
+        let blocker = dir.0.join("blocker");
+        fs::write(&blocker, b"keep").expect("write blocker");
+        assert_eq!(
+            save_windows_to(&blocker.join("windows.conf"), &levels),
+            Err(SaveError::Io)
+        );
+        assert_eq!(fs::read(&blocker).expect("blocker intact"), b"keep");
+        let target = dir.0.join("occupied");
+        fs::create_dir_all(&target).expect("dir target");
+        fs::write(target.join("marker"), b"old").expect("marker");
+        assert_eq!(save_windows_to(&target, &levels), Err(SaveError::Io));
+        assert_eq!(
+            fs::read(target.join("marker")).expect("marker intact"),
+            b"old"
+        );
+        assert_eq!(fs::read(&windows).expect("windows intact"), before);
         let leftovers: Vec<_> = fs::read_dir(&dir.0)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
