@@ -118,6 +118,81 @@ impl WindowValues {
     }
 }
 
+/// Logical points per unit of window change while dragging W/C with held W.
+pub const WINDOW_DRAG_POINTS_PER_UNIT: f64 = 4.0;
+
+fn adjust_width_from_anchor(start: u32, dx: f64) -> u32 {
+    if dx.is_nan() {
+        return start;
+    }
+    let raw = f64::from(start) + WINDOW_DRAG_POINTS_PER_UNIT * dx;
+    if raw.is_nan() {
+        return start;
+    }
+    let min = f64::from(WINDOW_WIDTH_MIN);
+    let max = f64::from(WINDOW_WIDTH_MAX);
+    if raw <= min {
+        return WINDOW_WIDTH_MIN;
+    }
+    if raw >= max {
+        return WINDOW_WIDTH_MAX;
+    }
+    let rounded = raw.round();
+    if rounded <= min {
+        WINDOW_WIDTH_MIN
+    } else if rounded >= max {
+        WINDOW_WIDTH_MAX
+    } else {
+        rounded as u32
+    }
+}
+
+fn adjust_center_from_anchor(start: i32, dy: f64) -> i32 {
+    if dy.is_nan() {
+        return start;
+    }
+    let raw = f64::from(start) + WINDOW_DRAG_POINTS_PER_UNIT * dy;
+    if raw.is_nan() {
+        return start;
+    }
+    let min = f64::from(WINDOW_CENTER_MIN);
+    let max = f64::from(WINDOW_CENTER_MAX);
+    if raw <= min {
+        return WINDOW_CENTER_MIN;
+    }
+    if raw >= max {
+        return WINDOW_CENTER_MAX;
+    }
+    let rounded = raw.round();
+    if rounded <= min {
+        WINDOW_CENTER_MIN
+    } else if rounded >= max {
+        WINDOW_CENTER_MAX
+    } else {
+        rounded as i32
+    }
+}
+
+/// Recompute a window from the gesture anchor and its starting values:
+/// `W = clamp(round(W0 + 4*dx), 1, 32000)` and
+/// `C = clamp(round(C0 + 4*dy), -32000, 32000)`.
+///
+/// Non-finite deltas never panic: NaN leaves that axis unchanged and
+/// infinities or huge finite values clamp to the bounds. Because the result
+/// is always computed from the anchor, returning the pointer to the anchor
+/// restores the exact start values and hitting a bound leaves no hidden debt.
+pub fn adjust_window_from_anchor(
+    start: WindowValues,
+    anchor: [f64; 2],
+    pointer: [f64; 2],
+) -> WindowValues {
+    let dx = pointer[0] - anchor[0];
+    let dy = pointer[1] - anchor[1];
+    let width = adjust_width_from_anchor(start.width(), dx);
+    let center = adjust_center_from_anchor(start.center(), dy);
+    WindowValues::new(width, center).expect("adjusted window values stay in range")
+}
+
 /// Editable row of the F2 window table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowLevel {
@@ -578,6 +653,133 @@ mod tests {
         assert!(old.set_preset(WindowSlot::Two, values));
         assert_eq!(old.slot(), WindowSlot::Two);
         assert_eq!(old.values(), values);
+    }
+
+    #[test]
+    fn manual_window_drag_directions_diagonal_scale_rounding_and_return() {
+        let start = WindowValues::new(400, 40).expect("valid start");
+        let anchor = [0.0, 0.0];
+        // Right widens, left narrows, down raises center, up lowers it.
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [10.0, 0.0]),
+            WindowValues::new(440, 40).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [-10.0, 0.0]),
+            WindowValues::new(360, 40).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [0.0, 10.0]),
+            WindowValues::new(400, 80).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [0.0, -10.0]),
+            WindowValues::new(400, 0).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [5.0, -2.0]),
+            WindowValues::new(420, 32).unwrap()
+        );
+
+        // Four units per logical point and rounding after scaling.
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [0.25, 0.25]),
+            WindowValues::new(401, 41).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [0.124, 0.124]),
+            WindowValues::new(400, 40).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [0.125, 0.125]),
+            WindowValues::new(401, 41).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [1.5, -1.5]),
+            WindowValues::new(406, 34).unwrap()
+        );
+
+        // Large offsets and returning exactly to the anchor are reversible.
+        let far = adjust_window_from_anchor(start, anchor, [50.0, -30.0]);
+        assert_eq!(far, WindowValues::new(600, -80).unwrap());
+        assert_eq!(adjust_window_from_anchor(start, anchor, anchor), start);
+        // Fractional anchor/pointer coordinates use logical points.
+        assert_eq!(
+            adjust_window_from_anchor(start, [10.25, -3.5], [12.25, 1.5],),
+            WindowValues::new(408, 60).unwrap()
+        );
+    }
+
+    #[test]
+    fn manual_window_drag_bounds_no_debt_and_unnumeric_coordinates() {
+        let start = WindowValues::new(400, 40).unwrap();
+        let anchor = [100.0, 100.0];
+
+        // Hitting a bound clamps without accumulating hidden debt; the next
+        // pointer position still computes from the original anchor.
+        let max_w = adjust_window_from_anchor(start, anchor, [100000.0, 100.0]);
+        assert_eq!(max_w.width(), WINDOW_WIDTH_MAX);
+        assert_eq!(max_w.center(), 40);
+        let near = adjust_window_from_anchor(start, anchor, [101.0, 100.0]);
+        assert_eq!(near, WindowValues::new(404, 40).unwrap());
+        assert_eq!(adjust_window_from_anchor(start, anchor, anchor), start);
+
+        let min_c = adjust_window_from_anchor(start, anchor, [100.0, -100000.0]);
+        assert_eq!(min_c.center(), WINDOW_CENTER_MIN);
+        let max_c = adjust_window_from_anchor(start, anchor, [100.0, 100000.0]);
+        assert_eq!(max_c.center(), WINDOW_CENTER_MAX);
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [100.0, -999.0]),
+            WindowValues::new(400, -4356).unwrap()
+        );
+
+        // Narrow window at W=1 with a negative center.
+        let narrow = WindowValues::new(1, -2).unwrap();
+        assert_eq!(
+            adjust_window_from_anchor(narrow, anchor, [100.0, 100.0]),
+            WindowValues::new(1, -2).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(narrow, anchor, [100.5, 100.0]),
+            WindowValues::new(3, -2).unwrap()
+        );
+
+        // Zero shift changes nothing.
+        assert_eq!(
+            adjust_window_from_anchor(start, [1.5, 2.5], [1.5, 2.5]),
+            start
+        );
+
+        // NaN leaves the affected axis unchanged; infinities and huge
+        // coordinates clamp to the legal bounds without panicking.
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [f64::NAN, 105.0]),
+            WindowValues::new(400, 60).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [105.0, f64::NAN]),
+            WindowValues::new(420, 40).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [f64::NAN, f64::NAN]),
+            start
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [f64::INFINITY, f64::NEG_INFINITY]),
+            WindowValues::new(WINDOW_WIDTH_MAX, WINDOW_CENTER_MIN).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [f64::NEG_INFINITY, f64::INFINITY]),
+            WindowValues::new(WINDOW_WIDTH_MIN, WINDOW_CENTER_MAX).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, anchor, [1.0e300, -1.0e300]),
+            WindowValues::new(WINDOW_WIDTH_MAX, WINDOW_CENTER_MIN).unwrap()
+        );
+        assert_eq!(
+            adjust_window_from_anchor(start, [f64::NAN, f64::NAN], [5.0, 5.0]),
+            start
+        );
     }
 
     #[test]

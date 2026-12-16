@@ -311,6 +311,15 @@ enum PointerGesture {
     },
 }
 
+/// Anchor of a manual W/C correction while physical W is held: the pointer
+/// position where the gesture started (or where it re-entered the image) and
+/// the actual window values at that moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowDragAnchor {
+    pointer: [f64; 2],
+    base: WindowValues,
+}
+
 /// Logical points per slice for left-button dragging, as in OHIF `StackScroll`:
 /// one slice per `max(2, viewport_height / max(slice_count, 8))`.
 fn slice_drag_threshold(viewport_height: f64, slice_count: usize) -> f64 {
@@ -668,6 +677,10 @@ struct KddvApp {
     generation: u64,
     window_slot: WindowSlot,
     window_levels: WindowLevels,
+    manual_window: Option<WindowValues>,
+    w_held: bool,
+    w_anchor: Option<WindowDragAnchor>,
+    last_pointer_pos: Option<[f64; 2]>,
     trace_start: Option<Instant>,
     show_info: bool,
     first_frame_logged: bool,
@@ -730,6 +743,10 @@ impl KddvApp {
             generation: 0,
             window_slot: WindowSlot::default(),
             window_levels,
+            manual_window: None,
+            w_held: false,
+            w_anchor: None,
+            last_pointer_pos: None,
             trace_start,
             show_info: true,
             first_frame_logged: false,
@@ -812,11 +829,17 @@ impl KddvApp {
         }
     }
 
+    fn reset_w_gesture(&mut self) {
+        self.w_held = false;
+        self.w_anchor = None;
+    }
+
     fn reset_gestures(&mut self) {
         self.gestures.reset();
         self.pointer_gesture = None;
         self.last_middle_click = None;
         self.gg_prefix = None;
+        self.reset_w_gesture();
     }
 
     fn reset_scroll_abort(&mut self, now: Duration) {
@@ -943,12 +966,47 @@ impl KddvApp {
     }
 
     fn current_window_values(&self) -> WindowValues {
-        self.window_levels.level(self.window_slot).values()
+        self.manual_window
+            .unwrap_or_else(|| self.window_levels.level(self.window_slot).values())
     }
 
     fn current_window_display(&self) -> String {
         let level = self.window_levels.level(self.window_slot);
-        format!("{} {}", level.name(), level.values().label())
+        format!("{} {}", level.name(), self.current_window_values().label())
+    }
+
+    /// Apply a manual W/C correction to the shown frame only. The four saved
+    /// presets and both config files stay untouched; the frame is re-rendered
+    /// from cached HU, and only new integer values touch the texture.
+    fn apply_manual_window(&mut self, values: WindowValues) -> bool {
+        if self.current_window_values() == values {
+            return false;
+        }
+        self.manual_window = Some(values);
+        let slot = self.window_slot;
+        self.apply_window_to_views(slot, values)
+    }
+
+    fn apply_window_drag_move(&mut self, pointer: [f64; 2], geometry: ViewGeometry) {
+        let pos = egui::pos2(pointer[0] as f32, pointer[1] as f32);
+        if !geometry.area.contains(pos) {
+            // Leaving the image pauses the correction without a jump; the next
+            // point inside becomes a fresh anchor from the current values.
+            self.w_anchor = None;
+            return;
+        }
+        match self.w_anchor {
+            Some(anchor) => {
+                let target = frame::adjust_window_from_anchor(anchor.base, anchor.pointer, pointer);
+                self.apply_manual_window(target);
+            }
+            None => {
+                self.w_anchor = Some(WindowDragAnchor {
+                    pointer,
+                    base: self.current_window_values(),
+                });
+            }
+        }
     }
 
     fn apply_window_to_views(&mut self, slot: WindowSlot, values: WindowValues) -> bool {
@@ -978,6 +1036,8 @@ impl KddvApp {
     fn set_window_slot(&mut self, slot: WindowSlot) {
         let values = self.window_levels.level(slot).values();
         self.window_slot = slot;
+        self.manual_window = None;
+        self.w_anchor = None;
         self.apply_window_to_views(slot, values);
     }
 
@@ -1090,6 +1150,8 @@ impl KddvApp {
             Ok(()) => {
                 self.windows_modal = None;
                 self.window_levels = levels;
+                self.manual_window = None;
+                self.w_anchor = None;
                 let slot = self.window_slot;
                 let values = self.window_levels.level(slot).values();
                 // Re-renders the shown frame from cached HU only if the active
@@ -1122,6 +1184,9 @@ impl KddvApp {
         let f2 = key_pressed_once(events, egui::Key::F2);
         let escape = key_pressed_once(events, egui::Key::Escape);
         let enter = key_pressed_once(events, egui::Key::Enter);
+        if let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) {
+            self.last_pointer_pos = Some([f64::from(pos.x), f64::from(pos.y)]);
+        }
 
         if self.help_modal.is_some() {
             if escape || f1 {
@@ -1240,12 +1305,16 @@ impl KddvApp {
                     )) {
                         self.show_info = !self.show_info;
                     }
+                    // Pointer and held-W state are processed before key/wheel
+                    // gestures so the same frame cannot both start a mouse
+                    // gesture and correct W/C, or scroll with the wheel while
+                    // W owns the mouse.
+                    self.process_pointer_events(events, now);
                     let viewer_events = parsed_viewer_events(events);
                     let (changed, owner) = self.process_viewer_events(&viewer_events, now);
                     if changed && matches!(self.state, ViewState::Directory(_)) {
                         self.sync_directory_now(now, owner);
                     }
-                    self.process_pointer_events(events, now);
                 }
             }
         }
@@ -1255,6 +1324,7 @@ impl KddvApp {
     fn return_to_picker(&mut self, ctx: &egui::Context) {
         let now = self.animation_clock.elapsed();
         self.reset_scroll_abort(now);
+        self.manual_window = None;
         self.camera = Camera::default();
         self.camera_key = None;
         self.view_geometry = None;
@@ -1274,6 +1344,7 @@ impl KddvApp {
     fn open_study(&mut self, path: PathBuf) {
         let now = self.animation_clock.elapsed();
         self.reset_scroll_abort(now);
+        self.manual_window = None;
         self.camera = Camera::default();
         self.camera_key = None;
         self.view_geometry = None;
@@ -1626,6 +1697,7 @@ impl KddvApp {
                     self.pointer_gesture = None;
                     self.last_middle_click = None;
                     self.gg_prefix = None;
+                    self.reset_w_gesture();
                     if was_slice && !self.gestures.is_slice_active() {
                         self.scroll_trace.end_hold(now, true);
                     }
@@ -1644,6 +1716,10 @@ impl KddvApp {
                 }
                 ViewerEvent::WheelSlice(delta) => {
                     self.gg_prefix = None;
+                    if self.w_held {
+                        // While physical W is held the mouse belongs to W/C.
+                        continue;
+                    }
                     if self.navigate_slice_requested(delta) != 0 {
                         changed = true;
                     }
@@ -1701,6 +1777,43 @@ impl KddvApp {
         let mut slice_changed = false;
         for event in events {
             match event {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat,
+                    ..
+                } => {
+                    // Physical W (Ц on the Russian layout) owns the mouse
+                    // while held. Repeats never start or resume the gesture.
+                    if physical_key.unwrap_or(*key) != egui::Key::W || *repeat {
+                        continue;
+                    }
+                    if *pressed {
+                        if !has_image {
+                            self.reset_w_gesture();
+                            continue;
+                        }
+                        self.w_held = true;
+                        self.w_anchor = None;
+                        // Pressing W cancels any mouse gesture already begun so
+                        // movement cannot zoom/pan/scroll and correct W/C at once.
+                        self.pointer_gesture = None;
+                        self.last_middle_click = None;
+                        if let (Some(geometry), Some(pointer)) = (geometry, self.last_pointer_pos) {
+                            let pos = egui::pos2(pointer[0] as f32, pointer[1] as f32);
+                            if geometry.area.contains(pos) {
+                                self.w_anchor = Some(WindowDragAnchor {
+                                    pointer,
+                                    base: self.current_window_values(),
+                                });
+                            }
+                        }
+                    } else {
+                        self.w_held = false;
+                        self.w_anchor = None;
+                    }
+                }
                 egui::Event::PointerButton {
                     pos,
                     button,
@@ -1708,6 +1821,12 @@ impl KddvApp {
                     modifiers,
                     ..
                 } => {
+                    self.last_pointer_pos = Some([f64::from(pos.x), f64::from(pos.y)]);
+                    if self.w_held {
+                        self.pointer_gesture = None;
+                        self.last_middle_click = None;
+                        continue;
+                    }
                     if !has_image {
                         self.pointer_gesture = None;
                         self.last_middle_click = None;
@@ -1795,6 +1914,21 @@ impl KddvApp {
                     }
                 }
                 egui::Event::PointerMoved(pos) => {
+                    let pointer = [f64::from(pos.x), f64::from(pos.y)];
+                    self.last_pointer_pos = Some(pointer);
+                    if self.w_held {
+                        self.pointer_gesture = None;
+                        if has_image {
+                            if let Some(geometry) = geometry {
+                                self.apply_window_drag_move(pointer, geometry);
+                            } else {
+                                self.w_anchor = None;
+                            }
+                        } else {
+                            self.w_anchor = None;
+                        }
+                        continue;
+                    }
                     let Some(gesture) = self.pointer_gesture else {
                         continue;
                     };
@@ -1802,7 +1936,6 @@ impl KddvApp {
                         self.pointer_gesture = None;
                         continue;
                     };
-                    let pointer = [f64::from(pos.x), f64::from(pos.y)];
                     match gesture {
                         PointerGesture::Zoom {
                             anchor,
@@ -1848,6 +1981,14 @@ impl KddvApp {
                 egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
                     self.pointer_gesture = None;
                     self.last_middle_click = None;
+                    self.w_anchor = None;
+                    if matches!(event, egui::Event::PointerGone) {
+                        // Pausing while the pointer is out of the window keeps
+                        // W physically held; returning inside re-anchors.
+                        self.last_pointer_pos = None;
+                    } else {
+                        self.w_held = false;
+                    }
                 }
                 _ => {}
             }
@@ -1977,6 +2118,10 @@ impl KddvApp {
 
     fn apply_loaded_target(&mut self, ctx: &egui::Context, target: LoadedTarget) {
         let max_side = ctx.input(|input| input.max_texture_side);
+        // A new study starts with the active slot's preset, never with a
+        // manual window left from the previous study.
+        self.manual_window = None;
+        self.reset_w_gesture();
         match target {
             LoadedTarget::File(Ok(image)) => {
                 if !fits_texture(image.columns(), image.rows(), max_side) {
@@ -1988,7 +2133,7 @@ impl KddvApp {
                     let width = image.display_width();
                     let height = image.display_height();
                     let slot = self.window_slot;
-                    let values = self.window_levels.level(slot).values();
+                    let values = self.current_window_values();
                     let frame = FrameState::from_image_with_window(image, slot, values);
                     let texture =
                         ctx.load_texture("frame", gray_image(&frame), egui::TextureOptions::LINEAR);
@@ -2055,7 +2200,7 @@ impl KddvApp {
         let response_id = response.id;
         let max_side = ctx.input(|input| input.max_texture_side);
         let slot = self.window_slot;
-        let values = self.window_levels.level(slot).values();
+        let values = self.current_window_values();
 
         let ViewState::Directory(directory) = &mut self.state else {
             return;
@@ -2113,9 +2258,11 @@ impl KddvApp {
             }
             ResponseOutcome::Failed { .. } => {
                 // Old pixels must not be presented as the failed slice. The
-                // camera is deliberately kept: an error does not recentre it.
+                // camera and manual W/C are deliberately kept: an error does
+                // not recentre or reset the window.
                 self.pointer_gesture = None;
                 self.last_middle_click = None;
+                self.reset_w_gesture();
                 if let ViewState::Directory(directory) = &mut self.state {
                     directory.shown = None;
                 }
@@ -4268,6 +4415,10 @@ mod tests {
             generation: 0,
             window_slot: WindowSlot::default(),
             window_levels: WindowLevels::default(),
+            manual_window: None,
+            w_held: false,
+            w_anchor: None,
+            last_pointer_pos: None,
             trace_start: None,
             show_info: true,
             first_frame_logged: false,
@@ -8497,6 +8648,953 @@ mod tests {
 
     fn save_scroll_only(path: &std::path::Path) {
         settings::save_to(path, ViewerSettings::default()).expect("save scroll");
+    }
+
+    fn w_press_on_physical_key() -> egui::Event {
+        // Logical key from another layout, physical position is W.
+        key_event(
+            egui::Key::Z,
+            Some(egui::Key::W),
+            true,
+            egui::Modifiers::NONE,
+        )
+    }
+
+    fn w_release_on_physical_key() -> egui::Event {
+        key_event(
+            egui::Key::Z,
+            Some(egui::Key::W),
+            false,
+            egui::Modifiers::NONE,
+        )
+    }
+
+    fn w_repeat_on_physical_key() -> egui::Event {
+        repeat_key_event(egui::Key::W, Some(egui::Key::W))
+    }
+
+    fn shown_frame(app: &KddvApp) -> &FrameState {
+        match &app.state {
+            ViewState::Directory(directory) => {
+                &directory.shown.as_ref().expect("shown frame").frame
+            }
+            ViewState::Synthetic(view) | ViewState::Image(view) => &view.frame,
+            _ => panic!("no shown frame"),
+        }
+    }
+
+    fn shown_pixels(app: &KddvApp) -> Vec<u8> {
+        shown_frame(app).pixels().to_vec()
+    }
+
+    fn current_outstanding(app: &KddvApp) -> Option<u64> {
+        match &app.state {
+            ViewState::Directory(directory) => directory.session.outstanding_id(),
+            _ => None,
+        }
+    }
+
+    fn sync_current_request(app: &mut KddvApp, now: Duration) {
+        app.sync_directory_now(now, None);
+    }
+
+    #[test]
+    fn w_held_drag_changes_window_from_anchor_and_repeat_or_release_stops_it() {
+        let mut app = directory_app(4);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let request = match &mut app.state {
+            ViewState::Directory(directory) => directory.session.sync().expect("initial request"),
+            _ => panic!("not directory"),
+        };
+        let outstanding = current_outstanding(&app);
+        assert_eq!(outstanding, Some(request.id));
+        let area = app.view_geometry.unwrap().area;
+        let start = egui::pos2(area.min.x + 100.0, area.min.y + 100.0);
+        let right = egui::pos2(start.x + 10.0, start.y);
+        let diagonal = egui::pos2(start.x + 10.0, start.y + 5.0);
+        let camera = app.camera;
+        let slice_before = requested_position(&app).slice;
+        let pixels_before = shown_pixels(&app);
+        let generation_before = app.generation;
+
+        // The pointer is known before W is pressed; pressing W alone only
+        // anchors the gesture and changes neither numbers nor pixels.
+        app.process_pointer_events(&[pointer_moved(start)], ms(0));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(1));
+        assert!(app.w_held);
+        assert_eq!(
+            app.w_anchor,
+            Some(WindowDragAnchor {
+                pointer: [f64::from(start.x), f64::from(start.y)],
+                base: default_window_values(WindowSlot::One),
+            })
+        );
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::One)
+        );
+        assert_eq!(app.manual_window, None);
+        assert_eq!(shown_pixels(&app), pixels_before);
+        assert_eq!(app.current_window_display(), "Мягкие ткани 400/40");
+
+        // Horizontal motion widens, vertical raises center: 4 units per point.
+        app.process_pointer_events(&[pointer_moved(right)], ms(2));
+        let widened = WindowValues::new(440, 40).unwrap();
+        assert_eq!(app.current_window_values(), widened);
+        assert_eq!(app.manual_window, Some(widened));
+        assert_eq!(app.current_window_display(), "Мягкие ткани 440/40");
+        assert_eq!(shown_frame(&app).slot(), WindowSlot::One);
+        assert_eq!(shown_frame(&app).values(), widened);
+        let expected = frame::synthetic_image().render(widened.window());
+        assert_eq!(shown_pixels(&app), expected);
+        assert_ne!(shown_pixels(&app), pixels_before);
+        assert!(!app.gestures.is_active());
+        assert!(app.gestures.next_due().is_none());
+        assert_eq!(app.camera, camera);
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert_eq!(current_outstanding(&app), outstanding);
+        assert_eq!(app.generation, generation_before);
+        assert!(app.auto_scroll_step(ms(100)).is_none());
+        assert!(app.scroll_trace.flush().is_empty());
+
+        app.process_pointer_events(&[pointer_moved(diagonal)], ms(3));
+        let diagonal_values = WindowValues::new(440, 60).unwrap();
+        assert_eq!(app.current_window_values(), diagonal_values);
+        assert_eq!(
+            shown_pixels(&app),
+            frame::synthetic_image().render(diagonal_values.window())
+        );
+
+        // A movement that rounds to the same integers changes nothing and
+        // does not touch the cached frame or presets.
+        let pixels_440_60 = shown_pixels(&app);
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(
+                diagonal.x + 0.1,
+                diagonal.y + 0.1,
+            ))],
+            ms(4),
+        );
+        assert_eq!(app.current_window_values(), diagonal_values);
+        assert_eq!(app.manual_window, Some(diagonal_values));
+        assert_eq!(shown_pixels(&app), pixels_440_60);
+        assert_eq!(app.window_levels, WindowLevels::default());
+
+        // Releasing W ends the gesture; later mouse movement changes nothing.
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(5));
+        assert!(!app.w_held);
+        assert!(app.w_anchor.is_none());
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(start.x - 50.0, start.y - 50.0))],
+            ms(6),
+        );
+        assert_eq!(app.current_window_values(), diagonal_values);
+
+        // A fresh press anchors from the current manual values, not presets.
+        app.process_pointer_events(&[pointer_moved(start)], ms(7));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(8));
+        app.process_pointer_events(&[pointer_moved(right)], ms(9));
+        let from_manual = WindowValues::new(480, 60).unwrap();
+        assert_eq!(app.current_window_values(), from_manual);
+        assert_eq!(app.manual_window, Some(from_manual));
+        assert_eq!(app.current_window_display(), "Мягкие ткани 480/60");
+
+        // System repeat W never starts or re-anchors the gesture.
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(10));
+        app.process_pointer_events(&[w_repeat_on_physical_key()], ms(11));
+        assert!(!app.w_held);
+        assert!(app.w_anchor.is_none());
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(start.x + 30.0, start.y + 30.0))],
+            ms(12),
+        );
+        assert_eq!(app.current_window_values(), from_manual);
+        assert_eq!(app.window_levels, WindowLevels::default());
+        assert_eq!(current_outstanding(&app), outstanding);
+    }
+
+    #[test]
+    fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(4);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let area = app.view_geometry.unwrap().area;
+        let start = egui::pos2(area.min.x + 100.0, area.min.y + 100.0);
+        app.process_pointer_events(&[pointer_moved(start)], ms(0));
+
+        // Begin a right-button zoom capture, then press W: capture is dropped.
+        app.process_pointer_events(
+            &[pointer_button(start, egui::PointerButton::Secondary, true)],
+            ms(1),
+        );
+        assert!(matches!(
+            app.pointer_gesture,
+            Some(PointerGesture::Zoom { .. })
+        ));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(2));
+        assert!(app.w_held);
+        assert!(app.pointer_gesture.is_none());
+        let camera_initial = app.camera;
+        app.process_pointer_events(&[pointer_moved(egui::pos2(start.x + 10.0, start.y))], ms(3));
+        assert_eq!(
+            app.current_window_values(),
+            WindowValues::new(440, 40).unwrap()
+        );
+        assert_eq!(app.camera, camera_initial, "W drag must not zoom");
+
+        // Left and right buttons, middle drag/double click and wheel do not
+        // slice, zoom, pan or reset the camera while W is held.
+        let camera_before_buttons = app.camera;
+        let slice_before = requested_position(&app).slice;
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 200.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 200.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+                pointer_button(start, egui::PointerButton::Secondary, true),
+                pointer_moved(egui::pos2(start.x, start.y - 100.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y - 100.0),
+                    egui::PointerButton::Secondary,
+                    false,
+                ),
+                pointer_button(start, egui::PointerButton::Middle, true),
+                pointer_moved(egui::pos2(start.x + 30.0, start.y)),
+                pointer_button(
+                    egui::pos2(start.x + 30.0, start.y),
+                    egui::PointerButton::Middle,
+                    false,
+                ),
+            ],
+            ms(4),
+        );
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert_eq!(app.camera, camera_before_buttons);
+        assert!(app.pointer_gesture.is_none());
+        assert!(app.last_middle_click.is_none());
+        // Moves still update W/C from the original anchor; buttons never
+        // started gestures and the final pointer position is start + 30 in X.
+        assert_eq!(
+            app.current_window_values(),
+            WindowValues::new(520, 40).unwrap()
+        );
+
+        let slice_with_w = requested_position(&app).slice;
+        let early = app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(5), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(requested_position(&app).slice, slice_with_w);
+        assert_eq!(app.camera, camera_before_buttons);
+
+        // After W is released ordinary wheel, right-button zoom and left drag
+        // continue to work; none changes W/C.
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(6));
+        let values_after_w = app.current_window_values();
+        let early = app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(7), &ctx);
+        assert!(!early.blocking);
+        assert_eq!(requested_position(&app).slice, slice_with_w + 1);
+        assert_eq!(app.current_window_values(), values_after_w);
+
+        let camera_before_zoom = app.camera;
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Secondary, true),
+                pointer_moved(egui::pos2(start.x, start.y - 100.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y - 100.0),
+                    egui::PointerButton::Secondary,
+                    false,
+                ),
+            ],
+            ms(8),
+        );
+        assert_ne!(app.camera, camera_before_zoom, "right zoom works after W");
+        assert_eq!(app.current_window_values(), values_after_w);
+
+        let slice_before_drag = requested_position(&app).slice;
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 100.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 100.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(9),
+        );
+        assert!(
+            requested_position(&app).slice > slice_before_drag,
+            "left click drag scrolls after W release"
+        );
+        assert_eq!(app.current_window_values(), values_after_w);
+    }
+
+    #[test]
+    fn w_drag_outside_area_pauses_and_returning_reanchors_without_jump() {
+        let mut app = directory_app(4);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let area = app.view_geometry.unwrap().area;
+        let outside = egui::pos2(area.min.x - 5.0, area.min.y - 5.0);
+        let inside_a = egui::pos2(area.min.x + 100.0, area.min.y + 100.0);
+        let inside_b = egui::pos2(area.min.x + 300.0, area.min.y + 300.0);
+
+        app.process_pointer_events(&[pointer_moved(outside)], ms(0));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(1));
+        assert!(app.w_held);
+        assert!(app.w_anchor.is_none());
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::One)
+        );
+
+        // First point inside becomes the anchor without a jump.
+        app.process_pointer_events(&[pointer_moved(inside_a)], ms(2));
+        assert_eq!(
+            app.w_anchor,
+            Some(WindowDragAnchor {
+                pointer: [f64::from(inside_a.x), f64::from(inside_a.y)],
+                base: default_window_values(WindowSlot::One),
+            })
+        );
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::One)
+        );
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(
+                inside_a.x + 10.0,
+                inside_a.y + 5.0,
+            ))],
+            ms(3),
+        );
+        let corrected = WindowValues::new(440, 60).unwrap();
+        assert_eq!(app.current_window_values(), corrected);
+
+        // Leaving the image pauses without changing numbers; returning creates
+        // a new anchor from the current values, so there is no jump.
+        app.process_pointer_events(&[pointer_moved(outside)], ms(4));
+        assert!(app.w_anchor.is_none());
+        assert_eq!(app.current_window_values(), corrected);
+        app.process_pointer_events(&[pointer_moved(inside_b)], ms(5));
+        assert_eq!(
+            app.w_anchor,
+            Some(WindowDragAnchor {
+                pointer: [f64::from(inside_b.x), f64::from(inside_b.y)],
+                base: corrected,
+            })
+        );
+        assert_eq!(app.current_window_values(), corrected);
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(inside_b.x + 5.0, inside_b.y))],
+            ms(6),
+        );
+        assert_eq!(
+            app.current_window_values(),
+            WindowValues::new(460, 60).unwrap()
+        );
+
+        // PointerGone also clears the anchor; returning inside re-anchors.
+        app.process_pointer_events(&[egui::Event::PointerGone], ms(7));
+        assert!(app.w_anchor.is_none());
+        app.process_pointer_events(&[pointer_moved(inside_a)], ms(8));
+        assert!(app.w_anchor.is_some());
+        assert_eq!(
+            app.current_window_values(),
+            WindowValues::new(460, 60).unwrap()
+        );
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(9));
+    }
+
+    #[test]
+    fn without_w_mouse_gestures_and_shift_lmb_leave_window_unchanged() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(4);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let area = app.view_geometry.unwrap().area;
+        let start = egui::pos2(area.min.x + 100.0, area.min.y + 100.0);
+        let values = default_window_values(WindowSlot::One);
+        let pixels = shown_pixels(&app);
+
+        // Shift + LMB deliberately does not start slice dragging or W/C.
+        app.process_pointer_events(
+            &[
+                pointer_button_with_modifiers(
+                    start,
+                    egui::PointerButton::Primary,
+                    true,
+                    egui::Modifiers::SHIFT,
+                ),
+                pointer_moved(egui::pos2(start.x + 100.0, start.y + 200.0)),
+                pointer_button_with_modifiers(
+                    egui::pos2(start.x + 100.0, start.y + 200.0),
+                    egui::PointerButton::Primary,
+                    false,
+                    egui::Modifiers::SHIFT,
+                ),
+            ],
+            ms(0),
+        );
+        assert_eq!(app.current_window_values(), values);
+        assert!(app.manual_window.is_none());
+        assert_eq!(requested_position(&app).slice, 0);
+
+        // Plain right zoom and middle pan still work and never touch W/C.
+        let camera_before = app.camera;
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Secondary, true),
+                pointer_moved(egui::pos2(start.x, start.y - 100.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y - 100.0),
+                    egui::PointerButton::Secondary,
+                    false,
+                ),
+            ],
+            ms(1),
+        );
+        assert_ne!(app.camera, camera_before);
+        let camera_after_zoom = app.camera;
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Middle, true),
+                pointer_moved(egui::pos2(start.x + 24.0, start.y)),
+                pointer_button(
+                    egui::pos2(start.x + 24.0, start.y),
+                    egui::PointerButton::Middle,
+                    false,
+                ),
+            ],
+            ms(2),
+        );
+        assert_ne!(app.camera, camera_after_zoom);
+        assert_eq!(app.current_window_values(), values);
+        assert_eq!(shown_pixels(&app), pixels);
+
+        // Plain left drag scrolls and wheel scrolls; W/C stays put.
+        app.process_pointer_events(
+            &[
+                pointer_button(start, egui::PointerButton::Primary, true),
+                pointer_moved(egui::pos2(start.x, start.y + 100.0)),
+                pointer_button(
+                    egui::pos2(start.x, start.y + 100.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(3),
+        );
+        assert_eq!(requested_position(&app).slice, 1);
+        app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(4), &ctx);
+        assert_eq!(requested_position(&app).slice, 2);
+        assert_eq!(app.current_window_values(), values);
+        assert!(app.manual_window.is_none());
+        assert_eq!(app.window_levels, WindowLevels::default());
+    }
+
+    #[test]
+    fn w_gesture_is_unavailable_without_frame_and_resets_on_focus_f5_series_and_modals() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app_with_series(&[4, 3]);
+
+        // No shown frame (loading / error / picker): W does nothing.
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0));
+        let centre = area.center();
+        app.process_pointer_events(&[pointer_moved(centre)], ms(0));
+        app.process_pointer_events(
+            &[
+                w_press_on_physical_key(),
+                pointer_moved(egui::pos2(centre.x + 20.0, centre.y)),
+                w_release_on_physical_key(),
+            ],
+            ms(1),
+        );
+        assert!(!app.w_held);
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::One)
+        );
+
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        let area = app.view_geometry.unwrap().area;
+        let start = egui::pos2(area.min.x + 100.0, area.min.y + 100.0);
+        let right = egui::pos2(start.x + 10.0, start.y);
+        app.process_pointer_events(&[pointer_moved(start)], ms(2));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(3));
+        app.process_pointer_events(&[pointer_moved(right)], ms(4));
+        let corrected = WindowValues::new(440, 40).unwrap();
+        assert_eq!(app.current_window_values(), corrected);
+        assert!(app.w_anchor.is_some());
+
+        // Focus loss resets held W and anchor; repeats cannot resume it.
+        app.process_pointer_events(&[egui::Event::WindowFocused(false)], ms(5));
+        assert!(!app.w_held);
+        assert!(app.w_anchor.is_none());
+        app.process_pointer_events(&[w_repeat_on_physical_key()], ms(6));
+        app.process_pointer_events(&[pointer_moved(egui::pos2(start.x + 20.0, start.y))], ms(7));
+        assert_eq!(app.current_window_values(), corrected);
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(8));
+
+        // Opening each modal stops W capture; the closing frame still blocks
+        // input and the still-held physical W does not resume until a new press.
+        for (at, opener) in [
+            (10, egui::Key::F1),
+            (20, egui::Key::F12),
+            (30, egui::Key::F2),
+        ] {
+            app.process_pointer_events(&[pointer_moved(start)], ms(at));
+            app.process_pointer_events(&[w_press_on_physical_key()], ms(at + 1));
+            app.process_pointer_events(
+                &[pointer_moved(egui::pos2(start.x + 5.0, start.y))],
+                ms(at + 2),
+            );
+            let before_modal = app.current_window_values();
+            app.process_pointer_events(
+                &[pointer_moved(egui::pos2(start.x + 5.0, start.y))],
+                ms(at + 3),
+            );
+            let slice_before = requested_position(&app).slice;
+            let camera_before = app.camera;
+            let early = app.process_early_input(&[press(opener, Some(opener))], ms(at + 4), &ctx);
+            assert!(early.blocking);
+            assert!(!app.w_held);
+            assert!(app.w_anchor.is_none());
+            assert!(app.pointer_gesture.is_none());
+            let blocked = [
+                w_press_on_physical_key(),
+                pointer_moved(egui::pos2(start.x + 100.0, start.y + 100.0)),
+                pointer_button(start, egui::PointerButton::Secondary, true),
+                pointer_moved(egui::pos2(start.x + 100.0, start.y - 100.0)),
+                wheel(-1.0, egui::Modifiers::NONE),
+                press(egui::Key::K, Some(egui::Key::K)),
+            ];
+            let early = app.process_early_input(&blocked, ms(at + 5), &ctx);
+            assert!(early.blocking);
+            assert_eq!(app.current_window_values(), before_modal);
+            assert_eq!(requested_position(&app).slice, slice_before);
+            assert_eq!(app.camera, camera_before);
+            assert!(app.pointer_gesture.is_none());
+            assert!(app.w_anchor.is_none());
+            let close = if opener == egui::Key::F2 {
+                [press(egui::Key::Escape, Some(egui::Key::Escape))]
+            } else {
+                [press(egui::Key::Escape, Some(egui::Key::Escape))]
+            };
+            let early = app.process_early_input(&close, ms(at + 6), &ctx);
+            assert!(early.blocking);
+            // Held W from before opening does not resume after closing.
+            app.process_pointer_events(
+                &[pointer_moved(egui::pos2(start.x + 40.0, start.y))],
+                ms(at + 7),
+            );
+            assert_eq!(app.current_window_values(), before_modal);
+            assert!(app.w_anchor.is_none());
+            app.process_pointer_events(&[w_release_on_physical_key()], ms(at + 8));
+        }
+
+        // A fresh press works after the modal cycle; series change keeps the
+        // manual numbers but resets W so an old hold cannot continue.
+        app.process_pointer_events(&[pointer_moved(start)], ms(40));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(41));
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(start.x + 15.0, start.y + 5.0))],
+            ms(42),
+        );
+        let before_series = app.current_window_values();
+        assert_ne!(before_series, default_window_values(WindowSlot::One));
+        let next = parsed_viewer_events(&[key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )]);
+        let (changed, _) = app.process_viewer_events(&next, ms(43));
+        assert!(changed);
+        assert_eq!(requested_position(&app).series, 1);
+        assert_eq!(app.current_window_values(), before_series);
+        assert!(!app.w_held);
+        assert!(app.w_anchor.is_none());
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(start.x + 100.0, start.y))],
+            ms(44),
+        );
+        assert_eq!(app.current_window_values(), before_series);
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(45));
+
+        // F5 clears the manual window as well as the gesture and picks the
+        // active slot's preset again.
+        let f5 = [press(egui::Key::F5, Some(egui::Key::F5))];
+        app.process_early_input(&f5, ms(46), &ctx);
+        assert!(matches!(app.state, ViewState::Picker));
+        assert!(app.manual_window.is_none());
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::One)
+        );
+        assert!(!app.w_held);
+    }
+
+    #[test]
+    fn w_drag_works_on_synthetic_and_single_file_and_not_in_picker_loading_or_error() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app(4);
+        let frame = FrameState::new();
+        let width = frame.image().display_width();
+        let height = frame.image().display_height();
+        app.state = ViewState::Synthetic(LoadedView {
+            frame: frame.clone(),
+            texture: ctx.load_texture(
+                "w-synthetic",
+                gray_image(&frame),
+                egui::TextureOptions::LINEAR,
+            ),
+        });
+        app.camera.reset_fit(width, height);
+        let area = egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0));
+        app.view_geometry = Some(ViewGeometry {
+            area,
+            image_width: width,
+            image_height: height,
+        });
+        let start = egui::pos2(area.min.x + 100.0, area.min.y + 100.0);
+        app.process_pointer_events(&[pointer_moved(start)], ms(0));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(1));
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(start.x + 10.0, start.y + 5.0))],
+            ms(2),
+        );
+        let manual = WindowValues::new(440, 60).unwrap();
+        assert_eq!(app.current_window_values(), manual);
+        assert_eq!(shown_frame(&app).values(), manual);
+        assert_eq!(app.manual_window, Some(manual));
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(3));
+
+        // Single CT file also supports held-W correction.
+        let image = kddv_native::frame::Image::new(2, 1, [1.0, 1.0], vec![0.0, 100.0]).unwrap();
+        app.apply_loaded_target(&ctx, LoadedTarget::File(Ok(image)));
+        assert!(matches!(app.state, ViewState::Image(_)));
+        assert_eq!(app.manual_window, None);
+        let width = shown_frame(&app).image().display_width();
+        let height = shown_frame(&app).image().display_height();
+        app.view_geometry = Some(ViewGeometry {
+            area,
+            image_width: width,
+            image_height: height,
+        });
+        app.process_pointer_events(&[pointer_moved(start)], ms(4));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(5));
+        app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 10.0))], ms(6));
+        assert_eq!(
+            app.current_window_values(),
+            WindowValues::new(400, 80).unwrap()
+        );
+        assert_eq!(
+            shown_frame(&app).values(),
+            WindowValues::new(400, 80).unwrap()
+        );
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(7));
+
+        // Picker, loading and error screens never start the gesture.
+        for state in [
+            ViewState::Picker,
+            ViewState::Loading,
+            ViewState::Error {
+                message: LoadError::Io.message(),
+                skipped: None,
+            },
+        ] {
+            app.state = state;
+            app.view_geometry = Some(ViewGeometry {
+                area,
+                image_width: width,
+                image_height: height,
+            });
+            app.apply_manual_window(WindowValues::new(500, 50).unwrap());
+            let before = app.current_window_values();
+            app.process_pointer_events(
+                &[
+                    pointer_moved(start),
+                    w_press_on_physical_key(),
+                    pointer_moved(egui::pos2(start.x + 30.0, start.y)),
+                    w_release_on_physical_key(),
+                ],
+                ms(8),
+            );
+            assert!(!app.w_held);
+            assert_eq!(app.current_window_values(), before);
+        }
+    }
+
+    #[test]
+    fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules() {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new("manual-window");
+        let windows_file = dir.path().join("windows.conf");
+        let scroll_file = dir.path().join("scroll.conf");
+        let mut app = directory_app_with_series(&[4, 3]);
+        install_viewer_geometry(&mut app, 300.0, 400.0);
+        app.windows_path = Some(windows_file.clone());
+        app.settings_path = Some(scroll_file.clone());
+        let image =
+            kddv_native::frame::Image::new(4, 1, [1.0, 1.0], vec![-1000.0, 40.0, 200.0, 500.0])
+                .unwrap();
+        let request = match &mut app.state {
+            ViewState::Directory(directory) => directory.session.sync().expect("initial request"),
+            _ => panic!("not directory"),
+        };
+        let area = app.view_geometry.unwrap().area;
+        let start = egui::pos2(area.min.x + 100.0, area.min.y + 100.0);
+        app.process_pointer_events(&[pointer_moved(start)], ms(0));
+        app.process_pointer_events(&[w_press_on_physical_key()], ms(1));
+        app.process_pointer_events(
+            &[pointer_moved(egui::pos2(start.x + 10.0, start.y + 5.0))],
+            ms(2),
+        );
+        app.process_pointer_events(&[w_release_on_physical_key()], ms(3));
+        let manual = WindowValues::new(440, 60).unwrap();
+        assert_eq!(app.current_window_values(), manual);
+        assert_eq!(app.manual_window, Some(manual));
+        assert_eq!(app.current_window_display(), "Мягкие ткани 440/60");
+        assert_eq!(app.window_levels, WindowLevels::default());
+        assert!(!windows_file.exists(), "W drag must not write windows.conf");
+        assert!(!scroll_file.exists(), "W drag must not write scroll.conf");
+
+        // Camera and resize do not drop the manual window.
+        app.camera.reset_fit(4.0, 1.0);
+        app.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(700.0, 500.0)),
+            image_width: 4.0,
+            image_height: 1.0,
+        });
+        assert!(app.zoom_camera(1, 2));
+        assert!(app.pan_camera(1, 0, 1));
+        let camera = app.camera;
+        set_view_area_height(&mut app, 420.0);
+        assert_eq!(app.current_window_values(), manual);
+        assert_eq!(app.manual_window, Some(manual));
+
+        // The already requested late frame renders with the manual values.
+        app.finish_decode(
+            &ctx,
+            ms(4),
+            DecodeResponse {
+                generation: request.generation,
+                id: request.id,
+                result: Ok(image.clone()),
+            },
+        );
+        assert_eq!(shown_frame(&app).values(), manual);
+        assert_eq!(shown_pixels(&app), image.render(manual.window()).as_slice());
+
+        // Slice navigation keeps the manual window; the next frame uses it.
+        let press_k = [press(egui::Key::K, Some(egui::Key::K))];
+        let release_k = [key_event(
+            egui::Key::K,
+            Some(egui::Key::K),
+            false,
+            egui::Modifiers::NONE,
+        )];
+        app.process_early_input(&press_k, ms(5), &ctx);
+        app.process_early_input(&release_k, ms(6), &ctx);
+        assert_eq!(requested_position(&app).slice, 1);
+        assert_eq!(app.current_window_values(), manual);
+        sync_current_request(&mut app, ms(7));
+        let (generation, id) = match &app.state {
+            ViewState::Directory(directory) => (
+                directory.session.generation(),
+                directory.session.outstanding_id().expect("slice request"),
+            ),
+            _ => panic!("not directory"),
+        };
+        app.finish_decode(
+            &ctx,
+            ms(8),
+            DecodeResponse {
+                generation,
+                id,
+                result: Ok(image.clone()),
+            },
+        );
+        assert_eq!(shown_frame(&app).values(), manual);
+        assert_eq!(app.camera, camera);
+
+        // A decode error keeps the manual window and presets.
+        let press_k = [press(egui::Key::K, Some(egui::Key::K))];
+        let release_k = [key_event(
+            egui::Key::K,
+            Some(egui::Key::K),
+            false,
+            egui::Modifiers::NONE,
+        )];
+        app.process_early_input(&press_k, ms(9), &ctx);
+        app.process_early_input(&release_k, ms(10), &ctx);
+        sync_current_request(&mut app, ms(11));
+        let (generation, id) = match &app.state {
+            ViewState::Directory(directory) => (
+                directory.session.generation(),
+                directory.session.outstanding_id().expect("slice request"),
+            ),
+            _ => panic!("not directory"),
+        };
+        app.finish_decode(
+            &ctx,
+            ms(12),
+            DecodeResponse {
+                generation,
+                id,
+                result: Err(LoadError::Corrupt),
+            },
+        );
+        assert!(match &app.state {
+            ViewState::Directory(directory) => directory.shown.is_none(),
+            _ => false,
+        });
+        assert_eq!(app.current_window_values(), manual);
+        assert_eq!(app.manual_window, Some(manual));
+        assert_eq!(app.window_levels, WindowLevels::default());
+
+        // Series change keeps the manual window and renders the new series
+        // with it; the next response is not reset to the preset.
+        let next = parsed_viewer_events(&[key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )]);
+        let (changed, _) = app.process_viewer_events(&next, ms(13));
+        assert!(changed);
+        assert_eq!(requested_position(&app).series, 1);
+        assert_eq!(app.current_window_values(), manual);
+        sync_current_request(&mut app, ms(14));
+        let (generation, id) = match &app.state {
+            ViewState::Directory(directory) => (
+                directory.session.generation(),
+                directory.session.outstanding_id().expect("series request"),
+            ),
+            _ => panic!("not directory"),
+        };
+        app.finish_decode(
+            &ctx,
+            ms(15),
+            DecodeResponse {
+                generation,
+                id,
+                result: Ok(image.clone()),
+            },
+        );
+        assert_eq!(shown_frame(&app).values(), manual);
+        assert_eq!(app.window_levels, WindowLevels::default());
+        assert!(!windows_file.exists());
+        assert!(!scroll_file.exists());
+
+        // A digit selects its slot, clears manual values, and even a repeated
+        // press on the active slot restores the saved preset.
+        let press2 = [press(egui::Key::Num2, Some(egui::Key::Num2))];
+        app.process_early_input(&press2, ms(16), &ctx);
+        assert_eq!(app.window_slot, WindowSlot::Two);
+        assert_eq!(app.manual_window, None);
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::Two)
+        );
+        assert_eq!(app.current_window_display(), "Лёгкие 1500/-600");
+        assert_eq!(
+            shown_frame(&app).values(),
+            default_window_values(WindowSlot::Two)
+        );
+        app.apply_manual_window(WindowValues::new(1600, -550).unwrap());
+        assert_eq!(
+            app.manual_window,
+            Some(WindowValues::new(1600, -550).unwrap())
+        );
+        app.process_early_input(&press2, ms(17), &ctx);
+        assert_eq!(app.manual_window, None);
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::Two)
+        );
+        assert_eq!(
+            shown_frame(&app).values(),
+            default_window_values(WindowSlot::Two)
+        );
+        app.process_early_input(
+            &[press(egui::Key::Num1, Some(egui::Key::Num1))],
+            ms(18),
+            &ctx,
+        );
+        assert_eq!(app.window_slot, WindowSlot::One);
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::One)
+        );
+
+        // F2 opens with saved presets, not the manual window; cancel leaves
+        // the manual window untouched, apply clears it and shows the preset.
+        app.apply_manual_window(manual);
+        let f2 = [press(egui::Key::F2, Some(egui::Key::F2))];
+        app.process_early_input(&f2, ms(19), &ctx);
+        assert_eq!(
+            app.windows_modal.as_ref().expect("F2 open").parsed(),
+            Ok(app.window_levels.clone())
+        );
+        assert_eq!(app.current_window_values(), manual);
+        app.process_early_input(
+            &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+            ms(20),
+            &ctx,
+        );
+        assert_eq!(app.manual_window, Some(manual));
+        assert_eq!(app.current_window_values(), manual);
+        app.process_early_input(&f2, ms(21), &ctx);
+        app.process_early_input(&f2, ms(22), &ctx);
+        assert!(app.windows_modal.is_none());
+        assert_eq!(app.manual_window, Some(manual));
+        assert_eq!(app.current_window_values(), manual);
+        app.process_early_input(&f2, ms(23), &ctx);
+        app.close_windows_dialog(&ctx);
+        assert_eq!(app.manual_window, Some(manual));
+
+        app.process_early_input(&f2, ms(24), &ctx);
+        {
+            let dialog = app.windows_modal.as_mut().expect("dialog open");
+            dialog.rows[0].name = "Мягкие ткани 2".into();
+        }
+        let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+        let early = app.process_early_input(&enter, ms(25), &ctx);
+        assert!(early.apply_windows);
+        assert!(app.try_apply_windows());
+        assert!(app.windows_modal.is_none());
+        assert_eq!(app.manual_window, None);
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::One)
+        );
+        assert_eq!(app.current_window_display(), "Мягкие ткани 2 400/40");
+        assert_eq!(
+            shown_frame(&app).values(),
+            default_window_values(WindowSlot::One)
+        );
+        assert_eq!(
+            settings::load_windows_from(&windows_file)
+                .level(WindowSlot::One)
+                .name(),
+            "Мягкие ткани 2"
+        );
+        assert!(!scroll_file.exists());
+
+        // New study resets manual as well; F5 already covers picker return.
+        app.apply_manual_window(manual);
+        app.open_study(PathBuf::from("/tmp/new-study"));
+        assert_eq!(app.manual_window, None);
+        assert_eq!(
+            app.current_window_values(),
+            default_window_values(WindowSlot::One)
+        );
+        assert!(!matches!(app.state, ViewState::Directory(_)));
     }
 
     #[test]

@@ -224,6 +224,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         keys: "F2",
         keywords: "настроить окна w/c wc названия ширина центр пресеты f2 windows edit",
     },
+    HelpEntry {
+        section: SECTION_WC,
+        action: "Ручная коррекция W/C: зажать W и двигать мышь без кнопки",
+        keys: "W + мышь",
+        keywords: "мышь движение яркость контраст ширина центр window level w/c w ц зажать коррекция ручная без кнопки",
+    },
     // Общее
     HelpEntry {
         section: SECTION_GENERAL,
@@ -441,6 +447,25 @@ mod tests {
         assert!(!actions("Shift")
             .iter()
             .any(|action| action.contains("Ускорение удержаний")));
+        for query in [
+            "мышь",
+            "движение",
+            "яркость",
+            "контраст",
+            "ширина",
+            "центр",
+            "window level",
+            "W/C",
+            "W",
+            "Ц",
+        ] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Ручная коррекция W/C")),
+                "{query:?}"
+            );
+        }
     }
 
     #[test]
