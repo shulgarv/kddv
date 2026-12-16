@@ -240,6 +240,30 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
+        action: "Включить или убрать перекрёстную линейку (две шкалы в мм)",
+        keys: "D",
+        keywords: "измерение измерения перекрёстная линейка шкала шкалы мм градусы d включить отменить",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Двигать центр перекрёстной линейки",
+        keys: "H / J / K / L",
+        keywords: "измерение перекрёстная линейка центр двигать влево вниз вверх вправо h j k l move",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Повернуть перекрёстную линейку на 1° вокруг центра",
+        keys: "Shift+H / Shift+L",
+        keywords: "измерение перекрёстная линейка поворот повернуть угол градус shift+h shift+l rotate",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Листать срезы, сохраняя временную перекрёстную линейку в серии",
+        keys: "Shift+J / Shift+K",
+        keywords: "измерение перекрёстная линейка листание срезы серия временная shift+j shift+k scroll slice",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
         action: "Двигать выбранный конец отрезка; в эллипсе — центр или размеры",
         keys: "H / J / K / L",
         keywords: "измерение линейка отрезок конец двигать влево вниз вверх вправо h j k l move end",
@@ -296,7 +320,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         section: SECTION_MEASURE,
         action: "Отменить временное измерение или выйти из инструмента",
         keys: "Esc / повтор инструмента",
-        keywords: "измерение линейка отрезок эллипс отмена отменить выход esc escape повтор",
+        keywords: "измерение линейка отрезок эллипс перекрёстная шкала отмена отменить выход esc escape повтор",
     },
     HelpEntry {
         section: SECTION_MEASURE,
@@ -533,6 +557,14 @@ mod tests {
         assert!(actions("F12")
             .iter()
             .any(|action| action.contains("показатели эллипса")));
+        for query in ["D", "перекрёстная", "шкала", "поворот"] {
+            assert!(
+                filter(query)
+                    .iter()
+                    .any(|entry| entry.action.contains("перекрёстн")),
+                "{query:?}"
+            );
+        }
         assert!(actions("Space")
             .iter()
             .any(|action| action.contains("активный конец")));

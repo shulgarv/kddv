@@ -445,11 +445,181 @@ pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStat
     }
 }
 
+/// Two perpendicular graduated scales in physical millimetres with a common
+/// zero at `center`. `angle_deg` is clockwise in physical/screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossRulerMeasurement {
+    pub center: PixelPoint,
+    pub angle_deg: f64,
+}
+
+/// Label steps from the 1/2/5 series, as in the KDDV measure mode.
+pub const CROSS_LABEL_STEPS_MM: [f64; 10] =
+    [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0];
+/// Screen spacing constants in logical points, matching the OHIF measure mode.
+pub const CROSS_MIN_TICK_GAP_POINTS: f64 = 8.0;
+pub const CROSS_MIN_LABEL_GAP_POINTS: f64 = 48.0;
+
+pub fn normalize_angle_deg(angle: f64) -> f64 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let mut wrapped = angle.rem_euclid(360.0);
+    if wrapped >= 180.0 {
+        wrapped -= 360.0;
+    }
+    if wrapped == 0.0 {
+        0.0
+    } else {
+        wrapped
+    }
+}
+
+/// Unit physical direction of axis 0 (main) or 1 (perpendicular).
+pub fn cross_axis_direction(angle_deg: f64, axis: usize) -> [f64; 2] {
+    let angle = if angle_deg.is_finite() {
+        angle_deg.to_radians()
+    } else {
+        0.0
+    };
+    let (sin, cos) = angle.sin_cos();
+    if axis == 0 {
+        [cos, sin]
+    } else {
+        [-sin, cos]
+    }
+}
+
+impl CrossRulerMeasurement {
+    pub fn new(center: PixelPoint, angle_deg: f64) -> Option<Self> {
+        if center.iter().all(|value| value.is_finite()) && angle_deg.is_finite() {
+            Some(Self {
+                center,
+                angle_deg: normalize_angle_deg(angle_deg),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn centered(center: PixelPoint, columns: usize, rows: usize) -> Option<Self> {
+        if columns == 0 || rows == 0 {
+            return None;
+        }
+        Self::new(clamp_pixel(center, columns, rows), 0.0)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.center.iter().all(|value| value.is_finite()) && self.angle_deg.is_finite()
+    }
+
+    pub fn move_center(
+        &mut self,
+        dx_pixels: f64,
+        dy_pixels: f64,
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if !dx_pixels.is_finite() || !dy_pixels.is_finite() || columns == 0 || rows == 0 {
+            return false;
+        }
+        let before = self.center;
+        self.center = clamp_pixel(
+            [before[0] + dx_pixels, before[1] + dy_pixels],
+            columns,
+            rows,
+        );
+        self.center != before
+    }
+
+    pub fn rotate(&mut self, delta_deg: f64, steps: u32) -> bool {
+        if !delta_deg.is_finite() || steps == 0 {
+            return false;
+        }
+        let before = self.angle_deg;
+        let next = normalize_angle_deg(before + delta_deg * f64::from(steps));
+        if next == before {
+            return false;
+        }
+        self.angle_deg = next;
+        true
+    }
+
+    /// Pixel-centre point reached by travelling `distance_mm` along `axis`
+    /// from the common zero, measured in physical millimetres.
+    pub fn point_at_mm(&self, spacing: [f64; 2], axis: usize, distance_mm: f64) -> PixelPoint {
+        let direction = cross_axis_direction(self.angle_deg, axis);
+        [
+            self.center[0] + direction[0] * distance_mm / spacing[1],
+            self.center[1] + direction[1] * distance_mm / spacing[0],
+        ]
+    }
+
+    /// Physical millimetre point `distance_mm` from the common zero.
+    pub fn physical_point_at_mm(
+        &self,
+        spacing: [f64; 2],
+        axis: usize,
+        distance_mm: f64,
+    ) -> [f64; 2] {
+        let pixel = self.point_at_mm(spacing, axis, distance_mm);
+        pixel_to_physical(pixel, spacing)
+    }
+}
+
+/// Smallest label step from the 1/2/5 series whose on-screen spacing still
+/// fits `min_gap_points`; falls back to the largest step.
+pub fn cross_label_step_mm(mm_per_point: f64, min_gap_points: f64) -> f64 {
+    if !mm_per_point.is_finite() || mm_per_point <= 0.0 {
+        return CROSS_LABEL_STEPS_MM[0];
+    }
+    CROSS_LABEL_STEPS_MM
+        .into_iter()
+        .find(|step| step / mm_per_point >= min_gap_points)
+        .unwrap_or(*CROSS_LABEL_STEPS_MM.last().unwrap_or(&500.0))
+}
+
+pub fn cross_subdivisions(label_step_mm: f64) -> f64 {
+    match label_step_mm {
+        0.5 => 5.0,
+        1.0 => 5.0,
+        2.0 => 4.0,
+        5.0 => 5.0,
+        10.0 => 5.0,
+        20.0 => 4.0,
+        50.0 => 5.0,
+        100.0 => 5.0,
+        200.0 => 4.0,
+        500.0 => 5.0,
+        _ => 5.0,
+    }
+}
+
+/// Minor tick step; if even the subdivided step is too tight on screen, only
+/// the labelled ticks are drawn.
+pub fn cross_tick_step_mm(label_step_mm: f64, mm_per_point: f64, min_tick_gap_points: f64) -> f64 {
+    if !mm_per_point.is_finite() || mm_per_point <= 0.0 {
+        return label_step_mm;
+    }
+    let sub = cross_subdivisions(label_step_mm);
+    let step = if sub > 0.0 {
+        label_step_mm / sub
+    } else {
+        label_step_mm
+    };
+    if step / mm_per_point < min_tick_gap_points {
+        label_step_mm
+    } else {
+        step
+    }
+}
+
 /// Measurement fixed on a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Measurement {
     Line(LineMeasurement),
     Ellipse(EllipseMeasurement),
+    CrossRuler(CrossRulerMeasurement),
 }
 
 impl Measurement {
@@ -457,6 +627,7 @@ impl Measurement {
         match self {
             Self::Line(line) => line.is_non_degenerate(),
             Self::Ellipse(ellipse) => ellipse.is_valid(),
+            Self::CrossRuler(ruler) => ruler.is_valid(),
         }
     }
 }
@@ -863,5 +1034,67 @@ mod tests {
         let mut edge = EllipseMeasurement::new([0.5, 4.5], [1.0, 0.5]).unwrap();
         assert!(!edge.resize_width_mm(10.0, [1.0, 1.0], 10, 10));
         assert!(edge.radii_mm[0] > 0.0 && edge.radii_mm[0] <= 1.0 + 1e-12);
+    }
+
+    #[test]
+    fn cross_ruler_axes_are_perpendicular_and_ticks_measure_mm_at_angles_with_non_square_spacing() {
+        let spacing = [0.8, 0.6];
+        for angle in [0.0, 45.0, 90.0] {
+            let ruler = CrossRulerMeasurement::new([20.25, 13.5], angle).unwrap();
+            let center = ruler.physical_point_at_mm(spacing, 0, 0.0);
+            assert!((center[0] - pixel_to_physical(ruler.center, spacing)[0]).abs() < 1e-12);
+            assert!((center[1] - pixel_to_physical(ruler.center, spacing)[1]).abs() < 1e-12);
+            let d0 = cross_axis_direction(angle, 0);
+            let d1 = cross_axis_direction(angle, 1);
+            assert!((d0[0] * d1[0] + d0[1] * d1[1]).abs() < 1e-12);
+            for axis in [0usize, 1usize] {
+                let a = ruler.physical_point_at_mm(spacing, axis, 1.0);
+                let b = ruler.physical_point_at_mm(spacing, axis, 2.0);
+                let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+                assert!((length - 1.0).abs() < 1e-12, "angle {angle} axis {axis}");
+                let origin = ruler.physical_point_at_mm(spacing, axis, 0.0);
+                let d = [(a[0] - origin[0]), (a[1] - origin[1])];
+                assert!((d[0].hypot(d[1]) - 1.0).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_ruler_move_rotate_keeps_center_and_clamps_inside_image() {
+        let mut ruler = CrossRulerMeasurement::centered([10.0, 10.0], 32, 32).unwrap();
+        assert_eq!(ruler.angle_deg, 0.0);
+        assert!(ruler.rotate(-1.0, 1));
+        assert_eq!(ruler.angle_deg, -1.0);
+        assert!(ruler.rotate(1.0, 1));
+        assert_eq!(ruler.angle_deg, 0.0);
+        assert!(ruler.rotate(90.0, 1));
+        assert_eq!(ruler.angle_deg, 90.0);
+        let center = ruler.center;
+        assert!(ruler.rotate(1.0, 1));
+        assert_eq!(ruler.center, center);
+        assert!(!ruler.move_center(-100.0, 0.0, 32, 32) || ruler.center[0] == 0.0);
+        ruler.center = [1.0, 1.0];
+        assert!(ruler.move_center(-50.0, -50.0, 32, 32));
+        assert_eq!(ruler.center, [0.0, 0.0]);
+        assert!(!ruler.move_center(-1.0, 0.0, 32, 32));
+    }
+
+    #[test]
+    fn cross_ruler_tick_and_label_steps_follow_zoom_and_1_2_5_series() {
+        // At 1 logical point per 0.01 mm, 0.5 mm is 50 points: label step 0.5.
+        assert_eq!(cross_label_step_mm(0.01, 48.0), 0.5);
+        assert_eq!(cross_tick_step_mm(0.5, 0.01, 8.0), 0.1);
+        // 1 mm per point: 0.5 mm is 0.5 pt, 50 mm is 50 pt -> step 50.
+        assert_eq!(cross_label_step_mm(1.0, 48.0), 50.0);
+        assert_eq!(cross_subdivisions(50.0), 5.0);
+        // Subdivided step is 10 points; for step 20 it is 5 points, so only
+        // labelled ticks remain.
+        assert_eq!(cross_tick_step_mm(50.0, 1.0, 8.0), 10.0);
+        assert_eq!(cross_tick_step_mm(20.0, 1.0, 8.0), 20.0);
+        // Huge mm per point above the last step falls back to 500.
+        assert_eq!(cross_label_step_mm(1000.0, 48.0), 500.0);
+        for step in CROSS_LABEL_STEPS_MM {
+            assert!(cross_subdivisions(step) >= 4.0);
+        }
     }
 }

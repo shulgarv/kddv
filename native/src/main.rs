@@ -12,8 +12,10 @@ use kddv_native::gesture::{GestureAction, GestureController, GestureInput, Viewe
 use kddv_native::help;
 use kddv_native::loader::{self, LoadingVisual};
 use kddv_native::measure::{
-    self, ellipse_stats, EllipseMeasurement, EllipseStats, FrameKey, LineDraft, LineMeasurement,
-    Measurement, MeasurementStore, ELLIPSE_SCALE_STEP, ELLIPSE_SIZE_STEP_MM,
+    self, cross_axis_direction, cross_label_step_mm, cross_tick_step_mm, ellipse_stats,
+    CrossRulerMeasurement, EllipseMeasurement, EllipseStats, FrameKey, LineDraft, LineMeasurement,
+    Measurement, MeasurementStore, CROSS_MIN_LABEL_GAP_POINTS, CROSS_MIN_TICK_GAP_POINTS,
+    ELLIPSE_SCALE_STEP, ELLIPSE_SIZE_STEP_MM,
 };
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
@@ -47,6 +49,9 @@ const MEASURE_FIXED_COLOR: egui::Color32 = egui::Color32::from_rgb(186, 224, 208
 const MEASURE_ACTIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 228, 150);
 const MEASURE_MARKER_RADIUS: f32 = 4.0;
 const MEASURE_HIT_RADIUS: f32 = 10.0;
+const CROSS_MAJOR_TICK_HALF: f32 = 7.0;
+const CROSS_MINOR_TICK_HALF: f32 = 3.5;
+const CROSS_LABEL_OFFSET: f32 = 6.0;
 const MIDDLE_DOUBLE_CLICK_MS: u64 = 300;
 const MIDDLE_CLICK_MAX_DIST: f32 = 6.0;
 /// Two physical G presses within this monotonic interval jump to the first
@@ -421,12 +426,14 @@ enum ViewState {
 enum ToolKind {
     Ruler,
     Ellipse,
+    CrossRuler,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ToolDraft {
     Ruler(LineDraft),
     Ellipse(EllipseMeasurement),
+    CrossRuler(CrossRulerMeasurement),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -440,6 +447,7 @@ struct ActiveTool {
 enum ToolCommand {
     Ruler,
     Ellipse,
+    CrossRuler,
 }
 
 #[derive(Clone, Debug)]
@@ -813,6 +821,7 @@ struct KddvApp {
     measurements: MeasurementStore,
     active_tool: Option<ActiveTool>,
     tool_drag: Option<ToolDragState>,
+    preserve_cross_scroll: bool,
     ellipse_cache: HashMap<EllipseCacheKey, EllipseStats>,
     pointer_gesture: Option<PointerGesture>,
     last_middle_click: Option<MiddleClick>,
@@ -883,6 +892,7 @@ impl KddvApp {
             measurements: MeasurementStore::default(),
             active_tool: None,
             tool_drag: None,
+            preserve_cross_scroll: false,
             ellipse_cache: HashMap::new(),
             pointer_gesture: None,
             last_middle_click: None,
@@ -964,8 +974,10 @@ impl KddvApp {
     fn reset_gestures(&mut self) {
         self.gestures.reset();
         self.gestures.set_tool_mode(false);
+        self.gestures.set_tool_slice_keys(false);
         self.active_tool = None;
         self.tool_drag = None;
+        self.preserve_cross_scroll = false;
         self.pointer_gesture = None;
         self.last_middle_click = None;
         self.gg_prefix = None;
@@ -1262,6 +1274,7 @@ impl KddvApp {
         let point = match tool.draft {
             ToolDraft::Ruler(draft) => draft.line.midpoint(),
             ToolDraft::Ellipse(ellipse) => ellipse.center,
+            ToolDraft::CrossRuler(ruler) => ruler.center,
         };
         let physical = measure::pixel_to_physical(point, spacing);
         self.camera.viewport_point_of(
@@ -1297,6 +1310,12 @@ impl KddvApp {
                 };
                 ToolDraft::Ellipse(ellipse)
             }
+            ToolKind::CrossRuler => {
+                let Some(ruler) = CrossRulerMeasurement::centered(center, columns, rows) else {
+                    return false;
+                };
+                ToolDraft::CrossRuler(ruler)
+            }
         };
         let was_slice = self.gestures.is_slice_active();
         self.reset_gestures();
@@ -1304,6 +1323,8 @@ impl KddvApp {
             self.scroll_trace.end_hold(now, true);
         }
         self.gestures.set_tool_mode(true);
+        self.gestures
+            .set_tool_slice_keys(kind == ToolKind::CrossRuler);
         self.active_tool = Some(ActiveTool { key, kind, draft });
         true
     }
@@ -1333,7 +1354,7 @@ impl KddvApp {
                 draft.switch_end();
                 true
             }
-            ToolDraft::Ellipse(_) => false,
+            ToolDraft::Ellipse(_) | ToolDraft::CrossRuler(_) => false,
         }
     }
 
@@ -1357,6 +1378,9 @@ impl KddvApp {
                 } else {
                     None
                 }
+            }
+            ToolDraft::CrossRuler(ruler) => {
+                ruler.is_valid().then_some(Measurement::CrossRuler(*ruler))
             }
         };
         let Some(measurement) = measurement else {
@@ -1405,6 +1429,14 @@ impl KddvApp {
                 match &mut tool.draft {
                     ToolDraft::Ruler(draft) => {
                         draft.move_active(dx * steps_f, dy * steps_f, columns, rows)
+                    }
+                    ToolDraft::CrossRuler(ruler) => {
+                        if shift && matches!(key, ViewerKey::H | ViewerKey::L) {
+                            let direction = if key == ViewerKey::H { -1.0 } else { 1.0 };
+                            ruler.rotate(direction, steps)
+                        } else {
+                            ruler.move_center(dx * steps_f, dy * steps_f, columns, rows)
+                        }
                     }
                     ToolDraft::Ellipse(ellipse) => {
                         if kind == ToolKind::Ellipse && shift {
@@ -1455,7 +1487,7 @@ impl KddvApp {
                         ToolDraft::Ellipse(ellipse) => {
                             ellipse.scale_radii(factor, spacing, columns, rows)
                         }
-                        ToolDraft::Ruler(_) => false,
+                        ToolDraft::Ruler(_) | ToolDraft::CrossRuler(_) => false,
                     }
                 } else {
                     let direction = if key == ViewerKey::ZoomIn { 1 } else { -1 };
@@ -1504,6 +1536,7 @@ impl KddvApp {
         };
         match &mut tool.draft {
             ToolDraft::Ruler(draft) => draft.set_active_point(pixel, columns, rows),
+            ToolDraft::CrossRuler(_) => false,
             ToolDraft::Ellipse(ellipse) => match drag {
                 ToolDragState::LineEndpoint => false,
                 ToolDragState::EllipseMove {
@@ -2350,9 +2383,15 @@ impl KddvApp {
                         match step.action {
                             GestureAction::Slice(direction) => {
                                 if directory_view {
+                                    let cross_tool = self
+                                        .active_tool
+                                        .is_some_and(|tool| tool.kind == ToolKind::CrossRuler);
                                     let (moved, step_owner) =
                                         self.apply_slice_step(direction, step.steps);
                                     if moved {
+                                        if cross_tool {
+                                            self.preserve_cross_scroll = true;
+                                        }
                                         changed = true;
                                         owner = step_owner.or(owner);
                                     } else if self.gestures.is_active() {
@@ -2451,6 +2490,10 @@ impl KddvApp {
                     ToolCommand::Ellipse => {
                         self.gg_prefix = None;
                         self.toggle_tool(ToolKind::Ellipse, now);
+                    }
+                    ToolCommand::CrossRuler => {
+                        self.gg_prefix = None;
+                        self.toggle_tool(ToolKind::CrossRuler, now);
                     }
                 },
                 ViewerEvent::ToolSpace => {
@@ -2606,7 +2649,8 @@ impl KddvApp {
                                                             LineMeasurement { a: pixel, b: pixel };
                                                         draft.active_end = 1;
                                                     }
-                                                    ToolDraft::Ellipse(_) => {}
+                                                    ToolDraft::Ellipse(_)
+                                                    | ToolDraft::CrossRuler(_) => {}
                                                 }
                                                 self.tool_drag = Some(ToolDragState::LineEndpoint);
                                                 self.pointer_gesture =
@@ -2618,7 +2662,8 @@ impl KddvApp {
                                                     ToolDraft::Ruler(draft) => {
                                                         draft.active_end = end;
                                                     }
-                                                    ToolDraft::Ellipse(_) => {}
+                                                    ToolDraft::Ellipse(_)
+                                                    | ToolDraft::CrossRuler(_) => {}
                                                 }
                                             }
                                             self.tool_drag = Some(ToolDragState::LineEndpoint);
@@ -2662,6 +2707,7 @@ impl KddvApp {
                                         }
                                         continue;
                                     }
+                                    ToolKind::CrossRuler => continue,
                                 }
                             } else if !tool_active
                                 && self.pointer_gesture.is_none()
@@ -2891,6 +2937,9 @@ impl KddvApp {
         };
         match step.action {
             GestureAction::Slice(direction) => {
+                let cross_tool = self
+                    .active_tool
+                    .is_some_and(|tool| tool.kind == ToolKind::CrossRuler);
                 let (moved, step_owner) = self.apply_slice_step(direction, step.steps);
                 if !moved {
                     let was_slice = self.gestures.is_slice_active();
@@ -2899,6 +2948,9 @@ impl KddvApp {
                         self.scroll_trace.end_hold(now, true);
                     }
                     return None;
+                }
+                if cross_tool {
+                    self.preserve_cross_scroll = true;
                 }
                 self.sync_directory_now(now, step_owner);
                 let loading = match &self.state {
@@ -3087,13 +3139,41 @@ impl KddvApp {
     ) {
         let shown = matches!(outcome, ResponseOutcome::Shown { .. });
         self.scroll_trace.response(response_id, shown, now);
-        if !matches!(&outcome, ResponseOutcome::Stale)
-            && self
-                .active_tool
-                .as_ref()
-                .is_some_and(|tool| Some(tool.key) != self.current_frame_key())
-        {
-            self.reset_gestures();
+        if !matches!(&outcome, ResponseOutcome::Stale) {
+            let preserve_cross = self.preserve_cross_scroll
+                && self.active_tool.as_ref().is_some_and(|tool| {
+                    tool.kind == ToolKind::CrossRuler
+                        && match (tool.key, &outcome) {
+                            (
+                                FrameKey::Series {
+                                    generation, series, ..
+                                },
+                                ResponseOutcome::Shown { position, .. },
+                            ) => generation == self.generation && series == position.series,
+                            _ => false,
+                        }
+                });
+            if preserve_cross {
+                if let (Some(tool), ResponseOutcome::Shown { position, .. }) =
+                    (&mut self.active_tool, &outcome)
+                {
+                    tool.key = FrameKey::Series {
+                        generation: self.generation,
+                        series: position.series,
+                        slice: position.slice,
+                    };
+                }
+                self.preserve_cross_scroll = false;
+            } else {
+                self.preserve_cross_scroll = false;
+                if self
+                    .active_tool
+                    .as_ref()
+                    .is_some_and(|tool| Some(tool.key) != self.current_frame_key())
+                {
+                    self.reset_gestures();
+                }
+            }
         }
         match outcome {
             ResponseOutcome::Stale => {}
@@ -3283,6 +3363,135 @@ fn draw_measure_ellipse(
     }
 }
 
+fn line_rect_range(center: [f32; 2], direction: [f32; 2], rect: egui::Rect) -> Option<(f32, f32)> {
+    let mut t_min = f32::NEG_INFINITY;
+    let mut t_max = f32::INFINITY;
+    for (c, d, low, high) in [
+        (center[0], direction[0], rect.min.x, rect.max.x),
+        (center[1], direction[1], rect.min.y, rect.max.y),
+    ] {
+        if d.abs() < 1e-6 {
+            if c < low || c > high {
+                return None;
+            }
+        } else {
+            let a = (low - c) / d;
+            let b = (high - c) / d;
+            t_min = t_min.max(a.min(b));
+            t_max = t_max.min(a.max(b));
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+    (t_min.is_finite() && t_max.is_finite() && t_min <= t_max).then_some((t_min, t_max))
+}
+
+fn ruler_number(value_mm: f64) -> String {
+    if (value_mm - value_mm.round()).abs() < 1e-9 {
+        format!("{}", value_mm.round() as i64)
+    } else {
+        format!("{:.1}", value_mm)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_measure_cross(
+    painter: &egui::Painter,
+    ruler: &CrossRulerMeasurement,
+    to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
+    scale: f64,
+    clip_rect: egui::Rect,
+    draft: bool,
+) {
+    if !(scale.is_finite() && scale > 0.0) {
+        return;
+    }
+    let Some(center_screen) = to_screen(ruler.center) else {
+        return;
+    };
+    let center = [center_screen.x, center_screen.y];
+    let mm_per_point = 1.0 / scale;
+    let label_step = cross_label_step_mm(mm_per_point, CROSS_MIN_LABEL_GAP_POINTS);
+    let tick_step = cross_tick_step_mm(label_step, mm_per_point, CROSS_MIN_TICK_GAP_POINTS);
+    if !(label_step > 0.0) || !(tick_step > 0.0) {
+        return;
+    }
+    let color = if draft {
+        MEASURE_LINE_COLOR
+    } else {
+        MEASURE_FIXED_COLOR
+    };
+    let stroke = egui::Stroke::new(if draft { 1.5 } else { 1.25 }, color);
+    let per_label = (label_step / tick_step).round().max(1.0) as i64;
+    for axis in [0usize, 1usize] {
+        let direction = cross_axis_direction(ruler.angle_deg, axis);
+        let dir_screen = [direction[0] as f32, direction[1] as f32];
+        let Some((t_min, t_max)) = line_rect_range(center, dir_screen, clip_rect) else {
+            continue;
+        };
+        let start = egui::pos2(
+            center[0] + dir_screen[0] * t_min,
+            center[1] + dir_screen[1] * t_min,
+        );
+        let end = egui::pos2(
+            center[0] + dir_screen[0] * t_max,
+            center[1] + dir_screen[1] * t_max,
+        );
+        painter.line_segment([start, end], stroke);
+        let perpendicular = [-dir_screen[1], dir_screen[0]];
+        let tick_points = (tick_step * scale) as f32;
+        if !(tick_points > 0.0 && tick_points.is_finite()) {
+            continue;
+        }
+        let first_index = (t_min / tick_points).floor() as i64;
+        let last_index = (t_max / tick_points).ceil() as i64;
+        if last_index.saturating_sub(first_index) > 20_000 {
+            continue;
+        }
+        for index in first_index..=last_index {
+            if index == 0 {
+                continue;
+            }
+            let distance_points = index as f32 * tick_points;
+            let point = egui::pos2(
+                center[0] + dir_screen[0] * distance_points,
+                center[1] + dir_screen[1] * distance_points,
+            );
+            let major = index % per_label == 0;
+            let half = if major {
+                CROSS_MAJOR_TICK_HALF
+            } else {
+                CROSS_MINOR_TICK_HALF
+            };
+            let offset = [perpendicular[0] * half, perpendicular[1] * half];
+            painter.line_segment(
+                [
+                    egui::pos2(point.x - offset[0], point.y - offset[1]),
+                    egui::pos2(point.x + offset[0], point.y + offset[1]),
+                ],
+                stroke,
+            );
+            if major {
+                let value_mm = (index as f64 * tick_step).abs();
+                let label_offset = CROSS_MAJOR_TICK_HALF + CROSS_LABEL_OFFSET;
+                let label_pos = egui::pos2(
+                    point.x + perpendicular[0] * label_offset,
+                    point.y + perpendicular[1] * label_offset,
+                );
+                painter.text(
+                    label_pos,
+                    egui::Align2::CENTER_CENTER,
+                    ruler_number(value_mm),
+                    egui::FontId::proportional(10.0),
+                    color,
+                );
+            }
+        }
+    }
+    painter.circle_filled(center_screen, if draft { 3.5 } else { 2.5 }, color);
+}
+
 fn draw_image(
     ui: &mut egui::Ui,
     view: &LoadedView,
@@ -3383,6 +3592,16 @@ fn draw_image(
                         false,
                     );
                 }
+                Measurement::CrossRuler(ruler) => {
+                    if let Some(scale) = camera.scale(
+                        f64::from(area.width()),
+                        f64::from(area.height()),
+                        width,
+                        height,
+                    ) {
+                        draw_measure_cross(&painter, &ruler, &to_screen, scale, image_clip, false);
+                    }
+                }
             }
         }
         if let Some(overlay_draft) = &overlay.draft {
@@ -3407,6 +3626,16 @@ fn draw_image(
                         overlay.density,
                         true,
                     );
+                }
+                (ToolKind::CrossRuler, ToolDraft::CrossRuler(ruler)) => {
+                    if let Some(scale) = camera.scale(
+                        f64::from(area.width()),
+                        f64::from(area.height()),
+                        width,
+                        height,
+                    ) {
+                        draw_measure_cross(&painter, &ruler, &to_screen, scale, image_clip, true);
+                    }
                 }
                 _ => {}
             }
@@ -4634,6 +4863,10 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                         parsed.push(ViewerEvent::ToolCommand(ToolCommand::Ruler));
                         continue;
                     }
+                    if effective_key == Some(egui::Key::D) && *modifiers == egui::Modifiers::NONE {
+                        parsed.push(ViewerEvent::ToolCommand(ToolCommand::CrossRuler));
+                        continue;
+                    }
                     if effective_key == Some(egui::Key::E) && *modifiers == egui::Modifiers::NONE {
                         parsed.push(ViewerEvent::ToolCommand(ToolCommand::Ellipse));
                         continue;
@@ -5561,6 +5794,7 @@ mod tests {
             measurements: MeasurementStore::default(),
             active_tool: None,
             tool_drag: None,
+            preserve_cross_scroll: false,
             ellipse_cache: HashMap::new(),
             pointer_gesture: None,
             last_middle_click: None,
@@ -10802,7 +11036,7 @@ mod tests {
         let tool = app.active_tool.expect("active tool");
         match tool.draft {
             ToolDraft::Ruler(draft) => draft,
-            ToolDraft::Ellipse(_) => panic!("expected ruler"),
+            ToolDraft::Ellipse(_) | ToolDraft::CrossRuler(_) => panic!("expected ruler"),
         }
     }
 
@@ -10810,7 +11044,7 @@ mod tests {
         let tool = app.active_tool.expect("active tool");
         match tool.draft {
             ToolDraft::Ellipse(ellipse) => ellipse,
-            ToolDraft::Ruler(_) => panic!("expected ellipse"),
+            ToolDraft::Ruler(_) | ToolDraft::CrossRuler(_) => panic!("expected ellipse"),
         }
     }
 
@@ -11940,5 +12174,432 @@ mod tests {
             settings::load_from(&settings_file),
             ViewerSettings::default()
         );
+    }
+
+    fn measurement_app_series(
+        series_frames: &[usize],
+        columns: usize,
+        rows: usize,
+        spacing: [f64; 2],
+    ) -> KddvApp {
+        let mut app = directory_app_with_series(series_frames);
+        let image =
+            kddv_native::frame::Image::new(columns, rows, spacing, vec![0.0; columns * rows])
+                .expect("valid synthetic image");
+        let (width, height) = (image.display_width(), image.display_height());
+        let ctx = egui::Context::default();
+        let frame = FrameState::from_image(image.clone());
+        let texture = ctx.load_texture(
+            "measurement-series-test-frame",
+            gray_image(&frame),
+            egui::TextureOptions::LINEAR,
+        );
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not a directory");
+        };
+        let request = directory.session.sync().expect("initial request");
+        let outcome = directory.session.handle_response(
+            DecodeResponse {
+                generation: directory.session.generation(),
+                id: request.id,
+                result: Ok(image),
+            },
+            8192,
+        );
+        assert!(matches!(outcome, ResponseOutcome::Shown { .. }));
+        directory.shown = Some(LoadedView { frame, texture });
+        app.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),
+            image_width: width,
+            image_height: height,
+        });
+        app.camera.reset_fit(width, height);
+        app.camera_key = Some(CameraKey::Series {
+            generation: app.generation,
+            series: 0,
+        });
+        app
+    }
+
+    fn complete_pending_directory_frame(app: &mut KddvApp, ctx: &egui::Context, now: Duration) {
+        let (id, generation) = match &app.state {
+            ViewState::Directory(directory) => (
+                directory
+                    .session
+                    .outstanding_id()
+                    .expect("pending directory request"),
+                directory.session.generation(),
+            ),
+            _ => panic!("not a directory"),
+        };
+        let outcome = {
+            let ViewState::Directory(directory) = &mut app.state else {
+                panic!("not a directory");
+            };
+            let image = kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 1024])
+                .expect("frame image");
+            directory.session.handle_response(
+                DecodeResponse {
+                    generation,
+                    id,
+                    result: Ok(image),
+                },
+                8192,
+            )
+        };
+        app.apply_decode_outcome(
+            ctx,
+            id,
+            outcome,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
+            now,
+        );
+    }
+
+    fn active_cross(app: &KddvApp) -> CrossRulerMeasurement {
+        let tool = app.active_tool.expect("active tool");
+        match tool.draft {
+            ToolDraft::CrossRuler(ruler) => ruler,
+            _ => panic!("expected cross ruler"),
+        }
+    }
+
+    #[test]
+    fn n09c_d_shift_d_start_distinct_tools_and_cancel_without_double_esc() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [1.0, 1.0]);
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(0), &ctx);
+        assert_eq!(
+            app.active_tool.expect("cross started").kind,
+            ToolKind::CrossRuler
+        );
+        let cross = active_cross(&app);
+        assert_eq!(cross.angle_deg, 0.0);
+        assert!(app.gestures.tool_mode());
+        assert!(app.measurements.get(key).is_empty());
+
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d], ms(1), &ctx);
+        assert_eq!(
+            app.active_tool.expect("ruler replaced").kind,
+            ToolKind::Ruler
+        );
+        assert!(app.measurements.get(key).is_empty());
+
+        app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(2), &ctx);
+        assert_eq!(
+            app.active_tool.expect("cross replaced").kind,
+            ToolKind::CrossRuler
+        );
+        app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(3), &ctx);
+        assert!(app.active_tool.is_none());
+        assert!(app.prepare_tool_overlay().draft.is_none());
+
+        app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(4), &ctx);
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+        let early = app.process_early_input(&esc, ms(5), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.active_tool.is_none());
+        assert!(matches!(app.state, ViewState::Directory(_)));
+        assert!(app.measurements.get(key).is_empty());
+    }
+
+    #[test]
+    fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [0.8, 0.6]);
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        let slice_before = requested_position(&app).slice;
+        app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(0), &ctx);
+        let initial = active_cross(&app);
+        app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
+        app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+        let moved = active_cross(&app);
+        assert!((moved.center[0] - (initial.center[0] - 1.0)).abs() < 1e-9);
+        assert_eq!(moved.center[1], initial.center[1]);
+        assert_eq!(moved.angle_deg, 0.0);
+
+        let shift_l = key_event(
+            egui::Key::L,
+            Some(egui::Key::L),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_l], ms(3), &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(4), &ctx);
+        assert_eq!(active_cross(&app).angle_deg, 1.0);
+        assert_eq!(active_cross(&app).center, moved.center);
+
+        let shift_h = key_event(
+            egui::Key::H,
+            Some(egui::Key::H),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_h], ms(5), &ctx);
+        app.process_early_input(&[release_key(egui::Key::H)], ms(6), &ctx);
+        assert_eq!(active_cross(&app).angle_deg, 0.0);
+
+        // Hold with A repeats rotation without touching slices.
+        let shift_l = key_event(
+            egui::Key::L,
+            Some(egui::Key::L),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(
+            &[press(egui::Key::A, Some(egui::Key::A)), shift_l],
+            ms(7),
+            &ctx,
+        );
+        assert_eq!(active_cross(&app).angle_deg, 1.0);
+        let due = app
+            .auto_scroll_step(ms(8))
+            .expect("rotation repeat scheduled");
+        app.auto_scroll_step(ms(8) + due);
+        assert_eq!(active_cross(&app).angle_deg, 2.0);
+        app.process_early_input(
+            &[release_key(egui::Key::L), release_key(egui::Key::A)],
+            ms(9),
+            &ctx,
+        );
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        let geometry = app.view_geometry.unwrap();
+        let center_before = app
+            .pixel_screen_pos(active_cross(&app).center, geometry)
+            .unwrap();
+        let camera_before = app.camera;
+        app.process_early_input(
+            &[
+                press(egui::Key::Z, Some(egui::Key::Z)),
+                press(egui::Key::J, Some(egui::Key::J)),
+            ],
+            ms(10),
+            &ctx,
+        );
+        assert!(app.camera.zoom() > camera_before.zoom());
+        let center_after = app
+            .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
+            .unwrap();
+        assert!(close(f64::from(center_after.x), f64::from(center_before.x)));
+        assert!(close(f64::from(center_after.y), f64::from(center_before.y)));
+        app.process_early_input(
+            &[release_key(egui::Key::J), release_key(egui::Key::Z)],
+            ms(11),
+            &ctx,
+        );
+
+        // Plain +/- also zoom about the cross center.
+        let zoom_before = app.camera.zoom();
+        let center_before = app
+            .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
+            .unwrap();
+        app.process_early_input(
+            &[press(egui::Key::Equals, Some(egui::Key::Equals))],
+            ms(12),
+            &ctx,
+        );
+        app.process_early_input(&[release_key(egui::Key::Equals)], ms(13), &ctx);
+        assert!(app.camera.zoom() > zoom_before);
+        let center_after = app
+            .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
+            .unwrap();
+        assert!(close(f64::from(center_after.x), f64::from(center_before.x)));
+        assert!(close(f64::from(center_after.y), f64::from(center_before.y)));
+
+        // RMB drag zoom keeps the same image point under the cross center.
+        let geometry = app.view_geometry.unwrap();
+        let center_before = app
+            .pixel_screen_pos(active_cross(&app).center, geometry)
+            .unwrap();
+        let pointer = geometry.area.min + egui::vec2(120.0, 140.0);
+        let camera_before = app.camera;
+        app.process_pointer_events(
+            &[
+                pointer_button(pointer, egui::PointerButton::Secondary, true),
+                pointer_moved(pointer - egui::vec2(0.0, 90.0)),
+                pointer_button(
+                    pointer - egui::vec2(0.0, 90.0),
+                    egui::PointerButton::Secondary,
+                    false,
+                ),
+            ],
+            ms(14),
+        );
+        assert!(app.camera.zoom() > camera_before.zoom());
+        let center_after = app
+            .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
+            .unwrap();
+        assert!((f64::from(center_after.x) - f64::from(center_before.x)).abs() < 0.1);
+        assert!((f64::from(center_after.y) - f64::from(center_before.y)).abs() < 0.1);
+
+        let committed = active_cross(&app);
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(15),
+            &ctx,
+        );
+        assert!(app.active_tool.is_none());
+        assert_eq!(
+            app.measurements.get(key),
+            &[Measurement::CrossRuler(committed)]
+        );
+        // Delete removes the fixed cross ruler.
+        app.process_early_input(
+            &[press(egui::Key::Delete, Some(egui::Key::Delete))],
+            ms(16),
+            &ctx,
+        );
+        assert!(app.measurements.get(key).is_empty());
+    }
+
+    #[test]
+    fn n09c_shift_jk_scroll_preserves_temp_scale_and_fixed_stays_on_own_frame() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app_series(&[3, 2], 32, 32, [1.0, 1.0]);
+        let key0 = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        let key1 = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 1,
+        };
+        app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(0), &ctx);
+        let shift_l = key_event(
+            egui::Key::L,
+            Some(egui::Key::L),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_l], ms(1), &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(3),
+            &ctx,
+        );
+        let fixed = match app.measurements.get(key0) {
+            [Measurement::CrossRuler(ruler)] => *ruler,
+            _ => panic!("fixed cross ruler on slice 0"),
+        };
+        assert_eq!(fixed.angle_deg, 1.0);
+
+        // Temporary scale that will follow Shift+J/K scrolling in one series.
+        app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(4), &ctx);
+        app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(5), &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
+        let temp = active_cross(&app);
+
+        let shift_k = key_event(
+            egui::Key::K,
+            Some(egui::Key::K),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_k], ms(7), &ctx);
+        app.process_early_input(
+            &[key_event(
+                egui::Key::K,
+                Some(egui::Key::K),
+                false,
+                egui::Modifiers::SHIFT,
+            )],
+            ms(8),
+            &ctx,
+        );
+        assert_eq!(requested_position(&app).slice, 1);
+        assert_eq!(app.active_tool.expect("temp still active").key, key0);
+        complete_pending_directory_frame(&mut app, &ctx, ms(9));
+        assert_eq!(app.current_frame_key(), Some(key1));
+        let preserved = app.active_tool.expect("temp preserved after scroll");
+        assert_eq!(preserved.key, key1);
+        assert_eq!(preserved.kind, ToolKind::CrossRuler);
+        let preserved_ruler = active_cross(&app);
+        assert_eq!(preserved_ruler.center, temp.center);
+        assert_eq!(preserved_ruler.angle_deg, temp.angle_deg);
+        assert!(app.measurements.get(key1).is_empty());
+        let overlay = app.prepare_tool_overlay();
+        assert!(overlay.fixed.is_empty());
+        assert!(overlay.draft.is_some());
+        assert!(!app.preserve_cross_scroll);
+
+        let shift_j = key_event(
+            egui::Key::J,
+            Some(egui::Key::J),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_j], ms(10), &ctx);
+        app.process_early_input(
+            &[key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::SHIFT,
+            )],
+            ms(11),
+            &ctx,
+        );
+        assert_eq!(requested_position(&app).slice, 0);
+        complete_pending_directory_frame(&mut app, &ctx, ms(12));
+        assert_eq!(app.current_frame_key(), Some(key0));
+        assert_eq!(active_cross(&app), temp);
+        assert_eq!(
+            app.measurements.get(key0),
+            &[Measurement::CrossRuler(fixed)]
+        );
+        let overlay = app.prepare_tool_overlay();
+        assert_eq!(overlay.fixed.len(), 1);
+        assert!(matches!(
+            overlay.fixed[0].measurement,
+            Measurement::CrossRuler(ruler) if ruler == fixed
+        ));
+        assert!(overlay.draft.is_some());
+
+        // Switching series cancels the temporary scale and never copies fixed
+        // measurements to the new series frame.
+        let shift_period = key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_period], ms(13), &ctx);
+        assert!(app.active_tool.is_none());
+        assert_eq!(requested_position(&app).series, 1);
+        complete_pending_directory_frame(&mut app, &ctx, ms(14));
+        assert_eq!(
+            app.current_frame_key(),
+            Some(FrameKey::Series {
+                generation: 0,
+                series: 1,
+                slice: 0,
+            })
+        );
+        assert!(app.prepare_tool_overlay().fixed.is_empty());
+        assert!(app
+            .measurements
+            .get(app.current_frame_key().unwrap())
+            .is_empty());
     }
 }

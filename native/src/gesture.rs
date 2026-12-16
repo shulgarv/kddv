@@ -72,6 +72,7 @@ pub struct GestureController {
     blocked: bool,
     a_held: bool,
     tool_mode: bool,
+    tool_slice_keys: bool,
 }
 
 impl Default for GestureController {
@@ -89,6 +90,7 @@ impl GestureController {
             blocked: false,
             a_held: false,
             tool_mode: false,
+            tool_slice_keys: false,
         }
     }
 
@@ -129,6 +131,15 @@ impl GestureController {
     pub fn set_tool_mode(&mut self, enabled: bool) {
         if self.tool_mode != enabled {
             self.tool_mode = enabled;
+            self.machine.clear_gesture();
+        }
+    }
+
+    /// In the cross-ruler tool, Shift+J/K still pages slices (as in OHIF)
+    /// while plain H/J/K/L move the scale and Shift+H/L rotate it.
+    pub fn set_tool_slice_keys(&mut self, enabled: bool) {
+        if self.tool_slice_keys != enabled {
+            self.tool_slice_keys = enabled;
             self.machine.clear_gesture();
         }
     }
@@ -239,6 +250,12 @@ impl GestureController {
                     }
                 } else if self.tool_mode {
                     match key {
+                        ViewerKey::J if shift && self.tool_slice_keys => {
+                            Some(GestureAction::Slice(-1))
+                        }
+                        ViewerKey::K if shift && self.tool_slice_keys => {
+                            Some(GestureAction::Slice(1))
+                        }
                         ViewerKey::H
                         | ViewerKey::J
                         | ViewerKey::K
