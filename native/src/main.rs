@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,7 +12,8 @@ use kddv_native::gesture::{GestureAction, GestureController, GestureInput, Viewe
 use kddv_native::help;
 use kddv_native::loader::{self, LoadingVisual};
 use kddv_native::measure::{
-    self, FrameKey, LineDraft, LineMeasurement, Measurement, MeasurementStore,
+    self, ellipse_stats, EllipseMeasurement, EllipseStats, FrameKey, LineDraft, LineMeasurement,
+    Measurement, MeasurementStore, ELLIPSE_SCALE_STEP, ELLIPSE_SIZE_STEP_MM,
 };
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
@@ -322,6 +324,40 @@ enum PointerGesture {
     ToolDrag,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ToolDragState {
+    LineEndpoint,
+    EllipseMove {
+        start_center: [f64; 2],
+        start_pixel: [f64; 2],
+    },
+    EllipseResizeWidth,
+    EllipseResizeHeight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EllipseHandle {
+    Width,
+    Height,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct EllipseCacheKey {
+    frame: FrameKey,
+    center_bits: [u64; 2],
+    radii_bits: [u64; 2],
+}
+
+impl EllipseCacheKey {
+    fn new(frame: FrameKey, ellipse: EllipseMeasurement) -> Self {
+        Self {
+            frame,
+            center_bits: [ellipse.center[0].to_bits(), ellipse.center[1].to_bits()],
+            radii_bits: [ellipse.radii_mm[0].to_bits(), ellipse.radii_mm[1].to_bits()],
+        }
+    }
+}
+
 /// Anchor of a manual W/C correction while physical W is held: the pointer
 /// position where the gesture started (or where it re-entered the image) and
 /// the actual window values at that moment.
@@ -383,11 +419,13 @@ enum ViewState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolKind {
     Ruler,
+    Ellipse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ToolDraft {
     Ruler(LineDraft),
+    Ellipse(EllipseMeasurement),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -400,12 +438,26 @@ struct ActiveTool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolCommand {
     Ruler,
+    Ellipse,
+}
+
+#[derive(Clone, Debug)]
+struct OverlayMeasurement {
+    measurement: Measurement,
+    ellipse_stats: Option<EllipseStats>,
+}
+
+#[derive(Clone, Debug)]
+struct OverlayDraft {
+    kind: ToolKind,
+    draft: ToolDraft,
+    ellipse_stats: Option<EllipseStats>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct ToolOverlay {
-    fixed: Vec<Measurement>,
-    draft: Option<(ToolKind, ToolDraft)>,
+    fixed: Vec<OverlayMeasurement>,
+    draft: Option<OverlayDraft>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,6 +784,8 @@ struct KddvApp {
     view_geometry: Option<ViewGeometry>,
     measurements: MeasurementStore,
     active_tool: Option<ActiveTool>,
+    tool_drag: Option<ToolDragState>,
+    ellipse_cache: HashMap<EllipseCacheKey, EllipseStats>,
     pointer_gesture: Option<PointerGesture>,
     last_middle_click: Option<MiddleClick>,
     gg_prefix: Option<Duration>,
@@ -800,6 +854,8 @@ impl KddvApp {
             view_geometry: None,
             measurements: MeasurementStore::default(),
             active_tool: None,
+            tool_drag: None,
+            ellipse_cache: HashMap::new(),
             pointer_gesture: None,
             last_middle_click: None,
             gg_prefix: None,
@@ -881,6 +937,7 @@ impl KddvApp {
         self.gestures.reset();
         self.gestures.set_tool_mode(false);
         self.active_tool = None;
+        self.tool_drag = None;
         self.pointer_gesture = None;
         self.last_middle_click = None;
         self.gg_prefix = None;
@@ -990,9 +1047,22 @@ impl KddvApp {
         ))
     }
 
-    fn pixel_screen_pos(&self, point: [f64; 2], geometry: ViewGeometry) -> Option<egui::Pos2> {
-        let (_, spacing, _, _) = self.current_image_meta()?;
-        let physical = measure::pixel_to_physical(point, spacing);
+    fn current_image_ref(&self) -> Option<&kddv_native::frame::Image> {
+        match &self.state {
+            ViewState::Synthetic(view) | ViewState::Image(view) => Some(view.frame.image()),
+            ViewState::Directory(directory) => {
+                directory.session.shown()?;
+                directory.shown.as_ref().map(|view| view.frame.image())
+            }
+            ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => None,
+        }
+    }
+
+    fn physical_screen_pos(
+        &self,
+        physical: [f64; 2],
+        geometry: ViewGeometry,
+    ) -> Option<egui::Pos2> {
         let local = self.camera.viewport_point_of(
             physical,
             geometry.viewport_width(),
@@ -1006,12 +1076,140 @@ impl KddvApp {
         ))
     }
 
+    fn pixel_screen_pos(&self, point: [f64; 2], geometry: ViewGeometry) -> Option<egui::Pos2> {
+        let (_, spacing, _, _) = self.current_image_meta()?;
+        let physical = measure::pixel_to_physical(point, spacing);
+        self.physical_screen_pos(physical, geometry)
+    }
+
+    fn ellipse_axis_points(ellipse: &EllipseMeasurement, spacing: [f64; 2]) -> [[f64; 2]; 4] {
+        let rx_px = ellipse.radii_mm[0] / spacing[1];
+        let ry_px = ellipse.radii_mm[1] / spacing[0];
+        [
+            [ellipse.center[0] - rx_px, ellipse.center[1]],
+            [ellipse.center[0] + rx_px, ellipse.center[1]],
+            [ellipse.center[0], ellipse.center[1] - ry_px],
+            [ellipse.center[0], ellipse.center[1] + ry_px],
+        ]
+    }
+
+    fn ellipse_handle_at(&self, pos: egui::Pos2, geometry: ViewGeometry) -> Option<EllipseHandle> {
+        let tool = self.active_tool.as_ref()?;
+        if Some(tool.key) != self.current_frame_key() {
+            return None;
+        }
+        let ToolDraft::Ellipse(ellipse) = tool.draft else {
+            return None;
+        };
+        let (_, spacing, _, _) = self.current_image_meta()?;
+        let points = Self::ellipse_axis_points(&ellipse, spacing);
+        let mut best: Option<(f32, EllipseHandle)> = None;
+        for (index, point) in points.into_iter().enumerate() {
+            let screen = self.pixel_screen_pos(point, geometry)?;
+            let distance = screen.distance(pos);
+            let handle = if index < 2 {
+                EllipseHandle::Width
+            } else {
+                EllipseHandle::Height
+            };
+            if distance <= MEASURE_HIT_RADIUS
+                && best.is_none_or(|(previous, _)| distance < previous)
+            {
+                best = Some((distance, handle));
+            }
+        }
+        best.map(|(_, handle)| handle)
+    }
+
+    /// Build the per-frame drawing data once. Ellipse statistics are cached
+    /// by frame and exact geometry, so a repaint or W/C change with unchanged
+    /// geometry never walks pixel centers again.
+    fn prepare_tool_overlay(&mut self) -> ToolOverlay {
+        let Some(frame_key) = self.current_frame_key() else {
+            self.ellipse_cache.clear();
+            return ToolOverlay::default();
+        };
+        let fixed = self.measurements.get(frame_key).to_vec();
+        let active = self
+            .active_tool
+            .filter(|tool| tool.key == frame_key)
+            .map(|tool| (tool.kind, tool.draft));
+        let mut required_geometries = Vec::new();
+        for measurement in &fixed {
+            if let Measurement::Ellipse(ellipse) = measurement {
+                required_geometries.push(*ellipse);
+            }
+        }
+        if let Some((_, ToolDraft::Ellipse(ellipse))) = active {
+            required_geometries.push(ellipse);
+        }
+        let mut required_keys = Vec::with_capacity(required_geometries.len());
+        let mut stats = Vec::with_capacity(required_geometries.len());
+        let mut missing = Vec::new();
+        {
+            let Some(image) = self.current_image_ref() else {
+                self.ellipse_cache.clear();
+                return ToolOverlay::default();
+            };
+            for ellipse in &required_geometries {
+                let cache_key = EllipseCacheKey::new(frame_key, *ellipse);
+                required_keys.push(cache_key);
+                if let Some(cached) = self.ellipse_cache.get(&cache_key) {
+                    stats.push(*cached);
+                } else {
+                    let computed = ellipse_stats(image, ellipse);
+                    stats.push(computed);
+                    missing.push((cache_key, computed));
+                }
+            }
+        }
+        for (key, value) in missing {
+            self.ellipse_cache.insert(key, value);
+        }
+        self.ellipse_cache
+            .retain(|key, _| key.frame == frame_key && required_keys.contains(key));
+        let mut stat_index = 0usize;
+        let mut fixed_overlay = Vec::with_capacity(fixed.len());
+        for measurement in fixed {
+            let ellipse_stats_value = if matches!(measurement, Measurement::Ellipse(_)) {
+                let value = stats.get(stat_index).copied();
+                stat_index += 1;
+                value
+            } else {
+                None
+            };
+            fixed_overlay.push(OverlayMeasurement {
+                measurement,
+                ellipse_stats: ellipse_stats_value,
+            });
+        }
+        let draft = active.map(|(kind, draft)| {
+            let ellipse_stats_value = if matches!(draft, ToolDraft::Ellipse(_)) {
+                let value = stats.get(stat_index).copied();
+                value
+            } else {
+                None
+            };
+            OverlayDraft {
+                kind,
+                draft,
+                ellipse_stats: ellipse_stats_value,
+            }
+        });
+        ToolOverlay {
+            fixed: fixed_overlay,
+            draft,
+        }
+    }
+
     fn draft_endpoint_at(&self, pos: egui::Pos2, geometry: ViewGeometry) -> Option<usize> {
         let tool = self.active_tool.as_ref()?;
         if Some(tool.key) != self.current_frame_key() {
             return None;
         }
-        let ToolDraft::Ruler(draft) = tool.draft;
+        let ToolDraft::Ruler(draft) = tool.draft else {
+            return None;
+        };
         let mut best: Option<(f32, usize)> = None;
         for (index, point) in [draft.line.a, draft.line.b].into_iter().enumerate() {
             let screen = self.pixel_screen_pos(point, geometry)?;
@@ -1032,8 +1230,11 @@ impl KddvApp {
         }
         let geometry = self.view_geometry?;
         let (_, spacing, _, _) = self.current_image_meta()?;
-        let ToolDraft::Ruler(draft) = tool.draft;
-        let physical = measure::pixel_to_physical(draft.line.midpoint(), spacing);
+        let point = match tool.draft {
+            ToolDraft::Ruler(draft) => draft.line.midpoint(),
+            ToolDraft::Ellipse(ellipse) => ellipse.center,
+        };
+        let physical = measure::pixel_to_physical(point, spacing);
         self.camera.viewport_point_of(
             physical,
             geometry.viewport_width(),
@@ -1059,6 +1260,13 @@ impl KddvApp {
                     return false;
                 };
                 ToolDraft::Ruler(draft)
+            }
+            ToolKind::Ellipse => {
+                let Some(ellipse) = EllipseMeasurement::centered(center, spacing, columns, rows)
+                else {
+                    return false;
+                };
+                ToolDraft::Ellipse(ellipse)
             }
         };
         let was_slice = self.gestures.is_slice_active();
@@ -1096,6 +1304,7 @@ impl KddvApp {
                 draft.switch_end();
                 true
             }
+            ToolDraft::Ellipse(_) => false,
         }
     }
 
@@ -1108,6 +1317,18 @@ impl KddvApp {
         }
         let measurement = match &tool.draft {
             ToolDraft::Ruler(draft) => draft.commit(),
+            ToolDraft::Ellipse(ellipse) => {
+                if !ellipse.is_valid() {
+                    None
+                } else if self
+                    .current_image_ref()
+                    .is_some_and(|image| ellipse_stats(image, ellipse).count > 0)
+                {
+                    Some(Measurement::Ellipse(*ellipse))
+                } else {
+                    None
+                }
+            }
         };
         let Some(measurement) = measurement else {
             return false;
@@ -1128,13 +1349,17 @@ impl KddvApp {
         self.measurements.pop(key).is_some()
     }
 
-    fn apply_tool_action(&mut self, key: ViewerKey, _shift: bool, steps: u32) -> bool {
+    fn apply_tool_action(&mut self, key: ViewerKey, shift: bool, steps: u32) -> bool {
         if !self.active_tool_on_shown_frame() {
             return false;
         }
+        let Some(tool) = self.active_tool.as_ref() else {
+            return false;
+        };
+        let kind = tool.kind;
         match key {
             ViewerKey::H | ViewerKey::J | ViewerKey::K | ViewerKey::L => {
-                let Some((_, _, columns, rows)) = self.current_image_meta() else {
+                let Some((_, spacing, columns, rows)) = self.current_image_meta() else {
                     return false;
                 };
                 let (dx, dy) = match key {
@@ -1144,18 +1369,70 @@ impl KddvApp {
                     ViewerKey::L => (1.0, 0.0),
                     _ => unreachable!(),
                 };
-                let steps = f64::from(steps);
+                let steps_f = f64::from(steps);
                 let Some(tool) = self.active_tool.as_mut() else {
                     return false;
                 };
                 match &mut tool.draft {
                     ToolDraft::Ruler(draft) => {
-                        draft.move_active(dx * steps, dy * steps, columns, rows)
+                        draft.move_active(dx * steps_f, dy * steps_f, columns, rows)
+                    }
+                    ToolDraft::Ellipse(ellipse) => {
+                        if kind == ToolKind::Ellipse && shift {
+                            match key {
+                                ViewerKey::H => ellipse.resize_width_mm(
+                                    -ELLIPSE_SIZE_STEP_MM * steps_f,
+                                    spacing,
+                                    columns,
+                                    rows,
+                                ),
+                                ViewerKey::L => ellipse.resize_width_mm(
+                                    ELLIPSE_SIZE_STEP_MM * steps_f,
+                                    spacing,
+                                    columns,
+                                    rows,
+                                ),
+                                ViewerKey::J => ellipse.resize_height_mm(
+                                    ELLIPSE_SIZE_STEP_MM * steps_f,
+                                    spacing,
+                                    columns,
+                                    rows,
+                                ),
+                                ViewerKey::K => ellipse.resize_height_mm(
+                                    -ELLIPSE_SIZE_STEP_MM * steps_f,
+                                    spacing,
+                                    columns,
+                                    rows,
+                                ),
+                                _ => false,
+                            }
+                        } else {
+                            ellipse.move_center(dx * steps_f, dy * steps_f, spacing, columns, rows)
+                        }
                     }
                 }
             }
-            ViewerKey::ZoomIn => self.zoom_camera(1, steps),
-            ViewerKey::ZoomOut => self.zoom_camera(-1, steps),
+            ViewerKey::ZoomIn | ViewerKey::ZoomOut => {
+                if kind == ToolKind::Ellipse {
+                    let direction = if key == ViewerKey::ZoomIn { 1.0 } else { -1.0 };
+                    let factor = ELLIPSE_SCALE_STEP.powf(direction * f64::from(steps));
+                    let Some((_, spacing, columns, rows)) = self.current_image_meta() else {
+                        return false;
+                    };
+                    let Some(tool) = self.active_tool.as_mut() else {
+                        return false;
+                    };
+                    match &mut tool.draft {
+                        ToolDraft::Ellipse(ellipse) => {
+                            ellipse.scale_radii(factor, spacing, columns, rows)
+                        }
+                        ToolDraft::Ruler(_) => false,
+                    }
+                } else {
+                    let direction = if key == ViewerKey::ZoomIn { 1 } else { -1 };
+                    self.zoom_camera(direction, steps)
+                }
+            }
             ViewerKey::Z | ViewerKey::A | ViewerKey::ArrowUp | ViewerKey::ArrowDown => false,
         }
     }
@@ -1184,10 +1461,13 @@ impl KddvApp {
         if !self.active_tool_on_shown_frame() {
             return false;
         }
-        let Some((_, _, columns, rows)) = self.current_image_meta() else {
+        let Some((_, spacing, columns, rows)) = self.current_image_meta() else {
             return false;
         };
         let Some(pixel) = self.pointer_pixel_clamped(pos, geometry) else {
+            return false;
+        };
+        let Some(drag) = self.tool_drag else {
             return false;
         };
         let Some(tool) = self.active_tool.as_mut() else {
@@ -1195,6 +1475,30 @@ impl KddvApp {
         };
         match &mut tool.draft {
             ToolDraft::Ruler(draft) => draft.set_active_point(pixel, columns, rows),
+            ToolDraft::Ellipse(ellipse) => match drag {
+                ToolDragState::LineEndpoint => false,
+                ToolDragState::EllipseMove {
+                    start_center,
+                    start_pixel,
+                } => {
+                    ellipse.center = start_center;
+                    ellipse.move_center(
+                        pixel[0] - start_pixel[0],
+                        pixel[1] - start_pixel[1],
+                        spacing,
+                        columns,
+                        rows,
+                    )
+                }
+                ToolDragState::EllipseResizeWidth => {
+                    let radius = (pixel[0] - ellipse.center[0]).abs() * spacing[1];
+                    ellipse.set_width_mm(radius, spacing, columns, rows)
+                }
+                ToolDragState::EllipseResizeHeight => {
+                    let radius = (pixel[1] - ellipse.center[1]).abs() * spacing[0];
+                    ellipse.set_height_mm(radius, spacing, columns, rows)
+                }
+            },
         }
     }
 
@@ -1696,6 +2000,7 @@ impl KddvApp {
         let now = self.animation_clock.elapsed();
         self.reset_scroll_abort(now);
         self.measurements.clear();
+        self.ellipse_cache.clear();
         self.manual_window = None;
         self.camera = Camera::default();
         self.camera_key = None;
@@ -1717,6 +2022,7 @@ impl KddvApp {
         let now = self.animation_clock.elapsed();
         self.reset_scroll_abort(now);
         self.measurements.clear();
+        self.ellipse_cache.clear();
         self.manual_window = None;
         self.camera = Camera::default();
         self.camera_key = None;
@@ -2074,6 +2380,7 @@ impl KddvApp {
                     self.gestures.handle(GestureInput::FocusLost, now);
                     self.gestures.set_tool_mode(false);
                     self.active_tool = None;
+                    self.tool_drag = None;
                     self.pointer_gesture = None;
                     self.last_middle_click = None;
                     self.gg_prefix = None;
@@ -2111,6 +2418,10 @@ impl KddvApp {
                     ToolCommand::Ruler => {
                         self.gg_prefix = None;
                         self.toggle_tool(ToolKind::Ruler, now);
+                    }
+                    ToolCommand::Ellipse => {
+                        self.gg_prefix = None;
+                        self.toggle_tool(ToolKind::Ellipse, now);
                     }
                 },
                 ViewerEvent::ToolSpace => {
@@ -2206,6 +2517,7 @@ impl KddvApp {
                         // Pressing W cancels any mouse gesture already begun so
                         // movement cannot zoom/pan/scroll and correct W/C at once.
                         self.pointer_gesture = None;
+                        self.tool_drag = None;
                         self.last_middle_click = None;
                         if let (Some(geometry), Some(pointer)) = (geometry, self.last_pointer_pos) {
                             let pos = egui::pos2(pointer[0] as f32, pointer[1] as f32);
@@ -2247,28 +2559,80 @@ impl KddvApp {
                     match (*button, *pressed) {
                         (egui::PointerButton::Primary, true) => {
                             if tool_active && modifiers.is_none() && geometry.area.contains(*pos) {
-                                if let Some(pixel) = self.pointer_image_pixel(*pos, geometry) {
-                                    let Some(end) = self.draft_endpoint_at(*pos, geometry) else {
-                                        let Some(tool) = self.active_tool.as_mut() else {
-                                            continue;
-                                        };
-                                        match &mut tool.draft {
-                                            ToolDraft::Ruler(draft) => {
-                                                draft.line = LineMeasurement { a: pixel, b: pixel };
-                                                draft.active_end = 1;
+                                let kind =
+                                    self.active_tool.map_or(ToolKind::Ruler, |tool| tool.kind);
+                                match kind {
+                                    ToolKind::Ruler => {
+                                        if let Some(pixel) =
+                                            self.pointer_image_pixel(*pos, geometry)
+                                        {
+                                            let Some(end) = self.draft_endpoint_at(*pos, geometry)
+                                            else {
+                                                let Some(tool) = self.active_tool.as_mut() else {
+                                                    continue;
+                                                };
+                                                match &mut tool.draft {
+                                                    ToolDraft::Ruler(draft) => {
+                                                        draft.line =
+                                                            LineMeasurement { a: pixel, b: pixel };
+                                                        draft.active_end = 1;
+                                                    }
+                                                    ToolDraft::Ellipse(_) => {}
+                                                }
+                                                self.tool_drag = Some(ToolDragState::LineEndpoint);
+                                                self.pointer_gesture =
+                                                    Some(PointerGesture::ToolDrag);
+                                                continue;
+                                            };
+                                            if let Some(tool) = self.active_tool.as_mut() {
+                                                match &mut tool.draft {
+                                                    ToolDraft::Ruler(draft) => {
+                                                        draft.active_end = end;
+                                                    }
+                                                    ToolDraft::Ellipse(_) => {}
+                                                }
                                             }
-                                        }
-                                        self.pointer_gesture = Some(PointerGesture::ToolDrag);
-                                        continue;
-                                    };
-                                    if let Some(tool) = self.active_tool.as_mut() {
-                                        match &mut tool.draft {
-                                            ToolDraft::Ruler(draft) => {
-                                                draft.active_end = end;
-                                            }
+                                            self.tool_drag = Some(ToolDragState::LineEndpoint);
+                                            self.pointer_gesture = Some(PointerGesture::ToolDrag);
                                         }
                                     }
-                                    self.pointer_gesture = Some(PointerGesture::ToolDrag);
+                                    ToolKind::Ellipse => {
+                                        let Some(pixel) = self.pointer_image_pixel(*pos, geometry)
+                                        else {
+                                            continue;
+                                        };
+                                        if let Some(handle) = self.ellipse_handle_at(*pos, geometry)
+                                        {
+                                            self.tool_drag = Some(match handle {
+                                                EllipseHandle::Width => {
+                                                    ToolDragState::EllipseResizeWidth
+                                                }
+                                                EllipseHandle::Height => {
+                                                    ToolDragState::EllipseResizeHeight
+                                                }
+                                            });
+                                            self.pointer_gesture = Some(PointerGesture::ToolDrag);
+                                            continue;
+                                        }
+                                        let Some((_, spacing, _, _)) = self.current_image_meta()
+                                        else {
+                                            continue;
+                                        };
+                                        let Some(tool) = self.active_tool.as_ref() else {
+                                            continue;
+                                        };
+                                        let ToolDraft::Ellipse(ellipse) = tool.draft else {
+                                            continue;
+                                        };
+                                        if ellipse.contains_pixel(pixel, spacing) {
+                                            self.tool_drag = Some(ToolDragState::EllipseMove {
+                                                start_center: ellipse.center,
+                                                start_pixel: pixel,
+                                            });
+                                            self.pointer_gesture = Some(PointerGesture::ToolDrag);
+                                        }
+                                        continue;
+                                    }
                                 }
                             } else if !tool_active
                                 && self.pointer_gesture.is_none()
@@ -2288,6 +2652,7 @@ impl KddvApp {
                                 Some(PointerGesture::Scroll { .. } | PointerGesture::ToolDrag)
                             ) {
                                 self.pointer_gesture = None;
+                                self.tool_drag = None;
                             }
                         }
                         (egui::PointerButton::Secondary, true) => {
@@ -2425,6 +2790,7 @@ impl KddvApp {
                 }
                 egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
                     self.pointer_gesture = None;
+                    self.tool_drag = None;
                     self.last_middle_click = None;
                     self.w_anchor = None;
                     if matches!(event, egui::Event::PointerGone) {
@@ -2580,6 +2946,8 @@ impl KddvApp {
         // manual window left from the previous study.
         self.measurements.clear();
         self.active_tool = None;
+        self.tool_drag = None;
+        self.ellipse_cache.clear();
         self.manual_window = None;
         self.reset_w_gesture();
         match target {
@@ -2793,6 +3161,70 @@ fn draw_measure_line(
     );
 }
 
+fn ellipse_label(stats: Option<EllipseStats>) -> String {
+    match stats {
+        Some(stats) if stats.count > 0 => match stats.mean {
+            Some(mean) => format!("{:.1} HU", mean),
+            None => "—".to_string(),
+        },
+        _ => "—".to_string(),
+    }
+}
+
+fn draw_measure_ellipse(
+    painter: &egui::Painter,
+    ellipse: &EllipseMeasurement,
+    spacing: [f64; 2],
+    to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
+    stats: Option<EllipseStats>,
+    draft: bool,
+) {
+    let color = if draft {
+        MEASURE_LINE_COLOR
+    } else {
+        MEASURE_FIXED_COLOR
+    };
+    let rx_px = ellipse.radii_mm[0] / spacing[1];
+    let ry_px = ellipse.radii_mm[1] / spacing[0];
+    let mut points = Vec::with_capacity(65);
+    for step in 0..=64 {
+        let angle = std::f64::consts::TAU * step as f64 / 64.0;
+        let point = [
+            ellipse.center[0] + rx_px * angle.cos(),
+            ellipse.center[1] + ry_px * angle.sin(),
+        ];
+        let Some(screen) = to_screen(point) else {
+            return;
+        };
+        points.push(screen);
+    }
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(if draft { 2.0 } else { 1.5 }, color),
+    ));
+    if draft {
+        for point in [
+            [ellipse.center[0] - rx_px, ellipse.center[1]],
+            [ellipse.center[0] + rx_px, ellipse.center[1]],
+            [ellipse.center[0], ellipse.center[1] - ry_px],
+            [ellipse.center[0], ellipse.center[1] + ry_px],
+        ] {
+            if let Some(screen) = to_screen(point) {
+                painter.circle_filled(screen, MEASURE_MARKER_RADIUS, MEASURE_ACTIVE_COLOR);
+            }
+        }
+    }
+    if let Some(center) = to_screen(ellipse.center) {
+        painter.text(
+            center + egui::vec2(8.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            ellipse_label(stats),
+            egui::FontId::proportional(12.0),
+            color,
+        );
+    }
+}
+
 fn draw_image(
     ui: &mut egui::Ui,
     view: &LoadedView,
@@ -2877,15 +3309,25 @@ fn draw_image(
                 area.min.y + local[1] as f32,
             ))
         };
-        for measurement in &overlay.fixed {
-            match measurement {
+        for overlay_measurement in &overlay.fixed {
+            match overlay_measurement.measurement {
                 Measurement::Line(line) => {
-                    draw_measure_line(&painter, line, spacing, &to_screen, None, false);
+                    draw_measure_line(&painter, &line, spacing, &to_screen, None, false);
+                }
+                Measurement::Ellipse(ellipse) => {
+                    draw_measure_ellipse(
+                        &painter,
+                        &ellipse,
+                        spacing,
+                        &to_screen,
+                        overlay_measurement.ellipse_stats,
+                        false,
+                    );
                 }
             }
         }
-        if let Some((kind, draft)) = overlay.draft {
-            match (kind, draft) {
+        if let Some(overlay_draft) = &overlay.draft {
+            match (overlay_draft.kind, overlay_draft.draft) {
                 (ToolKind::Ruler, ToolDraft::Ruler(draft)) => {
                     draw_measure_line(
                         &painter,
@@ -2896,6 +3338,17 @@ fn draw_image(
                         true,
                     );
                 }
+                (ToolKind::Ellipse, ToolDraft::Ellipse(ellipse)) => {
+                    draw_measure_ellipse(
+                        &painter,
+                        &ellipse,
+                        spacing,
+                        &to_screen,
+                        overlay_draft.ellipse_stats,
+                        true,
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -4100,6 +4553,10 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                         parsed.push(ViewerEvent::ToolCommand(ToolCommand::Ruler));
                         continue;
                     }
+                    if effective_key == Some(egui::Key::E) && *modifiers == egui::Modifiers::NONE {
+                        parsed.push(ViewerEvent::ToolCommand(ToolCommand::Ellipse));
+                        continue;
+                    }
                     if *modifiers == egui::Modifiers::NONE {
                         if effective_key == Some(egui::Key::Space) {
                             parsed.push(ViewerEvent::ToolSpace);
@@ -4234,16 +4691,7 @@ impl eframe::App for KddvApp {
         };
 
         let window_display = self.current_window_display();
-        let overlay = ToolOverlay {
-            fixed: self
-                .current_frame_key()
-                .map(|key| self.measurements.get(key).to_vec())
-                .unwrap_or_default(),
-            draft: self
-                .active_tool
-                .filter(|tool| Some(tool.key) == self.current_frame_key())
-                .map(|tool| (tool.kind, tool.draft)),
-        };
+        let overlay = self.prepare_tool_overlay();
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
         let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
@@ -5030,6 +5478,8 @@ mod tests {
             view_geometry: None,
             measurements: MeasurementStore::default(),
             active_tool: None,
+            tool_drag: None,
+            ellipse_cache: HashMap::new(),
             pointer_gesture: None,
             last_middle_click: None,
             gg_prefix: None,
@@ -10266,8 +10716,18 @@ mod tests {
 
     fn active_ruler(app: &KddvApp) -> LineDraft {
         let tool = app.active_tool.expect("active tool");
-        let ToolDraft::Ruler(draft) = tool.draft;
-        draft
+        match tool.draft {
+            ToolDraft::Ruler(draft) => draft,
+            ToolDraft::Ellipse(_) => panic!("expected ruler"),
+        }
+    }
+
+    fn active_ellipse(app: &KddvApp) -> EllipseMeasurement {
+        let tool = app.active_tool.expect("active tool");
+        match tool.draft {
+            ToolDraft::Ellipse(ellipse) => ellipse,
+            ToolDraft::Ruler(_) => panic!("expected ellipse"),
+        }
     }
 
     fn release_key(key: egui::Key) -> egui::Event {
@@ -10744,5 +11204,358 @@ mod tests {
         assert_eq!(active_ruler(&app).line.midpoint(), draft.line.midpoint());
         assert_eq!(active_ruler(&app).line.b, draft.line.b);
         assert_eq!(before.a, active_ruler(&app).line.a);
+    }
+
+    #[test]
+    fn n09b_ellipse_starts_keyboard_moves_resizes_scales_and_commits() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [1.0, 2.0]);
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        let slice_before = requested_position(&app).slice;
+        app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+        let tool = app.active_tool.expect("ellipse started");
+        assert_eq!(tool.kind, ToolKind::Ellipse);
+        let initial = active_ellipse(&app);
+        assert!((initial.radii_mm[0] - initial.radii_mm[1]).abs() < 1e-12);
+        assert!(initial.radii_mm[0] * 2.0 <= 10.0 + 1e-9);
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        let center0 = initial.center;
+        app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
+        app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+        let moved = active_ellipse(&app);
+        assert!((moved.center[0] - (center0[0] - 1.0)).abs() < 1e-9);
+        assert_eq!(moved.center[1], center0[1]);
+        assert_eq!(moved.radii_mm, initial.radii_mm);
+
+        let shift_h = key_event(
+            egui::Key::H,
+            Some(egui::Key::H),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_h], ms(3), &ctx);
+        app.process_early_input(&[release_key(egui::Key::H)], ms(4), &ctx);
+        let narrower = active_ellipse(&app);
+        assert!(narrower.radii_mm[0] < moved.radii_mm[0]);
+        assert_eq!(narrower.radii_mm[1], moved.radii_mm[1]);
+
+        let shift_l = key_event(
+            egui::Key::L,
+            Some(egui::Key::L),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_l], ms(5), &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
+        let wider = active_ellipse(&app);
+        assert!(wider.radii_mm[0] > narrower.radii_mm[0]);
+        assert_eq!(wider.radii_mm[1], narrower.radii_mm[1]);
+
+        let shift_j = key_event(
+            egui::Key::J,
+            Some(egui::Key::J),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_j], ms(7), &ctx);
+        app.process_early_input(&[release_key(egui::Key::J)], ms(8), &ctx);
+        let taller = active_ellipse(&app);
+        assert!(taller.radii_mm[1] > wider.radii_mm[1]);
+        assert_eq!(taller.radii_mm[0], wider.radii_mm[0]);
+
+        let shift_k = key_event(
+            egui::Key::K,
+            Some(egui::Key::K),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_k], ms(9), &ctx);
+        app.process_early_input(&[release_key(egui::Key::K)], ms(10), &ctx);
+        let shorter = active_ellipse(&app);
+        assert!(shorter.radii_mm[1] < taller.radii_mm[1]);
+        assert_eq!(shorter.radii_mm[0], taller.radii_mm[0]);
+
+        // Plain +/- scale the ellipse, not the camera; Z+J zooms around its center.
+        let camera_before = app.camera;
+        app.process_early_input(
+            &[press(egui::Key::Equals, Some(egui::Key::Equals))],
+            ms(11),
+            &ctx,
+        );
+        app.process_early_input(&[release_key(egui::Key::Equals)], ms(12), &ctx);
+        let plus = active_ellipse(&app);
+        assert!(
+            (plus.radii_mm[0] / plus.radii_mm[1] - shorter.radii_mm[0] / shorter.radii_mm[1]).abs()
+                < 1e-9
+        );
+        assert!(plus.radii_mm[0] > shorter.radii_mm[0]);
+        assert_eq!(app.camera, camera_before);
+
+        app.process_early_input(
+            &[press(egui::Key::Minus, Some(egui::Key::Minus))],
+            ms(13),
+            &ctx,
+        );
+        app.process_early_input(&[release_key(egui::Key::Minus)], ms(14), &ctx);
+        let minus = active_ellipse(&app);
+        assert!(minus.radii_mm[0] < plus.radii_mm[0]);
+        assert_eq!(app.camera, camera_before);
+
+        let geometry = app.view_geometry.unwrap();
+        let center_screen = app.pixel_screen_pos(minus.center, geometry).unwrap();
+        app.process_early_input(
+            &[
+                press(egui::Key::Z, Some(egui::Key::Z)),
+                press(egui::Key::J, Some(egui::Key::J)),
+            ],
+            ms(15),
+            &ctx,
+        );
+        assert!(app.camera.zoom() > camera_before.zoom());
+        let after_zoom_screen = app
+            .pixel_screen_pos(active_ellipse(&app).center, app.view_geometry.unwrap())
+            .unwrap();
+        assert!(close(
+            f64::from(after_zoom_screen.x),
+            f64::from(center_screen.x)
+        ));
+        assert!(close(
+            f64::from(after_zoom_screen.y),
+            f64::from(center_screen.y)
+        ));
+        app.process_early_input(
+            &[release_key(egui::Key::J), release_key(egui::Key::Z)],
+            ms(16),
+            &ctx,
+        );
+        assert_eq!(active_ellipse(&app), minus);
+
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(17),
+            &ctx,
+        );
+        assert!(app.active_tool.is_none());
+        let fixed = app.measurements.get(key);
+        assert_eq!(fixed.len(), 1);
+        assert_eq!(fixed[0], Measurement::Ellipse(minus));
+        let zoom_after_commit = app.camera.zoom();
+        app.process_early_input(
+            &[press(egui::Key::Equals, Some(egui::Key::Equals))],
+            ms(18),
+            &ctx,
+        );
+        assert!(app.camera.zoom() > zoom_after_commit);
+        assert!(close(
+            f64::from(app.camera.zoom()),
+            zoom_after_commit / 0.98
+        ));
+    }
+
+    #[test]
+    fn n09b_empty_ellipse_is_shown_as_dash_and_not_committed() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [1.0, 1.0]);
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+        if let Some(tool) = app.active_tool.as_mut() {
+            tool.draft =
+                ToolDraft::Ellipse(EllipseMeasurement::new([10.5, 10.5], [0.1, 0.1]).unwrap());
+        }
+        let overlay = app.prepare_tool_overlay();
+        let draft = overlay.draft.expect("draft overlay");
+        assert_eq!(draft.ellipse_stats, Some(EllipseStats::EMPTY));
+        assert_eq!(ellipse_label(draft.ellipse_stats), "—");
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(1),
+            &ctx,
+        );
+        assert!(app.active_tool.is_some());
+        assert!(app.measurements.get(key).is_empty());
+
+        if let Some(tool) = app.active_tool.as_mut() {
+            tool.draft =
+                ToolDraft::Ellipse(EllipseMeasurement::new([10.0, 10.0], [1.0, 1.0]).unwrap());
+        }
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(2),
+            &ctx,
+        );
+        assert!(app.active_tool.is_none());
+        assert_eq!(app.measurements.get(key).len(), 1);
+    }
+
+    #[test]
+    fn n09b_mouse_moves_inside_resizes_markers_and_never_commits_or_slices() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [1.0, 1.0]);
+        let slice_before = requested_position(&app).slice;
+        app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+        let geometry = app.view_geometry.unwrap();
+        let initial = active_ellipse(&app);
+        let center_screen = app.pixel_screen_pos(initial.center, geometry).unwrap();
+        let target_pixel = [initial.center[0] + 4.0, initial.center[1] + 3.0];
+        let target_screen = app.pixel_screen_pos(target_pixel, geometry).unwrap();
+        app.process_pointer_events(
+            &[
+                pointer_button(center_screen, egui::PointerButton::Primary, true),
+                pointer_moved(target_screen),
+                pointer_button(target_screen, egui::PointerButton::Primary, false),
+            ],
+            ms(1),
+        );
+        let moved = active_ellipse(&app);
+        assert!((moved.center[0] - target_pixel[0]).abs() < 0.01);
+        assert!((moved.center[1] - target_pixel[1]).abs() < 0.01);
+        assert_eq!(moved.radii_mm, initial.radii_mm);
+        assert!(app.tool_drag.is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert!(app
+            .measurements
+            .get(FrameKey::Series {
+                generation: 0,
+                series: 0,
+                slice: 0
+            })
+            .is_empty());
+
+        // Drag the right-axis marker: width grows, height stays.
+        let right_pixel = [moved.center[0] + moved.radii_mm[0], moved.center[1]];
+        let right_screen = app.pixel_screen_pos(right_pixel, geometry).unwrap();
+        let wider_pixel = [right_pixel[0] + 3.0, right_pixel[1]];
+        let wider_screen = app.pixel_screen_pos(wider_pixel, geometry).unwrap();
+        app.process_pointer_events(
+            &[
+                pointer_button(right_screen, egui::PointerButton::Primary, true),
+                pointer_moved(wider_screen),
+                pointer_button(wider_screen, egui::PointerButton::Primary, false),
+            ],
+            ms(2),
+        );
+        let wider = active_ellipse(&app);
+        assert!(wider.radii_mm[0] > moved.radii_mm[0] + 2.0);
+        assert!((wider.radii_mm[1] - moved.radii_mm[1]).abs() < 1e-9);
+        assert!(app
+            .measurements
+            .get(FrameKey::Series {
+                generation: 0,
+                series: 0,
+                slice: 0
+            })
+            .is_empty());
+
+        // Drag the top-axis marker: height grows, width stays.
+        let top_pixel = [wider.center[0], wider.center[1] - wider.radii_mm[1]];
+        let top_screen = app.pixel_screen_pos(top_pixel, geometry).unwrap();
+        let taller_pixel = [top_pixel[0], top_pixel[1] - 2.0];
+        let taller_screen = app.pixel_screen_pos(taller_pixel, geometry).unwrap();
+        app.process_pointer_events(
+            &[
+                pointer_button(top_screen, egui::PointerButton::Primary, true),
+                pointer_moved(taller_screen),
+                pointer_button(taller_screen, egui::PointerButton::Primary, false),
+            ],
+            ms(3),
+        );
+        let taller = active_ellipse(&app);
+        assert!(taller.radii_mm[1] > wider.radii_mm[1] + 1.0);
+        assert!((taller.radii_mm[0] - wider.radii_mm[0]).abs() < 1e-9);
+
+        // LMB outside the ellipse in tool mode neither moves it nor starts scrolling.
+        let corner = geometry.area.min + egui::vec2(2.0, 2.0);
+        app.process_pointer_events(
+            &[pointer_button(corner, egui::PointerButton::Primary, true)],
+            ms(4),
+        );
+        assert!(app.pointer_gesture.is_none());
+        assert_eq!(requested_position(&app).slice, slice_before);
+        assert_eq!(active_ellipse(&app), taller);
+    }
+
+    #[test]
+    fn n09b_stats_cache_is_stable_across_repaints_and_wc_and_updates_on_geometry() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [1.0, 1.0]);
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(1),
+            &ctx,
+        );
+        let overlay1 = app.prepare_tool_overlay();
+        assert_eq!(overlay1.fixed.len(), 1);
+        let stats1 = overlay1.fixed[0]
+            .ellipse_stats
+            .expect("fixed ellipse stats");
+        assert!(stats1.count > 0);
+        let cache_len = app.ellipse_cache.len();
+        let overlay2 = app.prepare_tool_overlay();
+        assert_eq!(overlay2.fixed[0].ellipse_stats, Some(stats1));
+        assert_eq!(app.ellipse_cache.len(), cache_len);
+
+        app.set_window_slot(WindowSlot::Two);
+        let overlay3 = app.prepare_tool_overlay();
+        assert_eq!(overlay3.fixed[0].ellipse_stats, Some(stats1));
+        assert_eq!(app.ellipse_cache.len(), cache_len);
+
+        // Start an ellipse next to the fixed one; changing its geometry adds a
+        // new cache entry, and a repeated prepare reuses it.
+        app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(2), &ctx);
+        app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(3), &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(4), &ctx);
+        let overlay4 = app.prepare_tool_overlay();
+        assert!(overlay4.draft.is_some());
+        let after_move_len = app.ellipse_cache.len();
+        assert_eq!(after_move_len, 2);
+        let draft_stats = overlay4.draft.as_ref().unwrap().ellipse_stats;
+        app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(5), &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
+        let before_new = app.ellipse_cache.len();
+        let overlay5 = app.prepare_tool_overlay();
+        assert_eq!(app.ellipse_cache.len(), before_new);
+        assert_eq!(overlay5.draft.as_ref().unwrap().ellipse_stats, draft_stats);
+        // Mixed measurements are stored in one list; Delete removes the last.
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(7),
+            &ctx,
+        );
+        assert_eq!(app.measurements.get(key).len(), 2);
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d], ms(8), &ctx);
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(9),
+            &ctx,
+        );
+        assert_eq!(app.measurements.get(key).len(), 3);
+        let delete = [press(egui::Key::Delete, Some(egui::Key::Delete))];
+        app.process_early_input(&delete, ms(10), &ctx);
+        assert_eq!(app.measurements.get(key).len(), 2);
+        assert!(matches!(
+            app.measurements.get(key)[1],
+            Measurement::Ellipse(_)
+        ));
     }
 }

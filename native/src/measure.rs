@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use crate::frame::Image;
+
 /// Continuous position in image pixel-centre coordinates.
 pub type PixelPoint = [f64; 2];
 
@@ -55,16 +57,375 @@ impl LineMeasurement {
     }
 }
 
+/// Axis-aligned ellipse with the center in pixel-centre coordinates and
+/// semi-axes in physical millimetres. The physical axes are independent of
+/// the pixel spacing, so a circle stays round on non-square pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EllipseMeasurement {
+    pub center: PixelPoint,
+    pub radii_mm: [f64; 2],
+}
+
+/// Smallest positive semi-axis after interactive resizing.
+pub const ELLIPSE_MIN_RADIUS_MM: f64 = 0.05;
+/// Proportional `+`/`-` scale step for both semi-axes.
+pub const ELLIPSE_SCALE_STEP: f64 = 1.1;
+/// One-pixel style `Shift+H/J/K/L` semi-axis step in millimetres.
+pub const ELLIPSE_SIZE_STEP_MM: f64 = 1.0;
+
+impl EllipseMeasurement {
+    pub fn new(center: PixelPoint, radii_mm: [f64; 2]) -> Option<Self> {
+        if center.iter().all(|value| value.is_finite())
+            && radii_mm[0].is_finite()
+            && radii_mm[0] > 0.0
+            && radii_mm[1].is_finite()
+            && radii_mm[1] > 0.0
+        {
+            Some(Self { center, radii_mm })
+        } else {
+            None
+        }
+    }
+
+    /// Start a physical circle of diameter 10 mm or less, clamped so it fits
+    /// entirely inside the image around the requested visible center.
+    pub fn centered(
+        center: PixelPoint,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> Option<Self> {
+        if columns == 0
+            || rows == 0
+            || !spacing[0].is_finite()
+            || !spacing[1].is_finite()
+            || !center.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        let half_width = columns as f64 * spacing[1] * 0.5;
+        let half_height = rows as f64 * spacing[0] * 0.5;
+        let radius_mm = 5.0_f64.min(half_width).min(half_height);
+        if !(radius_mm > 0.0) {
+            return None;
+        }
+        let rx_px = radius_mm / spacing[1];
+        let ry_px = radius_mm / spacing[0];
+        let min_x = -0.5 + rx_px;
+        let max_x = columns as f64 - 0.5 - rx_px;
+        let min_y = -0.5 + ry_px;
+        let max_y = rows as f64 - 0.5 - ry_px;
+        let (cx, cy) = if min_x <= max_x && min_y <= max_y {
+            (center[0].clamp(min_x, max_x), center[1].clamp(min_y, max_y))
+        } else {
+            (columns as f64 * 0.5 - 0.5, rows as f64 * 0.5 - 0.5)
+        };
+        Self::new([cx, cy], [radius_mm, radius_mm])
+    }
+
+    pub fn area_mm2(&self) -> f64 {
+        std::f64::consts::PI * self.radii_mm[0] * self.radii_mm[1]
+    }
+
+    /// Pixel-center point lies inside or on the physical ellipse boundary.
+    pub fn contains_pixel(&self, point: PixelPoint, spacing: [f64; 2]) -> bool {
+        let dx = (point[0] - self.center[0]) * spacing[1] / self.radii_mm[0];
+        let dy = (point[1] - self.center[1]) * spacing[0] / self.radii_mm[1];
+        dx.is_finite()
+            && dy.is_finite()
+            && self.radii_mm[0] > 0.0
+            && self.radii_mm[1] > 0.0
+            && dx * dx + dy * dy <= 1.0
+    }
+
+    fn max_radius_pixels(center: PixelPoint, columns: usize, rows: usize) -> [f64; 2] {
+        let max_x = (center[0] + 0.5)
+            .min(columns as f64 - 0.5 - center[0])
+            .max(0.0);
+        let max_y = (center[1] + 0.5)
+            .min(rows as f64 - 0.5 - center[1])
+            .max(0.0);
+        [max_x, max_y]
+    }
+
+    fn center_bounds(
+        radii_mm: [f64; 2],
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> (f64, f64, f64, f64) {
+        let rx_px = radii_mm[0] / spacing[1];
+        let ry_px = radii_mm[1] / spacing[0];
+        (
+            -0.5 + rx_px,
+            columns as f64 - 0.5 - rx_px,
+            -0.5 + ry_px,
+            rows as f64 - 0.5 - ry_px,
+        )
+    }
+
+    pub fn move_center(
+        &mut self,
+        dx_pixels: f64,
+        dy_pixels: f64,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if !dx_pixels.is_finite()
+            || !dy_pixels.is_finite()
+            || columns == 0
+            || rows == 0
+            || !(self.radii_mm[0] > 0.0)
+            || !(self.radii_mm[1] > 0.0)
+        {
+            return false;
+        }
+        let (min_x, max_x, min_y, max_y) =
+            Self::center_bounds(self.radii_mm, spacing, columns, rows);
+        if min_x > max_x || min_y > max_y {
+            return false;
+        }
+        let before = self.center;
+        self.center = [
+            (before[0] + dx_pixels).clamp(min_x, max_x),
+            (before[1] + dy_pixels).clamp(min_y, max_y),
+        ];
+        self.center != before
+    }
+
+    fn clamp_width(
+        &mut self,
+        requested_mm: f64,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        let max_radius_px = Self::max_radius_pixels(self.center, columns, rows)[0];
+        let max_mm = max_radius_px * spacing[1];
+        if !(max_mm > 0.0) {
+            return false;
+        }
+        let min_mm = ELLIPSE_MIN_RADIUS_MM.min(max_mm);
+        let new_radius = requested_mm.clamp(min_mm, max_mm);
+        if (new_radius - self.radii_mm[0]).abs() <= f64::EPSILON {
+            return false;
+        }
+        self.radii_mm[0] = new_radius;
+        true
+    }
+
+    fn clamp_height(
+        &mut self,
+        requested_mm: f64,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        let max_radius_px = Self::max_radius_pixels(self.center, columns, rows)[1];
+        let max_mm = max_radius_px * spacing[0];
+        if !(max_mm > 0.0) {
+            return false;
+        }
+        let min_mm = ELLIPSE_MIN_RADIUS_MM.min(max_mm);
+        let new_radius = requested_mm.clamp(min_mm, max_mm);
+        if (new_radius - self.radii_mm[1]).abs() <= f64::EPSILON {
+            return false;
+        }
+        self.radii_mm[1] = new_radius;
+        true
+    }
+
+    pub fn resize_width_mm(
+        &mut self,
+        delta_mm: f64,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if !delta_mm.is_finite() {
+            return false;
+        }
+        self.clamp_width(self.radii_mm[0] + delta_mm, spacing, columns, rows)
+    }
+
+    pub fn resize_height_mm(
+        &mut self,
+        delta_mm: f64,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if !delta_mm.is_finite() {
+            return false;
+        }
+        self.clamp_height(self.radii_mm[1] + delta_mm, spacing, columns, rows)
+    }
+
+    pub fn set_width_mm(
+        &mut self,
+        radius_mm: f64,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if !radius_mm.is_finite() {
+            return false;
+        }
+        self.clamp_width(radius_mm, spacing, columns, rows)
+    }
+
+    pub fn set_height_mm(
+        &mut self,
+        radius_mm: f64,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if !radius_mm.is_finite() {
+            return false;
+        }
+        self.clamp_height(radius_mm, spacing, columns, rows)
+    }
+
+    /// Multiply both semi-axes by `factor`, keeping their ratio and the
+    /// ellipse inside the image around its unchanged center.
+    pub fn scale_radii(
+        &mut self,
+        factor: f64,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() <= f64::EPSILON {
+            return false;
+        }
+        let max_pixels = Self::max_radius_pixels(self.center, columns, rows);
+        let max_rx = max_pixels[0] * spacing[1];
+        let max_ry = max_pixels[1] * spacing[0];
+        if !(max_rx > 0.0) || !(max_ry > 0.0) {
+            return false;
+        }
+        let rx = self.radii_mm[0];
+        let ry = self.radii_mm[1];
+        let factor = if factor > 1.0 {
+            let max_factor = (max_rx / rx).min(max_ry / ry);
+            if max_factor <= 1.0 + f64::EPSILON {
+                return false;
+            }
+            factor.min(max_factor)
+        } else {
+            let min_factor = (ELLIPSE_MIN_RADIUS_MM / rx).max(ELLIPSE_MIN_RADIUS_MM / ry);
+            if min_factor >= 1.0 - f64::EPSILON {
+                return false;
+            }
+            factor.max(min_factor)
+        };
+        let new_rx = rx * factor;
+        let new_ry = ry * factor;
+        if !(new_rx > 0.0) || !(new_ry > 0.0) {
+            return false;
+        }
+        let changed = (new_rx - rx).abs() > f64::EPSILON || (new_ry - ry).abs() > f64::EPSILON;
+        if changed {
+            self.radii_mm = [new_rx, new_ry];
+        }
+        changed
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.center.iter().all(|value| value.is_finite())
+            && self.radii_mm[0].is_finite()
+            && self.radii_mm[0] > 0.0
+            && self.radii_mm[1].is_finite()
+            && self.radii_mm[1] > 0.0
+    }
+}
+
+/// Pixel-center statistics of one ellipse on one image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EllipseStats {
+    pub count: usize,
+    pub mean: Option<f64>,
+}
+
+impl EllipseStats {
+    pub const EMPTY: Self = Self {
+        count: 0,
+        mean: None,
+    };
+}
+
+/// Iterate only the bounding rectangle and test pixel centers in physical
+/// millimetre coordinates. Uses cached HU from `Image`; W/C is never read.
+pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStats {
+    if !ellipse.is_valid() {
+        return EllipseStats::EMPTY;
+    }
+    let spacing = image.pixel_spacing();
+    let columns = image.columns();
+    let rows = image.rows();
+    if columns == 0 || rows == 0 {
+        return EllipseStats::EMPTY;
+    }
+    let rx_px = ellipse.radii_mm[0] / spacing[1];
+    let ry_px = ellipse.radii_mm[1] / spacing[0];
+    if !rx_px.is_finite() || !ry_px.is_finite() || rx_px <= 0.0 || ry_px <= 0.0 {
+        return EllipseStats::EMPTY;
+    }
+    let x_low = ellipse.center[0] - rx_px;
+    let x_high = ellipse.center[0] + rx_px;
+    let y_low = ellipse.center[1] - ry_px;
+    let y_high = ellipse.center[1] + ry_px;
+    if x_high < 0.0 || y_high < 0.0 || x_low > (columns - 1) as f64 || y_low > (rows - 1) as f64 {
+        return EllipseStats::EMPTY;
+    }
+    let min_x = x_low.ceil().max(0.0) as usize;
+    let max_x = (x_high.floor().min((columns - 1) as f64)).max(0.0) as usize;
+    let min_y = y_low.ceil().max(0.0) as usize;
+    let max_y = (y_high.floor().min((rows - 1) as f64)).max(0.0) as usize;
+    if min_x > max_x || min_y > max_y {
+        return EllipseStats::EMPTY;
+    }
+    let hu = image.hu();
+    let mut count = 0usize;
+    let mut sum = 0.0_f64;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let point = [x as f64, y as f64];
+            if ellipse.contains_pixel(point, spacing) {
+                let index = y * columns + x;
+                if let Some(&value) = hu.get(index) {
+                    if value.is_finite() {
+                        count += 1;
+                        sum += value;
+                    }
+                }
+            }
+        }
+    }
+    if count == 0 {
+        EllipseStats::EMPTY
+    } else {
+        EllipseStats {
+            count,
+            mean: Some(sum / count as f64),
+        }
+    }
+}
+
 /// Measurement fixed on a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Measurement {
     Line(LineMeasurement),
+    Ellipse(EllipseMeasurement),
 }
 
 impl Measurement {
     pub fn is_non_degenerate(&self) -> bool {
         match self {
             Self::Line(line) => line.is_non_degenerate(),
+            Self::Ellipse(ellipse) => ellipse.is_valid(),
         }
     }
 }
@@ -342,5 +703,100 @@ mod tests {
         assert_eq!(store.pop(key), Some(first));
         assert!(store.pop(key).is_none());
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn ellipse_stats_known_values_center_and_five_pixels() {
+        let image = Image::new(3, 3, [1.0, 1.0], (0..9).map(f64::from).collect()).unwrap();
+        let ellipse = EllipseMeasurement::new([1.0, 1.0], [1.0, 1.0]).unwrap();
+        let stats = ellipse_stats(&image, &ellipse);
+        assert_eq!(stats.count, 5);
+        assert!((stats.mean.unwrap() - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ellipse_stats_offset_nonuniform_fractional_negative_and_single_pixel() {
+        let values = [
+            -5.5, -4.0, 0.25, 9.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ];
+        let image = Image::new(4, 4, [1.0, 0.5], values.to_vec()).unwrap();
+        // Physical radius 1 mm: two pixels horizontally, one vertically.
+        let ellipse = EllipseMeasurement::new([1.0, 1.0], [1.0, 1.0]).unwrap();
+        let stats = ellipse_stats(&image, &ellipse);
+        assert_eq!(stats.count, 6);
+        let expected = (values[1 * 4]
+            + values[1 * 4 + 1]
+            + values[1 * 4 + 2]
+            + values[1 * 4 + 3]
+            + values[0 * 4 + 1]
+            + values[2 * 4 + 1]) as f64
+            / 6.0;
+        assert!((stats.mean.unwrap() - expected).abs() < 1e-12);
+
+        let only = EllipseMeasurement::new([2.0, 2.0], [0.2, 0.2]).unwrap();
+        let single = ellipse_stats(&image, &only);
+        assert_eq!(single.count, 1);
+        assert_eq!(single.mean, Some(values[2 * 4 + 2]));
+    }
+
+    #[test]
+    fn ellipse_stats_edge_empty_and_wc_independent() {
+        let image = Image::new(3, 3, [1.0, 1.0], vec![1.0; 9]).unwrap();
+        let at_edge = EllipseMeasurement::new([0.0, 1.0], [0.5, 0.5]).unwrap();
+        assert_eq!(ellipse_stats(&image, &at_edge).count, 1);
+        let empty = EllipseMeasurement::new([1.5, 1.5], [0.1, 0.1]).unwrap();
+        let stats = ellipse_stats(&image, &empty);
+        assert_eq!(stats.count, 0);
+        assert_eq!(stats.mean, None);
+        let first = ellipse_stats(&image, &at_edge);
+        assert_eq!(first, ellipse_stats(&image, &at_edge));
+    }
+
+    #[test]
+    fn ellipse_stats_do_not_depend_on_window_or_rendered_pixels() {
+        use crate::frame::{FrameState, WindowSlot, WindowValues};
+        let image = Image::new(
+            3,
+            3,
+            [1.0, 1.0],
+            vec![-20.0, 0.0, 40.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        )
+        .unwrap();
+        let ellipse = EllipseMeasurement::new([1.0, 1.0], [1.0, 1.0]).unwrap();
+        let baseline = ellipse_stats(&image, &ellipse);
+        let mut frame = FrameState::from_image(image.clone());
+        for values in [
+            WindowValues::new(400, 40).unwrap(),
+            WindowValues::new(1, -1000).unwrap(),
+            WindowValues::new(32000, 32000).unwrap(),
+        ] {
+            let _ = frame.set_preset(WindowSlot::Two, values);
+            assert_eq!(ellipse_stats(frame.image(), &ellipse), baseline);
+        }
+    }
+
+    #[test]
+    fn ellipse_geometry_keeps_circle_physical_and_bounds_center_and_sizes() {
+        let mut ellipse = EllipseMeasurement::centered([10.0, 10.0], [1.0, 0.5], 40, 40).unwrap();
+        assert_eq!(ellipse.radii_mm, [5.0, 5.0]);
+        // Move to far edge: full ellipse remains inside the image.
+        for _ in 0..100 {
+            ellipse.move_center(10.0, 10.0, [1.0, 0.5], 40, 40);
+        }
+        assert!(ellipse.center[0] + ellipse.radii_mm[0] / 0.5 <= 40.0);
+        assert!(ellipse.center[1] + ellipse.radii_mm[1] / 1.0 <= 40.0);
+        let mut scaled = EllipseMeasurement::new([20.0, 20.0], [2.0, 3.0]).unwrap();
+        assert!(scaled.scale_radii(1.1, [1.0, 1.0], 64, 64));
+        assert!((scaled.radii_mm[0] - 2.2).abs() < 1e-9);
+        assert!((scaled.radii_mm[1] - 3.3).abs() < 1e-9);
+        assert!(scaled.resize_width_mm(-1.0, [1.0, 1.0], 64, 64));
+        assert!((scaled.radii_mm[0] - 1.2).abs() < 1e-9);
+        assert!((scaled.radii_mm[1] - 3.3).abs() < 1e-9);
+        assert!(scaled.resize_height_mm(1.0, [1.0, 1.0], 64, 64));
+        assert!((scaled.radii_mm[1] - 4.3).abs() < 1e-9);
+        // At the boundary growing stops instead of leaving the image.
+        let mut edge = EllipseMeasurement::new([0.5, 4.5], [1.0, 0.5]).unwrap();
+        assert!(!edge.resize_width_mm(10.0, [1.0, 1.0], 10, 10));
+        assert!(edge.radii_mm[0] > 0.0 && edge.radii_mm[0] <= 1.0 + 1e-12);
     }
 }

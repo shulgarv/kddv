@@ -246,6 +246,36 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
+        action: "Начать или отменить эллипс со средней плотностью",
+        keys: "E",
+        keywords: "измерение эллипс плотность среднее hu e начать отменить",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Пропорционально увеличить или уменьшить полуоси эллипса",
+        keys: "+ / = / -",
+        keywords: "измерение эллипс полуоси пропорционально размер плюс минус равно e",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Уменьшить или увеличить ширину эллипса",
+        keys: "Shift+H / Shift+L",
+        keywords: "измерение эллипс ширина полуось уменьшить увеличить shift+h shift+l",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Увеличить или уменьшить высоту эллипса",
+        keys: "Shift+J / Shift+K",
+        keywords: "измерение эллипс высота полуось увеличить уменьшить shift+j shift+k",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Двигать эллипс изнутри или менять полуось за маркер на оси",
+        keys: "ЛКМ",
+        keywords: "мышь лкм эллипс центр маркер ось тянуть drag move resize",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
         action: "Переключить активный конец отрезка",
         keys: "Space",
         keywords: "измерение линейка отрезок конец переключить space пробел",
@@ -486,6 +516,14 @@ mod tests {
         assert!(actions("Delete")
             .iter()
             .any(|action| action.contains("Удалить последнее")));
+        for query in ["E", "эллипс", "плотность", "HU"] {
+            assert!(
+                filter(query)
+                    .iter()
+                    .any(|entry| entry.action.contains("эллипс")),
+                "{query:?}"
+            );
+        }
         assert!(actions("Space")
             .iter()
             .any(|action| action.contains("активный конец")));
