@@ -9,6 +9,7 @@ pub mod help;
 pub mod label;
 pub mod loader;
 pub mod measure;
+pub mod mpr;
 pub mod open;
 pub mod picker;
 pub mod pool;

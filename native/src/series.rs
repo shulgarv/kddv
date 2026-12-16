@@ -25,6 +25,13 @@ pub struct FrameRef {
     /// ordering, duplicate resolution or measurement identity.
     pub instance_number: Option<i64>,
     pub projection_mm: f64,
+    /// Minimal geometry needed by MPR; the full header is not duplicated.
+    pub position: [f64; 3],
+    pub orientation: [f64; 6],
+    /// DICOM `[row_spacing, column_spacing]` in millimetres.
+    pub pixel_spacing: [f64; 2],
+    pub rows: usize,
+    pub columns: usize,
 }
 
 impl FrameRef {
@@ -40,6 +47,11 @@ impl FrameRef {
             sop_instance_uid: sop_instance_uid.into(),
             instance_number: None,
             projection_mm,
+            position: [0.0, 0.0, projection_mm],
+            orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            pixel_spacing: [1.0, 1.0],
+            rows: 0,
+            columns: 0,
         }
     }
 
@@ -235,6 +247,11 @@ pub(crate) fn build_catalog_with_sources(
                 sop_instance_uid: header.sop_instance_uid,
                 instance_number: header.instance_number,
                 projection_mm: projection,
+                position: header.position,
+                orientation: header.orientation,
+                pixel_spacing: header.pixel_spacing,
+                rows: header.rows,
+                columns: header.columns,
             })
             .collect();
 
