@@ -59,6 +59,40 @@ impl From<MprProjection> for PlaneKind {
     }
 }
 
+/// Panel layout inside the MPR viewport. `M` toggles between them without
+/// changing the common point, active projection or per-projection cameras.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MprLayout {
+    Single,
+    Triptych,
+}
+
+impl MprLayout {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Single => Self::Triptych,
+            Self::Triptych => Self::Single,
+        }
+    }
+
+    pub fn is_triptych(self) -> bool {
+        self == Self::Triptych
+    }
+}
+
+/// Neighbouring active panel for `H` (-1) / `L` (+1) in column order.
+/// Boundaries stop instead of wrapping.
+pub fn adjacent_projection(projection: MprProjection, delta: i32) -> Option<MprProjection> {
+    if delta == 0 {
+        return None;
+    }
+    let index = projection.index() as i32 + delta;
+    if !(0..3).contains(&index) || index as usize == projection.index() {
+        return None;
+    }
+    Some(MprProjection::ALL[index as usize])
+}
+
 /// Projection cycling order for `Tab`: axial -> sagittal -> coronal -> axial.
 pub fn next_projection(projection: MprProjection) -> MprProjection {
     match projection {
@@ -510,5 +544,31 @@ mod tests {
         assert!(view.move_voxel_axis(2, 1));
         assert_eq!(view.nearest_voxel(), [0, 2, 2]);
         assert!(!view.move_voxel_axis(3, 1));
+    }
+    #[test]
+    fn layout_toggle_and_neighbour_selection_keep_order_and_clamp_edges() {
+        assert_eq!(MprLayout::Single.toggle(), MprLayout::Triptych);
+        assert_eq!(MprLayout::Triptych.toggle(), MprLayout::Single);
+        assert!(!MprLayout::Single.is_triptych());
+        assert!(MprLayout::Triptych.is_triptych());
+        assert_eq!(
+            adjacent_projection(MprProjection::Axial, 1),
+            Some(MprProjection::Sagittal)
+        );
+        assert_eq!(
+            adjacent_projection(MprProjection::Sagittal, 1),
+            Some(MprProjection::Coronal)
+        );
+        assert_eq!(adjacent_projection(MprProjection::Coronal, 1), None);
+        assert_eq!(adjacent_projection(MprProjection::Axial, -1), None);
+        assert_eq!(
+            adjacent_projection(MprProjection::Coronal, -1),
+            Some(MprProjection::Sagittal)
+        );
+        assert_eq!(
+            adjacent_projection(MprProjection::Sagittal, -1),
+            Some(MprProjection::Axial)
+        );
+        assert_eq!(adjacent_projection(MprProjection::Sagittal, 0), None);
     }
 }

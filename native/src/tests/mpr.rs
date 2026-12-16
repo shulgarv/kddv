@@ -715,3 +715,434 @@ fn n10a_measurements_are_per_projection_frame_and_transitions_cancel_draft() {
 fn meta_key_index(app: &KddvApp) -> usize {
     app.mpr.as_ref().unwrap().view.active_plane_index()
 }
+fn render_triptych(
+    ctx: &egui::Context,
+    app: &mut KddvApp,
+    screen: egui::Vec2,
+) -> ([Option<ViewGeometry>; 3], Option<ViewGeometry>, bool) {
+    let overlays = app.prepare_mpr_triptych_overlays();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+        ..Default::default()
+    };
+    let mut result = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        let mpr = app.mpr.as_ref().expect("mpr");
+        result = Some(draw_mpr_triptych(ui, mpr, &overlays, false));
+    });
+    output.textures_delta.clear();
+    let (showed, geometries, active_geometry) = result.expect("drawn");
+    app.set_mpr_panel_geometries(geometries);
+    (geometries, active_geometry, showed)
+}
+
+#[test]
+fn n10b_m_direct_triptych_equal_panels_hl_tab_click_and_cameras() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([8, 6, 4], [0.6, 0.8, 1.25]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let rr = Arc::clone(&reads);
+    let base = synthetic.reader();
+    let reader: FrameReader = Arc::new(move |frame, cancel| {
+        rr.fetch_add(1, Ordering::SeqCst);
+        base(frame, cancel)
+    });
+    let loader = MprLoader::spawn_with_reader("kddv-test-n10b-m", || {}, reader).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 1, loader);
+    assert!(app.zoom_camera(1, 3));
+    assert!(app.pan_camera(1, -1, 1));
+    let geometry = app.view_geometry.unwrap();
+    let center = app
+        .visible_image_center_pixel([0.8, 0.6], geometry)
+        .expect("visible center");
+    let expected_voxel = [
+        center[0].round().clamp(0.0, 7.0) as usize,
+        center[1].round().clamp(0.0, 5.0) as usize,
+        1usize,
+    ];
+    // M from ordinary 2D opens the triptych directly, active axial.
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(0), &ctx);
+    let pending = app.mpr_pending.expect("mpr pending");
+    assert_eq!(pending.initial_projection, MprProjection::Axial);
+    assert_eq!(
+        pending.initial_layout,
+        kddv_native::mpr_view::MprLayout::Triptych
+    );
+    assert!(wait_for_mpr(&mut app, &ctx));
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    {
+        let mpr = app.mpr.as_ref().unwrap();
+        assert_eq!(mpr.layout, kddv_native::mpr_view::MprLayout::Triptych);
+        assert_eq!(mpr.view.active_projection(), MprProjection::Axial);
+        assert_eq!(mpr.view.nearest_voxel(), expected_voxel);
+        let axial = mpr.pane_for(MprProjection::Axial).unwrap();
+        let sagittal = mpr.pane_for(MprProjection::Sagittal).unwrap();
+        let coronal = mpr.pane_for(MprProjection::Coronal).unwrap();
+        assert_eq!((axial.geometry.columns, axial.geometry.rows), (8, 6));
+        assert_eq!((sagittal.geometry.columns, sagittal.geometry.rows), (6, 4));
+        assert_eq!((coronal.geometry.columns, coronal.geometry.rows), (8, 4));
+        assert_eq!(axial.frame.image().pixel_spacing(), [0.8, 0.6]);
+        assert_eq!(sagittal.frame.image().pixel_spacing(), [1.25, 0.8]);
+        assert_eq!(coronal.frame.image().pixel_spacing(), [1.25, 0.6]);
+        // Aspect follows physical spacing in every panel.
+        assert!((sagittal.frame.image().display_width() - 6.0 * 0.8).abs() < 1e-9);
+        assert!((sagittal.frame.image().display_height() - 4.0 * 1.25).abs() < 1e-9);
+        assert!((coronal.frame.image().display_width() - 8.0 * 0.6).abs() < 1e-9);
+        assert!((coronal.frame.image().display_height() - 4.0 * 1.25).abs() < 1e-9);
+    }
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some(format!("Аксиал 2/4 · Исх. срез 2/4 · Im 2").as_str())
+    );
+    // Shared header source string and equal vertical columns in a normal and a
+    // small window.
+    let common = app.mpr_common_info_prefix().unwrap();
+    assert_eq!(common, "MPR · Исх. срез 2/4 · Im 2");
+    let (geometries, active_geometry, showed) =
+        render_triptych(&ctx, &mut app, egui::vec2(900.0, 720.0));
+    assert!(showed);
+    let areas: Vec<_> = geometries
+        .iter()
+        .map(|geometry| geometry.expect("panel geometry").area)
+        .collect();
+    assert!((areas[0].width() - 300.0).abs() < 0.01);
+    assert!((areas[1].width() - 300.0).abs() < 0.01);
+    assert!((areas[2].width() - 300.0).abs() < 0.01);
+    for area in &areas {
+        assert!((area.height() - 720.0).abs() < 0.01);
+    }
+    assert_eq!(areas[0].min.x, 0.0);
+    assert_eq!(areas[2].max.x, 900.0);
+    assert_eq!(active_geometry.unwrap().area, areas[0]);
+    let small = egui::Context::default();
+    let (small_geometries, _, _) = render_triptych(&small, &mut app, egui::vec2(320.0, 220.0));
+    let small_areas: Vec<_> = small_geometries
+        .iter()
+        .map(|geometry| geometry.expect("small panel").area)
+        .collect();
+    let width_sum: f32 = small_areas.iter().map(|area| area.width()).sum();
+    assert!((width_sum - 320.0).abs() < 0.01);
+    for area in &small_areas {
+        assert!(area.width() > 100.0 && area.width() < 110.0);
+        assert!(area.height() > 200.0);
+    }
+    // Re-render at the normal geometry for click tests.
+    let (geometries, _, _) = render_triptych(&ctx, &mut app, egui::vec2(900.0, 720.0));
+    let coronal_area = geometries[2].unwrap().area;
+    let axial_area = geometries[0].unwrap().area;
+    // Hover alone does not move keyboard focus.
+    app.process_pointer_events(&[pointer_moved(coronal_area.center())], ms(1));
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    // Click activates a panel and gives it its own geometry/camera.
+    app.process_pointer_events(
+        &[
+            pointer_button(coronal_area.center(), egui::PointerButton::Primary, true),
+            pointer_button(coronal_area.center(), egui::PointerButton::Primary, false),
+        ],
+        ms(2),
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    assert_eq!(app.view_geometry.unwrap().area, coronal_area);
+
+    // H/L choose neighbouring panels without wrapping and preserve per-panel
+    // cameras and the common point.
+    let point = app.mpr.as_ref().unwrap().view.point_patient();
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(3), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert!(app.zoom_camera(1, 5));
+    let sagittal_camera = app.camera;
+    app.process_early_input(&[release_key(egui::Key::H)], ms(4), &ctx);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(5), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    let axial_camera = app.camera;
+    assert_ne!(axial_camera, sagittal_camera);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(6), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(7), &ctx);
+    assert_eq!(app.camera, sagittal_camera);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(8), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(9), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    app.process_early_input(&[release_key(egui::Key::L)], ms(10), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(11), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    app.process_early_input(&[release_key(egui::Key::L)], ms(12), &ctx);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(13), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(14), &ctx);
+    assert_eq!(app.camera, sagittal_camera);
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+
+    // Tab cycles the active panel in column order without changing layout,
+    // point, source frame or volume reads.
+    let active_before = app.mpr.as_ref().unwrap().view.active_projection();
+    assert_eq!(active_before, MprProjection::Sagittal);
+    press_tab(&mut app, &ctx, 15);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    press_tab(&mut app, &ctx, 16);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    press_tab(&mut app, &ctx, 17);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().layout,
+        kddv_native::mpr_view::MprLayout::Triptych
+    );
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some(
+            format!(
+                "Сагиттал {}/8 · Исх. срез 2/4 · Im 2",
+                expected_voxel[0] + 1
+            )
+            .as_str()
+        )
+    );
+
+    // Repeated M collapses to the active projection without resetting point
+    // or camera, then expands back to three panels.
+    let camera_before = app.camera;
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(18), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().layout,
+        kddv_native::mpr_view::MprLayout::Single
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(19), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().layout,
+        kddv_native::mpr_view::MprLayout::Triptych
+    );
+    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    // Click on axial panel after layout toggles still uses correct geometry.
+    let (geometries, _, _) = render_triptych(&ctx, &mut app, egui::vec2(900.0, 720.0));
+    assert_eq!(geometries[0].unwrap().area, axial_area);
+
+    // Measurement keys keep priority in tool mode; Ctrl/Z do not select
+    // panels; modal windows block layout keys entirely.
+    app.process_pointer_events(
+        &[
+            pointer_button(axial_area.center(), egui::PointerButton::Primary, true),
+            pointer_button(axial_area.center(), egui::PointerButton::Primary, false),
+        ],
+        ms(20),
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(21), &ctx);
+    let cross_before = active_cross(&app);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(22), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(23), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    assert!(active_cross(&app).center[0] > cross_before.center[0]);
+    let camera_before_ctrl = app.camera;
+    let ctrl_l = key_event(
+        egui::Key::L,
+        Some(egui::Key::L),
+        true,
+        egui::Modifiers::CTRL,
+    );
+    app.process_early_input(&[ctrl_l], ms(24), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(25), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    assert_ne!(app.camera, camera_before_ctrl);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(26),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    let active_snapshot = app.mpr.as_ref().unwrap().view.active_projection();
+    let layout_snapshot = app.mpr.as_ref().unwrap().layout;
+    app.process_early_input(&[press(egui::Key::F12, Some(egui::Key::F12))], ms(27), &ctx);
+    assert!(app.settings_modal.is_some());
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(28), &ctx);
+    app.process_early_input(&[press(egui::Key::Tab, Some(egui::Key::Tab))], ms(29), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        active_snapshot
+    );
+    assert_eq!(app.mpr.as_ref().unwrap().layout, layout_snapshot);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(30),
+        &ctx,
+    );
+    assert!(app.settings_modal.is_none());
+}
+
+#[test]
+fn n10b_m_from_single_projection_preserves_active_camera_point_and_f5_resets() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([6, 5, 4], [0.5, 0.7, 1.25]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let rr = Arc::clone(&reads);
+    let base = synthetic.reader();
+    let reader: FrameReader = Arc::new(move |frame, cancel| {
+        rr.fetch_add(1, Ordering::SeqCst);
+        base(frame, cancel)
+    });
+    let loader = MprLoader::spawn_with_reader("kddv-test-n10b-single", || {}, reader).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 2, loader);
+    enter_mpr(&mut app, &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    let point = app.mpr.as_ref().unwrap().view.point_patient();
+    assert!(app.zoom_camera(1, 4));
+    assert!(app.pan_camera(1, 1, 2));
+    let camera = app.camera;
+    // M from a single projection opens the triptych with the same active
+    // projection, point and camera; another M collapses back.
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(1), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().layout,
+        kddv_native::mpr_view::MprLayout::Triptych
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert_eq!(app.camera, camera);
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert!(app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .pane_for(MprProjection::Axial)
+        .is_some());
+    assert!(app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .pane_for(MprProjection::Coronal)
+        .is_some());
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(2), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().layout,
+        kddv_native::mpr_view::MprLayout::Single
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert_eq!(app.camera, camera);
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    // F5 discards MPR state and returns to the picker.
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(3), &ctx);
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(4), &ctx);
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(matches!(app.state, ViewState::Picker));
+}
+
+#[test]
+fn n10b_overlays_are_not_copied_between_panels() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([5, 5, 4], [0.6, 0.8, 1.25]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n10b-overlay", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 1, loader);
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(0), &ctx);
+    assert!(wait_for_mpr(&mut app, &ctx));
+    render_triptych(&ctx, &mut app, egui::vec2(900.0, 720.0));
+    // Activate sagittal with L and fix a ruler there.
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    let sagittal_key = app.current_frame_key().unwrap();
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(3), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(4), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(5), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(6),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+    let overlays = app.prepare_mpr_triptych_overlays();
+    assert_eq!(overlays[MprProjection::Axial.index()].fixed.len(), 0);
+    assert_eq!(overlays[MprProjection::Sagittal.index()].fixed.len(), 1);
+    assert_eq!(overlays[MprProjection::Coronal.index()].fixed.len(), 0);
+    // An active ellipse draft exists only on the active panel's overlay.
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(7), &ctx);
+    let overlays = app.prepare_mpr_triptych_overlays();
+    assert!(overlays[MprProjection::Axial.index()].draft.is_none());
+    assert!(overlays[MprProjection::Sagittal.index()].draft.is_some());
+    assert!(overlays[MprProjection::Coronal.index()].draft.is_none());
+    // Fixed measurement remains stored when switching active panel via click.
+    let (geometries, _, _) = render_triptych(&ctx, &mut app, egui::vec2(900.0, 720.0));
+    app.process_pointer_events(
+        &[
+            pointer_button(
+                geometries[2].unwrap().area.center(),
+                egui::PointerButton::Primary,
+                true,
+            ),
+            pointer_button(
+                geometries[2].unwrap().area.center(),
+                egui::PointerButton::Primary,
+                false,
+            ),
+        ],
+        ms(8),
+    );
+    assert!(app.active_tool.is_none());
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+}

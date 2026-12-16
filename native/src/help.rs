@@ -121,6 +121,18 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         keys: "Tab",
         keywords: "mpr кт объём проекция аксиальная сагиттальная корональная срез tab переключить вид",
     },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "MPR: три равные панели (исходная, сагиттальная, корональная); повтор — одна панель",
+        keys: "M",
+        keywords: "mpr кт объём панели колонки раскладка три панели одна панель m переключить вид",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Выбрать соседнюю панель MPR (H — левее, L — правее)",
+        keys: "H / L",
+        keywords: "mpr панели выбор соседняя панель h l фокус активная панель",
+    },
     // Масштаб и перемещение
     HelpEntry {
         section: SECTION_ZOOM,
@@ -580,6 +592,22 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("Проекция MPR")),
+                "{query:?}"
+            );
+        }
+        for query in ["M", "панели", "раскладка", "колонки"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("три равные панели")),
+                "{query:?}"
+            );
+        }
+        for query in ["H / L", "соседняя панель", "активная панель"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("соседнюю панель MPR")),
                 "{query:?}"
             );
         }

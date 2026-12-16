@@ -479,6 +479,83 @@ pub(super) fn draw_measure_cross(
     painter.circle_filled(center_screen, if draft { 3.5 } else { 2.5 }, color);
 }
 
+/// Prepare one frame's measurement overlay and return the ellipse cache keys
+/// required by it. The caller prunes the cache to the visible frame set.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_tool_overlay(
+    frame_key: FrameKey,
+    image: &frame::Image,
+    fixed: &[Measurement],
+    active: Option<(ToolKind, ToolDraft)>,
+    cache: &mut HashMap<EllipseCacheKey, EllipseStats>,
+    density: DensityMetrics,
+    colors: settings::MeasurementColors,
+) -> (ToolOverlay, Vec<EllipseCacheKey>) {
+    let mut required_geometries = Vec::new();
+    for measurement in fixed {
+        if let Measurement::Ellipse(ellipse) = measurement {
+            required_geometries.push(*ellipse);
+        }
+    }
+    if let Some((_, ToolDraft::Ellipse(ellipse))) = active {
+        required_geometries.push(ellipse);
+    }
+    let mut required_keys = Vec::with_capacity(required_geometries.len());
+    let mut stats = Vec::with_capacity(required_geometries.len());
+    let mut missing = Vec::new();
+    for ellipse in &required_geometries {
+        let cache_key = EllipseCacheKey::new(frame_key, *ellipse);
+        required_keys.push(cache_key);
+        if let Some(cached) = cache.get(&cache_key) {
+            stats.push(*cached);
+        } else {
+            let computed = ellipse_stats(image, ellipse);
+            stats.push(computed);
+            missing.push((cache_key, computed));
+        }
+    }
+    for (key, value) in missing {
+        cache.insert(key, value);
+    }
+    let mut stat_index = 0usize;
+    let mut fixed_overlay = Vec::with_capacity(fixed.len());
+    for measurement in fixed {
+        let ellipse_stats_value = if matches!(measurement, Measurement::Ellipse(_)) {
+            let value = stats.get(stat_index).copied();
+            stat_index += 1;
+            value
+        } else {
+            None
+        };
+        fixed_overlay.push(OverlayMeasurement {
+            measurement: *measurement,
+            ellipse_stats: ellipse_stats_value,
+        });
+    }
+    let draft = active.map(|(kind, draft)| {
+        let ellipse_stats_value = if matches!(draft, ToolDraft::Ellipse(_)) {
+            let value = stats.get(stat_index).copied();
+            value
+        } else {
+            None
+        };
+        OverlayDraft {
+            kind,
+            draft,
+            ellipse_stats: ellipse_stats_value,
+        }
+    });
+    (
+        ToolOverlay {
+            fixed: fixed_overlay,
+            draft,
+            density,
+            colors,
+        },
+        required_keys,
+    )
+}
+
 impl KddvApp {
     pub(super) fn ellipse_axis_points(
         ellipse: &EllipseMeasurement,
@@ -534,79 +611,27 @@ impl KddvApp {
             self.ellipse_cache.clear();
             return ToolOverlay::default();
         };
+        let Some(image) = self.current_image_ref().cloned() else {
+            self.ellipse_cache.clear();
+            return ToolOverlay::default();
+        };
         let fixed = self.measurements.get(frame_key).to_vec();
         let active = self
             .active_tool
             .filter(|tool| tool.key == frame_key)
             .map(|tool| (tool.kind, tool.draft));
-        let mut required_geometries = Vec::new();
-        for measurement in &fixed {
-            if let Measurement::Ellipse(ellipse) = measurement {
-                required_geometries.push(*ellipse);
-            }
-        }
-        if let Some((_, ToolDraft::Ellipse(ellipse))) = active {
-            required_geometries.push(ellipse);
-        }
-        let mut required_keys = Vec::with_capacity(required_geometries.len());
-        let mut stats = Vec::with_capacity(required_geometries.len());
-        let mut missing = Vec::new();
-        {
-            let Some(image) = self.current_image_ref() else {
-                self.ellipse_cache.clear();
-                return ToolOverlay::default();
-            };
-            for ellipse in &required_geometries {
-                let cache_key = EllipseCacheKey::new(frame_key, *ellipse);
-                required_keys.push(cache_key);
-                if let Some(cached) = self.ellipse_cache.get(&cache_key) {
-                    stats.push(*cached);
-                } else {
-                    let computed = ellipse_stats(image, ellipse);
-                    stats.push(computed);
-                    missing.push((cache_key, computed));
-                }
-            }
-        }
-        for (key, value) in missing {
-            self.ellipse_cache.insert(key, value);
-        }
+        let (overlay, required) = build_tool_overlay(
+            frame_key,
+            &image,
+            &fixed,
+            active,
+            &mut self.ellipse_cache,
+            self.viewer_settings.density,
+            self.viewer_settings.colors,
+        );
         self.ellipse_cache
-            .retain(|key, _| key.frame == frame_key && required_keys.contains(key));
-        let mut stat_index = 0usize;
-        let mut fixed_overlay = Vec::with_capacity(fixed.len());
-        for measurement in fixed {
-            let ellipse_stats_value = if matches!(measurement, Measurement::Ellipse(_)) {
-                let value = stats.get(stat_index).copied();
-                stat_index += 1;
-                value
-            } else {
-                None
-            };
-            fixed_overlay.push(OverlayMeasurement {
-                measurement,
-                ellipse_stats: ellipse_stats_value,
-            });
-        }
-        let draft = active.map(|(kind, draft)| {
-            let ellipse_stats_value = if matches!(draft, ToolDraft::Ellipse(_)) {
-                let value = stats.get(stat_index).copied();
-                value
-            } else {
-                None
-            };
-            OverlayDraft {
-                kind,
-                draft,
-                ellipse_stats: ellipse_stats_value,
-            }
-        });
-        ToolOverlay {
-            fixed: fixed_overlay,
-            draft,
-            density: self.viewer_settings.density,
-            colors: self.viewer_settings.colors,
-        }
+            .retain(|key, _| key.frame == frame_key && required.contains(key));
+        overlay
     }
 
     pub(super) fn draft_endpoint_at(

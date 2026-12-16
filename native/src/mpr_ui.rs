@@ -3,12 +3,14 @@
 //! Pure geometry, loading and navigation live in the library modules.
 
 use super::*;
+use kddv_native::mpr_view::{adjacent_projection, MprLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MprPending {
     pub(super) key: MprSeriesKey,
     pub(super) request_id: u64,
     pub(super) initial_projection: MprProjection,
+    pub(super) initial_layout: MprLayout,
 }
 
 pub(super) struct MprPane {
@@ -24,6 +26,9 @@ pub(super) struct MprUi {
     pub(super) view: MprView,
     pub(super) panes: [Option<MprPane>; 3],
     pub(super) cameras: [Camera; 3],
+    pub(super) layout: MprLayout,
+    pub(super) panel_geometries: [Option<ViewGeometry>; 3],
+    pub(super) pointer_panel: Option<MprProjection>,
 }
 
 fn plane_display_size(geometry: &kddv_native::mpr::PlaneGeometry) -> (f64, f64) {
@@ -40,6 +45,7 @@ impl MprUi {
         source_slice: usize,
         center_pixel: [f64; 2],
         initial_projection: MprProjection,
+        initial_layout: MprLayout,
     ) -> Self {
         let mut view = MprView::from_source_pixel(volume, key, source_slice, center_pixel);
         view.set_active_projection(initial_projection);
@@ -54,7 +60,23 @@ impl MprUi {
             view,
             panes: [None, None, None],
             cameras,
+            layout: initial_layout,
+            panel_geometries: [None, None, None],
+            pointer_panel: None,
         }
+    }
+
+    pub(super) fn visible_projections(&self) -> Vec<MprProjection> {
+        match self.layout {
+            MprLayout::Single => vec![self.active_projection()],
+            MprLayout::Triptych => MprProjection::ALL.to_vec(),
+        }
+    }
+
+    pub(super) fn pane_for(&self, projection: MprProjection) -> Option<&MprPane> {
+        let pane = self.panes[projection.index()].as_ref()?;
+        (pane.projection == projection && pane.index == self.view.plane_index(projection))
+            .then_some(pane)
     }
 
     pub(super) fn active_projection(&self) -> MprProjection {
@@ -62,74 +84,76 @@ impl MprUi {
     }
 
     pub(super) fn active_pane(&self) -> Option<&MprPane> {
-        let projection = self.active_projection();
-        let pane = self.panes[projection.index()].as_ref()?;
-        (pane.projection == projection && pane.index == self.view.active_plane_index())
-            .then_some(pane)
+        self.pane_for(self.active_projection())
     }
 
-    pub(super) fn sync_active_frame(
+    pub(super) fn sync_frames(
         &mut self,
         slot: WindowSlot,
         values: WindowValues,
     ) -> Result<(), String> {
-        let projection = self.active_projection();
-        let index = self.view.active_plane_index();
-        let needs = match &self.panes[projection.index()] {
-            Some(pane) => pane.projection != projection || pane.index != index,
-            None => true,
-        };
-        if !needs {
-            return Ok(());
+        for projection in self.visible_projections() {
+            let index = self.view.plane_index(projection);
+            let needs = match &self.panes[projection.index()] {
+                Some(pane) => pane.projection != projection || pane.index != index,
+                None => true,
+            };
+            if !needs {
+                continue;
+            }
+            let geometry = self
+                .view
+                .plane_geometry(projection)
+                .ok_or_else(|| "Плоскость MPR вне объёма".to_string())?;
+            let pixels = self
+                .view
+                .volume
+                .plane_pixels(projection.kind(), index)
+                .ok_or_else(|| "Не удалось получить плоскость MPR".to_string())?;
+            let image = frame::Image::new(
+                geometry.columns,
+                geometry.rows,
+                [geometry.row_spacing_mm, geometry.column_spacing_mm],
+                pixels,
+            )
+            .ok_or_else(|| "Неверные размеры плоскости MPR".to_string())?;
+            let frame = FrameState::from_image_with_window(image, slot, values);
+            self.panes[projection.index()] = Some(MprPane {
+                projection,
+                index,
+                geometry,
+                frame,
+                texture: None,
+            });
         }
-        let geometry = self
-            .view
-            .plane_geometry(projection)
-            .ok_or_else(|| "Плоскость MPR вне объёма".to_string())?;
-        let pixels = self
-            .view
-            .volume
-            .plane_pixels(projection.kind(), index)
-            .ok_or_else(|| "Не удалось получить плоскость MPR".to_string())?;
-        let image = frame::Image::new(
-            geometry.columns,
-            geometry.rows,
-            [geometry.row_spacing_mm, geometry.column_spacing_mm],
-            pixels,
-        )
-        .ok_or_else(|| "Неверные размеры плоскости MPR".to_string())?;
-        let frame = FrameState::from_image_with_window(image, slot, values);
-        self.panes[projection.index()] = Some(MprPane {
-            projection,
-            index,
-            geometry,
-            frame,
-            texture: None,
-        });
         Ok(())
     }
 
-    pub(super) fn ensure_active_texture(
+    pub(super) fn ensure_textures(
         &mut self,
         ctx: &egui::Context,
         max_texture_side: usize,
     ) -> Result<(), &'static str> {
-        let projection = self.active_projection();
-        let index = self.active_plane_index();
-        let Some(pane) = self.panes[projection.index()].as_mut() else {
-            return Err("Плоскость MPR не подготовлена");
-        };
-        if pane.projection != projection || pane.index != index {
-            return Err("Плоскость MPR не соответствует точке");
-        }
-        if pane.texture.is_none() {
-            let image = pane.frame.image();
-            if !fits_texture(image.columns(), image.rows(), max_texture_side) {
-                return Err("Размер плоскости MPR превышает лимит GPU");
+        for projection in self.visible_projections() {
+            let index = self.view.plane_index(projection);
+            let Some(pane) = self.panes[projection.index()].as_mut() else {
+                return Err("Плоскость MPR не подготовлена");
+            };
+            if pane.projection != projection || pane.index != index {
+                return Err("Плоскость MPR не соответствует точке");
             }
-            let name = format!("mpr-{}-{}", projection.index(), index);
-            pane.texture =
-                Some(ctx.load_texture(name, gray_image(&pane.frame), egui::TextureOptions::LINEAR));
+            if pane.texture.is_none() {
+                let image = pane.frame.image();
+                if !fits_texture(image.columns(), image.rows(), max_texture_side) {
+                    return Err("Размер плоскости MPR превышает лимит GPU");
+                }
+                let name = format!("mpr-{}-{}", projection.index(), index);
+                pane.texture = Some(ctx.load_texture(
+                    name,
+                    gray_image(&pane.frame),
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
         }
         Ok(())
     }
@@ -145,12 +169,6 @@ impl MprUi {
             }
         }
         changed
-    }
-}
-
-impl MprUi {
-    pub(super) fn active_plane_index(&self) -> usize {
-        self.view.active_plane_index()
     }
 }
 
@@ -219,10 +237,12 @@ impl KddvApp {
     pub(super) fn sync_mpr_frames(&mut self) {
         let slot = self.window_slot;
         let values = self.current_window_values();
-        let result = self
-            .mpr
-            .as_mut()
-            .map(|mpr| mpr.sync_active_frame(slot, values));
+        let mut result = None;
+        if let Some(mpr) = self.mpr.as_mut() {
+            let active = mpr.active_projection();
+            mpr.cameras[active.index()] = self.camera;
+            result = Some(mpr.sync_frames(slot, values));
+        }
         if let Some(Err(message)) = result {
             self.mpr_notice = Some(message);
             self.mpr = None;
@@ -234,7 +254,7 @@ impl KddvApp {
         let result = self
             .mpr
             .as_mut()
-            .map(|mpr| mpr.ensure_active_texture(ctx, max_side));
+            .map(|mpr| mpr.ensure_textures(ctx, max_side));
         if let Some(Err(message)) = result {
             self.mpr_notice = Some(message.to_string());
             self.mpr = None;
@@ -288,16 +308,12 @@ impl KddvApp {
         if plain_key_pressed_once(events, egui::Key::Tab) {
             self.handle_mpr_tab();
         }
+        if plain_key_pressed_once(events, egui::Key::M) {
+            self.handle_mpr_layout_key();
+        }
     }
 
-    pub(super) fn handle_mpr_tab(&mut self) {
-        if self.mpr.is_some() {
-            self.cycle_mpr_projection();
-            return;
-        }
-        if self.mpr_pending.is_some() {
-            return;
-        }
+    fn start_mpr_request(&mut self, initial_projection: MprProjection, initial_layout: MprLayout) {
         match &self.state {
             ViewState::Synthetic(_) | ViewState::Image(_) => {
                 self.mpr_notice = Some(
@@ -306,10 +322,7 @@ impl KddvApp {
             }
             ViewState::Directory(directory) => {
                 let Some(shown) = directory.session.shown() else {
-                    if directory.session.shown().is_none() {
-                        self.mpr_notice =
-                            Some("MPR недоступна: серия ещё не показана.".to_string());
-                    }
+                    self.mpr_notice = Some("MPR недоступна: серия ещё не показана.".to_string());
                     return;
                 };
                 if directory.shown.is_none() {
@@ -339,7 +352,8 @@ impl KddvApp {
                 self.mpr_pending = Some(MprPending {
                     key,
                     request_id,
-                    initial_projection: MprProjection::Sagittal,
+                    initial_projection,
+                    initial_layout,
                 });
                 self.mpr_notice = None;
                 self.reset_gestures();
@@ -350,15 +364,282 @@ impl KddvApp {
         }
     }
 
-    pub(super) fn cycle_mpr_projection(&mut self) {
+    pub(super) fn handle_mpr_tab(&mut self) {
+        if self.mpr.is_some() {
+            self.cycle_mpr_projection();
+            return;
+        }
+        if self.mpr_pending.is_some() {
+            return;
+        }
+        self.start_mpr_request(MprProjection::Sagittal, MprLayout::Single);
+    }
+
+    pub(super) fn handle_mpr_layout_key(&mut self) {
+        if self.mpr.is_some() {
+            self.toggle_mpr_layout();
+            return;
+        }
+        if let Some(pending) = &mut self.mpr_pending {
+            // One loading request stays in place; only its first view changes.
+            if pending.initial_layout == MprLayout::Single {
+                pending.initial_layout = MprLayout::Triptych;
+                pending.initial_projection = MprProjection::Axial;
+            }
+            return;
+        }
+        self.start_mpr_request(MprProjection::Axial, MprLayout::Triptych);
+    }
+
+    pub(super) fn toggle_mpr_layout(&mut self) {
         let Some(mpr) = self.mpr.as_mut() else {
             return;
         };
+        mpr.layout = mpr.layout.toggle();
+        let active = mpr.view.active_projection();
+        if let Some(geometry) = mpr.panel_geometries[active.index()] {
+            self.view_geometry = Some(geometry);
+        }
+        self.reset_gestures();
+        self.sync_mpr_frames();
+        self.sync_mpr_session();
+    }
+
+    pub(super) fn mpr_select_neighbor(&mut self, delta: i32) -> bool {
+        let Some(mpr) = self.mpr.as_ref() else {
+            return false;
+        };
+        if !mpr.layout.is_triptych() {
+            return false;
+        }
+        let current = mpr.view.active_projection();
+        let Some(target) = adjacent_projection(current, delta) else {
+            return false;
+        };
+        self.mpr_activate_panel(target);
+        true
+    }
+
+    pub(super) fn mpr_activate_panel(&mut self, projection: MprProjection) {
+        let Some(mpr) = self.mpr.as_ref() else {
+            return;
+        };
+        if !mpr.layout.is_triptych() || mpr.view.active_projection() == projection {
+            return;
+        }
         let old = mpr.view.active_projection();
-        mpr.cameras[old.index()] = self.camera;
-        mpr.view.cycle_projection();
-        let new = mpr.view.active_projection();
-        self.camera = mpr.cameras[new.index()];
+        let new_camera = mpr.cameras[projection.index()];
+        let new_geometry = mpr.panel_geometries[projection.index()];
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.cameras[old.index()] = self.camera;
+            mpr.view.set_active_projection(projection);
+            mpr.pointer_panel = Some(projection);
+        }
+        self.camera = new_camera;
+        if new_geometry.is_some() {
+            self.view_geometry = new_geometry;
+        }
+        self.reset_gestures();
+        self.sync_mpr_frames();
+        self.sync_mpr_session();
+    }
+
+    pub(super) fn mpr_common_info_prefix(&self) -> Option<String> {
+        let mpr = self.mpr.as_ref()?;
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        let frames = &directory
+            .session
+            .catalog()
+            .series
+            .get(mpr.view.key.series)?
+            .frames;
+        Some(format!("MPR · {}", mpr.view.source_slice_label(frames)))
+    }
+
+    pub(super) fn mpr_panel_geometries_for_input(&self) -> [Option<ViewGeometry>; 3] {
+        let mut result = [None; 3];
+        let Some(mpr) = self.mpr.as_ref() else {
+            return result;
+        };
+        if !mpr.layout.is_triptych() {
+            result[mpr.active_projection().index()] = self.view_geometry;
+            return result;
+        }
+        if mpr
+            .visible_projections()
+            .iter()
+            .all(|projection| mpr.panel_geometries[projection.index()].is_some())
+        {
+            return mpr.panel_geometries;
+        }
+        let Some(fallback) = self.view_geometry else {
+            return mpr.panel_geometries;
+        };
+        let full = fallback.area;
+        let x1 = full.min.x + full.width() / 3.0;
+        let x2 = full.min.x + full.width() * 2.0 / 3.0;
+        let rects = [
+            egui::Rect::from_min_max(full.min, egui::pos2(x1, full.max.y)),
+            egui::Rect::from_min_max(egui::pos2(x1, full.min.y), egui::pos2(x2, full.max.y)),
+            egui::Rect::from_min_max(egui::pos2(x2, full.min.y), full.max),
+        ];
+        for projection in MprProjection::ALL {
+            let index = projection.index();
+            result[index] = mpr.panel_geometries[index].or_else(|| {
+                let pane = mpr.pane_for(projection)?;
+                let image = pane.frame.image();
+                Some(ViewGeometry {
+                    area: rects[index],
+                    image_width: image.display_width(),
+                    image_height: image.display_height(),
+                })
+            });
+        }
+        result
+    }
+
+    pub(super) fn mpr_panel_at_pos(&self, pos: egui::Pos2) -> Option<MprProjection> {
+        let mpr = self.mpr.as_ref()?;
+        if !mpr.layout.is_triptych() {
+            return None;
+        }
+        let geometries = self.mpr_panel_geometries_for_input();
+        MprProjection::ALL.into_iter().find(|projection| {
+            geometries[projection.index()]
+                .map(|geometry| geometry.area.contains(pos))
+                .unwrap_or(false)
+        })
+    }
+
+    pub(super) fn mpr_activate_panel_at(&mut self, pos: egui::Pos2) -> Option<MprProjection> {
+        let projection = self.mpr_panel_at_pos(pos)?;
+        if self.mpr.as_ref().is_some_and(|mpr| {
+            mpr.layout.is_triptych() && mpr.view.active_projection() != projection
+        }) {
+            self.mpr_activate_panel(projection);
+        }
+        let geometry = self.mpr_panel_geometries_for_input()[projection.index()];
+        if self
+            .mpr
+            .as_ref()
+            .is_some_and(|mpr| mpr.layout.is_triptych())
+            && geometry.is_some()
+        {
+            self.view_geometry = geometry;
+        }
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.pointer_panel = Some(projection);
+        }
+        Some(projection)
+    }
+
+    pub(super) fn mpr_restore_gesture_panel(&mut self, projection: MprProjection) {
+        let Some(mpr) = self.mpr.as_ref() else {
+            return;
+        };
+        if !mpr.layout.is_triptych() || mpr.view.active_projection() == projection {
+            return;
+        }
+        let old = mpr.view.active_projection();
+        let new_camera = mpr.cameras[projection.index()];
+        let new_geometry = mpr.panel_geometries[projection.index()];
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.cameras[old.index()] = self.camera;
+            mpr.view.set_active_projection(projection);
+        }
+        self.camera = new_camera;
+        if new_geometry.is_some() {
+            self.view_geometry = new_geometry;
+        }
+        self.sync_mpr_frames();
+        self.sync_mpr_session();
+    }
+
+    pub(super) fn mpr_clear_pointer_panel(&mut self) {
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.pointer_panel = None;
+        }
+    }
+
+    pub(super) fn set_mpr_panel_geometries(&mut self, geometries: [Option<ViewGeometry>; 3]) {
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.panel_geometries = geometries;
+        }
+    }
+
+    pub(super) fn prepare_mpr_triptych_overlays(&mut self) -> [ToolOverlay; 3] {
+        let KddvApp {
+            mpr,
+            measurements,
+            active_tool,
+            ellipse_cache,
+            viewer_settings,
+            ..
+        } = self;
+        let mut result = [
+            ToolOverlay::default(),
+            ToolOverlay::default(),
+            ToolOverlay::default(),
+        ];
+        let Some(mpr) = mpr.as_ref() else {
+            return result;
+        };
+        let mut visible_keys = Vec::new();
+        let mut required_all = Vec::new();
+        for projection in MprProjection::ALL {
+            let Some(pane) = mpr.pane_for(projection) else {
+                continue;
+            };
+            let key = FrameKey::Mpr {
+                generation: mpr.view.key.generation,
+                series: mpr.view.key.series,
+                plane: projection.kind(),
+                index: pane.index,
+            };
+            let fixed = measurements.get(key).to_vec();
+            let active = active_tool
+                .as_ref()
+                .filter(|tool| tool.key == key)
+                .map(|tool| (tool.kind, tool.draft));
+            let (overlay, required) = build_tool_overlay(
+                key,
+                pane.frame.image(),
+                &fixed,
+                active,
+                ellipse_cache,
+                viewer_settings.density,
+                viewer_settings.colors,
+            );
+            visible_keys.push(key);
+            required_all.extend(required);
+            result[projection.index()] = overlay;
+        }
+        ellipse_cache.retain(|cache_key, _| {
+            visible_keys.contains(&cache_key.frame) && required_all.contains(cache_key)
+        });
+        result
+    }
+
+    pub(super) fn cycle_mpr_projection(&mut self) {
+        let Some(mpr) = self.mpr.as_ref() else {
+            return;
+        };
+        let old = mpr.view.active_projection();
+        let mut new_camera = self.camera;
+        let mut new_geometry = None;
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.cameras[old.index()] = self.camera;
+            mpr.view.cycle_projection();
+            let new = mpr.view.active_projection();
+            new_camera = mpr.cameras[new.index()];
+            new_geometry = mpr.panel_geometries[new.index()];
+        }
+        self.camera = new_camera;
+        if new_geometry.is_some() {
+            self.view_geometry = new_geometry;
+        }
         self.reset_gestures();
         self.mpr_notice = None;
         self.sync_mpr_frames();
@@ -451,10 +732,11 @@ impl KddvApp {
             source_slice,
             center,
             pending.initial_projection,
+            pending.initial_layout,
         );
         let slot = self.window_slot;
         let values = self.current_window_values();
-        if let Err(message) = mpr.sync_active_frame(slot, values) {
+        if let Err(message) = mpr.sync_frames(slot, values) {
             self.mpr_notice = Some(message);
             return;
         }
@@ -501,4 +783,103 @@ pub(super) fn draw_mpr_pane(
         show_zoom_frame,
         overlay,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mpr_panel(
+    ui: &mut egui::Ui,
+    pane: &MprPane,
+    label: &str,
+    camera: &Camera,
+    show_zoom_frame: bool,
+    overlay: &ToolOverlay,
+    area: egui::Rect,
+    active: bool,
+) -> ImageDraw {
+    let drawn = draw_frame_image_in_area(
+        ui,
+        &pane.frame,
+        pane.texture.as_ref().map(|texture| texture.id()),
+        camera,
+        show_zoom_frame,
+        overlay,
+        area,
+    );
+    let panel_painter = ui.painter().with_clip_rect(area);
+    let border = if active {
+        egui::Stroke::new(2.0, LOADER_PRIMARY)
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28))
+    };
+    panel_painter.rect_stroke(area, 0.0, border, egui::StrokeKind::Inside);
+    let font = egui::FontId::proportional(11.0);
+    let galley = panel_painter.layout_no_wrap(
+        label.to_owned(),
+        font,
+        egui::Color32::from_rgb(232, 240, 236),
+    );
+    let pad = egui::vec2(4.0, 2.0);
+    let label_rect =
+        egui::Rect::from_min_size(area.min + egui::vec2(6.0, 6.0), galley.size() + pad * 2.0);
+    if area.width() > 0.0 && area.height() > 0.0 && label_rect.intersects(area) {
+        panel_painter.rect_filled(
+            label_rect,
+            2.0,
+            egui::Color32::from_rgba_premultiplied(8, 8, 10, 190),
+        );
+        panel_painter.galley(
+            label_rect.min + pad,
+            galley,
+            egui::Color32::from_rgb(232, 240, 236),
+        );
+    }
+    drawn
+}
+
+/// Draw the three equal vertical columns. Returns the active panel geometry,
+/// all panel geometries and whether any image was shown.
+pub(super) fn draw_mpr_triptych(
+    ui: &mut egui::Ui,
+    mpr: &MprUi,
+    overlays: &[ToolOverlay; 3],
+    show_zoom_frame: bool,
+) -> (bool, [Option<ViewGeometry>; 3], Option<ViewGeometry>) {
+    let full = ui.available_rect_before_wrap();
+    let _ = ui.allocate_rect(full, egui::Sense::hover());
+    let width = full.width();
+    let x1 = full.min.x + width / 3.0;
+    let x2 = full.min.x + width * 2.0 / 3.0;
+    let y_max = full.max.y;
+    let rects = [
+        egui::Rect::from_min_max(full.min, egui::pos2(x1, y_max)),
+        egui::Rect::from_min_max(egui::pos2(x1, full.min.y), egui::pos2(x2, y_max)),
+        egui::Rect::from_min_max(egui::pos2(x2, full.min.y), egui::pos2(full.max.x, y_max)),
+    ];
+    let mut geometries = [None; 3];
+    let mut active_geometry = None;
+    let mut showed = false;
+    let active = mpr.active_projection();
+    for projection in MprProjection::ALL {
+        let index = projection.index();
+        let Some(pane) = mpr.pane_for(projection) else {
+            continue;
+        };
+        let label = mpr.view.projection_label(projection);
+        let drawn = draw_mpr_panel(
+            ui,
+            pane,
+            &label,
+            &mpr.cameras[index],
+            show_zoom_frame,
+            &overlays[index],
+            rects[index],
+            projection == active,
+        );
+        geometries[index] = drawn.geometry;
+        if projection == active {
+            active_geometry = drawn.geometry;
+        }
+        showed |= drawn.showed;
+    }
+    (showed, geometries, active_geometry)
 }

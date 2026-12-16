@@ -1842,6 +1842,22 @@ impl KddvApp {
                 } => {
                     // Any other key press breaks a pending `g` prefix.
                     self.gg_prefix = None;
+                    if self
+                        .mpr
+                        .as_ref()
+                        .is_some_and(|mpr| mpr.layout.is_triptych())
+                        && matches!(key, ViewerKey::H | ViewerKey::L)
+                        && !ctrl
+                        && !blocked
+                        && !shift
+                        && self.active_tool.is_none()
+                        && !self.gestures.tool_mode()
+                        && !self.gestures.z_held()
+                    {
+                        let delta = if key == ViewerKey::H { -1 } else { 1 };
+                        self.mpr_select_neighbor(delta);
+                        continue;
+                    }
                     let was_slice = self.gestures.is_slice_active();
                     let step = self.gestures.handle(
                         GestureInput::Press {
@@ -2089,7 +2105,7 @@ impl KddvApp {
 
     fn process_pointer_events(&mut self, events: &[egui::Event], now: Duration) {
         let has_image = self.has_viewer_image();
-        let geometry = self.view_geometry;
+        let mut geometry = self.view_geometry;
         let mut slice_changed = false;
         for event in events {
             match event {
@@ -2148,6 +2164,9 @@ impl KddvApp {
                         self.pointer_gesture = None;
                         self.last_middle_click = None;
                         continue;
+                    }
+                    if *pressed && self.mpr_activate_panel_at(*pos).is_some() {
+                        geometry = self.view_geometry;
                     }
                     let Some(geometry) = geometry else {
                         self.pointer_gesture = None;
@@ -2248,6 +2267,7 @@ impl KddvApp {
                                 self.pointer_gesture = None;
                                 self.tool_drag = None;
                             }
+                            self.mpr_clear_pointer_panel();
                         }
                         (egui::PointerButton::Secondary, true) => {
                             if self.pointer_gesture.is_none() && geometry.area.contains(*pos) {
@@ -2332,6 +2352,23 @@ impl KddvApp {
                         }
                         continue;
                     }
+                    if self.pointer_gesture.is_some() {
+                        if let Some(panel) = self
+                            .mpr
+                            .as_ref()
+                            .filter(|mpr| mpr.layout.is_triptych())
+                            .and_then(|mpr| mpr.pointer_panel)
+                        {
+                            if self
+                                .mpr
+                                .as_ref()
+                                .is_some_and(|mpr| mpr.view.active_projection() != panel)
+                            {
+                                self.mpr_restore_gesture_panel(panel);
+                                geometry = self.view_geometry;
+                            }
+                        }
+                    }
                     let Some(gesture) = self.pointer_gesture else {
                         continue;
                     };
@@ -2387,6 +2424,7 @@ impl KddvApp {
                     self.tool_drag = None;
                     self.last_middle_click = None;
                     self.w_anchor = None;
+                    self.mpr_clear_pointer_panel();
                     if matches!(event, egui::Event::PointerGone) {
                         // Pausing while the pointer is out of the window keeps
                         // W physically held; returning inside re-anchors.
@@ -2790,6 +2828,26 @@ fn draw_frame_image(
 ) -> ImageDraw {
     let available = ui.available_size();
     let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+    draw_frame_image_in_area(
+        ui,
+        frame_state,
+        texture,
+        camera,
+        show_zoom_frame,
+        overlay,
+        area,
+    )
+}
+
+fn draw_frame_image_in_area(
+    ui: &mut egui::Ui,
+    frame_state: &FrameState,
+    texture: Option<egui::TextureId>,
+    camera: &Camera,
+    show_zoom_frame: bool,
+    overlay: &ToolOverlay,
+    area: egui::Rect,
+) -> ImageDraw {
     let image = frame_state.image();
     let width = image.display_width();
     let height = image.display_height();
@@ -4049,8 +4107,22 @@ impl eframe::App for KddvApp {
             self.sync_mpr_frames();
             self.ensure_mpr_textures(&ctx);
         }
+        let mpr_triptych = self
+            .mpr
+            .as_ref()
+            .is_some_and(|mpr| mpr.layout.is_triptych());
+        let mpr_common_info = self.mpr_common_info_prefix();
+        let mpr_overlays = if mpr_triptych {
+            Some(self.prepare_mpr_triptych_overlays())
+        } else {
+            None
+        };
         let window_display = self.current_window_display();
-        let overlay = self.prepare_tool_overlay();
+        let overlay = if mpr_triptych {
+            ToolOverlay::default()
+        } else {
+            self.prepare_tool_overlay()
+        };
         let info_prefix = self.current_info_prefix();
         let mpr_progress_label = self.mpr_progress_label();
         let mpr_notice = self.mpr_notice.clone();
@@ -4077,6 +4149,7 @@ impl eframe::App for KddvApp {
         let camera = self.camera;
         let show_zoom_frame = self.gestures.z_held();
         let mut drawn_geometry: Option<ViewGeometry> = None;
+        let mut mpr_panel_geometries_out: [Option<ViewGeometry>; 3] = [None, None, None];
         let mut showed_image = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BACKGROUND))
@@ -4105,7 +4178,23 @@ impl eframe::App for KddvApp {
                 }
                 ViewState::Directory(directory) => {
                     if let Some(mpr) = mpr_ref {
-                        if let Some(pane) = mpr.active_pane() {
+                        if mpr.layout.is_triptych() {
+                            if self.show_info {
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(prefix) = &mpr_common_info {
+                                        ui.label(prefix);
+                                    }
+                                    ui.label(format!("W/C {window_display}"));
+                                });
+                                ui.add_space(6.0);
+                            }
+                            let overlay_column = mpr_overlays.as_ref().expect("triptych overlays");
+                            let (showed, geometries, active_geometry) =
+                                draw_mpr_triptych(ui, mpr, overlay_column, show_zoom_frame);
+                            mpr_panel_geometries_out = geometries;
+                            showed_image = showed;
+                            drawn_geometry = active_geometry;
+                        } else if let Some(pane) = mpr.active_pane() {
                             if self.show_info {
                                 draw_info_frame(
                                     ui,
@@ -4177,6 +4266,15 @@ impl eframe::App for KddvApp {
             });
 
         self.view_geometry = drawn_geometry;
+        if mpr_triptych {
+            self.set_mpr_panel_geometries(mpr_panel_geometries_out);
+        }
+        if self.mpr.is_some() {
+            if let Some(mpr) = self.mpr.as_mut() {
+                let active = mpr.active_projection();
+                mpr.panel_geometries[active.index()] = drawn_geometry;
+            }
+        }
         if rendered_picker {
             self.scroll_to_selection = false;
         }
