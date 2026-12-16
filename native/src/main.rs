@@ -1397,9 +1397,6 @@ impl KddvApp {
                     modifiers,
                     ..
                 } => {
-                    if *pressed {
-                        self.gg_prefix = None;
-                    }
                     if !has_image {
                         self.pointer_gesture = None;
                         self.last_middle_click = None;
@@ -1485,9 +1482,6 @@ impl KddvApp {
                         }
                         _ => {}
                     }
-                }
-                egui::Event::MouseWheel { .. } => {
-                    self.gg_prefix = None;
                 }
                 egui::Event::PointerMoved(pos) => {
                     let Some(gesture) = self.pointer_gesture else {
@@ -2849,13 +2843,11 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
             egui::Event::MouseWheel {
                 delta, modifiers, ..
             } => {
-                if delta.y != 0.0 {
-                    if modifiers.is_none() {
-                        let direction = if delta.y < 0.0 { 1 } else { -1 };
-                        parsed.push(ViewerEvent::WheelSlice(direction));
-                    } else {
-                        parsed.push(ViewerEvent::BreakGg);
-                    }
+                if delta.y != 0.0 && modifiers.is_none() {
+                    let direction = if delta.y < 0.0 { 1 } else { -1 };
+                    parsed.push(ViewerEvent::WheelSlice(direction));
+                } else if *delta != egui::Vec2::ZERO {
+                    parsed.push(ViewerEvent::BreakGg);
                 }
             }
             egui::Event::PointerButton { pressed: true, .. } => {
@@ -6645,6 +6637,25 @@ mod tests {
     }
 
     #[test]
+    fn gg_respects_pointer_order_within_one_frame() {
+        for event in [
+            wheel(-1.0, egui::Modifiers::NONE),
+            pointer_button(egui::Pos2::ZERO, egui::PointerButton::Primary, true),
+        ] {
+            let mut app = directory_app(8);
+            let g = press(egui::Key::G, Some(egui::Key::G));
+            let events = [g.clone(), event, g.clone()];
+            dispatch_viewer_events(&mut app, &events, ms(10));
+            app.process_pointer_events(&events, ms(10));
+            // The pointer interrupts the old pair, not the new one.
+            assert_eq!(app.gg_prefix, Some(ms(10)));
+            dispatch_viewer_events(&mut app, &[g], ms(50));
+            assert_eq!(app.gg_prefix, None);
+            assert_eq!(requested_position(&app).slice, 0);
+        }
+    }
+
+    #[test]
     fn gg_prefix_breaks_on_other_key_wheel_click_focus_series_and_modal() {
         let g = press(egui::Key::G, Some(egui::Key::G));
 
@@ -6682,7 +6693,8 @@ mod tests {
             assert!(directory.session.navigate_slice(3));
         }
         dispatch_viewer_events(&mut app, &[g.clone()], ms(0));
-        app.process_pointer_events(
+        dispatch_viewer_events(
+            &mut app,
             &[pointer_button(
                 egui::pos2(20.0, 20.0),
                 egui::PointerButton::Primary,
