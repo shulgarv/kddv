@@ -343,17 +343,34 @@ impl EllipseMeasurement {
 }
 
 /// Pixel-center statistics of one ellipse on one image.
+/// Population standard deviation divides by `count`; area is geometric
+/// `pi * rx_mm * ry_mm`, not the number of selected centers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EllipseStats {
     pub count: usize,
     pub mean: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub sd: Option<f64>,
+    pub area_mm2: f64,
 }
 
 impl EllipseStats {
     pub const EMPTY: Self = Self {
         count: 0,
         mean: None,
+        min: None,
+        max: None,
+        sd: None,
+        area_mm2: 0.0,
     };
+
+    fn empty_with_area(ellipse: &EllipseMeasurement) -> Self {
+        Self {
+            area_mm2: ellipse.area_mm2(),
+            ..Self::EMPTY
+        }
+    }
 }
 
 /// Iterate only the bounding rectangle and test pixel centers in physical
@@ -362,34 +379,38 @@ pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStat
     if !ellipse.is_valid() {
         return EllipseStats::EMPTY;
     }
+    let empty = EllipseStats::empty_with_area(ellipse);
     let spacing = image.pixel_spacing();
     let columns = image.columns();
     let rows = image.rows();
     if columns == 0 || rows == 0 {
-        return EllipseStats::EMPTY;
+        return empty;
     }
     let rx_px = ellipse.radii_mm[0] / spacing[1];
     let ry_px = ellipse.radii_mm[1] / spacing[0];
     if !rx_px.is_finite() || !ry_px.is_finite() || rx_px <= 0.0 || ry_px <= 0.0 {
-        return EllipseStats::EMPTY;
+        return empty;
     }
     let x_low = ellipse.center[0] - rx_px;
     let x_high = ellipse.center[0] + rx_px;
     let y_low = ellipse.center[1] - ry_px;
     let y_high = ellipse.center[1] + ry_px;
     if x_high < 0.0 || y_high < 0.0 || x_low > (columns - 1) as f64 || y_low > (rows - 1) as f64 {
-        return EllipseStats::EMPTY;
+        return empty;
     }
     let min_x = x_low.ceil().max(0.0) as usize;
     let max_x = (x_high.floor().min((columns - 1) as f64)).max(0.0) as usize;
     let min_y = y_low.ceil().max(0.0) as usize;
     let max_y = (y_high.floor().min((rows - 1) as f64)).max(0.0) as usize;
     if min_x > max_x || min_y > max_y {
-        return EllipseStats::EMPTY;
+        return empty;
     }
     let hu = image.hu();
     let mut count = 0usize;
-    let mut sum = 0.0_f64;
+    let mut mean = 0.0_f64;
+    let mut m2 = 0.0_f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let point = [x as f64, y as f64];
@@ -398,18 +419,28 @@ pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStat
                 if let Some(&value) = hu.get(index) {
                     if value.is_finite() {
                         count += 1;
-                        sum += value;
+                        let delta = value - mean;
+                        mean += delta / count as f64;
+                        let delta_after = value - mean;
+                        m2 += delta * delta_after;
+                        min = min.min(value);
+                        max = max.max(value);
                     }
                 }
             }
         }
     }
     if count == 0 {
-        EllipseStats::EMPTY
+        empty
     } else {
+        let variance = (m2 / count as f64).max(0.0);
         EllipseStats {
             count,
-            mean: Some(sum / count as f64),
+            mean: Some(mean),
+            min: Some(min),
+            max: Some(max),
+            sd: Some(variance.sqrt()),
+            area_mm2: ellipse.area_mm2(),
         }
     }
 }
@@ -712,6 +743,40 @@ mod tests {
         let stats = ellipse_stats(&image, &ellipse);
         assert_eq!(stats.count, 5);
         assert!((stats.mean.unwrap() - 4.0).abs() < 1e-12);
+        assert_eq!(stats.min, Some(1.0));
+        assert_eq!(stats.max, Some(7.0));
+        assert_eq!(stats.sd, Some(2.0));
+        assert!((stats.area_mm2 - std::f64::consts::PI).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ellipse_stats_population_sd_min_max_area_and_empty_area() {
+        let values = vec![1.0, 3.0, 4.0, 5.0, 7.0];
+        let image = Image::new(5, 1, [1.0, 1.0], values).unwrap();
+        let ellipse = EllipseMeasurement::new([2.0, 0.0], [2.0, 3.0]).unwrap();
+        let stats = ellipse_stats(&image, &ellipse);
+        assert_eq!(stats.count, 5);
+        assert_eq!(stats.mean, Some(4.0));
+        assert_eq!(stats.min, Some(1.0));
+        assert_eq!(stats.max, Some(7.0));
+        assert_eq!(stats.sd, Some(2.0));
+        assert!((stats.area_mm2 - 6.0 * std::f64::consts::PI).abs() < 1e-12);
+        let single = ellipse_stats(
+            &Image::new(1, 1, [1.0, 1.0], vec![-9.0]).unwrap(),
+            &EllipseMeasurement::new([0.0, 0.0], [1.0, 1.0]).unwrap(),
+        );
+        assert_eq!(single.mean, Some(-9.0));
+        assert_eq!(single.sd, Some(0.0));
+        let empty = ellipse_stats(
+            &Image::new(3, 3, [1.0, 1.0], vec![0.0; 9]).unwrap(),
+            &EllipseMeasurement::new([1.5, 1.5], [0.1, 0.1]).unwrap(),
+        );
+        assert_eq!(empty.count, 0);
+        assert_eq!(empty.mean, None);
+        assert_eq!(empty.min, None);
+        assert_eq!(empty.max, None);
+        assert_eq!(empty.sd, None);
+        assert!((empty.area_mm2 - std::f64::consts::PI * 0.01).abs() < 1e-12);
     }
 
     #[test]

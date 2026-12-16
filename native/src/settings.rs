@@ -34,7 +34,8 @@ pub const ZOOM_STEP_DEFAULT_PERCENT: u32 = KEYBOARD_ZOOM_DEFAULT_PERCENT;
 pub const ZOOM_STEP_SLIDER_STEP: u32 = 1;
 
 const VERSION_V1: u32 = 1;
-const VERSION: u32 = 2;
+const VERSION_V2: u32 = 2;
+const VERSION: u32 = 3;
 const APP_DIR: &str = "kddv-native";
 const FILE_NAME: &str = "scroll.conf";
 const WINDOWS_FILE_NAME: &str = "windows.conf";
@@ -49,14 +50,44 @@ pub enum SaveError {
     Io,
 }
 
+/// Independent metrics shown in an ellipse label. At least one is required;
+/// a new profile and F12 reset enable only the mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DensityMetrics {
+    pub mean: bool,
+    pub min: bool,
+    pub max: bool,
+    pub sd: bool,
+    pub area: bool,
+}
+
+impl Default for DensityMetrics {
+    fn default() -> Self {
+        Self {
+            mean: true,
+            min: false,
+            max: false,
+            sd: false,
+            area: false,
+        }
+    }
+}
+
+impl DensityMetrics {
+    pub const fn any_enabled(self) -> bool {
+        self.mean || self.min || self.max || self.sd || self.area
+    }
+}
+
 /// All values edited by F12 "Управление". Scroll timing stays the same
 /// `ScrollTiming` used by the repeat scheduler; zoom step and pan inversion
-/// only affect camera gestures.
+/// only affect camera gestures; density metrics only affect ellipse labels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewerSettings {
     pub timing: ScrollTiming,
     pub zoom_step_percent: u32,
     pub invert_pan: bool,
+    pub density: DensityMetrics,
 }
 
 impl Default for ViewerSettings {
@@ -65,15 +96,18 @@ impl Default for ViewerSettings {
             timing: ScrollTiming::default(),
             zoom_step_percent: ZOOM_STEP_DEFAULT_PERCENT,
             invert_pan: false,
+            density: DensityMetrics::default(),
         }
     }
 }
 
-/// All parameters must be inside the limits shown in the F12 dialog.
+/// All parameters must be inside the limits shown in the F12 dialog and the
+/// density label set must not be empty.
 pub fn valid(settings: ViewerSettings) -> bool {
     (START_MIN_MS..=START_MAX_MS).contains(&settings.timing.start_ms)
         && (INTERVAL_MIN_MS..=INTERVAL_MAX_MS).contains(&settings.timing.interval_ms)
         && (ZOOM_STEP_MIN_PERCENT..=ZOOM_STEP_MAX_PERCENT).contains(&settings.zoom_step_percent)
+        && settings.density.any_enabled()
 }
 
 fn parse_value(line: &str, key: &str) -> Option<u32> {
@@ -123,6 +157,34 @@ fn parse_v2<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
         },
         zoom_step_percent,
         invert_pan,
+        density: DensityMetrics::default(),
+    };
+    valid(settings).then_some(settings)
+}
+
+fn parse_v3<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
+    let start_ms = parse_value(lines.next()?, "start_ms=")?;
+    let interval_ms = parse_value(lines.next()?, "interval_ms=")?;
+    let zoom_step_percent = parse_value(lines.next()?, "zoom_step_percent=")?;
+    let invert_pan = parse_bool(lines.next()?, "invert_pan=")?;
+    let density = DensityMetrics {
+        mean: parse_bool(lines.next()?, "density_mean=")?,
+        min: parse_bool(lines.next()?, "density_min=")?,
+        max: parse_bool(lines.next()?, "density_max=")?,
+        sd: parse_bool(lines.next()?, "density_sd=")?,
+        area: parse_bool(lines.next()?, "density_area=")?,
+    };
+    if lines.next().is_some() {
+        return None;
+    }
+    let settings = ViewerSettings {
+        timing: ScrollTiming {
+            start_ms,
+            interval_ms,
+        },
+        zoom_step_percent,
+        invert_pan,
+        density,
     };
     valid(settings).then_some(settings)
 }
@@ -134,7 +196,8 @@ fn parse_checked(text: &str) -> Option<ViewerSettings> {
     let version = parse_value(lines.next()?, "version=")?;
     match version {
         VERSION_V1 => parse_v1(lines),
-        VERSION => parse_v2(lines),
+        VERSION_V2 => parse_v2(lines),
+        VERSION => parse_v3(lines),
         _ => None,
     }
 }
@@ -147,11 +210,16 @@ pub fn parse(text: &str) -> ViewerSettings {
 /// Serialize all parameters in the small versioned format.
 pub fn format(settings: ViewerSettings) -> String {
     format!(
-        "version={VERSION}\nstart_ms={}\ninterval_ms={}\nzoom_step_percent={}\ninvert_pan={}\n",
+        "version={VERSION}\nstart_ms={}\ninterval_ms={}\nzoom_step_percent={}\ninvert_pan={}\ndensity_mean={}\ndensity_min={}\ndensity_max={}\ndensity_sd={}\ndensity_area={}\n",
         settings.timing.start_ms,
         settings.timing.interval_ms,
         settings.zoom_step_percent,
-        u8::from(settings.invert_pan)
+        u8::from(settings.invert_pan),
+        u8::from(settings.density.mean),
+        u8::from(settings.density.min),
+        u8::from(settings.density.max),
+        u8::from(settings.density.sd),
+        u8::from(settings.density.area)
     )
 }
 
@@ -411,6 +479,13 @@ mod tests {
             },
             zoom_step_percent: 10,
             invert_pan: true,
+            density: DensityMetrics {
+                mean: true,
+                min: false,
+                max: true,
+                sd: false,
+                area: true,
+            },
         }
     }
 
@@ -421,6 +496,14 @@ mod tests {
         assert_eq!(settings.timing.interval_ms, 15);
         assert_eq!(settings.zoom_step_percent, 2);
         assert!(!settings.invert_pan);
+        assert_eq!(settings.density, DensityMetrics::default());
+        assert!(settings.density.mean);
+        assert!(
+            !settings.density.min
+                && !settings.density.max
+                && !settings.density.sd
+                && !settings.density.area
+        );
         assert!(valid(settings));
     }
 
@@ -430,7 +513,7 @@ mod tests {
         let text = format(settings);
         assert_eq!(
             text,
-            "version=2\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\n"
+            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\n"
         );
         assert_eq!(parse(&text), settings);
         assert_eq!(
@@ -452,6 +535,7 @@ mod tests {
                 },
                 zoom_step_percent: 2,
                 invert_pan: false,
+                density: DensityMetrics::default(),
             }
         );
         assert_eq!(parse(&format(loaded)), loaded);
@@ -475,10 +559,10 @@ mod tests {
             invert_pan: true,
             ..loaded
         };
-        save_to(&path, updated).expect("write v2");
+        save_to(&path, updated).expect("write v3");
         assert_eq!(
-            fs::read_to_string(&path).expect("read v2"),
-            "version=2\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\n"
+            fs::read_to_string(&path).expect("read v3"),
+            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\n"
         );
         assert_eq!(load_from(&path), updated);
     }
@@ -511,6 +595,16 @@ mod tests {
             };
             assert_eq!(valid(settings), expected, "zoom {zoom_step_percent}%");
         }
+        assert!(!valid(ViewerSettings {
+            density: DensityMetrics {
+                mean: false,
+                min: false,
+                max: false,
+                sd: false,
+                area: false,
+            },
+            ..ViewerSettings::default()
+        }));
         assert_eq!(
             save_to(
                 &TempDir::new("invalid").0.join("scroll.conf"),
@@ -560,6 +654,10 @@ mod tests {
             "version=2\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=2\ninvert_pan=true\n",
             "version=2\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=2\ninvert_pan=0\nextra=1\n",
             "version=2\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=2 \ninvert_pan=0\n",
+            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=2\ninvert_pan=0\n",
+            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=0\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\n",
+            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=2\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\n",
+            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\nextra=1\n",
         ];
         for text in cases {
             assert_eq!(parse(text), ViewerSettings::default(), "{text:?}");
@@ -574,6 +672,23 @@ mod tests {
                 },
                 zoom_step_percent: 5,
                 invert_pan: true,
+                density: DensityMetrics::default(),
+            }
+        );
+        // A version-2 profile keeps every old value and gets the new default
+        // density metric set (mean only).
+        let old_profile =
+            "version=2\nstart_ms=90\ninterval_ms=42\nzoom_step_percent=6\ninvert_pan=1\n";
+        assert_eq!(
+            parse(old_profile),
+            ViewerSettings {
+                timing: ScrollTiming {
+                    start_ms: 90,
+                    interval_ms: 42
+                },
+                zoom_step_percent: 6,
+                invert_pan: true,
+                density: DensityMetrics::default(),
             }
         );
         // A missing file and non-UTF-8 bytes also use safe defaults.
@@ -619,7 +734,7 @@ mod tests {
         assert_eq!(load_from(&path), settings);
         assert_eq!(
             fs::read_to_string(&path).expect("read saved file"),
-            "version=2\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\n"
+            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\n"
         );
         let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()

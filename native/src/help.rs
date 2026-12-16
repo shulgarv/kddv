@@ -276,6 +276,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
+        action: "Выбрать показатели подписи эллипса: среднее, минимум, максимум, SD, площадь",
+        keys: "F12",
+        keywords: "измерение эллипс плотность показатели подпись среднее минимум максимум sd стандартное отклонение площадь f12",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
         action: "Переключить активный конец отрезка",
         keys: "Space",
         keywords: "измерение линейка отрезок конец переключить space пробел",
@@ -325,9 +331,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_GENERAL,
-        action: "Открыть настройки управления (прокрутка, шаг зума, инверсия)",
+        action: "Открыть настройки управления (прокрутка, зум, инверсия, показатели эллипса)",
         keys: "F12",
-        keywords: "настройки управление f12 прокрутка шаг зума инверсия settings",
+        keywords: "настройки управление f12 прокрутка шаг зума инверсия показатели плотности эллипса settings",
     },
     HelpEntry {
         section: SECTION_GENERAL,
@@ -524,6 +530,9 @@ mod tests {
                 "{query:?}"
             );
         }
+        assert!(actions("F12")
+            .iter()
+            .any(|action| action.contains("показатели эллипса")));
         assert!(actions("Space")
             .iter()
             .any(|action| action.contains("активный конец")));

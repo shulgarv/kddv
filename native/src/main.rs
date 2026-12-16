@@ -20,7 +20,7 @@ use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
-use kddv_native::settings::{self, SaveError, ViewerSettings};
+use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 
 const WINDOW_TITLE: &str = "KDDV Native";
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(20, 20, 22);
@@ -33,6 +33,7 @@ const SETTINGS_ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(242, 150, 15
 const SETTINGS_VALIDATION_ERROR: &str =
     "Проверьте значения: задержка 0-600 мс, интервал 4-120 мс, шаг зума 1-10 %.";
 const SETTINGS_SAVE_ERROR: &str = "Не удалось сохранить настройки. Изменения не применены.";
+const SETTINGS_DENSITY_ERROR: &str = "Выберите хотя бы один показатель плотности.";
 const WINDOWS_SAVE_ERROR: &str = "Не удалось сохранить окна. Изменения не применены.";
 const WINDOW_NAME_ERROR: &str = "Название: 1-40 символов, одна строка без управляющих символов.";
 const WINDOW_WIDTH_ERROR: &str = "Ширина W: целое число 1-32000.";
@@ -458,6 +459,7 @@ struct OverlayDraft {
 struct ToolOverlay {
     fixed: Vec<OverlayMeasurement>,
     draft: Option<OverlayDraft>,
+    density: DensityMetrics,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,6 +486,11 @@ struct ScrollSettingsDialog {
     interval_text: String,
     zoom_text: String,
     invert_pan: bool,
+    density_mean: bool,
+    density_min: bool,
+    density_max: bool,
+    density_sd: bool,
+    density_area: bool,
     last_start: u32,
     last_interval: u32,
     last_zoom: u32,
@@ -497,6 +504,11 @@ impl ScrollSettingsDialog {
             interval_text: settings.timing.interval_ms.to_string(),
             zoom_text: settings.zoom_step_percent.to_string(),
             invert_pan: settings.invert_pan,
+            density_mean: settings.density.mean,
+            density_min: settings.density.min,
+            density_max: settings.density.max,
+            density_sd: settings.density.sd,
+            density_area: settings.density.area,
             last_start: settings.timing.start_ms,
             last_interval: settings.timing.interval_ms,
             last_zoom: settings.zoom_step_percent,
@@ -510,6 +522,11 @@ impl ScrollSettingsDialog {
         self.interval_text = defaults.timing.interval_ms.to_string();
         self.zoom_text = defaults.zoom_step_percent.to_string();
         self.invert_pan = defaults.invert_pan;
+        self.density_mean = defaults.density.mean;
+        self.density_min = defaults.density.min;
+        self.density_max = defaults.density.max;
+        self.density_sd = defaults.density.sd;
+        self.density_area = defaults.density.area;
         self.last_start = defaults.timing.start_ms;
         self.last_interval = defaults.timing.interval_ms;
         self.last_zoom = defaults.zoom_step_percent;
@@ -535,6 +552,16 @@ impl ScrollSettingsDialog {
             settings::ZOOM_STEP_MAX_PERCENT,
         )
         .ok_or(SETTINGS_VALIDATION_ERROR)?;
+        let density = DensityMetrics {
+            mean: self.density_mean,
+            min: self.density_min,
+            max: self.density_max,
+            sd: self.density_sd,
+            area: self.density_area,
+        };
+        if !density.any_enabled() {
+            return Err(SETTINGS_DENSITY_ERROR);
+        }
         Ok(ViewerSettings {
             timing: ScrollTiming {
                 start_ms,
@@ -542,6 +569,7 @@ impl ScrollSettingsDialog {
             },
             zoom_step_percent,
             invert_pan: self.invert_pan,
+            density,
         })
     }
 }
@@ -1199,6 +1227,7 @@ impl KddvApp {
         ToolOverlay {
             fixed: fixed_overlay,
             draft,
+            density: self.viewer_settings.density,
         }
     }
 
@@ -3161,13 +3190,41 @@ fn draw_measure_line(
     );
 }
 
-fn ellipse_label(stats: Option<EllipseStats>) -> String {
-    match stats {
-        Some(stats) if stats.count > 0 => match stats.mean {
-            Some(mean) => format!("{:.1} HU", mean),
+fn ellipse_label(stats: Option<EllipseStats>, metrics: DensityMetrics) -> String {
+    let stats = stats.unwrap_or(EllipseStats::EMPTY);
+    let has_samples = stats.count > 0;
+    let hu_value = |value: Option<f64>| -> String {
+        if !has_samples {
+            return "—".to_string();
+        }
+        match value {
+            Some(value) => format!("{:.1} HU", value),
             None => "—".to_string(),
-        },
-        _ => "—".to_string(),
+        }
+    };
+    if metrics.mean && !metrics.min && !metrics.max && !metrics.sd && !metrics.area {
+        return hu_value(stats.mean);
+    }
+    let mut parts = Vec::new();
+    if metrics.mean {
+        parts.push(format!("ср {}", hu_value(stats.mean)));
+    }
+    if metrics.min {
+        parts.push(format!("мин {}", hu_value(stats.min)));
+    }
+    if metrics.max {
+        parts.push(format!("макс {}", hu_value(stats.max)));
+    }
+    if metrics.sd {
+        parts.push(format!("SD {}", hu_value(stats.sd)));
+    }
+    if metrics.area {
+        parts.push(format!("площадь {:.1} мм²", stats.area_mm2));
+    }
+    if parts.is_empty() {
+        "—".to_string()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -3177,6 +3234,7 @@ fn draw_measure_ellipse(
     spacing: [f64; 2],
     to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
     stats: Option<EllipseStats>,
+    metrics: DensityMetrics,
     draft: bool,
 ) {
     let color = if draft {
@@ -3218,7 +3276,7 @@ fn draw_measure_ellipse(
         painter.text(
             center + egui::vec2(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
-            ellipse_label(stats),
+            ellipse_label(stats, metrics),
             egui::FontId::proportional(12.0),
             color,
         );
@@ -3321,6 +3379,7 @@ fn draw_image(
                         spacing,
                         &to_screen,
                         overlay_measurement.ellipse_stats,
+                        overlay.density,
                         false,
                     );
                 }
@@ -3345,6 +3404,7 @@ fn draw_image(
                         spacing,
                         &to_screen,
                         overlay_draft.ellipse_stats,
+                        overlay.density,
                         true,
                     );
                 }
@@ -3678,6 +3738,27 @@ fn draw_scroll_settings_modal(
                     ui.label(
                         egui::RichText::new(
                             "H двигает изображение вправо вместо влево; средняя кнопка мыши и зум не меняются.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Измерения плотности").strong());
+                    for (flag, label) in [
+                        (&mut dialog.density_mean, "Среднее (HU)"),
+                        (&mut dialog.density_min, "Минимум (HU)"),
+                        (&mut dialog.density_max, "Максимум (HU)"),
+                        (&mut dialog.density_sd, "Стандартное отклонение (HU)"),
+                        (&mut dialog.density_area, "Площадь (мм²)"),
+                    ] {
+                        if ui.checkbox(flag, label).changed() {
+                            changed = true;
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Минимум, максимум и SD используют один набор пикселей эллипса; SD — генеральная совокупность (делитель N), площадь — π·rx·ry по полуосям.",
                         )
                         .small()
                         .weak(),
@@ -4799,9 +4880,10 @@ impl eframe::App for KddvApp {
             }
         }
         if apply_after_draw && self.settings_modal.is_some() {
-            if !self.try_apply_scroll_settings(now) {
-                ctx.request_repaint();
-            }
+            let _ = self.try_apply_scroll_settings(now);
+            // Repaint even after success so visible ellipse labels pick up
+            // the newly applied metric set without changing their geometry.
+            ctx.request_repaint();
         }
         let mut apply_windows_after_draw = early.apply_windows;
         if let Some(dialog) = self.windows_modal.as_mut() {
@@ -5936,6 +6018,7 @@ mod tests {
             },
             zoom_step_percent: 10,
             invert_pan: true,
+            density: DensityMetrics::default(),
         };
         assert_eq!(app.viewer_settings, saved);
         assert_eq!(app.gestures.timing(), saved.timing);
@@ -5970,6 +6053,7 @@ mod tests {
                     },
                     zoom_step_percent: 3,
                     invert_pan: false,
+                    density: DensityMetrics::default(),
                 })
             );
             dialog.reset_defaults();
@@ -11373,8 +11457,14 @@ mod tests {
         }
         let overlay = app.prepare_tool_overlay();
         let draft = overlay.draft.expect("draft overlay");
-        assert_eq!(draft.ellipse_stats, Some(EllipseStats::EMPTY));
-        assert_eq!(ellipse_label(draft.ellipse_stats), "—");
+        let stats = draft.ellipse_stats.expect("draft stats");
+        assert_eq!(stats.count, 0);
+        assert_eq!(stats.mean, None);
+        assert!(stats.area_mm2 > 0.0);
+        assert_eq!(
+            ellipse_label(draft.ellipse_stats, DensityMetrics::default()),
+            "—"
+        );
         app.process_early_input(
             &[press(egui::Key::Enter, Some(egui::Key::Enter))],
             ms(1),
@@ -11557,5 +11647,298 @@ mod tests {
             app.measurements.get(key)[1],
             Measurement::Ellipse(_)
         ));
+    }
+
+    #[test]
+    fn n09b1_ellipse_label_formats_single_and_multiple_metrics() {
+        let stats = EllipseStats {
+            count: 5,
+            mean: Some(4.0),
+            min: Some(1.0),
+            max: Some(7.0),
+            sd: Some(2.0),
+            area_mm2: 6.0 * std::f64::consts::PI,
+        };
+        assert_eq!(
+            ellipse_label(Some(stats), DensityMetrics::default()),
+            "4.0 HU"
+        );
+        assert_eq!(
+            ellipse_label(
+                Some(stats),
+                DensityMetrics {
+                    mean: false,
+                    min: true,
+                    max: false,
+                    sd: false,
+                    area: false,
+                }
+            ),
+            "мин 1.0 HU"
+        );
+        assert_eq!(
+            ellipse_label(
+                Some(stats),
+                DensityMetrics {
+                    mean: true,
+                    min: true,
+                    max: true,
+                    sd: true,
+                    area: true,
+                }
+            ),
+            "ср 4.0 HU · мин 1.0 HU · макс 7.0 HU · SD 2.0 HU · площадь 18.8 мм²"
+        );
+        let empty = EllipseStats {
+            count: 0,
+            mean: None,
+            min: None,
+            max: None,
+            sd: None,
+            area_mm2: 6.0 * std::f64::consts::PI,
+        };
+        assert_eq!(ellipse_label(Some(empty), DensityMetrics::default()), "—");
+        assert_eq!(
+            ellipse_label(
+                Some(empty),
+                DensityMetrics {
+                    mean: true,
+                    min: true,
+                    max: false,
+                    sd: false,
+                    area: true,
+                }
+            ),
+            "ср — · мин — · площадь 18.8 мм²"
+        );
+        let negative = EllipseStats {
+            count: 1,
+            mean: Some(-12.5),
+            min: Some(-12.5),
+            max: Some(-12.5),
+            sd: Some(0.0),
+            area_mm2: 0.0,
+        };
+        assert_eq!(
+            ellipse_label(Some(negative), DensityMetrics::default()),
+            "-12.5 HU"
+        );
+    }
+
+    #[test]
+    fn n09b1_f12_density_draft_validation_apply_cancel_reset_and_write_failure() {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new("n09b1-f12");
+        let settings_file = dir.path().join("scroll.conf");
+        let mut app = measurement_app(64, 64, [1.0, 1.0]);
+        app.settings_path = Some(settings_file.clone());
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(1),
+            &ctx,
+        );
+        let geometry_before = match app.measurements.get(key) {
+            [Measurement::Ellipse(ellipse)] => *ellipse,
+            _ => panic!("committed ellipse"),
+        };
+        let stats_before = app
+            .prepare_tool_overlay()
+            .fixed
+            .first()
+            .and_then(|entry| entry.ellipse_stats)
+            .expect("top-level ellipse stats");
+
+        let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+        let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+
+        // All checkboxes off: clear validation error, nothing applied or saved.
+        app.process_early_input(&f12, ms(2), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("F12 open");
+            dialog.density_mean = false;
+            dialog.density_min = false;
+            dialog.density_max = false;
+            dialog.density_sd = false;
+            dialog.density_area = false;
+            assert_eq!(dialog.parsed(), Err(SETTINGS_DENSITY_ERROR));
+        }
+        let early = app.process_early_input(&enter, ms(3), &ctx);
+        assert!(early.blocking);
+        assert!(early.apply_settings);
+        assert!(!app.try_apply_scroll_settings(ms(3)));
+        assert_eq!(
+            app.settings_modal.as_ref().unwrap().error,
+            Some(SETTINGS_DENSITY_ERROR)
+        );
+        assert_eq!(app.viewer_settings, ViewerSettings::default());
+        assert!(!settings_file.exists());
+
+        // A non-default mixed set applies, persists and relabels the fixed
+        // ellipse without touching its geometry or cached statistics.
+        {
+            let dialog = app.settings_modal.as_mut().expect("still open");
+            dialog.density_mean = false;
+            dialog.density_min = true;
+            dialog.density_max = true;
+            dialog.density_sd = true;
+            dialog.density_area = true;
+        }
+        let early = app.process_early_input(&enter, ms(4), &ctx);
+        assert!(early.apply_settings);
+        assert!(app.try_apply_scroll_settings(ms(4)));
+        assert!(app.settings_modal.is_none());
+        let expected_density = DensityMetrics {
+            mean: false,
+            min: true,
+            max: true,
+            sd: true,
+            area: true,
+        };
+        assert_eq!(app.viewer_settings.density, expected_density);
+        assert_eq!(app.gestures.timing(), ScrollTiming::default());
+        assert_eq!(
+            settings::load_from(&settings_file).density,
+            expected_density
+        );
+        let reopened = ScrollSettingsDialog::new(settings::load_from(&settings_file));
+        assert!(!reopened.density_mean);
+        assert!(
+            reopened.density_min
+                && reopened.density_max
+                && reopened.density_sd
+                && reopened.density_area
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_file)
+                .expect("saved config")
+                .lines()
+                .filter(|line| line.starts_with("density_"))
+                .collect::<Vec<_>>(),
+            vec![
+                "density_mean=0",
+                "density_min=1",
+                "density_max=1",
+                "density_sd=1",
+                "density_area=1"
+            ]
+        );
+        assert_eq!(
+            app.measurements.get(key),
+            &[Measurement::Ellipse(geometry_before)]
+        );
+        let overlay = app.prepare_tool_overlay();
+        assert_eq!(
+            overlay.fixed.first().and_then(|entry| entry.ellipse_stats),
+            Some(stats_before)
+        );
+        let label = ellipse_label(
+            overlay.fixed.first().and_then(|entry| entry.ellipse_stats),
+            overlay.density,
+        );
+        assert!(label.contains("мин 0.0 HU"));
+        assert!(label.contains("макс 0.0 HU"));
+        assert!(label.contains("SD 0.0 HU"));
+        assert!(label.contains("площадь 78.5 мм²"));
+        assert!(!label.contains("ср"));
+
+        // Single non-standard metric still carries its name.
+        app.process_early_input(&f12, ms(5), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("F12 reopen");
+            dialog.density_mean = false;
+            dialog.density_min = true;
+            dialog.density_max = false;
+            dialog.density_sd = false;
+            dialog.density_area = false;
+        }
+        let early = app.process_early_input(&enter, ms(6), &ctx);
+        assert!(early.apply_settings);
+        assert!(app.try_apply_scroll_settings(ms(6)));
+        let overlay = app.prepare_tool_overlay();
+        assert_eq!(
+            ellipse_label(
+                overlay.fixed.first().and_then(|entry| entry.ellipse_stats),
+                overlay.density
+            ),
+            "мин 0.0 HU"
+        );
+
+        // Draft changes and cancel do not apply or write.
+        let saved_file = std::fs::read_to_string(&settings_file).expect("read saved");
+        app.process_early_input(&f12, ms(7), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("F12 open for cancel");
+            dialog.density_min = false;
+            dialog.density_area = true;
+        }
+        app.process_early_input(&esc, ms(8), &ctx);
+        assert!(app.settings_modal.is_none());
+        assert_eq!(
+            app.viewer_settings.density,
+            DensityMetrics {
+                mean: false,
+                min: true,
+                max: false,
+                sd: false,
+                area: false,
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_file).expect("unchanged saved"),
+            saved_file
+        );
+
+        // Reset restores only mean + the old numeric defaults.
+        app.process_early_input(&f12, ms(9), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("F12 open for reset");
+            dialog.density_area = true;
+            dialog.density_min = false;
+            dialog.density_sd = true;
+            dialog.reset_defaults();
+            assert_eq!(dialog.parsed(), Ok(ViewerSettings::default()));
+        }
+        let early = app.process_early_input(&enter, ms(10), &ctx);
+        assert!(early.apply_settings);
+        assert!(app.try_apply_scroll_settings(ms(10)));
+        assert_eq!(app.viewer_settings, ViewerSettings::default());
+        assert_eq!(
+            settings::load_from(&settings_file),
+            ViewerSettings::default()
+        );
+
+        // Save failure leaves the active set and file/geometry untouched.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        app.settings_path = Some(blocker.join("scroll.conf"));
+        app.process_early_input(&f12, ms(11), &ctx);
+        {
+            let dialog = app.settings_modal.as_mut().expect("F12 open for failure");
+            dialog.density_mean = false;
+            dialog.density_max = true;
+        }
+        let early = app.process_early_input(&enter, ms(12), &ctx);
+        assert!(early.apply_settings);
+        assert!(!app.try_apply_scroll_settings(ms(12)));
+        assert_eq!(
+            app.settings_modal.as_ref().unwrap().error,
+            Some(SETTINGS_SAVE_ERROR)
+        );
+        assert_eq!(app.viewer_settings, ViewerSettings::default());
+        assert_eq!(
+            app.measurements.get(key),
+            &[Measurement::Ellipse(geometry_before)]
+        );
+        assert_eq!(
+            settings::load_from(&settings_file),
+            ViewerSettings::default()
+        );
     }
 }
