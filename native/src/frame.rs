@@ -285,6 +285,7 @@ pub struct Image {
     rows: usize,
     pixel_spacing: [f64; 2],
     hu: Vec<f64>,
+    instance_number: Option<i64>,
 }
 
 impl Image {
@@ -310,7 +311,19 @@ impl Image {
             rows,
             pixel_spacing,
             hu,
+            instance_number: None,
         })
+    }
+
+    /// Attach optional DICOM InstanceNumber (0020,0013) parsed alongside the
+    /// frame. It is display metadata only and never affects geometry or HU.
+    pub fn with_instance_number(mut self, instance_number: Option<i64>) -> Self {
+        self.instance_number = instance_number;
+        self
+    }
+
+    pub fn instance_number(&self) -> Option<i64> {
+        self.instance_number
     }
 
     pub fn columns(&self) -> usize {
@@ -800,5 +813,15 @@ mod tests {
         let one = default_values(WindowSlot::One);
         assert!(frame.set_preset(WindowSlot::One, one));
         assert_eq!(frame.pixels(), &[0, 128, 255]);
+    }
+
+    #[test]
+    fn image_instance_number_is_optional_display_metadata() {
+        let image = Image::new(1, 1, [1.0, 1.0], vec![0.0]).unwrap();
+        assert_eq!(image.instance_number(), None);
+        let image = image.with_instance_number(Some(205));
+        assert_eq!(image.instance_number(), Some(205));
+        assert_eq!(image.pixel_spacing(), [1.0, 1.0]);
+        assert_eq!(image.hu(), &[0.0]);
     }
 }

@@ -1087,6 +1087,25 @@ impl KddvApp {
         ))
     }
 
+    fn current_info_prefix(&self) -> Option<String> {
+        match &self.state {
+            ViewState::Synthetic(_) => Some("SYNTHETIC".to_string()),
+            ViewState::Image(view) => Some(single_file_info_prefix(view.frame.image())),
+            ViewState::Directory(directory) => {
+                let shown = directory.session.shown()?;
+                let view = directory.shown.as_ref()?;
+                Some(directory_info_prefix(
+                    shown.position.series + 1,
+                    directory.session.series_count(),
+                    shown.position.slice + 1,
+                    directory.session.series_frame_count(shown.position.series),
+                    view.frame.image().instance_number(),
+                ))
+            }
+            ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => None,
+        }
+    }
+
     fn current_image_ref(&self) -> Option<&kddv_native::frame::Image> {
         match &self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => Some(view.frame.image()),
@@ -4528,6 +4547,30 @@ fn active_loader<'a>(
     visual.as_mut()
 }
 
+fn im_label(instance_number: Option<i64>) -> String {
+    match instance_number {
+        Some(number) => format!("Im {number}"),
+        None => "Im —".to_string(),
+    }
+}
+
+fn single_file_info_prefix(image: &frame::Image) -> String {
+    im_label(image.instance_number())
+}
+
+fn directory_info_prefix(
+    series: usize,
+    series_count: usize,
+    slice: usize,
+    slice_count: usize,
+    instance_number: Option<i64>,
+) -> String {
+    format!(
+        "Серия {series}/{series_count} · Срез {slice}/{slice_count} · {}",
+        im_label(instance_number)
+    )
+}
+
 fn draw_info(ui: &mut egui::Ui, view: &LoadedView, prefix: Option<&str>, window_display: &str) {
     let image = view.frame.image();
     ui.horizontal_wrapped(|ui| {
@@ -5006,6 +5049,7 @@ impl eframe::App for KddvApp {
 
         let window_display = self.current_window_display();
         let overlay = self.prepare_tool_overlay();
+        let info_prefix = self.current_info_prefix();
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
         let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
@@ -5037,30 +5081,18 @@ impl eframe::App for KddvApp {
                 }
                 ViewState::Synthetic(view) | ViewState::Image(view) => {
                     if self.show_info {
-                        draw_info(
-                            ui,
-                            view,
-                            matches!(self.state, ViewState::Synthetic(_)).then_some("SYNTHETIC"),
-                            &window_display,
-                        );
+                        draw_info(ui, view, info_prefix.as_deref(), &window_display);
                     }
                     let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
                     showed_image = drawn.showed;
                     drawn_geometry = drawn.geometry;
                 }
                 ViewState::Directory(directory) => {
-                    let series_count = directory.session.series_count();
-                    if let (Some(view), Some(shown)) = (&directory.shown, directory.session.shown())
+                    if let (Some(view), true) =
+                        (&directory.shown, directory.session.shown().is_some())
                     {
                         if self.show_info {
-                            let position = format!(
-                                "Серия {}/{} · Срез {}/{}",
-                                shown.position.series + 1,
-                                series_count,
-                                shown.position.slice + 1,
-                                directory.session.series_frame_count(shown.position.series)
-                            );
-                            draw_info(ui, view, Some(&position), &window_display);
+                            draw_info(ui, view, info_prefix.as_deref(), &window_display);
                         }
                         if let Some(message) = directory.session.error_message() {
                             ui.label(message);
@@ -12601,5 +12633,190 @@ mod tests {
             .measurements
             .get(app.current_frame_key().unwrap())
             .is_empty());
+    }
+
+    #[test]
+    fn n09d_info_prefix_formats_im_for_directory_and_single_file_without_synthetic() {
+        assert_eq!(
+            directory_info_prefix(1, 1, 1, 64, Some(1)),
+            "Серия 1/1 · Срез 1/64 · Im 1"
+        );
+        assert_eq!(
+            directory_info_prefix(1, 1, 64, 64, Some(64)),
+            "Серия 1/1 · Срез 64/64 · Im 64"
+        );
+        assert_eq!(
+            directory_info_prefix(1, 1, 1, 64, Some(64)),
+            "Серия 1/1 · Срез 1/64 · Im 64"
+        );
+        assert_eq!(
+            directory_info_prefix(1, 1, 64, 64, Some(1)),
+            "Серия 1/1 · Срез 64/64 · Im 1"
+        );
+        assert_eq!(
+            directory_info_prefix(3, 7, 137, 341, Some(205)),
+            "Серия 3/7 · Срез 137/341 · Im 205"
+        );
+        assert_eq!(
+            directory_info_prefix(1, 1, 1, 1, None),
+            "Серия 1/1 · Срез 1/1 · Im —"
+        );
+        let file = frame::Image::new(2, 2, [1.0, 1.0], vec![0.0; 4])
+            .unwrap()
+            .with_instance_number(Some(205));
+        assert_eq!(single_file_info_prefix(&file), "Im 205");
+        let missing = frame::Image::new(2, 2, [1.0, 1.0], vec![0.0; 4]).unwrap();
+        assert_eq!(single_file_info_prefix(&missing), "Im —");
+        assert_eq!(frame::synthetic_image().instance_number(), None);
+        assert_eq!(im_label(Some(-3)), "Im -3");
+        assert_eq!(im_label(Some(0)), "Im 0");
+    }
+
+    #[test]
+    fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
+        let ctx = egui::Context::default();
+        let mut app = directory_app_with_series(&[2]);
+        let image0 = frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 1024])
+            .unwrap()
+            .with_instance_number(Some(10));
+        let image1 = frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 1024])
+            .unwrap()
+            .with_instance_number(Some(20));
+        let (id0, outcome0) = {
+            let ViewState::Directory(directory) = &mut app.state else {
+                panic!("not directory");
+            };
+            let request = directory.session.sync().expect("initial request");
+            let outcome = directory.session.handle_response(
+                DecodeResponse {
+                    generation: directory.session.generation(),
+                    id: request.id,
+                    result: Ok(image0.clone()),
+                },
+                8192,
+            );
+            (request.id, outcome)
+        };
+        assert!(matches!(outcome0, ResponseOutcome::Shown { .. }));
+        let frame_state = FrameState::from_image(image0);
+        let texture = ctx.load_texture(
+            "im-frame-0",
+            gray_image(&frame_state),
+            egui::TextureOptions::LINEAR,
+        );
+        if let ViewState::Directory(directory) = &mut app.state {
+            directory.shown = Some(LoadedView {
+                frame: frame_state,
+                texture,
+            });
+        }
+        app.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),
+            image_width: 32.0,
+            image_height: 32.0,
+        });
+        app.camera.reset_fit(32.0, 32.0);
+        app.camera_key = Some(CameraKey::Series {
+            generation: 0,
+            series: 0,
+        });
+        assert_eq!(
+            app.current_info_prefix().as_deref(),
+            Some("Серия 1/1 · Срез 1/2 · Im 10")
+        );
+
+        // A pending request for slice 2 exists; an old response must not change
+        // the visible image or its Im label.
+        let id1 = {
+            let ViewState::Directory(directory) = &mut app.state else {
+                panic!("not directory");
+            };
+            assert!(directory.session.navigate_slice(1));
+            directory.session.sync().expect("slice 2 request").id
+        };
+        {
+            let ViewState::Directory(directory) = &mut app.state else {
+                panic!("not directory");
+            };
+            assert!(matches!(
+                directory.session.handle_response(
+                    DecodeResponse {
+                        generation: directory.session.generation(),
+                        id: id0,
+                        result: Ok(frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 1024])
+                            .unwrap()
+                            .with_instance_number(Some(99))),
+                    },
+                    8192,
+                ),
+                ResponseOutcome::Stale
+            ));
+        }
+        assert_eq!(
+            app.current_info_prefix().as_deref(),
+            Some("Серия 1/1 · Срез 1/2 · Im 10")
+        );
+
+        // The matching response updates image and Im together.
+        let outcome1 = {
+            let ViewState::Directory(directory) = &mut app.state else {
+                panic!("not directory");
+            };
+            directory.session.handle_response(
+                DecodeResponse {
+                    generation: directory.session.generation(),
+                    id: id1,
+                    result: Ok(image1),
+                },
+                8192,
+            )
+        };
+        app.apply_decode_outcome(
+            &ctx,
+            id1,
+            outcome1,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
+            ms(1),
+        );
+        assert_eq!(
+            app.current_info_prefix().as_deref(),
+            Some("Серия 1/1 · Срез 2/2 · Im 20")
+        );
+
+        // Failure clears the old pixels and therefore the old Im label too.
+        let id2 = {
+            let ViewState::Directory(directory) = &mut app.state else {
+                panic!("not directory");
+            };
+            assert!(directory.session.navigate_slice(-1));
+            directory.session.sync().expect("slice 1 request").id
+        };
+        let failed = {
+            let ViewState::Directory(directory) = &mut app.state else {
+                panic!("not directory");
+            };
+            directory.session.handle_response(
+                DecodeResponse {
+                    generation: directory.session.generation(),
+                    id: id2,
+                    result: Err(LoadError::Corrupt),
+                },
+                8192,
+            )
+        };
+        app.apply_decode_outcome(
+            &ctx,
+            id2,
+            failed,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
+            ms(2),
+        );
+        assert_eq!(app.current_info_prefix(), None);
+        if let ViewState::Directory(directory) = &app.state {
+            assert!(directory.shown.is_none());
+            assert!(directory.session.shown().is_none());
+        }
     }
 }

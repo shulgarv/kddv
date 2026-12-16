@@ -1850,8 +1850,10 @@ mod tests {
                 {
                     assert_eq!(zip_frame.sop_instance_uid, folder_frame.sop_instance_uid);
                     assert_eq!(zip_frame.projection_mm, folder_frame.projection_mm);
+                    assert_eq!(zip_frame.instance_number, folder_frame.instance_number);
                     let zipped = dicom::load_source(&zip_frame.source).unwrap();
                     let ordinary = crate::dicom::load_path(&folder_frame.path).unwrap();
+                    assert_eq!(zipped.instance_number(), ordinary.instance_number());
                     assert_eq!(zipped.hu(), ordinary.hu(), "{name}");
                     assert_eq!(zipped.pixel_spacing(), ordinary.pixel_spacing());
                     assert_eq!(

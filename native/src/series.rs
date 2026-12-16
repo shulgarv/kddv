@@ -21,6 +21,9 @@ pub struct FrameRef {
     pub path: PathBuf,
     pub source: FrameSource,
     pub sop_instance_uid: String,
+    /// DICOM InstanceNumber (0020,0013) for display only. Never used for
+    /// ordering, duplicate resolution or measurement identity.
+    pub instance_number: Option<i64>,
     pub projection_mm: f64,
 }
 
@@ -35,8 +38,20 @@ impl FrameRef {
             source: FrameSource::File(path.clone()),
             path,
             sop_instance_uid: sop_instance_uid.into(),
+            instance_number: None,
             projection_mm,
         }
+    }
+
+    pub fn file_with_instance(
+        path: impl Into<PathBuf>,
+        sop_instance_uid: impl Into<String>,
+        instance_number: Option<i64>,
+        projection_mm: f64,
+    ) -> Self {
+        let mut frame = Self::file(path, sop_instance_uid, projection_mm);
+        frame.instance_number = instance_number;
+        frame
     }
 }
 
@@ -218,6 +233,7 @@ pub(crate) fn build_catalog_with_sources(
                 path,
                 source,
                 sop_instance_uid: header.sop_instance_uid,
+                instance_number: header.instance_number,
                 projection_mm: projection,
             })
             .collect();
@@ -467,6 +483,7 @@ mod tests {
             series_instance_uid: "series.1".to_string(),
             frame_of_reference_uid: Some("for.1".to_string()),
             series_number: Some(1),
+            instance_number: None,
             rows: 2,
             columns: 2,
             pixel_spacing: [1.0, 1.0],
@@ -948,6 +965,8 @@ mod tests {
                 "unexpected SOP order at index {index}"
             );
             let image = load_path(&frame.path).expect("decode superior frame");
+            assert_eq!(frame.instance_number, Some(instance as i64));
+            assert_eq!(image.instance_number(), Some(instance as i64));
             superior_hu.push(image.hu()[0]);
             let expected = 5.0 * instance as f64 - 104.0;
             assert!((image.hu()[0] - expected).abs() < 1e-9);
@@ -969,6 +988,8 @@ mod tests {
                 "unexpected reverse SOP order at index {index}"
             );
             let image = load_path(&frame.path).expect("decode inferior frame");
+            assert_eq!(frame.instance_number, Some(instance as i64));
+            assert_eq!(image.instance_number(), Some(instance as i64));
             inferior_hu.push(image.hu()[0]);
             let expected = 5.0 * instance as f64 - 104.0;
             assert!((image.hu()[0] - expected).abs() < 1e-9);
@@ -1141,5 +1162,40 @@ mod tests {
         );
         assert!(matches!(result, Ok(None)));
         assert_eq!(calls.load(Ordering::Relaxed), files.len());
+    }
+
+    #[test]
+    fn duplicate_and_missing_instance_numbers_do_not_affect_catalog_order_or_dedup() {
+        let mut first = header("sop.a", [0.0, 0.0, 1.0]);
+        first.instance_number = Some(7);
+        let mut second = header("sop.b", [0.0, 0.0, 2.0]);
+        second.instance_number = Some(7);
+        let mut third = header("sop.c", [0.0, 0.0, 3.0]);
+        third.instance_number = None;
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("c.dcm"), third),
+                (PathBuf::from("b.dcm"), second),
+                (PathBuf::from("a.dcm"), first),
+            ],
+            0,
+        );
+        assert_eq!(catalog.series[0].frames.len(), 3);
+        assert_eq!(
+            catalog.series[0]
+                .frames
+                .iter()
+                .map(|frame| frame.sop_instance_uid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sop.a", "sop.b", "sop.c"]
+        );
+        assert_eq!(
+            catalog.series[0]
+                .frames
+                .iter()
+                .map(|frame| frame.instance_number)
+                .collect::<Vec<_>>(),
+            vec![Some(7), Some(7), None]
+        );
     }
 }

@@ -26,6 +26,7 @@ const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
 const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
+const TAG_INSTANCE_NUMBER: Tag = Tag(0x0020, 0x0013);
 const TAG_IMAGE_POSITION_PATIENT: Tag = Tag(0x0020, 0x0032);
 const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag(0x0020, 0x0037);
 const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag(0x0020, 0x0052);
@@ -82,6 +83,7 @@ pub struct HeaderMeta {
     pub series_instance_uid: String,
     pub frame_of_reference_uid: Option<String>,
     pub series_number: Option<i64>,
+    pub instance_number: Option<i64>,
     pub rows: usize,
     pub columns: usize,
     pub pixel_spacing: [f64; 2],
@@ -453,6 +455,43 @@ fn required_position(
     Ok(values)
 }
 
+/// Parse one optional DICOM IS value for InstanceNumber. Whitespace and NUL
+/// padding around one signed integer are accepted; absent, empty, multi-valued,
+/// non-numeric or overflowing values yield `None` without failing the frame.
+pub fn parse_instance_number(text: &str) -> Option<i64> {
+    let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return None;
+    }
+    let (negative, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let mut value = 0_i64;
+    for byte in digits.bytes() {
+        let digit = i64::from(byte - b'0');
+        value = value.checked_mul(10)?;
+        value = if negative {
+            value.checked_sub(digit)?
+        } else {
+            value.checked_add(digit)?
+        };
+    }
+    Some(value)
+}
+
+fn optional_instance_number(obj: &DefaultDicomObject) -> Option<i64> {
+    let element = obj.get(TAG_INSTANCE_NUMBER)?;
+    let value = element.value().to_str().ok()?;
+    parse_instance_number(&value)
+}
+
 fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadError> {
     let common = validate_common(obj)?;
     let sop_instance_uid = required_uid(obj, TAG_SOP_INSTANCE_UID)?;
@@ -468,6 +507,7 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
         }
         None => None,
     };
+    let instance_number = optional_instance_number(obj);
 
     let position_values = required_position(obj, TAG_IMAGE_POSITION_PATIENT, 3)?;
     let orientation_values = required_position(obj, TAG_IMAGE_ORIENTATION_PATIENT, 6)?;
@@ -487,6 +527,7 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
         series_instance_uid,
         frame_of_reference_uid,
         series_number,
+        instance_number,
         rows: common.rows,
         columns: common.columns,
         pixel_spacing: common.pixel_spacing,
@@ -497,6 +538,7 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
 
 fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
     let common = validate_common(obj)?;
+    let instance_number = optional_instance_number(obj);
 
     let pixel_element = obj.get(TAG_PIXEL_DATA).ok_or(LoadError::Corrupt)?;
     match pixel_element.header().len.get() {
@@ -538,7 +580,9 @@ fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
         _ => return Err(LoadError::Unsupported),
     };
 
-    Image::new(common.columns, common.rows, common.pixel_spacing, hu).ok_or(LoadError::Corrupt)
+    Image::new(common.columns, common.rows, common.pixel_spacing, hu)
+        .map(|image| image.with_instance_number(instance_number))
+        .ok_or(LoadError::Corrupt)
 }
 
 /// Mask unused high bits, sign-extend from `BitsStored`, and convert to HU once.
@@ -1144,7 +1188,13 @@ mod tests {
     }
 
     fn temp_header_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("kddv-native-n04-{name}-{}.dcm", std::process::id()))
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "kddv-native-n04-{name}-{}-{id}.dcm",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -1293,6 +1343,12 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["z-last.dcm", "m-middle.dcm", "a-first.dcm"]);
+        let instance_numbers: Vec<Option<i64>> = catalog.series[0]
+            .frames
+            .iter()
+            .map(|frame| frame.instance_number)
+            .collect();
+        assert_eq!(instance_numbers, vec![Some(3), Some(2), Some(1)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1329,5 +1385,60 @@ mod tests {
             invalid.err(),
             Some(LoadError::Unsupported | LoadError::Corrupt)
         ));
+    }
+
+    #[test]
+    fn instance_number_parser_accepts_spaces_sign_zero_and_rejects_invalid() {
+        assert_eq!(parse_instance_number("205"), Some(205));
+        assert_eq!(parse_instance_number(" 205 "), Some(205));
+        assert_eq!(parse_instance_number("+7"), Some(7));
+        assert_eq!(parse_instance_number("-3"), Some(-3));
+        assert_eq!(parse_instance_number("0"), Some(0));
+        assert_eq!(parse_instance_number("+0"), Some(0));
+        assert_eq!(parse_instance_number("-0"), Some(0));
+        assert_eq!(parse_instance_number("\0 42 \0"), Some(42));
+        assert_eq!(parse_instance_number("9223372036854775807"), Some(i64::MAX));
+        assert_eq!(
+            parse_instance_number("-9223372036854775808"),
+            Some(i64::MIN)
+        );
+        for bad in [
+            "",
+            "   ",
+            "1\\2",
+            "abc",
+            "12.5",
+            "1 2",
+            "+",
+            "-",
+            "--1",
+            "++1",
+            "9223372036854775808",
+            "-9223372036854775809",
+        ] {
+            assert_eq!(parse_instance_number(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn instance_number_is_optional_and_never_fails_header_or_frame() {
+        for (raw, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some(" 205 "), Some(205)),
+            (Some("+7"), Some(7)),
+            (Some("-0"), Some(0)),
+            (Some("-3"), Some(-3)),
+            (Some("1\\2"), None),
+            (Some("bad"), None),
+            (Some("999999999999999999999999"), None),
+        ] {
+            let mut dicom = TestDicom::valid();
+            dicom.instance_number = raw.map(str::to_string);
+            let header = parse_header_ok(&dicom);
+            let image = parse_valid(&dicom);
+            assert_eq!(header.instance_number, expected, "{raw:?}");
+            assert_eq!(image.instance_number(), expected, "{raw:?}");
+        }
     }
 }
