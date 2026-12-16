@@ -1,10 +1,9 @@
 //! Directory navigation state and decode request tracking, independent of egui.
 
-use std::path::PathBuf;
-
 use crate::dicom::LoadError;
 use crate::frame::Image;
 use crate::series::Catalog;
+use crate::source::FrameSource;
 
 /// Position in the catalog: series index and slice index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,7 +18,7 @@ pub struct DecodeRequest {
     pub generation: u64,
     pub id: u64,
     pub position: Position,
-    pub path: PathBuf,
+    pub source: FrameSource,
     pub sop_instance_uid: String,
 }
 
@@ -279,7 +278,7 @@ impl Session {
             generation: self.generation,
             id,
             position: self.requested,
-            path: frame.path.clone(),
+            source: frame.source.clone(),
             sop_instance_uid: frame.sop_instance_uid.clone(),
         })
     }
@@ -388,13 +387,10 @@ mod tests {
     use super::*;
     use crate::frame::Image;
     use crate::series::{FrameRef, Series};
+    use std::path::PathBuf;
 
     fn frame(name: &str) -> FrameRef {
-        FrameRef {
-            path: PathBuf::from(format!("{name}.dcm")),
-            sop_instance_uid: name.to_string(),
-            projection_mm: 0.0,
-        }
+        FrameRef::file(PathBuf::from(format!("{name}.dcm")), name.to_string(), 0.0)
     }
 
     fn catalog() -> Catalog {
@@ -446,7 +442,7 @@ mod tests {
                 slice: 0
             }
         );
-        assert_eq!(request.path, PathBuf::from("s0f0.dcm"));
+        assert_eq!(request.source, FrameSource::File(PathBuf::from("s0f0.dcm")));
         assert_eq!(request.sop_instance_uid, "s0f0");
         assert!(session.is_loading());
         assert!(session.sync().is_none());

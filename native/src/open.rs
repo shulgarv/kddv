@@ -100,6 +100,12 @@ impl Default for OpenProgress {
     }
 }
 
+fn is_zip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+}
+
 /// Classify and open a path, checking cancellation before publication.
 pub fn open_path(path: &Path, cancel: &CancelFlag) -> OpenResult {
     let progress = OpenProgress::new();
@@ -122,11 +128,32 @@ fn open_path_with_progress(
             if cancel.is_cancelled() {
                 return OpenResult::Cancelled;
             }
-            let image = dicom::load_path(path);
-            if cancel.is_cancelled() {
-                return OpenResult::Cancelled;
+            if is_zip_path(path) {
+                match crate::zip::index_archive_with_progress(
+                    path,
+                    cancel,
+                    |total| {
+                        if progress.set_total(generation, total) {
+                            notify();
+                        }
+                    },
+                    || {
+                        if progress.advance(generation) {
+                            notify();
+                        }
+                    },
+                ) {
+                    Ok(Some(catalog)) => LoadedTarget::Directory(Ok(catalog)),
+                    Ok(None) => return OpenResult::Cancelled,
+                    Err(error) => LoadedTarget::Directory(Err(error)),
+                }
+            } else {
+                let image = dicom::load_path(path);
+                if cancel.is_cancelled() {
+                    return OpenResult::Cancelled;
+                }
+                LoadedTarget::File(image)
             }
-            LoadedTarget::File(image)
         }
         Ok(metadata) if metadata.is_dir() => match series::index_directory_with_progress(
             path,
@@ -471,5 +498,58 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(80));
         assert!(count_open_threads() <= 2);
+    }
+
+    fn empty_zip_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 18]);
+        bytes
+    }
+
+    #[test]
+    fn zip_extension_is_case_insensitive_and_classified_before_single_file() {
+        assert!(is_zip_path(Path::new("study.zip")));
+        assert!(is_zip_path(Path::new("study.ZIP")));
+        assert!(is_zip_path(Path::new("study.ZiP")));
+        assert!(!is_zip_path(Path::new("study.zip.txt")));
+        assert!(!is_zip_path(Path::new("study.dcm")));
+        assert!(!is_zip_path(Path::new("study")));
+    }
+
+    #[test]
+    fn empty_and_invalid_zip_paths_open_as_catalog_or_archive_error() {
+        let dir = std::env::temp_dir().join(format!("kddv-native-open-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.ZIP");
+        std::fs::write(&empty, empty_zip_bytes()).unwrap();
+        let cancel = CancelFlag::new();
+        match open_path(&empty, &cancel) {
+            OpenResult::Ready(LoadedTarget::Directory(Ok(catalog))) => {
+                assert!(catalog.is_empty());
+                assert_eq!(catalog.skipped, 0);
+            }
+            _ => panic!("unexpected empty zip result"),
+        }
+
+        let invalid = dir.join("invalid.zip");
+        std::fs::write(&invalid, b"not ZIP").unwrap();
+        match open_path(&invalid, &cancel) {
+            OpenResult::Ready(LoadedTarget::Directory(Err(error))) => {
+                assert_eq!(error, LoadError::Corrupt);
+            }
+            _ => panic!("unexpected invalid zip result"),
+        }
+
+        let not_zip = dir.join("single.dcm");
+        std::fs::write(&not_zip, b"not DICOM").unwrap();
+        match open_path(&not_zip, &cancel) {
+            OpenResult::Ready(LoadedTarget::File(Err(error))) => {
+                assert_eq!(error, LoadError::Unsupported);
+            }
+            _ => panic!("unexpected single file result"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

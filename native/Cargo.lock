@@ -1271,6 +1271,7 @@ dependencies = [
  "dicom-core",
  "dicom-object",
  "eframe",
+ "flate2",
 ]
 
 [[package]]

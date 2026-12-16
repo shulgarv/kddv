@@ -717,7 +717,6 @@ mod tests {
     use crate::frame::Image;
     use crate::series::{Catalog, FrameRef, Series};
     use crate::session::{DecodeResponse, Position, ResponseOutcome, Session};
-    use std::path::PathBuf;
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
@@ -1081,10 +1080,12 @@ mod tests {
                 series_instance_uid: "series.1".into(),
                 series_number: Some(1),
                 frames: (0..count)
-                    .map(|index| FrameRef {
-                        path: PathBuf::from(format!("f{index}.dcm")),
-                        sop_instance_uid: format!("sop.{index}"),
-                        projection_mm: index as f64,
+                    .map(|index| {
+                        FrameRef::file(
+                            format!("f{index}.dcm"),
+                            format!("sop.{index}"),
+                            index as f64,
+                        )
                     })
                     .collect(),
             }],

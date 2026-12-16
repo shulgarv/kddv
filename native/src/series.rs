@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, HeaderMeta, LoadError};
+use crate::source::FrameSource;
 
 /// Tolerance for unit length and orthogonality of ImageOrientationPatient.
 pub const ORIENTATION_TOLERANCE: f64 = 1e-4;
@@ -18,8 +19,25 @@ pub const NO_SERIES_MESSAGE: &str = "Нет доступных серий";
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameRef {
     pub path: PathBuf,
+    pub source: FrameSource,
     pub sop_instance_uid: String,
     pub projection_mm: f64,
+}
+
+impl FrameRef {
+    pub fn file(
+        path: impl Into<PathBuf>,
+        sop_instance_uid: impl Into<String>,
+        projection_mm: f64,
+    ) -> Self {
+        let path = path.into();
+        Self {
+            source: FrameSource::File(path.clone()),
+            path,
+            sop_instance_uid: sop_instance_uid.into(),
+            projection_mm,
+        }
+    }
 }
 
 /// One compatible series with frames ordered along its slice normal.
@@ -105,18 +123,33 @@ fn geometry_compatible(first: &HeaderMeta, other: &HeaderMeta) -> bool {
 
 /// Build a deterministic catalog from parsed headers. Input order does not
 /// matter: paths are sorted before duplicate resolution and geometry checks.
-fn build_catalog(mut candidates: Vec<(PathBuf, HeaderMeta)>, mut skipped: usize) -> Catalog {
+#[cfg(test)]
+fn build_catalog(candidates: Vec<(PathBuf, HeaderMeta)>, skipped: usize) -> Catalog {
+    let candidates = candidates
+        .into_iter()
+        .map(|(path, header)| (path.clone(), FrameSource::File(path), header))
+        .collect();
+    build_catalog_with_sources(candidates, skipped)
+}
+
+/// Build a deterministic catalog when each frame keeps its original source
+/// (an ordinary file or a ZIP entry).
+pub(crate) fn build_catalog_with_sources(
+    mut candidates: Vec<(PathBuf, FrameSource, HeaderMeta)>,
+    mut skipped: usize,
+) -> Catalog {
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut groups: BTreeMap<(String, String), Vec<(PathBuf, HeaderMeta)>> = BTreeMap::new();
-    for (path, header) in candidates {
+    let mut groups: BTreeMap<(String, String), Vec<(PathBuf, FrameSource, HeaderMeta)>> =
+        BTreeMap::new();
+    for (path, source, header) in candidates {
         groups
             .entry((
                 header.study_instance_uid.clone(),
                 header.series_instance_uid.clone(),
             ))
             .or_default()
-            .push((path, header));
+            .push((path, source, header));
     }
 
     let mut series_list = Vec::new();
@@ -124,10 +157,10 @@ fn build_catalog(mut candidates: Vec<(PathBuf, HeaderMeta)>, mut skipped: usize)
         // Duplicate SOPInstanceUID in one series keeps the lexicographically
         // first path and does not add a second frame.
         let mut seen_sop = BTreeSet::new();
-        let mut frames: Vec<(PathBuf, HeaderMeta)> = Vec::new();
-        for (path, header) in group {
+        let mut frames: Vec<(PathBuf, FrameSource, HeaderMeta)> = Vec::new();
+        for (path, source, header) in group {
             if seen_sop.insert(header.sop_instance_uid.clone()) {
-                frames.push((path, header));
+                frames.push((path, source, header));
             } else {
                 skipped += 1;
             }
@@ -136,7 +169,7 @@ fn build_catalog(mut candidates: Vec<(PathBuf, HeaderMeta)>, mut skipped: usize)
             continue;
         }
 
-        let first = &frames[0].1;
+        let first = &frames[0].2;
         let Some(normal) = normal_from_orientation(first.orientation) else {
             skipped += frames.len();
             continue;
@@ -145,7 +178,7 @@ fn build_catalog(mut candidates: Vec<(PathBuf, HeaderMeta)>, mut skipped: usize)
             skipped += frames.len();
             continue;
         }
-        if frames.iter().any(|(_, header)| {
+        if frames.iter().any(|(_, _, header)| {
             normal_from_orientation(header.orientation).is_none()
                 || !geometry_compatible(first, header)
         }) {
@@ -156,13 +189,13 @@ fn build_catalog(mut candidates: Vec<(PathBuf, HeaderMeta)>, mut skipped: usize)
         let frames_len = frames.len();
         let mut projected = Vec::with_capacity(frames_len);
         let mut bad_projection = false;
-        for (path, header) in frames {
+        for (path, source, header) in frames {
             let projection = dot(header.position, normal);
             if !projection.is_finite() {
                 bad_projection = true;
                 break;
             }
-            projected.push((projection, path, header));
+            projected.push((projection, path, source, header));
         }
         if bad_projection {
             skipped += frames_len;
@@ -171,18 +204,19 @@ fn build_catalog(mut candidates: Vec<(PathBuf, HeaderMeta)>, mut skipped: usize)
 
         let series_number = projected
             .iter()
-            .filter_map(|(_, _, header)| header.series_number)
+            .filter_map(|(_, _, _, header)| header.series_number)
             .min();
 
         projected.sort_by(|a, b| {
             a.0.total_cmp(&b.0)
-                .then_with(|| a.2.sop_instance_uid.cmp(&b.2.sop_instance_uid))
+                .then_with(|| a.3.sop_instance_uid.cmp(&b.3.sop_instance_uid))
         });
 
         let frames = projected
             .into_iter()
-            .map(|(projection, path, header)| FrameRef {
+            .map(|(projection, path, source, header)| FrameRef {
                 path,
+                source,
                 sop_instance_uid: header.sop_instance_uid,
                 projection_mm: projection,
             })
@@ -290,8 +324,41 @@ fn collect_files(root: &Path) -> Result<Vec<PathBuf>, LoadError> {
     collect_files_with(root, &|| false)?.ok_or(LoadError::Io)
 }
 
+/// Index arbitrary candidates using the supplied reader. Kept generic so
+/// folders and ZIP archives share grouping, geometry and skip policy.
+pub(crate) fn index_candidates_with_cancellable<T, F>(
+    items: &[T],
+    mut read: F,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Catalog>, LoadError>
+where
+    F: FnMut(&T) -> Result<(PathBuf, FrameSource, HeaderMeta), LoadError>,
+{
+    let mut candidates = Vec::with_capacity(items.len());
+    let mut skipped = 0usize;
+    for item in items {
+        if cancelled() {
+            return Ok(None);
+        }
+        match read(item) {
+            Ok(candidate) => {
+                if cancelled() {
+                    return Ok(None);
+                }
+                candidates.push(candidate);
+            }
+            Err(_) => skipped += 1,
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(build_catalog_with_sources(candidates, skipped)))
+}
+
 /// Index files using the supplied header reader. Kept separate so tests can
 /// count header calls and prove no frame decoding is performed.
+#[cfg(test)]
 fn index_files_with_cancellable<F>(
     files: &[PathBuf],
     mut read_header: F,
@@ -300,26 +367,13 @@ fn index_files_with_cancellable<F>(
 where
     F: FnMut(&Path) -> Result<HeaderMeta, LoadError>,
 {
-    let mut candidates = Vec::with_capacity(files.len());
-    let mut skipped = 0usize;
-    for path in files {
-        if cancelled() {
-            return Ok(None);
-        }
-        match read_header(path) {
-            Ok(header) => {
-                if cancelled() {
-                    return Ok(None);
-                }
-                candidates.push((path.clone(), header));
-            }
-            Err(_) => skipped += 1,
-        }
-    }
-    if cancelled() {
-        return Ok(None);
-    }
-    Ok(Some(build_catalog(candidates, skipped)))
+    index_candidates_with_cancellable(
+        files,
+        |path| {
+            read_header(path).map(|header| (path.clone(), FrameSource::File(path.clone()), header))
+        },
+        cancelled,
+    )
 }
 
 #[cfg(test)]
@@ -353,12 +407,12 @@ where
         return Ok(None);
     };
     on_total(files.len());
-    index_files_with_cancellable(
+    index_candidates_with_cancellable(
         &files,
         |path| {
             let header = dicom::load_header(path);
             on_file();
-            header
+            header.map(|header| (path.clone(), FrameSource::File(path.clone()), header))
         },
         &cancelled,
     )

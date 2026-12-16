@@ -13,3 +13,4 @@ eframe = { version = "0.38.0", default-features = false, features = [
 ] }
 dicom-core = "0.10.1"
 dicom-object = "0.10.1"
+flate2 = "1.1.11"

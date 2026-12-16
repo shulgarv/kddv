@@ -10,6 +10,7 @@ use dicom_object::file::ReadPreamble;
 use dicom_object::{DefaultDicomObject, FileMetaTable, OpenFileOptions, ReadError, Tag};
 
 use crate::frame::Image;
+use crate::source::FrameSource;
 
 /// Upper bound for the whole DICOM file read into memory.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -116,6 +117,20 @@ pub fn load_path(path: &Path) -> Result<Image, LoadError> {
     parse_bytes(&bytes)
 }
 
+/// Decode a frame from either a regular file or a ZIP archive entry.
+pub fn load_source(source: &FrameSource) -> Result<Image, LoadError> {
+    match source {
+        FrameSource::File(path) => load_path(path),
+        FrameSource::Zip(entry) => {
+            if entry.uncompressed_size > MAX_FILE_BYTES {
+                return Err(LoadError::TooLarge);
+            }
+            let bytes = crate::zip::read_entry_verified(entry)?;
+            parse_bytes(&bytes)
+        }
+    }
+}
+
 /// Read only the header up to (excluding) PixelData, never the pixel buffer.
 /// The file limits and format checks are shared with `load_path`.
 pub fn load_header(path: &Path) -> Result<HeaderMeta, LoadError> {
@@ -156,6 +171,33 @@ pub fn load_header(path: &Path) -> Result<HeaderMeta, LoadError> {
         .from_reader(limited)
         .map_err(map_read_error)?;
     if obj.meta().transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
+        return Err(LoadError::Unsupported);
+    }
+    validate_header_dataset(&obj)
+}
+
+/// Parse a DICOM Part 10 header from a streaming source, stopping before the
+/// PixelData value. Used by ZIP indexing so pixels are never inflated.
+pub fn parse_header_reader<R: Read>(mut reader: R) -> Result<HeaderMeta, LoadError> {
+    let mut preamble = [0u8; 132];
+    reader
+        .read_exact(&mut preamble)
+        .map_err(|_| LoadError::Unsupported)?;
+    if &preamble[128..132] != b"DICM" {
+        return Err(LoadError::Unsupported);
+    }
+    let mut lead = [0u8; 132];
+    lead[128..132].copy_from_slice(b"DICM");
+    let chained = std::io::Cursor::new(lead).chain(reader);
+    let obj = OpenFileOptions::new()
+        .read_preamble(ReadPreamble::Always)
+        .read_until(TAG_PIXEL_DATA)
+        .from_reader(chained)
+        .map_err(map_read_error)?;
+    if obj.meta().transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
+        return Err(LoadError::Unsupported);
+    }
+    if obj.meta().media_storage_sop_class_uid() != CT_IMAGE_STORAGE_UID {
         return Err(LoadError::Unsupported);
     }
     validate_header_dataset(&obj)

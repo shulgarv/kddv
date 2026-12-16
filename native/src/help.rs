@@ -25,15 +25,15 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_PICKER,
-        action: "Открыть выбранный файл или папку",
+        action: "Открыть выбранный файл, ZIP или папку",
         keys: "Enter",
-        keywords: "выбор файл папка открыть enter activate",
+        keywords: "выбор файл zip архив папка открыть enter activate",
     },
     HelpEntry {
         section: SECTION_PICKER,
-        action: "Открыть выбранный файл",
+        action: "Открыть выбранный файл или ZIP",
         keys: "1",
-        keywords: "выбор файл открыть one open file 1",
+        keywords: "выбор файл zip архив открыть one open file 1",
     },
     HelpEntry {
         section: SECTION_PICKER,
@@ -419,6 +419,14 @@ mod tests {
         assert!(actions("F5")
             .iter()
             .any(|action| action.contains("Вернуться к выбору")));
+        for query in ["zip", "архив", "ZIP"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("файл или ZIP")),
+                "{query:?}"
+            );
+        }
         assert!(actions("ЛКМ")
             .iter()
             .any(|action| action.contains("перетаскиванием ЛКМ")));

@@ -204,7 +204,7 @@ impl DecodeWorker {
                     break;
                 };
 
-                let result = dicom::load_path(&request.path);
+                let result = dicom::load_source(&request.source);
                 {
                     let mut state = worker_mailbox.state.lock().expect("decode mailbox lock");
                     if state.stop {
@@ -3240,7 +3240,7 @@ fn draw_picker(
     });
     ui.label(
         egui::RichText::new(
-            "↑/↓ или J/K — выбор · Enter — открыть · Backspace — наверх · 1 — файл · 2 — текущая папка · Esc — выход",
+            "↑/↓ или J/K — выбор · Enter — открыть · Backspace — наверх · 1 — файл/ZIP · 2 — текущая папка · Esc — выход",
         )
         .small()
         .weak(),
@@ -3266,7 +3266,7 @@ fn draw_picker(
         }
         let file_enabled = picker.selected_file().is_some();
         if ui
-            .add_enabled(file_enabled, egui::Button::new("Открыть файл (1)"))
+            .add_enabled(file_enabled, egui::Button::new("Открыть файл/ZIP (1)"))
             .clicked()
         {
             actions.push(UiAction::PickerInput(PickerInput::OpenFile));
@@ -4391,10 +4391,12 @@ mod tests {
                     series_instance_uid: format!("series.{}", series_index + 1),
                     series_number: Some((series_index + 1) as i64),
                     frames: (0..frames)
-                        .map(|index| FrameRef {
-                            path: PathBuf::from(format!("series-{series_index}-frame-{index}.dcm")),
-                            sop_instance_uid: format!("sop.{series_index}.{index}"),
-                            projection_mm: index as f64,
+                        .map(|index| {
+                            FrameRef::file(
+                                format!("series-{series_index}-frame-{index}.dcm"),
+                                format!("sop.{series_index}.{index}"),
+                                index as f64,
+                            )
                         })
                         .collect(),
                 })
@@ -4612,10 +4614,8 @@ mod tests {
                 series_instance_uid: "series.1".into(),
                 series_number: None,
                 frames: (0..2)
-                    .map(|i| FrameRef {
-                        path: PathBuf::from(format!("frame-{i}.dcm")),
-                        sop_instance_uid: format!("sop.{i}"),
-                        projection_mm: f64::from(i),
+                    .map(|i| {
+                        FrameRef::file(format!("frame-{i}.dcm"), format!("sop.{i}"), f64::from(i))
                     })
                     .collect(),
             }],
