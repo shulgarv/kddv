@@ -234,9 +234,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     // Измерения
     HelpEntry {
         section: SECTION_MEASURE,
-        action: "Начать или отменить отрезок (линейку)",
+        action: "Начать отрезок с первой точки (тянуть ЛКМ или H/J/K/L); повтор или Esc отменяет",
         keys: "Shift+D",
-        keywords: "измерение измерения линейка отрезок длина мм ruler line measure shift+d начать отменить",
+        keywords: "измерение измерения линейка отрезок длина мм ruler line measure shift+d начать отменить первая точка лкм тянуть",
     },
     HelpEntry {
         section: SECTION_MEASURE,

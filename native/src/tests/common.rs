@@ -337,7 +337,9 @@ pub(super) fn active_ruler(app: &KddvApp) -> LineDraft {
     let tool = app.active_tool.expect("active tool");
     match tool.draft {
         ToolDraft::Ruler(draft) => draft,
-        ToolDraft::Ellipse(_) | ToolDraft::CrossRuler(_) => panic!("expected ruler"),
+        ToolDraft::RulerPending | ToolDraft::Ellipse(_) | ToolDraft::CrossRuler(_) => {
+            panic!("expected started ruler")
+        }
     }
 }
 
@@ -345,7 +347,9 @@ pub(super) fn active_ellipse(app: &KddvApp) -> EllipseMeasurement {
     let tool = app.active_tool.expect("active tool");
     match tool.draft {
         ToolDraft::Ellipse(ellipse) => ellipse,
-        ToolDraft::Ruler(_) | ToolDraft::CrossRuler(_) => panic!("expected ellipse"),
+        ToolDraft::RulerPending | ToolDraft::Ruler(_) | ToolDraft::CrossRuler(_) => {
+            panic!("expected ellipse")
+        }
     }
 }
 

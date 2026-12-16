@@ -58,6 +58,9 @@ pub(super) enum ToolKind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ToolDraft {
+    /// Shift+D armed on this frame: waiting for the first point, with no
+    /// line, markers, length or zoom anchor yet.
+    RulerPending,
     Ruler(LineDraft),
     Ellipse(EllipseMeasurement),
     CrossRuler(CrossRulerMeasurement),
@@ -529,6 +532,7 @@ impl KddvApp {
         let geometry = self.view_geometry?;
         let (_, spacing, _, _) = self.current_image_meta()?;
         let point = match tool.draft {
+            ToolDraft::RulerPending => return None,
             ToolDraft::Ruler(draft) => draft.line.midpoint(),
             ToolDraft::Ellipse(ellipse) => ellipse.center,
             ToolDraft::CrossRuler(ruler) => ruler.center,
@@ -550,17 +554,12 @@ impl KddvApp {
         let Some(geometry) = self.view_geometry else {
             return false;
         };
-        let Some(center) = self.visible_image_center_pixel(spacing, geometry) else {
-            return false;
-        };
         let draft = match kind {
-            ToolKind::Ruler => {
-                let Some(draft) = LineDraft::centered(center, spacing, columns, rows) else {
+            ToolKind::Ruler => ToolDraft::RulerPending,
+            ToolKind::Ellipse => {
+                let Some(center) = self.visible_image_center_pixel(spacing, geometry) else {
                     return false;
                 };
-                ToolDraft::Ruler(draft)
-            }
-            ToolKind::Ellipse => {
                 let Some(ellipse) = EllipseMeasurement::centered(center, spacing, columns, rows)
                 else {
                     return false;
@@ -568,6 +567,9 @@ impl KddvApp {
                 ToolDraft::Ellipse(ellipse)
             }
             ToolKind::CrossRuler => {
+                let Some(center) = self.visible_image_center_pixel(spacing, geometry) else {
+                    return false;
+                };
                 let Some(ruler) = CrossRulerMeasurement::centered(center, columns, rows) else {
                     return false;
                 };
@@ -611,7 +613,7 @@ impl KddvApp {
                 draft.switch_end();
                 true
             }
-            ToolDraft::Ellipse(_) | ToolDraft::CrossRuler(_) => false,
+            ToolDraft::RulerPending | ToolDraft::Ellipse(_) | ToolDraft::CrossRuler(_) => false,
         }
     }
 
@@ -623,6 +625,7 @@ impl KddvApp {
             return false;
         }
         let measurement = match &tool.draft {
+            ToolDraft::RulerPending => None,
             ToolDraft::Ruler(draft) => draft.commit(),
             ToolDraft::Ellipse(ellipse) => {
                 if !ellipse.is_valid() {
@@ -680,10 +683,37 @@ impl KddvApp {
                     _ => unreachable!(),
                 };
                 let steps_f = f64::from(steps);
+                let pending_center = if matches!(
+                    self.active_tool.as_ref().map(|tool| tool.draft),
+                    Some(ToolDraft::RulerPending)
+                ) {
+                    self.view_geometry
+                        .and_then(|geometry| self.visible_image_center_pixel(spacing, geometry))
+                } else {
+                    None
+                };
                 let Some(tool) = self.active_tool.as_mut() else {
                     return false;
                 };
+                if matches!(tool.draft, ToolDraft::RulerPending) {
+                    let Some(center) = pending_center else {
+                        return false;
+                    };
+                    let mut draft = LineDraft {
+                        line: LineMeasurement {
+                            a: center,
+                            b: center,
+                        },
+                        active_end: 1,
+                    };
+                    let moved = draft.move_active(dx * steps_f, dy * steps_f, columns, rows);
+                    if moved {
+                        tool.draft = ToolDraft::Ruler(draft);
+                    }
+                    return moved;
+                }
                 match &mut tool.draft {
+                    ToolDraft::RulerPending => false,
                     ToolDraft::Ruler(draft) => {
                         draft.move_active(dx * steps_f, dy * steps_f, columns, rows)
                     }
@@ -744,7 +774,9 @@ impl KddvApp {
                         ToolDraft::Ellipse(ellipse) => {
                             ellipse.scale_radii(factor, spacing, columns, rows)
                         }
-                        ToolDraft::Ruler(_) | ToolDraft::CrossRuler(_) => false,
+                        ToolDraft::RulerPending
+                        | ToolDraft::Ruler(_)
+                        | ToolDraft::CrossRuler(_) => false,
                     }
                 } else {
                     let direction = if key == ViewerKey::ZoomIn { 1 } else { -1 };
@@ -796,6 +828,7 @@ impl KddvApp {
             return false;
         };
         match &mut tool.draft {
+            ToolDraft::RulerPending => false,
             ToolDraft::Ruler(draft) => draft.set_active_point(pixel, columns, rows),
             ToolDraft::CrossRuler(_) => false,
             ToolDraft::Ellipse(ellipse) => match drag {
@@ -822,6 +855,42 @@ impl KddvApp {
                     ellipse.set_height_mm(radius, spacing, columns, rows)
                 }
             },
+        }
+    }
+
+    /// Begin drawing a ruler with a primary-button press on the image. The
+    /// press itself is not a measurement: release with no movement returns to
+    /// the waiting state.
+    pub(super) fn start_ruler_pointer(&mut self, pixel: [f64; 2]) -> bool {
+        if !self.active_tool_on_shown_frame() {
+            return false;
+        }
+        let Some(tool) = self.active_tool.as_mut() else {
+            return false;
+        };
+        if tool.kind != ToolKind::Ruler {
+            return false;
+        }
+        tool.draft = ToolDraft::Ruler(LineDraft {
+            line: LineMeasurement { a: pixel, b: pixel },
+            active_end: 1,
+        });
+        self.tool_drag = Some(ToolDragState::LineEndpoint);
+        self.pointer_gesture = Some(PointerGesture::ToolDrag);
+        true
+    }
+
+    /// End a primary-button tool drag. A zero-length ruler gesture leaves no
+    /// draft behind and returns to waiting for the first point.
+    pub(super) fn release_tool_drag(&mut self) {
+        self.pointer_gesture = None;
+        self.tool_drag = None;
+        if let Some(tool) = self.active_tool.as_mut() {
+            if let ToolDraft::Ruler(draft) = tool.draft {
+                if !draft.line.is_non_degenerate() {
+                    tool.draft = ToolDraft::RulerPending;
+                }
+            }
         }
     }
 }

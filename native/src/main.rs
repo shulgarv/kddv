@@ -2011,7 +2011,7 @@ impl KddvApp {
                     let tool_active = self.active_tool_on_shown_frame();
                     match (*button, *pressed) {
                         (egui::PointerButton::Primary, true) => {
-                            if tool_active && modifiers.is_none() && geometry.area.contains(*pos) {
+                            if tool_active && geometry.area.contains(*pos) {
                                 let kind =
                                     self.active_tool.map_or(ToolKind::Ruler, |tool| tool.kind);
                                 match kind {
@@ -2019,36 +2019,27 @@ impl KddvApp {
                                         if let Some(pixel) =
                                             self.pointer_image_pixel(*pos, geometry)
                                         {
-                                            let Some(end) = self.draft_endpoint_at(*pos, geometry)
-                                            else {
-                                                let Some(tool) = self.active_tool.as_mut() else {
-                                                    continue;
-                                                };
-                                                match &mut tool.draft {
-                                                    ToolDraft::Ruler(draft) => {
-                                                        draft.line =
-                                                            LineMeasurement { a: pixel, b: pixel };
-                                                        draft.active_end = 1;
+                                            if let Some(end) =
+                                                self.draft_endpoint_at(*pos, geometry)
+                                            {
+                                                if let Some(tool) = self.active_tool.as_mut() {
+                                                    match &mut tool.draft {
+                                                        ToolDraft::Ruler(draft) => {
+                                                            draft.active_end = end;
+                                                        }
+                                                        ToolDraft::RulerPending
+                                                        | ToolDraft::Ellipse(_)
+                                                        | ToolDraft::CrossRuler(_) => {}
                                                     }
-                                                    ToolDraft::Ellipse(_)
-                                                    | ToolDraft::CrossRuler(_) => {}
                                                 }
                                                 self.tool_drag = Some(ToolDragState::LineEndpoint);
                                                 self.pointer_gesture =
                                                     Some(PointerGesture::ToolDrag);
                                                 continue;
-                                            };
-                                            if let Some(tool) = self.active_tool.as_mut() {
-                                                match &mut tool.draft {
-                                                    ToolDraft::Ruler(draft) => {
-                                                        draft.active_end = end;
-                                                    }
-                                                    ToolDraft::Ellipse(_)
-                                                    | ToolDraft::CrossRuler(_) => {}
-                                                }
                                             }
-                                            self.tool_drag = Some(ToolDragState::LineEndpoint);
-                                            self.pointer_gesture = Some(PointerGesture::ToolDrag);
+                                            if self.start_ruler_pointer(pixel) {
+                                                continue;
+                                            }
                                         }
                                     }
                                     ToolKind::Ellipse => {
@@ -2103,9 +2094,11 @@ impl KddvApp {
                             }
                         }
                         (egui::PointerButton::Primary, false) => {
-                            if matches!(
+                            if matches!(self.pointer_gesture, Some(PointerGesture::ToolDrag)) {
+                                self.release_tool_drag();
+                            } else if matches!(
                                 self.pointer_gesture,
-                                Some(PointerGesture::Scroll { .. } | PointerGesture::ToolDrag)
+                                Some(PointerGesture::Scroll { .. })
                             ) {
                                 self.pointer_gesture = None;
                                 self.tool_drag = None;

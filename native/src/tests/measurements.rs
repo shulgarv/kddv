@@ -21,21 +21,32 @@ fn n09a_ruler_keyboard_moves_switches_and_commits_on_shown_frame() {
         true,
         egui::Modifiers::SHIFT,
     );
-    app.process_early_input(&[shift_d], ms(0), &ctx);
-    let tool = app.active_tool.expect("ruler started");
+    app.process_early_input(&[shift_d.clone()], ms(0), &ctx);
+    let tool = app.active_tool.expect("ruler armed");
     assert_eq!(tool.kind, ToolKind::Ruler);
     assert_eq!(tool.key, key);
+    assert!(matches!(tool.draft, ToolDraft::RulerPending));
+    let geometry = app.view_geometry.unwrap();
+    let center = app
+        .visible_image_center_pixel([1.0, 1.0], geometry)
+        .expect("visible centre");
+    let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+    app.process_early_input(&enter, ms(1), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("still armed").draft,
+        ToolDraft::RulerPending
+    ));
+    assert!(app.measurements.get(key).is_empty());
+
+    let h = [press(egui::Key::H, Some(egui::Key::H))];
+    app.process_early_input(&h, ms(2), &ctx);
     let draft = active_ruler(&app);
     assert_eq!(draft.active_end, 1);
-    assert!(draft.line.a[1] == draft.line.b[1]);
+    assert_eq!(draft.line.a, center);
+    assert_eq!(draft.line.b, [center[0] - 1.0, center[1]]);
     assert!(draft.line.is_non_degenerate());
-
-    let before = active_ruler(&app).line;
-    let h = [press(egui::Key::H, Some(egui::Key::H))];
-    app.process_early_input(&h, ms(1), &ctx);
-    assert_eq!(active_ruler(&app).line.a, before.a);
-    assert_eq!(active_ruler(&app).line.b, [before.b[0] - 1.0, before.b[1]]);
-    app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+    let before = draft.line;
+    app.process_early_input(&[release_key(egui::Key::H)], ms(3), &ctx);
 
     let space = [press(egui::Key::Space, Some(egui::Key::Space))];
     app.process_early_input(&space, ms(3), &ctx);
@@ -56,7 +67,7 @@ fn n09a_ruler_keyboard_moves_switches_and_commits_on_shown_frame() {
         fixed[0],
         Measurement::Line(LineMeasurement {
             a: [before.a[0], before.a[1] + 1.0],
-            b: [before.b[0] - 1.0, before.b[1]],
+            b: before.b,
         })
     );
     assert_eq!(requested_position(&app).slice, slice_before);
@@ -151,8 +162,11 @@ fn n09a_hold_and_accelerator_move_without_slicing_and_mouse_drag_does_not_commit
         true,
         egui::Modifiers::SHIFT,
     );
-    app.process_early_input(&[shift_d], ms(0), &ctx);
-    let initial = active_ruler(&app).line;
+    app.process_early_input(&[shift_d.clone()], ms(0), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("ruler armed").draft,
+        ToolDraft::RulerPending
+    ));
     app.process_early_input(
         &[
             press(egui::Key::A, Some(egui::Key::A)),
@@ -161,12 +175,14 @@ fn n09a_hold_and_accelerator_move_without_slicing_and_mouse_drag_does_not_commit
         ms(1),
         &ctx,
     );
-    assert_eq!(active_ruler(&app).line.b[0], initial.b[0] + 1.0);
+    let initial = active_ruler(&app).line;
+    assert_eq!(initial.a[1], initial.b[1]);
+    assert_eq!(initial.b[0] - initial.a[0], 1.0);
     assert!(app.gestures.accelerated());
     let due = app.auto_scroll_step(ms(2)).expect("tool repeat scheduled");
     assert!(due > Duration::ZERO);
     app.auto_scroll_step(ms(2) + due);
-    assert_eq!(active_ruler(&app).line.b[0], initial.b[0] + 2.0);
+    assert_eq!(active_ruler(&app).line.b[0], initial.b[0] + 1.0);
     app.process_early_input(
         &[release_key(egui::Key::L), release_key(egui::Key::A)],
         ms(3),
@@ -288,7 +304,9 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
         true,
         egui::Modifiers::SHIFT,
     );
-    app.process_early_input(&[shift_d], ms(0), &ctx);
+    app.process_early_input(&[shift_d.clone()], ms(0), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(1), &ctx);
     app.process_early_input(
         &[press(egui::Key::Enter, Some(egui::Key::Enter))],
         ms(1),
@@ -418,11 +436,16 @@ fn n09a_zoom_and_pan_keep_tool_anchor_and_inverse_mapping() {
         true,
         egui::Modifiers::SHIFT,
     );
-    app.process_early_input(&[shift_d], ms(0), &ctx);
-    let before = active_ruler(&app).line;
-    // Move one endpoint so the midpoint is not the viewport centre.
+    app.process_early_input(&[shift_d.clone()], ms(0), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("ruler armed").draft,
+        ToolDraft::RulerPending
+    ));
+    // First L starts at the visible centre and moves one pixel, so the
+    // midpoint is not the viewport centre.
     app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
     app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    let before = active_ruler(&app).line;
     let draft = active_ruler(&app);
     let geometry = app.view_geometry.unwrap();
     let midpoint_screen = app
@@ -809,6 +832,8 @@ fn n09b_stats_cache_is_stable_across_repaints_and_wc_and_updates_on_geometry() {
         egui::Modifiers::SHIFT,
     );
     app.process_early_input(&[shift_d], ms(8), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(8), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(8), &ctx);
     app.process_early_input(
         &[press(egui::Key::Enter, Some(egui::Key::Enter))],
         ms(9),
@@ -1453,4 +1478,318 @@ fn n09c_shift_jk_scroll_preserves_temp_scale_and_fixed_stays_on_own_frame() {
         .measurements
         .get(app.current_frame_key().unwrap())
         .is_empty());
+}
+
+#[test]
+fn n10r1_shift_d_waits_without_center_line_and_cancels_by_repeat_or_esc() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let geometry = app.view_geometry.unwrap();
+    let center = app
+        .visible_image_center_pixel([1.0, 1.0], geometry)
+        .expect("visible centre");
+    let shift_d = || {
+        key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        )
+    };
+    app.process_early_input(&[shift_d()], ms(0), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("armed").draft,
+        ToolDraft::RulerPending
+    ));
+    let overlay = app.prepare_tool_overlay();
+    assert!(overlay.fixed.is_empty());
+    assert!(overlay.draft.is_some());
+    assert!(app.tool_anchor_viewport().is_none());
+    // No invisible centre hit zone around the old 10 mm start segment.
+    for delta in [-5.0_f32, 0.0, 5.0] {
+        let old_end = app.pixel_screen_pos([center[0] + f64::from(delta), center[1]], geometry);
+        if let Some(pos) = old_end {
+            assert!(app.draft_endpoint_at(pos, geometry).is_none());
+        }
+    }
+    // Enter before any point does not commit and leaves the tool armed.
+    let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+    app.process_early_input(&enter, ms(1), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("still armed").draft,
+        ToolDraft::RulerPending
+    ));
+    assert!(app.measurements.get(key).is_empty());
+
+    // Repeating Shift+D cancels waiting without closing the window.
+    app.process_early_input(&[shift_d()], ms(2), &ctx);
+    assert!(app.active_tool.is_none());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+
+    // Esc cancels waiting as well, leaving no measurement behind.
+    app.process_early_input(&[shift_d()], ms(3), &ctx);
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+    let early = app.process_early_input(&esc, ms(4), &ctx);
+    assert!(early.blocking);
+    assert!(!early.close_window);
+    assert!(app.active_tool.is_none());
+    assert!(app.measurements.get(key).is_empty());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+}
+
+#[test]
+fn n10r1_first_point_starts_without_jump_and_keyboard_starts_from_visible_center() {
+    let ctx = egui::Context::default();
+    // Non-square spacing: one vertical pixel is 0.8 mm, one horizontal 0.6 mm.
+    let mut app = measurement_app(64, 64, [0.8, 0.6]);
+    let geometry = app.view_geometry.unwrap();
+    let center = app
+        .visible_image_center_pixel([0.8, 0.6], geometry)
+        .expect("visible centre");
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    // Old held zoom key when arming must not move the fresh ruler.
+    app.process_early_input(
+        &[
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(0),
+        &ctx,
+    );
+    app.process_early_input(&[shift_d.clone()], ms(1), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("armed").draft,
+        ToolDraft::RulerPending
+    ));
+    app.process_early_input(
+        &[release_key(egui::Key::Z), release_key(egui::Key::L)],
+        ms(2),
+        &ctx,
+    );
+    assert!(matches!(
+        app.active_tool.expect("still armed").draft,
+        ToolDraft::RulerPending
+    ));
+    // First H creates the line at the visible centre and moves only 1 px,
+    // not the old 10 mm start segment.
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(3), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(4), &ctx);
+    let draft = active_ruler(&app);
+    assert_eq!(draft.line.a, center);
+    assert_eq!(draft.line.b, [center[0] - 1.0, center[1]]);
+    let expected_mm = draft.line.length_mm([0.8, 0.6]);
+    assert!((expected_mm - 0.6).abs() < 1e-9, "{expected_mm}");
+    // Space switches the selected end; movement applies to that end only.
+    app.process_early_input(
+        &[press(egui::Key::Space, Some(egui::Key::Space))],
+        ms(5),
+        &ctx,
+    );
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(6), &ctx);
+    app.process_early_input(&[release_key(egui::Key::J)], ms(7), &ctx);
+    let draft = active_ruler(&app);
+    assert_eq!(draft.active_end, 0);
+    assert_eq!(draft.line.a, [center[0], center[1] + 1.0]);
+    assert_eq!(draft.line.b, [center[0] - 1.0, center[1]]);
+    let length = draft.line.length_mm([0.8, 0.6]);
+    let expected = (0.6_f64).hypot(0.8);
+    assert!((length - expected).abs() < 1e-9, "{length} vs {expected}");
+    let geometry = app.view_geometry.unwrap();
+    let midpoint = draft.line.midpoint();
+    let midpoint_screen = app.pixel_screen_pos(midpoint, geometry).unwrap();
+    assert!(app.zoom_camera(1, 2));
+    let after_zoom = app
+        .pixel_screen_pos(midpoint, app.view_geometry.unwrap())
+        .unwrap();
+    assert!(close(f64::from(after_zoom.x), f64::from(midpoint_screen.x)));
+    assert!(close(f64::from(after_zoom.y), f64::from(midpoint_screen.y)));
+}
+
+#[test]
+fn n10r1_pointer_draws_from_first_point_leaves_draft_and_ignores_zero_or_outside() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let geometry = app.view_geometry.unwrap();
+    let center = app
+        .visible_image_center_pixel([1.0, 1.0], geometry)
+        .expect("visible centre");
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d.clone()], ms(0), &ctx);
+
+    // Zero-length click does not create a measurement; stays waiting.
+    let start_pixel = [center[0] + 5.0, center[1]];
+    let start_screen = app.pixel_screen_pos(start_pixel, geometry).unwrap();
+    app.process_pointer_events(
+        &[
+            pointer_button(start_screen, egui::PointerButton::Primary, true),
+            pointer_button(start_screen, egui::PointerButton::Primary, false),
+        ],
+        ms(1),
+    );
+    assert!(app.measurements.get(key).is_empty());
+    assert!(matches!(
+        app.active_tool.expect("still armed").draft,
+        ToolDraft::RulerPending
+    ));
+
+    // Click outside the image but inside the viewport area does nothing.
+    let outside = geometry.area.min + egui::vec2(2.0, 2.0);
+    app.process_pointer_events(
+        &[
+            pointer_button(outside, egui::PointerButton::Primary, true),
+            pointer_moved(outside + egui::vec2(30.0, 0.0)),
+            pointer_button(
+                outside + egui::vec2(30.0, 0.0),
+                egui::PointerButton::Primary,
+                false,
+            ),
+        ],
+        ms(2),
+    );
+    assert!(matches!(
+        app.active_tool.expect("still armed").draft,
+        ToolDraft::RulerPending
+    ));
+    assert!(app.measurements.get(key).is_empty());
+
+    // A press at the former center segment starts there (no hidden hit zone)
+    // and dragging draws to the pointer; release leaves the draft.
+    let end_screen = app
+        .pixel_screen_pos([center[0] + 20.0, center[1]], geometry)
+        .unwrap();
+    app.process_pointer_events(
+        &[
+            pointer_button(start_screen, egui::PointerButton::Primary, true),
+            pointer_moved(end_screen),
+            pointer_button(end_screen, egui::PointerButton::Primary, false),
+        ],
+        ms(3),
+    );
+    let draft = active_ruler(&app);
+    assert_eq!(draft.line.a, start_pixel);
+    assert_eq!(draft.line.b, [center[0] + 20.0, center[1]]);
+    assert!(draft.line.is_non_degenerate());
+    assert!(app.measurements.get(key).is_empty());
+    assert!(matches!(app.pointer_gesture, None));
+    assert!(app.active_tool.is_some());
+
+    // The draft still commits with Enter on the shown frame.
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(4),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(key).len(), 1);
+    assert!(app.active_tool.is_none());
+    assert_eq!(requested_position(&app).slice, 0);
+
+    // Shift still held from arming: primary press draws and never starts a
+    // slice-drag scroll gesture.
+    app.process_early_input(&[shift_d], ms(5), &ctx);
+    let press_with_shift = pointer_button_with_modifiers(
+        start_screen,
+        egui::PointerButton::Primary,
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    let move_with_shift = pointer_moved(end_screen);
+    let release_with_shift = pointer_button_with_modifiers(
+        end_screen,
+        egui::PointerButton::Primary,
+        false,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_pointer_events(&[press_with_shift, move_with_shift], ms(6));
+    assert!(matches!(
+        app.pointer_gesture,
+        Some(PointerGesture::ToolDrag)
+    ));
+    assert!(!matches!(
+        app.pointer_gesture,
+        Some(PointerGesture::Scroll { .. })
+    ));
+    app.process_pointer_events(&[release_with_shift], ms(7));
+    assert!(app.pointer_gesture.is_none());
+    let draft = active_ruler(&app);
+    assert_eq!(draft.line.a, start_pixel);
+    assert_eq!(draft.line.b, [center[0] + 20.0, center[1]]);
+    assert_eq!(requested_position(&app).slice, 0);
+}
+
+#[test]
+fn n10r1_start_is_not_carried_to_another_frame_and_d_e_unchanged() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[2], 32, 32, [1.0, 1.0]);
+    let key0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d.clone()], ms(0), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(3),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(key0).len(), 1);
+    // Start waiting on frame 0, then change the frame with the wheel:
+    // waiting cancels and the next slice does not inherit the start point.
+    app.process_early_input(&[shift_d], ms(4), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("armed").draft,
+        ToolDraft::RulerPending
+    ));
+    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(5), &ctx);
+    assert!(app.active_tool.is_none());
+    complete_pending_directory_frame(&mut app, &ctx, ms(6));
+    assert_eq!(
+        app.current_frame_key(),
+        Some(FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 1
+        })
+    );
+    assert!(app.active_tool.is_none());
+    assert!(app.measurements.get(key0).len() == 1);
+    assert!(app
+        .measurements
+        .get(app.current_frame_key().unwrap())
+        .is_empty());
+
+    // D and E still create their centered tools immediately.
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(9), &ctx);
+    assert_eq!(app.active_tool.expect("cross").kind, ToolKind::CrossRuler);
+    let _ = active_cross(&app);
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(10), &ctx);
+    assert_eq!(app.active_tool.expect("ellipse").kind, ToolKind::Ellipse);
+    let _ = active_ellipse(&app);
 }
