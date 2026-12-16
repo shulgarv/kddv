@@ -1,0 +1,1456 @@
+//! Measurements-related binary tests.
+
+use super::common::*;
+use crate::*;
+
+#[test]
+fn n09a_ruler_keyboard_moves_switches_and_commits_on_shown_frame() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    assert_eq!(app.current_frame_key(), Some(key));
+    let slice_before = requested_position(&app).slice;
+
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(0), &ctx);
+    let tool = app.active_tool.expect("ruler started");
+    assert_eq!(tool.kind, ToolKind::Ruler);
+    assert_eq!(tool.key, key);
+    let draft = active_ruler(&app);
+    assert_eq!(draft.active_end, 1);
+    assert!(draft.line.a[1] == draft.line.b[1]);
+    assert!(draft.line.is_non_degenerate());
+
+    let before = active_ruler(&app).line;
+    let h = [press(egui::Key::H, Some(egui::Key::H))];
+    app.process_early_input(&h, ms(1), &ctx);
+    assert_eq!(active_ruler(&app).line.a, before.a);
+    assert_eq!(active_ruler(&app).line.b, [before.b[0] - 1.0, before.b[1]]);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+
+    let space = [press(egui::Key::Space, Some(egui::Key::Space))];
+    app.process_early_input(&space, ms(3), &ctx);
+    assert_eq!(active_ruler(&app).active_end, 0);
+    let j = [press(egui::Key::J, Some(egui::Key::J))];
+    app.process_early_input(&j, ms(4), &ctx);
+    assert_eq!(active_ruler(&app).line.a, [before.a[0], before.a[1] + 1.0]);
+    app.process_early_input(&[release_key(egui::Key::J)], ms(5), &ctx);
+    assert_eq!(requested_position(&app).slice, slice_before);
+
+    let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+    app.process_early_input(&enter, ms(6), &ctx);
+    assert!(app.active_tool.is_none());
+    assert!(!app.gestures.tool_mode());
+    let fixed = app.measurements.get(key);
+    assert_eq!(fixed.len(), 1);
+    assert_eq!(
+        fixed[0],
+        Measurement::Line(LineMeasurement {
+            a: [before.a[0], before.a[1] + 1.0],
+            b: [before.b[0] - 1.0, before.b[1]],
+        })
+    );
+    assert_eq!(requested_position(&app).slice, slice_before);
+}
+
+#[test]
+fn n09a_repeat_and_esc_cancel_without_closing_or_double_action() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(32, 32, [1.0, 1.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d.clone()], ms(0), &ctx);
+    assert!(app.active_tool.is_some());
+    app.process_early_input(&[shift_d], ms(1), &ctx);
+    assert!(app.active_tool.is_none());
+    assert!(app.measurements.get(key).is_empty());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(2), &ctx);
+    assert!(app.active_tool.is_some());
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+    let early = app.process_early_input(&esc, ms(3), &ctx);
+    assert!(early.blocking);
+    assert!(!early.close_window);
+    assert!(app.active_tool.is_none());
+    assert!(app.measurements.get(key).is_empty());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+    assert!(!app.gestures.tool_mode());
+}
+
+#[test]
+fn n09a_two_commits_and_delete_last_one_per_press() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [0.8, 0.6]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let shift_d = || {
+        key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        )
+    };
+    let enter = || press(egui::Key::Enter, Some(egui::Key::Enter));
+    app.process_early_input(&[shift_d()], ms(0), &ctx);
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(2), &ctx);
+    app.process_early_input(&[enter()], ms(3), &ctx);
+    app.process_early_input(&[shift_d()], ms(4), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(5), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
+    app.process_early_input(&[enter()], ms(7), &ctx);
+    assert_eq!(app.measurements.get(key).len(), 2);
+    assert!(app.active_tool.is_none());
+
+    let delete = [press(egui::Key::Delete, Some(egui::Key::Delete))];
+    app.process_early_input(&delete, ms(8), &ctx);
+    assert_eq!(app.measurements.get(key).len(), 1);
+    app.process_early_input(&delete, ms(9), &ctx);
+    assert_eq!(app.measurements.get(key).len(), 0);
+    app.process_early_input(&delete, ms(10), &ctx);
+    assert!(app.measurements.get(key).is_empty());
+}
+
+#[test]
+fn n09a_hold_and_accelerator_move_without_slicing_and_mouse_drag_does_not_commit() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let slice_before = requested_position(&app).slice;
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(0), &ctx);
+    let initial = active_ruler(&app).line;
+    app.process_early_input(
+        &[
+            press(egui::Key::A, Some(egui::Key::A)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(1),
+        &ctx,
+    );
+    assert_eq!(active_ruler(&app).line.b[0], initial.b[0] + 1.0);
+    assert!(app.gestures.accelerated());
+    let due = app.auto_scroll_step(ms(2)).expect("tool repeat scheduled");
+    assert!(due > Duration::ZERO);
+    app.auto_scroll_step(ms(2) + due);
+    assert_eq!(active_ruler(&app).line.b[0], initial.b[0] + 2.0);
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::A)],
+        ms(3),
+        &ctx,
+    );
+    assert!(!app.gestures.is_active());
+    assert_eq!(requested_position(&app).slice, slice_before);
+
+    let geometry = app.view_geometry.unwrap();
+    let draft = active_ruler(&app);
+    let endpoint = app
+        .pixel_screen_pos(draft.line.b, geometry)
+        .expect("screen endpoint");
+    app.process_pointer_events(
+        &[
+            pointer_button(endpoint, egui::PointerButton::Primary, true),
+            pointer_moved(endpoint + egui::vec2(10.0, 5.0)),
+        ],
+        ms(4),
+    );
+    assert!(matches!(
+        app.pointer_gesture,
+        Some(PointerGesture::ToolDrag)
+    ));
+    assert!(active_ruler(&app).line.b != draft.line.b);
+    app.process_pointer_events(
+        &[pointer_button(
+            endpoint + egui::vec2(10.0, 5.0),
+            egui::PointerButton::Primary,
+            false,
+        )],
+        ms(5),
+    );
+    assert!(app.pointer_gesture.is_none());
+    assert!(app.active_tool.is_some());
+    assert!(app
+        .measurements
+        .get(FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0
+        })
+        .is_empty());
+    assert_eq!(requested_position(&app).slice, slice_before);
+
+    // A drag from free image space replaces only the draft.
+    let free = geometry.area.min + egui::vec2(300.0, 200.0);
+    app.process_pointer_events(
+        &[
+            pointer_button(free, egui::PointerButton::Primary, true),
+            pointer_moved(free + egui::vec2(25.0, 0.0)),
+            pointer_button(
+                free + egui::vec2(25.0, 0.0),
+                egui::PointerButton::Primary,
+                false,
+            ),
+        ],
+        ms(6),
+    );
+    assert_eq!(app.active_tool.unwrap().kind, ToolKind::Ruler);
+    assert_eq!(
+        app.measurements
+            .get(FrameKey::Series {
+                generation: 0,
+                series: 0,
+                slice: 0
+            })
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
+    let mut app = directory_app_with_series(&[2, 2]);
+    let ViewState::Directory(directory) = &mut app.state else {
+        panic!("not directory");
+    };
+    // Show series 0, slice 0.
+    let request = directory.session.sync().expect("initial request");
+    let image = kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap();
+    let outcome = directory.session.handle_response(
+        DecodeResponse {
+            generation: directory.session.generation(),
+            id: request.id,
+            result: Ok(image.clone()),
+        },
+        8192,
+    );
+    assert!(matches!(outcome, ResponseOutcome::Shown { .. }));
+    let ctx = egui::Context::default();
+    let frame = FrameState::from_image(image);
+    let texture = ctx.load_texture(
+        "n09a-frame",
+        gray_image(&frame),
+        egui::TextureOptions::LINEAR,
+    );
+    directory.shown = Some(LoadedView { frame, texture });
+    app.view_geometry = Some(ViewGeometry {
+        area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),
+        image_width: 32.0,
+        image_height: 32.0,
+    });
+    app.camera.reset_fit(32.0, 32.0);
+    app.camera_key = Some(CameraKey::Series {
+        generation: 0,
+        series: 0,
+    });
+    let key0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    assert_eq!(app.current_frame_key(), Some(key0));
+
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(0), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(1),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(key0).len(), 1);
+
+    // Start a draft, then switch to the next slice: shown change cancels it.
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(2), &ctx);
+    assert!(app.active_tool.is_some());
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.session.navigate_slice(1));
+        let request = directory.session.sync().expect("next request");
+        let outcome = directory.session.handle_response(
+            DecodeResponse {
+                generation: directory.session.generation(),
+                id: request.id,
+                result: Ok(
+                    kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap(),
+                ),
+            },
+            8192,
+        );
+        app.apply_decode_outcome(
+            &ctx,
+            request.id,
+            outcome,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
+            ms(3),
+        );
+    }
+    assert_eq!(
+        app.current_frame_key(),
+        Some(FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 1
+        })
+    );
+    assert!(app.active_tool.is_none());
+    assert!(app
+        .measurements
+        .get(app.current_frame_key().unwrap())
+        .is_empty());
+
+    // Return to slice 0: the fixed measurement is visible again.
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.session.navigate_slice(-1));
+        let request = directory.session.sync().expect("return request");
+        let outcome = directory.session.handle_response(
+            DecodeResponse {
+                generation: directory.session.generation(),
+                id: request.id,
+                result: Ok(
+                    kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap(),
+                ),
+            },
+            8192,
+        );
+        app.apply_decode_outcome(
+            &ctx,
+            request.id,
+            outcome,
+            WindowSlot::One,
+            default_window_values(WindowSlot::One),
+            ms(4),
+        );
+    }
+    assert_eq!(app.current_frame_key(), Some(key0));
+    assert_eq!(app.measurements.get(key0).len(), 1);
+
+    // Focus loss and a modal cancel the draft without committing.
+    let mut app = measurement_app(32, 32, [1.0, 1.0]);
+    app.process_early_input(
+        &[key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(0),
+        &ctx,
+    );
+    let focus_loss = parsed_viewer_events(&[egui::Event::WindowFocused(false)]);
+    app.process_viewer_events(&focus_loss, ms(1));
+    assert!(app.active_tool.is_none());
+    assert!(!app.gestures.tool_mode());
+
+    app.process_early_input(
+        &[key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(2),
+        &ctx,
+    );
+    app.open_scroll_settings(ms(3));
+    assert!(app.active_tool.is_none());
+    assert!(app.measurements.get(key0).is_empty());
+
+    // F5 clears fixed measurements from the previous study.
+    app.settings_modal = None;
+    if let ViewState::Directory(directory) = &mut app.state {
+        let _ = directory.session.navigate_slice(-1);
+    }
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(4), &ctx);
+    assert!(app.measurements.is_empty());
+    assert!(matches!(app.state, ViewState::Picker));
+}
+
+#[test]
+fn n09a_zoom_and_pan_keep_tool_anchor_and_inverse_mapping() {
+    let mut app = measurement_app(300, 400, [0.8, 0.6]);
+    let ctx = egui::Context::default();
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(0), &ctx);
+    let before = active_ruler(&app).line;
+    // Move one endpoint so the midpoint is not the viewport centre.
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    let draft = active_ruler(&app);
+    let geometry = app.view_geometry.unwrap();
+    let midpoint_screen = app
+        .pixel_screen_pos(draft.line.midpoint(), geometry)
+        .unwrap();
+
+    // Zoom around the tool anchor: the midpoint stays on the same screen point.
+    assert!(app.zoom_camera(1, 3));
+    let after_zoom = app
+        .pixel_screen_pos(
+            active_ruler(&app).line.midpoint(),
+            app.view_geometry.unwrap(),
+        )
+        .unwrap();
+    assert!(close(f64::from(after_zoom.x), f64::from(midpoint_screen.x)));
+    assert!(close(f64::from(after_zoom.y), f64::from(midpoint_screen.y)));
+
+    // Pan and map the point back through the same camera: same pixel, new screen point.
+    let moved_px = active_ruler(&app).line.b;
+    assert!(app.pan_camera(1, 1, 2));
+    let geometry = app.view_geometry.unwrap();
+    let moved_screen = app.pixel_screen_pos(moved_px, geometry).unwrap();
+    let local = [
+        f64::from(moved_screen.x - geometry.area.min.x),
+        f64::from(moved_screen.y - geometry.area.min.y),
+    ];
+    let physical = app
+        .camera
+        .image_point_at(
+            local,
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            geometry.image_width,
+            geometry.image_height,
+        )
+        .unwrap();
+    let back = measure::physical_to_pixel(physical, [0.8, 0.6]);
+    assert!((back[0] - moved_px[0]).abs() < 1e-3);
+    assert!((back[1] - moved_px[1]).abs() < 1e-3);
+    assert_eq!(active_ruler(&app).line.midpoint(), draft.line.midpoint());
+    assert_eq!(active_ruler(&app).line.b, draft.line.b);
+    assert_eq!(before.a, active_ruler(&app).line.a);
+}
+
+#[test]
+fn n09b_ellipse_starts_keyboard_moves_resizes_scales_and_commits() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 2.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let slice_before = requested_position(&app).slice;
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    let tool = app.active_tool.expect("ellipse started");
+    assert_eq!(tool.kind, ToolKind::Ellipse);
+    let initial = active_ellipse(&app);
+    assert!((initial.radii_mm[0] - initial.radii_mm[1]).abs() < 1e-12);
+    assert!(initial.radii_mm[0] * 2.0 <= 10.0 + 1e-9);
+    assert_eq!(requested_position(&app).slice, slice_before);
+
+    let center0 = initial.center;
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+    let moved = active_ellipse(&app);
+    assert!((moved.center[0] - (center0[0] - 1.0)).abs() < 1e-9);
+    assert_eq!(moved.center[1], center0[1]);
+    assert_eq!(moved.radii_mm, initial.radii_mm);
+
+    let shift_h = key_event(
+        egui::Key::H,
+        Some(egui::Key::H),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_h], ms(3), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(4), &ctx);
+    let narrower = active_ellipse(&app);
+    assert!(narrower.radii_mm[0] < moved.radii_mm[0]);
+    assert_eq!(narrower.radii_mm[1], moved.radii_mm[1]);
+
+    let shift_l = key_event(
+        egui::Key::L,
+        Some(egui::Key::L),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_l], ms(5), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
+    let wider = active_ellipse(&app);
+    assert!(wider.radii_mm[0] > narrower.radii_mm[0]);
+    assert_eq!(wider.radii_mm[1], narrower.radii_mm[1]);
+
+    let shift_j = key_event(
+        egui::Key::J,
+        Some(egui::Key::J),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_j], ms(7), &ctx);
+    app.process_early_input(&[release_key(egui::Key::J)], ms(8), &ctx);
+    let taller = active_ellipse(&app);
+    assert!(taller.radii_mm[1] > wider.radii_mm[1]);
+    assert_eq!(taller.radii_mm[0], wider.radii_mm[0]);
+
+    let shift_k = key_event(
+        egui::Key::K,
+        Some(egui::Key::K),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_k], ms(9), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(10), &ctx);
+    let shorter = active_ellipse(&app);
+    assert!(shorter.radii_mm[1] < taller.radii_mm[1]);
+    assert_eq!(shorter.radii_mm[0], taller.radii_mm[0]);
+
+    // Plain +/- scale the ellipse, not the camera; Z+J zooms around its center.
+    let camera_before = app.camera;
+    app.process_early_input(
+        &[press(egui::Key::Equals, Some(egui::Key::Equals))],
+        ms(11),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::Equals)], ms(12), &ctx);
+    let plus = active_ellipse(&app);
+    assert!(
+        (plus.radii_mm[0] / plus.radii_mm[1] - shorter.radii_mm[0] / shorter.radii_mm[1]).abs()
+            < 1e-9
+    );
+    assert!(plus.radii_mm[0] > shorter.radii_mm[0]);
+    assert_eq!(app.camera, camera_before);
+
+    app.process_early_input(
+        &[press(egui::Key::Minus, Some(egui::Key::Minus))],
+        ms(13),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::Minus)], ms(14), &ctx);
+    let minus = active_ellipse(&app);
+    assert!(minus.radii_mm[0] < plus.radii_mm[0]);
+    assert_eq!(app.camera, camera_before);
+
+    let geometry = app.view_geometry.unwrap();
+    let center_screen = app.pixel_screen_pos(minus.center, geometry).unwrap();
+    app.process_early_input(
+        &[
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ],
+        ms(15),
+        &ctx,
+    );
+    assert!(app.camera.zoom() > camera_before.zoom());
+    let after_zoom_screen = app
+        .pixel_screen_pos(active_ellipse(&app).center, app.view_geometry.unwrap())
+        .unwrap();
+    assert!(close(
+        f64::from(after_zoom_screen.x),
+        f64::from(center_screen.x)
+    ));
+    assert!(close(
+        f64::from(after_zoom_screen.y),
+        f64::from(center_screen.y)
+    ));
+    app.process_early_input(
+        &[release_key(egui::Key::J), release_key(egui::Key::Z)],
+        ms(16),
+        &ctx,
+    );
+    assert_eq!(active_ellipse(&app), minus);
+
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(17),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    let fixed = app.measurements.get(key);
+    assert_eq!(fixed.len(), 1);
+    assert_eq!(fixed[0], Measurement::Ellipse(minus));
+    let zoom_after_commit = app.camera.zoom();
+    app.process_early_input(
+        &[press(egui::Key::Equals, Some(egui::Key::Equals))],
+        ms(18),
+        &ctx,
+    );
+    assert!(app.camera.zoom() > zoom_after_commit);
+    assert!(close(
+        f64::from(app.camera.zoom()),
+        zoom_after_commit / 0.98
+    ));
+}
+
+#[test]
+fn n09b_empty_ellipse_is_shown_as_dash_and_not_committed() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    if let Some(tool) = app.active_tool.as_mut() {
+        tool.draft = ToolDraft::Ellipse(EllipseMeasurement::new([10.5, 10.5], [0.1, 0.1]).unwrap());
+    }
+    let overlay = app.prepare_tool_overlay();
+    let draft = overlay.draft.expect("draft overlay");
+    let stats = draft.ellipse_stats.expect("draft stats");
+    assert_eq!(stats.count, 0);
+    assert_eq!(stats.mean, None);
+    assert!(stats.area_mm2 > 0.0);
+    assert_eq!(
+        ellipse_label(draft.ellipse_stats, DensityMetrics::default()),
+        "—"
+    );
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(1),
+        &ctx,
+    );
+    assert!(app.active_tool.is_some());
+    assert!(app.measurements.get(key).is_empty());
+
+    if let Some(tool) = app.active_tool.as_mut() {
+        tool.draft = ToolDraft::Ellipse(EllipseMeasurement::new([10.0, 10.0], [1.0, 1.0]).unwrap());
+    }
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(2),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    assert_eq!(app.measurements.get(key).len(), 1);
+}
+
+#[test]
+fn n09b_mouse_moves_inside_resizes_markers_and_never_commits_or_slices() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let slice_before = requested_position(&app).slice;
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    let geometry = app.view_geometry.unwrap();
+    let initial = active_ellipse(&app);
+    let center_screen = app.pixel_screen_pos(initial.center, geometry).unwrap();
+    let target_pixel = [initial.center[0] + 4.0, initial.center[1] + 3.0];
+    let target_screen = app.pixel_screen_pos(target_pixel, geometry).unwrap();
+    app.process_pointer_events(
+        &[
+            pointer_button(center_screen, egui::PointerButton::Primary, true),
+            pointer_moved(target_screen),
+            pointer_button(target_screen, egui::PointerButton::Primary, false),
+        ],
+        ms(1),
+    );
+    let moved = active_ellipse(&app);
+    assert!((moved.center[0] - target_pixel[0]).abs() < 0.01);
+    assert!((moved.center[1] - target_pixel[1]).abs() < 0.01);
+    assert_eq!(moved.radii_mm, initial.radii_mm);
+    assert!(app.tool_drag.is_none());
+    assert_eq!(requested_position(&app).slice, slice_before);
+    assert!(app
+        .measurements
+        .get(FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0
+        })
+        .is_empty());
+
+    // Drag the right-axis marker: width grows, height stays.
+    let right_pixel = [moved.center[0] + moved.radii_mm[0], moved.center[1]];
+    let right_screen = app.pixel_screen_pos(right_pixel, geometry).unwrap();
+    let wider_pixel = [right_pixel[0] + 3.0, right_pixel[1]];
+    let wider_screen = app.pixel_screen_pos(wider_pixel, geometry).unwrap();
+    app.process_pointer_events(
+        &[
+            pointer_button(right_screen, egui::PointerButton::Primary, true),
+            pointer_moved(wider_screen),
+            pointer_button(wider_screen, egui::PointerButton::Primary, false),
+        ],
+        ms(2),
+    );
+    let wider = active_ellipse(&app);
+    assert!(wider.radii_mm[0] > moved.radii_mm[0] + 2.0);
+    assert!((wider.radii_mm[1] - moved.radii_mm[1]).abs() < 1e-9);
+    assert!(app
+        .measurements
+        .get(FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0
+        })
+        .is_empty());
+
+    // Drag the top-axis marker: height grows, width stays.
+    let top_pixel = [wider.center[0], wider.center[1] - wider.radii_mm[1]];
+    let top_screen = app.pixel_screen_pos(top_pixel, geometry).unwrap();
+    let taller_pixel = [top_pixel[0], top_pixel[1] - 2.0];
+    let taller_screen = app.pixel_screen_pos(taller_pixel, geometry).unwrap();
+    app.process_pointer_events(
+        &[
+            pointer_button(top_screen, egui::PointerButton::Primary, true),
+            pointer_moved(taller_screen),
+            pointer_button(taller_screen, egui::PointerButton::Primary, false),
+        ],
+        ms(3),
+    );
+    let taller = active_ellipse(&app);
+    assert!(taller.radii_mm[1] > wider.radii_mm[1] + 1.0);
+    assert!((taller.radii_mm[0] - wider.radii_mm[0]).abs() < 1e-9);
+
+    // LMB outside the ellipse in tool mode neither moves it nor starts scrolling.
+    let corner = geometry.area.min + egui::vec2(2.0, 2.0);
+    app.process_pointer_events(
+        &[pointer_button(corner, egui::PointerButton::Primary, true)],
+        ms(4),
+    );
+    assert!(app.pointer_gesture.is_none());
+    assert_eq!(requested_position(&app).slice, slice_before);
+    assert_eq!(active_ellipse(&app), taller);
+}
+
+#[test]
+fn n09b_stats_cache_is_stable_across_repaints_and_wc_and_updates_on_geometry() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(1),
+        &ctx,
+    );
+    let overlay1 = app.prepare_tool_overlay();
+    assert_eq!(overlay1.fixed.len(), 1);
+    let stats1 = overlay1.fixed[0]
+        .ellipse_stats
+        .expect("fixed ellipse stats");
+    assert!(stats1.count > 0);
+    let cache_len = app.ellipse_cache.len();
+    let overlay2 = app.prepare_tool_overlay();
+    assert_eq!(overlay2.fixed[0].ellipse_stats, Some(stats1));
+    assert_eq!(app.ellipse_cache.len(), cache_len);
+
+    app.set_window_slot(WindowSlot::Two);
+    let overlay3 = app.prepare_tool_overlay();
+    assert_eq!(overlay3.fixed[0].ellipse_stats, Some(stats1));
+    assert_eq!(app.ellipse_cache.len(), cache_len);
+
+    // Start an ellipse next to the fixed one; changing its geometry adds a
+    // new cache entry, and a repeated prepare reuses it.
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(2), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(3), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(4), &ctx);
+    let overlay4 = app.prepare_tool_overlay();
+    assert!(overlay4.draft.is_some());
+    let after_move_len = app.ellipse_cache.len();
+    assert_eq!(after_move_len, 2);
+    let draft_stats = overlay4.draft.as_ref().unwrap().ellipse_stats;
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(5), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
+    let before_new = app.ellipse_cache.len();
+    let overlay5 = app.prepare_tool_overlay();
+    assert_eq!(app.ellipse_cache.len(), before_new);
+    assert_eq!(overlay5.draft.as_ref().unwrap().ellipse_stats, draft_stats);
+    // Mixed measurements are stored in one list; Delete removes the last.
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(7),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(key).len(), 2);
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(8), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(9),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(key).len(), 3);
+    let delete = [press(egui::Key::Delete, Some(egui::Key::Delete))];
+    app.process_early_input(&delete, ms(10), &ctx);
+    assert_eq!(app.measurements.get(key).len(), 2);
+    assert!(matches!(
+        app.measurements.get(key)[1],
+        Measurement::Ellipse(_)
+    ));
+}
+
+#[test]
+fn n09b1_ellipse_label_formats_single_and_multiple_metrics() {
+    let stats = EllipseStats {
+        count: 5,
+        mean: Some(4.0),
+        min: Some(1.0),
+        max: Some(7.0),
+        sd: Some(2.0),
+        area_mm2: 6.0 * std::f64::consts::PI,
+    };
+    assert_eq!(
+        ellipse_label(Some(stats), DensityMetrics::default()),
+        "4.0 HU"
+    );
+    assert_eq!(
+        ellipse_label(
+            Some(stats),
+            DensityMetrics {
+                mean: false,
+                min: true,
+                max: false,
+                sd: false,
+                area: false,
+            }
+        ),
+        "мин 1.0 HU"
+    );
+    assert_eq!(
+        ellipse_label(
+            Some(stats),
+            DensityMetrics {
+                mean: true,
+                min: true,
+                max: true,
+                sd: true,
+                area: true,
+            }
+        ),
+        "ср 4.0 HU · мин 1.0 HU · макс 7.0 HU · SD 2.0 HU · площадь 18.8 мм²"
+    );
+    let empty = EllipseStats {
+        count: 0,
+        mean: None,
+        min: None,
+        max: None,
+        sd: None,
+        area_mm2: 6.0 * std::f64::consts::PI,
+    };
+    assert_eq!(ellipse_label(Some(empty), DensityMetrics::default()), "—");
+    assert_eq!(
+        ellipse_label(
+            Some(empty),
+            DensityMetrics {
+                mean: true,
+                min: true,
+                max: false,
+                sd: false,
+                area: true,
+            }
+        ),
+        "ср — · мин — · площадь 18.8 мм²"
+    );
+    let negative = EllipseStats {
+        count: 1,
+        mean: Some(-12.5),
+        min: Some(-12.5),
+        max: Some(-12.5),
+        sd: Some(0.0),
+        area_mm2: 0.0,
+    };
+    assert_eq!(
+        ellipse_label(Some(negative), DensityMetrics::default()),
+        "-12.5 HU"
+    );
+}
+
+#[test]
+fn n09b1_f12_density_draft_validation_apply_cancel_reset_and_write_failure() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("n09b1-f12");
+    let settings_file = dir.path().join("scroll.conf");
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    app.settings_path = Some(settings_file.clone());
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(1),
+        &ctx,
+    );
+    let geometry_before = match app.measurements.get(key) {
+        [Measurement::Ellipse(ellipse)] => *ellipse,
+        _ => panic!("committed ellipse"),
+    };
+    let stats_before = app
+        .prepare_tool_overlay()
+        .fixed
+        .first()
+        .and_then(|entry| entry.ellipse_stats)
+        .expect("top-level ellipse stats");
+
+    let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+    let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+
+    // All checkboxes off: clear validation error, nothing applied or saved.
+    app.process_early_input(&f12, ms(2), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 open");
+        dialog.density_mean = false;
+        dialog.density_min = false;
+        dialog.density_max = false;
+        dialog.density_sd = false;
+        dialog.density_area = false;
+        assert_eq!(dialog.parsed(), Err(SETTINGS_DENSITY_ERROR));
+    }
+    let early = app.process_early_input(&enter, ms(3), &ctx);
+    assert!(early.blocking);
+    assert!(early.apply_settings);
+    assert!(!app.try_apply_scroll_settings(ms(3)));
+    assert_eq!(
+        app.settings_modal.as_ref().unwrap().error,
+        Some(SETTINGS_DENSITY_ERROR)
+    );
+    assert_eq!(app.viewer_settings, ViewerSettings::default());
+    assert!(!settings_file.exists());
+
+    // A non-default mixed set applies, persists and relabels the fixed
+    // ellipse without touching its geometry or cached statistics.
+    {
+        let dialog = app.settings_modal.as_mut().expect("still open");
+        dialog.density_mean = false;
+        dialog.density_min = true;
+        dialog.density_max = true;
+        dialog.density_sd = true;
+        dialog.density_area = true;
+    }
+    let early = app.process_early_input(&enter, ms(4), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(4)));
+    assert!(app.settings_modal.is_none());
+    let expected_density = DensityMetrics {
+        mean: false,
+        min: true,
+        max: true,
+        sd: true,
+        area: true,
+    };
+    assert_eq!(app.viewer_settings.density, expected_density);
+    assert_eq!(app.gestures.timing(), ScrollTiming::default());
+    assert_eq!(
+        settings::load_from(&settings_file).density,
+        expected_density
+    );
+    let reopened = ScrollSettingsDialog::new(settings::load_from(&settings_file));
+    assert!(!reopened.density_mean);
+    assert!(
+        reopened.density_min
+            && reopened.density_max
+            && reopened.density_sd
+            && reopened.density_area
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings_file)
+            .expect("saved config")
+            .lines()
+            .filter(|line| line.starts_with("density_"))
+            .collect::<Vec<_>>(),
+        vec![
+            "density_mean=0",
+            "density_min=1",
+            "density_max=1",
+            "density_sd=1",
+            "density_area=1"
+        ]
+    );
+    assert_eq!(
+        app.measurements.get(key),
+        &[Measurement::Ellipse(geometry_before)]
+    );
+    let overlay = app.prepare_tool_overlay();
+    assert_eq!(
+        overlay.fixed.first().and_then(|entry| entry.ellipse_stats),
+        Some(stats_before)
+    );
+    let label = ellipse_label(
+        overlay.fixed.first().and_then(|entry| entry.ellipse_stats),
+        overlay.density,
+    );
+    assert!(label.contains("мин 0.0 HU"));
+    assert!(label.contains("макс 0.0 HU"));
+    assert!(label.contains("SD 0.0 HU"));
+    assert!(label.contains("площадь 78.5 мм²"));
+    assert!(!label.contains("ср"));
+
+    // Single non-standard metric still carries its name.
+    app.process_early_input(&f12, ms(5), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 reopen");
+        dialog.density_mean = false;
+        dialog.density_min = true;
+        dialog.density_max = false;
+        dialog.density_sd = false;
+        dialog.density_area = false;
+    }
+    let early = app.process_early_input(&enter, ms(6), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(6)));
+    let overlay = app.prepare_tool_overlay();
+    assert_eq!(
+        ellipse_label(
+            overlay.fixed.first().and_then(|entry| entry.ellipse_stats),
+            overlay.density
+        ),
+        "мин 0.0 HU"
+    );
+
+    // Draft changes and cancel do not apply or write.
+    let saved_file = std::fs::read_to_string(&settings_file).expect("read saved");
+    app.process_early_input(&f12, ms(7), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 open for cancel");
+        dialog.density_min = false;
+        dialog.density_area = true;
+    }
+    app.process_early_input(&esc, ms(8), &ctx);
+    assert!(app.settings_modal.is_none());
+    assert_eq!(
+        app.viewer_settings.density,
+        DensityMetrics {
+            mean: false,
+            min: true,
+            max: false,
+            sd: false,
+            area: false,
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings_file).expect("unchanged saved"),
+        saved_file
+    );
+
+    // Reset restores only mean + the old numeric defaults.
+    app.process_early_input(&f12, ms(9), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 open for reset");
+        dialog.density_area = true;
+        dialog.density_min = false;
+        dialog.density_sd = true;
+        dialog.reset_defaults();
+        assert_eq!(dialog.parsed(), Ok(ViewerSettings::default()));
+    }
+    let early = app.process_early_input(&enter, ms(10), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(10)));
+    assert_eq!(app.viewer_settings, ViewerSettings::default());
+    assert_eq!(
+        settings::load_from(&settings_file),
+        ViewerSettings::default()
+    );
+
+    // Save failure leaves the active set and file/geometry untouched.
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"x").expect("write blocker");
+    app.settings_path = Some(blocker.join("scroll.conf"));
+    app.process_early_input(&f12, ms(11), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 open for failure");
+        dialog.density_mean = false;
+        dialog.density_max = true;
+    }
+    let early = app.process_early_input(&enter, ms(12), &ctx);
+    assert!(early.apply_settings);
+    assert!(!app.try_apply_scroll_settings(ms(12)));
+    assert_eq!(
+        app.settings_modal.as_ref().unwrap().error,
+        Some(SETTINGS_SAVE_ERROR)
+    );
+    assert_eq!(app.viewer_settings, ViewerSettings::default());
+    assert_eq!(
+        app.measurements.get(key),
+        &[Measurement::Ellipse(geometry_before)]
+    );
+    assert_eq!(
+        settings::load_from(&settings_file),
+        ViewerSettings::default()
+    );
+}
+
+#[test]
+fn n09c_d_shift_d_start_distinct_tools_and_cancel_without_double_esc() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(0), &ctx);
+    assert_eq!(
+        app.active_tool.expect("cross started").kind,
+        ToolKind::CrossRuler
+    );
+    let cross = active_cross(&app);
+    assert_eq!(cross.angle_deg, 0.0);
+    assert!(app.gestures.tool_mode());
+    assert!(app.measurements.get(key).is_empty());
+
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(1), &ctx);
+    assert_eq!(
+        app.active_tool.expect("ruler replaced").kind,
+        ToolKind::Ruler
+    );
+    assert!(app.measurements.get(key).is_empty());
+
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(2), &ctx);
+    assert_eq!(
+        app.active_tool.expect("cross replaced").kind,
+        ToolKind::CrossRuler
+    );
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(3), &ctx);
+    assert!(app.active_tool.is_none());
+    assert!(app.prepare_tool_overlay().draft.is_none());
+
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(4), &ctx);
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+    let early = app.process_early_input(&esc, ms(5), &ctx);
+    assert!(early.blocking);
+    assert!(!early.close_window);
+    assert!(app.active_tool.is_none());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+    assert!(app.measurements.get(key).is_empty());
+}
+
+#[test]
+fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [0.8, 0.6]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let slice_before = requested_position(&app).slice;
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(0), &ctx);
+    let initial = active_cross(&app);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+    let moved = active_cross(&app);
+    assert!((moved.center[0] - (initial.center[0] - 1.0)).abs() < 1e-9);
+    assert_eq!(moved.center[1], initial.center[1]);
+    assert_eq!(moved.angle_deg, 0.0);
+
+    let shift_l = key_event(
+        egui::Key::L,
+        Some(egui::Key::L),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_l], ms(3), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(4), &ctx);
+    assert_eq!(active_cross(&app).angle_deg, 1.0);
+    assert_eq!(active_cross(&app).center, moved.center);
+
+    let shift_h = key_event(
+        egui::Key::H,
+        Some(egui::Key::H),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_h], ms(5), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(6), &ctx);
+    assert_eq!(active_cross(&app).angle_deg, 0.0);
+
+    // Hold with A repeats rotation without touching slices.
+    let shift_l = key_event(
+        egui::Key::L,
+        Some(egui::Key::L),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(
+        &[press(egui::Key::A, Some(egui::Key::A)), shift_l],
+        ms(7),
+        &ctx,
+    );
+    assert_eq!(active_cross(&app).angle_deg, 1.0);
+    let due = app
+        .auto_scroll_step(ms(8))
+        .expect("rotation repeat scheduled");
+    app.auto_scroll_step(ms(8) + due);
+    assert_eq!(active_cross(&app).angle_deg, 2.0);
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::A)],
+        ms(9),
+        &ctx,
+    );
+    assert_eq!(requested_position(&app).slice, slice_before);
+
+    let geometry = app.view_geometry.unwrap();
+    let center_before = app
+        .pixel_screen_pos(active_cross(&app).center, geometry)
+        .unwrap();
+    let camera_before = app.camera;
+    app.process_early_input(
+        &[
+            press(egui::Key::Z, Some(egui::Key::Z)),
+            press(egui::Key::J, Some(egui::Key::J)),
+        ],
+        ms(10),
+        &ctx,
+    );
+    assert!(app.camera.zoom() > camera_before.zoom());
+    let center_after = app
+        .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
+        .unwrap();
+    assert!(close(f64::from(center_after.x), f64::from(center_before.x)));
+    assert!(close(f64::from(center_after.y), f64::from(center_before.y)));
+    app.process_early_input(
+        &[release_key(egui::Key::J), release_key(egui::Key::Z)],
+        ms(11),
+        &ctx,
+    );
+
+    // Plain +/- also zoom about the cross center.
+    let zoom_before = app.camera.zoom();
+    let center_before = app
+        .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
+        .unwrap();
+    app.process_early_input(
+        &[press(egui::Key::Equals, Some(egui::Key::Equals))],
+        ms(12),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::Equals)], ms(13), &ctx);
+    assert!(app.camera.zoom() > zoom_before);
+    let center_after = app
+        .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
+        .unwrap();
+    assert!(close(f64::from(center_after.x), f64::from(center_before.x)));
+    assert!(close(f64::from(center_after.y), f64::from(center_before.y)));
+
+    // RMB drag zoom keeps the same image point under the cross center.
+    let geometry = app.view_geometry.unwrap();
+    let center_before = app
+        .pixel_screen_pos(active_cross(&app).center, geometry)
+        .unwrap();
+    let pointer = geometry.area.min + egui::vec2(120.0, 140.0);
+    let camera_before = app.camera;
+    app.process_pointer_events(
+        &[
+            pointer_button(pointer, egui::PointerButton::Secondary, true),
+            pointer_moved(pointer - egui::vec2(0.0, 90.0)),
+            pointer_button(
+                pointer - egui::vec2(0.0, 90.0),
+                egui::PointerButton::Secondary,
+                false,
+            ),
+        ],
+        ms(14),
+    );
+    assert!(app.camera.zoom() > camera_before.zoom());
+    let center_after = app
+        .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
+        .unwrap();
+    assert!((f64::from(center_after.x) - f64::from(center_before.x)).abs() < 0.1);
+    assert!((f64::from(center_after.y) - f64::from(center_before.y)).abs() < 0.1);
+
+    let committed = active_cross(&app);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(15),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    assert_eq!(
+        app.measurements.get(key),
+        &[Measurement::CrossRuler(committed)]
+    );
+    // Delete removes the fixed cross ruler.
+    app.process_early_input(
+        &[press(egui::Key::Delete, Some(egui::Key::Delete))],
+        ms(16),
+        &ctx,
+    );
+    assert!(app.measurements.get(key).is_empty());
+}
+
+#[test]
+fn n09c_shift_jk_scroll_preserves_temp_scale_and_fixed_stays_on_own_frame() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[3, 2], 32, 32, [1.0, 1.0]);
+    let key0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let key1 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 1,
+    };
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(0), &ctx);
+    let shift_l = key_event(
+        egui::Key::L,
+        Some(egui::Key::L),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_l], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(3),
+        &ctx,
+    );
+    let fixed = match app.measurements.get(key0) {
+        [Measurement::CrossRuler(ruler)] => *ruler,
+        _ => panic!("fixed cross ruler on slice 0"),
+    };
+    assert_eq!(fixed.angle_deg, 1.0);
+
+    // Temporary scale that will follow Shift+J/K scrolling in one series.
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(4), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(5), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
+    let temp = active_cross(&app);
+
+    let shift_k = key_event(
+        egui::Key::K,
+        Some(egui::Key::K),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_k], ms(7), &ctx);
+    app.process_early_input(
+        &[key_event(
+            egui::Key::K,
+            Some(egui::Key::K),
+            false,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(8),
+        &ctx,
+    );
+    assert_eq!(requested_position(&app).slice, 1);
+    assert_eq!(app.active_tool.expect("temp still active").key, key0);
+    complete_pending_directory_frame(&mut app, &ctx, ms(9));
+    assert_eq!(app.current_frame_key(), Some(key1));
+    let preserved = app.active_tool.expect("temp preserved after scroll");
+    assert_eq!(preserved.key, key1);
+    assert_eq!(preserved.kind, ToolKind::CrossRuler);
+    let preserved_ruler = active_cross(&app);
+    assert_eq!(preserved_ruler.center, temp.center);
+    assert_eq!(preserved_ruler.angle_deg, temp.angle_deg);
+    assert!(app.measurements.get(key1).is_empty());
+    let overlay = app.prepare_tool_overlay();
+    assert!(overlay.fixed.is_empty());
+    assert!(overlay.draft.is_some());
+    assert!(!app.preserve_cross_scroll);
+
+    let shift_j = key_event(
+        egui::Key::J,
+        Some(egui::Key::J),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_j], ms(10), &ctx);
+    app.process_early_input(
+        &[key_event(
+            egui::Key::J,
+            Some(egui::Key::J),
+            false,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(11),
+        &ctx,
+    );
+    assert_eq!(requested_position(&app).slice, 0);
+    complete_pending_directory_frame(&mut app, &ctx, ms(12));
+    assert_eq!(app.current_frame_key(), Some(key0));
+    assert_eq!(active_cross(&app), temp);
+    assert_eq!(
+        app.measurements.get(key0),
+        &[Measurement::CrossRuler(fixed)]
+    );
+    let overlay = app.prepare_tool_overlay();
+    assert_eq!(overlay.fixed.len(), 1);
+    assert!(matches!(
+        overlay.fixed[0].measurement,
+        Measurement::CrossRuler(ruler) if ruler == fixed
+    ));
+    assert!(overlay.draft.is_some());
+
+    // Switching series cancels the temporary scale and never copies fixed
+    // measurements to the new series frame.
+    let shift_period = key_event(
+        egui::Key::Period,
+        Some(egui::Key::Period),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_period], ms(13), &ctx);
+    assert!(app.active_tool.is_none());
+    assert_eq!(requested_position(&app).series, 1);
+    complete_pending_directory_frame(&mut app, &ctx, ms(14));
+    assert_eq!(
+        app.current_frame_key(),
+        Some(FrameKey::Series {
+            generation: 0,
+            series: 1,
+            slice: 0,
+        })
+    );
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+    assert!(app
+        .measurements
+        .get(app.current_frame_key().unwrap())
+        .is_empty());
+}

@@ -1,0 +1,11 @@
+//! Binary-level tests split by topic; shared fixtures live in `common`.
+
+mod cli;
+mod common;
+mod dialogs;
+mod gestures;
+mod info;
+mod input;
+mod loading;
+mod measurements;
+mod windows;

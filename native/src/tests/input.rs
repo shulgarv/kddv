@@ -1,0 +1,374 @@
+//! Input-related binary tests.
+
+use super::common::*;
+use crate::*;
+
+#[test]
+fn texture_limit_applies_to_each_side() {
+    assert!(fits_texture(8192, 2, 8192));
+    assert!(!fits_texture(32768, 2, 8192));
+    assert!(!fits_texture(2, 32768, 8192));
+}
+
+#[test]
+fn physical_num2_with_logical_num1_selects_second_slot() {
+    let events = [press(egui::Key::Num1, Some(egui::Key::Num2))];
+    assert_eq!(window_slot_from_events(&events), Some(WindowSlot::Two));
+}
+
+#[test]
+fn physical_a_with_logical_num2_selects_nothing() {
+    let events = [press(egui::Key::Num2, Some(egui::Key::A))];
+    assert_eq!(window_slot_from_events(&events), None);
+}
+
+#[test]
+fn missing_physical_key_falls_back_to_logical_digit() {
+    let events = [press(egui::Key::Num2, None)];
+    assert_eq!(window_slot_from_events(&events), Some(WindowSlot::Two));
+}
+
+#[test]
+fn release_selects_nothing() {
+    let events = [key_event(
+        egui::Key::Num1,
+        Some(egui::Key::Num1),
+        false,
+        egui::Modifiers::NONE,
+    )];
+    assert_eq!(window_slot_from_events(&events), None);
+}
+
+#[test]
+fn modifiers_on_the_event_select_nothing() {
+    for modifiers in [
+        egui::Modifiers::SHIFT,
+        egui::Modifiers::CTRL,
+        egui::Modifiers::ALT,
+    ] {
+        let events = [key_event(
+            egui::Key::Num1,
+            Some(egui::Key::Num1),
+            true,
+            modifiers,
+        )];
+        assert_eq!(window_slot_from_events(&events), None);
+    }
+}
+
+#[test]
+fn modifier_released_in_the_same_frame_stays_ignored() {
+    // The press itself carries Ctrl; the frame's final modifier state is
+    // empty (Ctrl was released before the frame was handled). The event's
+    // own modifiers must decide, not the current input state.
+    let events = [
+        key_event(
+            egui::Key::Num1,
+            Some(egui::Key::Num1),
+            true,
+            egui::Modifiers::CTRL,
+        ),
+        key_event(
+            egui::Key::Num1,
+            Some(egui::Key::Num1),
+            false,
+            egui::Modifiers::NONE,
+        ),
+    ];
+    assert_eq!(window_slot_from_events(&events), None);
+}
+
+#[test]
+fn last_matching_press_in_frame_wins() {
+    let events = [
+        press(egui::Key::Num2, Some(egui::Key::Num2)),
+        press(egui::Key::Num1, Some(egui::Key::Num1)),
+    ];
+    assert_eq!(window_slot_from_events(&events), Some(WindowSlot::One));
+}
+
+#[test]
+fn slice_keys_use_physical_position_and_arrows() {
+    let events = [
+        press(egui::Key::J, Some(egui::Key::J)),
+        press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
+        press(egui::Key::K, Some(egui::Key::K)),
+        press(egui::Key::ArrowUp, Some(egui::Key::ArrowUp)),
+    ];
+    assert_eq!(
+        parsed_viewer_events(&events),
+        vec![
+            ViewerEvent::Press {
+                key: ViewerKey::J,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            },
+            ViewerEvent::Press {
+                key: ViewerKey::ArrowDown,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            },
+            ViewerEvent::Press {
+                key: ViewerKey::K,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            },
+            ViewerEvent::Press {
+                key: ViewerKey::ArrowUp,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            },
+        ]
+    );
+
+    // Physical position wins over logical key (including other layouts).
+    assert_eq!(
+        parsed_viewer_events(&[press(egui::Key::K, Some(egui::Key::J))]),
+        vec![ViewerEvent::Press {
+            key: ViewerKey::J,
+            shift: false,
+            ctrl: false,
+            blocked: false
+        }]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[press(egui::Key::J, Some(egui::Key::A))]),
+        vec![ViewerEvent::Press {
+            key: ViewerKey::A,
+            shift: false,
+            ctrl: false,
+            blocked: false
+        }]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[press(egui::Key::J, None)]),
+        vec![ViewerEvent::Press {
+            key: ViewerKey::J,
+            shift: false,
+            ctrl: false,
+            blocked: false
+        }]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[key_event(
+            egui::Key::J,
+            Some(egui::Key::J),
+            false,
+            egui::Modifiers::NONE
+        )]),
+        vec![ViewerEvent::Release(ViewerKey::J)]
+    );
+}
+
+#[test]
+fn repeat_is_ignored_and_modifiers_are_carried_for_slice_keys() {
+    // System repeat never reaches the hold controller, even after a reset.
+    assert!(parsed_viewer_events(&[repeat_key_event(egui::Key::J, Some(egui::Key::J))]).is_empty());
+    assert_eq!(
+        parsed_viewer_events(&[
+            egui::Event::WindowFocused(false),
+            repeat_key_event(egui::Key::J, Some(egui::Key::J)),
+        ]),
+        vec![ViewerEvent::FocusLost]
+    );
+
+    // Shift accelerates gestures; Ctrl selects panning; Alt blocks them.
+    assert_eq!(
+        parsed_viewer_events(&[key_event(
+            egui::Key::J,
+            Some(egui::Key::J),
+            true,
+            egui::Modifiers::SHIFT
+        )]),
+        vec![ViewerEvent::Press {
+            key: ViewerKey::J,
+            shift: true,
+            ctrl: false,
+            blocked: false
+        }]
+    );
+    for (modifiers, shift, ctrl, blocked) in [
+        (egui::Modifiers::CTRL, false, true, false),
+        (egui::Modifiers::ALT, false, false, true),
+        (
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            true,
+            true,
+            false,
+        ),
+    ] {
+        let events = [key_event(egui::Key::J, Some(egui::Key::J), true, modifiers)];
+        assert_eq!(
+            parsed_viewer_events(&events),
+            vec![ViewerEvent::Press {
+                key: ViewerKey::J,
+                shift,
+                ctrl,
+                blocked
+            }]
+        );
+    }
+    assert_eq!(
+        parsed_viewer_events(&[egui::Event::ModifiersChanged(egui::Modifiers::CTRL)]),
+        vec![ViewerEvent::Modifiers {
+            shift: false,
+            ctrl: true,
+            blocked: false
+        }]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[egui::Event::ModifiersChanged(egui::Modifiers::ALT)]),
+        vec![ViewerEvent::Modifiers {
+            shift: false,
+            ctrl: false,
+            blocked: true
+        }]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[egui::Event::WindowFocused(false)]),
+        vec![ViewerEvent::FocusLost]
+    );
+}
+
+#[test]
+fn shift_period_and_comma_switch_series_without_extra_modifiers() {
+    let next = [key_event(
+        egui::Key::Period,
+        Some(egui::Key::Period),
+        true,
+        egui::Modifiers::SHIFT,
+    )];
+    let prev = [key_event(
+        egui::Key::Comma,
+        Some(egui::Key::Comma),
+        true,
+        egui::Modifiers::SHIFT,
+    )];
+    assert_eq!(parsed_viewer_events(&next), vec![ViewerEvent::Series(1)]);
+    assert_eq!(parsed_viewer_events(&prev), vec![ViewerEvent::Series(-1)]);
+
+    // Physical position wins; extra modifiers are rejected; no-Shift is not
+    // a series switch.
+    let physical = [key_event(
+        egui::Key::Comma,
+        Some(egui::Key::Period),
+        true,
+        egui::Modifiers::SHIFT,
+    )];
+    assert_eq!(
+        parsed_viewer_events(&physical),
+        vec![ViewerEvent::Series(1)]
+    );
+    for modifiers in [
+        egui::Modifiers::NONE,
+        egui::Modifiers::SHIFT | egui::Modifiers::CTRL,
+        egui::Modifiers::SHIFT | egui::Modifiers::ALT,
+    ] {
+        let events = [key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            modifiers,
+        )];
+        assert_eq!(parsed_viewer_events(&events), vec![ViewerEvent::BreakGg]);
+    }
+}
+
+#[test]
+fn wheel_down_is_next_slice_and_wheel_up_is_previous() {
+    assert_eq!(
+        parsed_viewer_events(&[wheel(-1.0, egui::Modifiers::NONE)]),
+        vec![ViewerEvent::WheelSlice(1)]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[wheel(1.0, egui::Modifiers::NONE)]),
+        vec![ViewerEvent::WheelSlice(-1)]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[wheel(-1.0, egui::Modifiers::CTRL)]),
+        vec![ViewerEvent::BreakGg]
+    );
+    assert!(parsed_viewer_events(&[wheel(0.0, egui::Modifiers::NONE)]).is_empty());
+}
+
+#[test]
+fn rapid_sequence_is_kept_in_event_order() {
+    let events = [
+        press(egui::Key::J, Some(egui::Key::J)),
+        press(egui::Key::J, Some(egui::Key::J)),
+        press(egui::Key::K, Some(egui::Key::K)),
+    ];
+    assert_eq!(
+        parsed_viewer_events(&events),
+        vec![
+            ViewerEvent::Press {
+                key: ViewerKey::J,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            },
+            ViewerEvent::Press {
+                key: ViewerKey::J,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            },
+            ViewerEvent::Press {
+                key: ViewerKey::K,
+                shift: false,
+                ctrl: false,
+                blocked: false
+            },
+        ]
+    );
+}
+
+#[test]
+fn picker_keys_map_to_navigation_and_actions() {
+    let events = [
+        press(egui::Key::J, Some(egui::Key::J)),
+        press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
+        press(egui::Key::K, Some(egui::Key::K)),
+        press(egui::Key::ArrowUp, Some(egui::Key::ArrowUp)),
+        press(egui::Key::Enter, Some(egui::Key::Enter)),
+        press(egui::Key::Backspace, Some(egui::Key::Backspace)),
+        press(egui::Key::Num1, Some(egui::Key::Num1)),
+        press(egui::Key::Num2, Some(egui::Key::Num2)),
+    ];
+    assert_eq!(
+        picker_inputs_from_events(&events),
+        vec![
+            PickerInput::Move(1),
+            PickerInput::Move(1),
+            PickerInput::Move(-1),
+            PickerInput::Move(-1),
+            PickerInput::Activate,
+            PickerInput::Up,
+            PickerInput::OpenFile,
+            PickerInput::OpenFolder,
+        ]
+    );
+    // Physical position wins, and modifiers reject the key.
+    assert_eq!(
+        picker_inputs_from_events(&[press(egui::Key::K, Some(egui::Key::J))]),
+        vec![PickerInput::Move(1)]
+    );
+    assert!(picker_inputs_from_events(&[press(egui::Key::Num1, Some(egui::Key::A))]).is_empty());
+    for modifiers in [
+        egui::Modifiers::SHIFT,
+        egui::Modifiers::CTRL,
+        egui::Modifiers::ALT,
+    ] {
+        let events = [key_event(
+            egui::Key::Num1,
+            Some(egui::Key::Num1),
+            true,
+            modifiers,
+        )];
+        assert!(picker_inputs_from_events(&events).is_empty());
+    }
+}
