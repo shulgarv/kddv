@@ -3,6 +3,38 @@
 
 use super::*;
 
+pub(super) const LINE_COLOR_ERROR: &str =
+    "Отрезок (Shift+D): цвет в виде #RRGGBB, RRGGBB или R,G,B (0…255).";
+pub(super) const RULER_COLOR_ERROR: &str =
+    "Линейка (D): цвет в виде #RRGGBB, RRGGBB или R,G,B (0…255).";
+pub(super) const ELLIPSE_COLOR_ERROR: &str =
+    "Эллипс (E): цвет в виде #RRGGBB, RRGGBB или R,G,B (0…255).";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColorField {
+    Line,
+    Ruler,
+    Ellipse,
+}
+
+impl ColorField {
+    fn default_color(self) -> settings::RgbColor {
+        match self {
+            Self::Line => settings::DEFAULT_LINE_COLOR,
+            Self::Ruler => settings::DEFAULT_RULER_COLOR,
+            Self::Ellipse => settings::DEFAULT_ELLIPSE_COLOR,
+        }
+    }
+
+    fn error(self) -> &'static str {
+        match self {
+            Self::Line => LINE_COLOR_ERROR,
+            Self::Ruler => RULER_COLOR_ERROR,
+            Self::Ellipse => ELLIPSE_COLOR_ERROR,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ScrollSettingsDialog {
     pub(super) start_text: String,
@@ -14,6 +46,9 @@ pub(super) struct ScrollSettingsDialog {
     pub(super) density_max: bool,
     pub(super) density_sd: bool,
     pub(super) density_area: bool,
+    pub(super) line_color_text: String,
+    pub(super) ruler_color_text: String,
+    pub(super) ellipse_color_text: String,
     pub(super) last_start: u32,
     pub(super) last_interval: u32,
     pub(super) last_zoom: u32,
@@ -32,6 +67,9 @@ impl ScrollSettingsDialog {
             density_max: settings.density.max,
             density_sd: settings.density.sd,
             density_area: settings.density.area,
+            line_color_text: settings.colors.line_color().to_hex(),
+            ruler_color_text: settings.colors.ruler_color().to_hex(),
+            ellipse_color_text: settings.colors.ellipse_color().to_hex(),
             last_start: settings.timing.start_ms,
             last_interval: settings.timing.interval_ms,
             last_zoom: settings.zoom_step_percent,
@@ -50,6 +88,9 @@ impl ScrollSettingsDialog {
         self.density_max = defaults.density.max;
         self.density_sd = defaults.density.sd;
         self.density_area = defaults.density.area;
+        self.line_color_text = defaults.colors.line_color().to_hex();
+        self.ruler_color_text = defaults.colors.ruler_color().to_hex();
+        self.ellipse_color_text = defaults.colors.ellipse_color().to_hex();
         self.last_start = defaults.timing.start_ms;
         self.last_interval = defaults.timing.interval_ms;
         self.last_zoom = defaults.zoom_step_percent;
@@ -85,6 +126,16 @@ impl ScrollSettingsDialog {
         if !density.any_enabled() {
             return Err(SETTINGS_DENSITY_ERROR);
         }
+        let parse_field =
+            |text: &str, field: ColorField| -> Result<settings::RgbColor, &'static str> {
+                settings::parse_rgb(text).ok_or(field.error())
+            };
+        let line = parse_field(&self.line_color_text, ColorField::Line)?;
+        let ruler = parse_field(&self.ruler_color_text, ColorField::Ruler)?;
+        let ellipse = parse_field(&self.ellipse_color_text, ColorField::Ellipse)?;
+        let custom = |color: settings::RgbColor, field: ColorField| {
+            (color != field.default_color()).then_some(color)
+        };
         Ok(ViewerSettings {
             timing: ScrollTiming {
                 start_ms,
@@ -93,6 +144,11 @@ impl ScrollSettingsDialog {
             zoom_step_percent,
             invert_pan: self.invert_pan,
             density,
+            colors: settings::MeasurementColors {
+                line: custom(line, ColorField::Line),
+                ruler: custom(ruler, ColorField::Ruler),
+                ellipse: custom(ellipse, ColorField::Ellipse),
+            },
         })
     }
 }
@@ -163,6 +219,59 @@ pub(super) fn draw_setting_row(
         changed = true;
     }
     ui.label(egui::RichText::new(hint).small().weak());
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_color_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    text: &mut String,
+    field: ColorField,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let parsed = settings::parse_rgb(text);
+            let sample = parsed.unwrap_or_else(|| field.default_color());
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            ui.painter().rect_filled(
+                rect,
+                2.0,
+                egui::Color32::from_rgb(sample.r, sample.g, sample.b),
+            );
+            ui.painter().rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.0, primary_with_alpha(0.65)),
+                egui::StrokeKind::Inside,
+            );
+            let edit = ui.add(
+                egui::TextEdit::singleline(text)
+                    .desired_width(104.0)
+                    .char_limit(20)
+                    .align(egui::Align2::RIGHT_CENTER)
+                    .text_color(egui::Color32::from_rgb(232, 240, 236)),
+            );
+            if parsed.is_none() {
+                ui.painter().rect_stroke(
+                    edit.rect.expand(1.0),
+                    2.0,
+                    egui::Stroke::new(1.0, SETTINGS_ERROR_COLOR),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if edit.changed() {
+                changed = true;
+            }
+        });
+    });
+    ui.label(
+        egui::RichText::new("Цвет: #RRGGBB, RRGGBB или R,G,B (0…255).")
+            .small()
+            .weak(),
+    );
     changed
 }
 
@@ -320,7 +429,8 @@ pub(super) fn draw_scroll_settings_modal(
                     );
                     ui.add_space(4.0);
                     ui.separator();
-                    ui.label(egui::RichText::new("Измерения плотности").strong());
+                    ui.label(egui::RichText::new("Измерения").strong());
+                    ui.label(egui::RichText::new("Показатели эллипса").small().weak());
                     for (flag, label) in [
                         (&mut dialog.density_mean, "Среднее (HU)"),
                         (&mut dialog.density_min, "Минимум (HU)"),
@@ -338,6 +448,27 @@ pub(super) fn draw_scroll_settings_modal(
                         )
                         .small()
                         .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Цвета измерений").strong());
+                    changed |= draw_color_row(
+                        ui,
+                        "Отрезок (Shift+D)",
+                        &mut dialog.line_color_text,
+                        ColorField::Line,
+                    );
+                    changed |= draw_color_row(
+                        ui,
+                        "Линейка (D)",
+                        &mut dialog.ruler_color_text,
+                        ColorField::Ruler,
+                    );
+                    changed |= draw_color_row(
+                        ui,
+                        "Эллипс (E)",
+                        &mut dialog.ellipse_color_text,
+                        ColorField::Ellipse,
                     );
 
                     let accelerated_interval = parse_setting_value(

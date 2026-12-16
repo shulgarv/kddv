@@ -2669,6 +2669,8 @@ fn draw_image(
     let image_clip = area.intersect(ui.clip_rect()).intersect(draw_rect);
     if image_clip.width() > 0.0 && image_clip.height() > 0.0 {
         let painter = ui.painter().with_clip_rect(image_clip);
+        let panel_clip = area.intersect(ui.clip_rect());
+        let label_painter = ui.painter().with_clip_rect(panel_clip);
         let spacing = image.pixel_spacing();
         let to_screen = |pixel: [f64; 2]| -> Option<egui::Pos2> {
             let physical = measure::pixel_to_physical(pixel, spacing);
@@ -2687,17 +2689,22 @@ fn draw_image(
         for overlay_measurement in &overlay.fixed {
             match overlay_measurement.measurement {
                 Measurement::Line(line) => {
-                    draw_measure_line(&painter, &line, spacing, &to_screen, None, false);
+                    let color = measurement_color(ToolKind::Ruler, false, overlay.colors);
+                    draw_measure_line(&painter, &line, spacing, &to_screen, None, false, color);
                 }
                 Measurement::Ellipse(ellipse) => {
+                    let color = measurement_color(ToolKind::Ellipse, false, overlay.colors);
                     draw_measure_ellipse(
                         &painter,
+                        &label_painter,
+                        panel_clip,
                         &ellipse,
                         spacing,
                         &to_screen,
                         overlay_measurement.ellipse_stats,
                         overlay.density,
                         false,
+                        color,
                     );
                 }
                 Measurement::CrossRuler(ruler) => {
@@ -2707,7 +2714,10 @@ fn draw_image(
                         width,
                         height,
                     ) {
-                        draw_measure_cross(&painter, &ruler, &to_screen, scale, image_clip, false);
+                        let color = measurement_color(ToolKind::CrossRuler, false, overlay.colors);
+                        draw_measure_cross(
+                            &painter, &ruler, &to_screen, scale, image_clip, false, color,
+                        );
                     }
                 }
             }
@@ -2715,6 +2725,7 @@ fn draw_image(
         if let Some(overlay_draft) = &overlay.draft {
             match (overlay_draft.kind, overlay_draft.draft) {
                 (ToolKind::Ruler, ToolDraft::Ruler(draft)) => {
+                    let color = measurement_color(ToolKind::Ruler, true, overlay.colors);
                     draw_measure_line(
                         &painter,
                         &draft.line,
@@ -2722,17 +2733,22 @@ fn draw_image(
                         &to_screen,
                         Some(draft.active_end),
                         true,
+                        color,
                     );
                 }
                 (ToolKind::Ellipse, ToolDraft::Ellipse(ellipse)) => {
+                    let color = measurement_color(ToolKind::Ellipse, true, overlay.colors);
                     draw_measure_ellipse(
                         &painter,
+                        &label_painter,
+                        panel_clip,
                         &ellipse,
                         spacing,
                         &to_screen,
                         overlay_draft.ellipse_stats,
                         overlay.density,
                         true,
+                        color,
                     );
                 }
                 (ToolKind::CrossRuler, ToolDraft::CrossRuler(ruler)) => {
@@ -2742,7 +2758,10 @@ fn draw_image(
                         width,
                         height,
                     ) {
-                        draw_measure_cross(&painter, &ruler, &to_screen, scale, image_clip, true);
+                        let color = measurement_color(ToolKind::CrossRuler, true, overlay.colors);
+                        draw_measure_cross(
+                            &painter, &ruler, &to_screen, scale, image_clip, true, color,
+                        );
                     }
                 }
                 _ => {}

@@ -2,6 +2,7 @@
 //! Pure geometry lives in `kddv_native::measure`.
 
 use super::*;
+use kddv_native::label;
 
 pub(super) const ZOOM_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(250, 192, 56);
 // Temporary measurement mode frame and overlay colours.
@@ -98,6 +99,29 @@ pub(super) struct ToolOverlay {
     pub(super) fixed: Vec<OverlayMeasurement>,
     pub(super) draft: Option<OverlayDraft>,
     pub(super) density: DensityMetrics,
+    pub(super) colors: settings::MeasurementColors,
+}
+
+pub(super) fn measurement_color(
+    kind: ToolKind,
+    draft: bool,
+    colors: settings::MeasurementColors,
+) -> egui::Color32 {
+    let chosen = match kind {
+        ToolKind::Ruler => colors.line,
+        ToolKind::CrossRuler => colors.ruler,
+        ToolKind::Ellipse => colors.ellipse,
+    };
+    match chosen {
+        Some(color) => egui::Color32::from_rgb(color.r, color.g, color.b),
+        None => {
+            if draft {
+                MEASURE_LINE_COLOR
+            } else {
+                MEASURE_FIXED_COLOR
+            }
+        }
+    }
 }
 
 pub(super) fn draw_measure_line(
@@ -107,14 +131,10 @@ pub(super) fn draw_measure_line(
     to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
     active_end: Option<usize>,
     draft: bool,
+    color: egui::Color32,
 ) {
     let (Some(a), Some(b)) = (to_screen(line.a), to_screen(line.b)) else {
         return;
-    };
-    let color = if draft {
-        MEASURE_LINE_COLOR
-    } else {
-        MEASURE_FIXED_COLOR
     };
     painter.line_segment(
         [a, b],
@@ -144,7 +164,10 @@ pub(super) fn draw_measure_line(
     );
 }
 
-pub(super) fn ellipse_label(stats: Option<EllipseStats>, metrics: DensityMetrics) -> String {
+pub(super) fn ellipse_label_parts(
+    stats: Option<EllipseStats>,
+    metrics: DensityMetrics,
+) -> Vec<String> {
     let stats = stats.unwrap_or(EllipseStats::EMPTY);
     let has_samples = stats.count > 0;
     let hu_value = |value: Option<f64>| -> String {
@@ -157,7 +180,7 @@ pub(super) fn ellipse_label(stats: Option<EllipseStats>, metrics: DensityMetrics
         }
     };
     if metrics.mean && !metrics.min && !metrics.max && !metrics.sd && !metrics.area {
-        return hu_value(stats.mean);
+        return vec![hu_value(stats.mean)];
     }
     let mut parts = Vec::new();
     if metrics.mean {
@@ -176,26 +199,28 @@ pub(super) fn ellipse_label(stats: Option<EllipseStats>, metrics: DensityMetrics
         parts.push(format!("площадь {:.1} мм²", stats.area_mm2));
     }
     if parts.is_empty() {
-        "—".to_string()
+        vec!["—".to_string()]
     } else {
-        parts.join(" · ")
+        parts
     }
+}
+
+pub(super) fn ellipse_label(stats: Option<EllipseStats>, metrics: DensityMetrics) -> String {
+    ellipse_label_parts(stats, metrics).join(" · ")
 }
 
 pub(super) fn draw_measure_ellipse(
     painter: &egui::Painter,
+    label_painter: &egui::Painter,
+    panel_rect: egui::Rect,
     ellipse: &EllipseMeasurement,
     spacing: [f64; 2],
     to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
     stats: Option<EllipseStats>,
     metrics: DensityMetrics,
     draft: bool,
+    color: egui::Color32,
 ) {
-    let color = if draft {
-        MEASURE_LINE_COLOR
-    } else {
-        MEASURE_FIXED_COLOR
-    };
     let rx_px = ellipse.radii_mm[0] / spacing[1];
     let ry_px = ellipse.radii_mm[1] / spacing[0];
     let mut points = Vec::with_capacity(65);
@@ -211,7 +236,7 @@ pub(super) fn draw_measure_ellipse(
         points.push(screen);
     }
     painter.add(egui::Shape::line(
-        points,
+        points.clone(),
         egui::Stroke::new(if draft { 2.0 } else { 1.5 }, color),
     ));
     if draft {
@@ -226,14 +251,101 @@ pub(super) fn draw_measure_ellipse(
             }
         }
     }
-    if let Some(center) = to_screen(ellipse.center) {
-        painter.text(
-            center + egui::vec2(8.0, -8.0),
-            egui::Align2::LEFT_BOTTOM,
-            ellipse_label(stats, metrics),
-            egui::FontId::proportional(12.0),
-            color,
+    draw_ellipse_label(label_painter, panel_rect, &points, stats, metrics, color);
+}
+
+const ELLIPSE_LABEL_FONT_PX: f32 = 12.0;
+const ELLIPSE_LABEL_PAD_X: f64 = 5.0;
+const ELLIPSE_LABEL_PAD_Y: f64 = 2.5;
+const ELLIPSE_LABEL_LINE_GAP: f64 = 2.0;
+const ELLIPSE_LABEL_TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
+const ELLIPSE_LABEL_BACKGROUND: egui::Color32 =
+    egui::Color32::from_rgba_premultiplied(8, 8, 10, 235);
+
+fn draw_ellipse_label(
+    label_painter: &egui::Painter,
+    panel_rect: egui::Rect,
+    contour: &[egui::Pos2],
+    stats: Option<EllipseStats>,
+    metrics: DensityMetrics,
+    outline_color: egui::Color32,
+) {
+    let Some(first) = contour.first() else {
+        return;
+    };
+    let mut min_x = f64::from(first.x);
+    let mut max_x = min_x;
+    let mut min_y = f64::from(first.y);
+    let mut max_y = min_y;
+    for point in contour.iter().skip(1) {
+        min_x = min_x.min(f64::from(point.x));
+        max_x = max_x.max(f64::from(point.x));
+        min_y = min_y.min(f64::from(point.y));
+        max_y = max_y.max(f64::from(point.y));
+    }
+    let ellipse_rect = label::Rect::new(min_x, min_y, max_x, max_y);
+    let panel = label::Rect::new(
+        f64::from(panel_rect.min.x),
+        f64::from(panel_rect.min.y),
+        f64::from(panel_rect.max.x),
+        f64::from(panel_rect.max.y),
+    );
+    if !panel.is_finite() || panel.width() <= 0.0 || panel.height() <= 0.0 {
+        return;
+    }
+    let parts = ellipse_label_parts(stats, metrics);
+    let font = egui::FontId::proportional(ELLIPSE_LABEL_FONT_PX);
+    let max_text_width =
+        (panel.width() - 2.0 * label::ELLIPSE_LABEL_MARGIN - 2.0 * ELLIPSE_LABEL_PAD_X - 1.0)
+            .max(16.0);
+    let measure = |text: &str| -> f64 {
+        label_painter
+            .layout_no_wrap(text.to_owned(), font.clone(), ELLIPSE_LABEL_TEXT_COLOR)
+            .size()
+            .x as f64
+    };
+    let lines = label::wrap_label_parts(&parts, max_text_width, &measure);
+    let galleys: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            label_painter.layout_no_wrap(line.clone(), font.clone(), ELLIPSE_LABEL_TEXT_COLOR)
+        })
+        .collect();
+    let text_width = galleys
+        .iter()
+        .map(|galley| f64::from(galley.size().x))
+        .fold(0.0_f64, f64::max);
+    let line_heights: Vec<f64> = galleys
+        .iter()
+        .map(|galley| f64::from(galley.size().y))
+        .collect();
+    let text_height = line_heights.iter().sum::<f64>()
+        + ELLIPSE_LABEL_LINE_GAP * (line_heights.len().saturating_sub(1) as f64);
+    let label_width = text_width + 2.0 * ELLIPSE_LABEL_PAD_X;
+    let label_height = text_height + 2.0 * ELLIPSE_LABEL_PAD_Y;
+    let placement = label::place_ellipse_label(ellipse_rect, panel, label_width, label_height);
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(placement.rect.min_x as f32, placement.rect.min_y as f32),
+        egui::pos2(placement.rect.max_x as f32, placement.rect.max_y as f32),
+    );
+    label_painter.rect_filled(rect, 3.0, ELLIPSE_LABEL_BACKGROUND);
+    label_painter.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0, outline_color),
+        egui::StrokeKind::Inside,
+    );
+    let mut y = f64::from(rect.min.y) + ELLIPSE_LABEL_PAD_Y;
+    for (galley, height) in galleys.into_iter().zip(line_heights) {
+        label_painter.galley(
+            egui::pos2(
+                f64::from(rect.min.x) as f32 + ELLIPSE_LABEL_PAD_X as f32,
+                y as f32,
+            ),
+            galley,
+            ELLIPSE_LABEL_TEXT_COLOR,
         );
+        y += height + ELLIPSE_LABEL_LINE_GAP;
     }
 }
 
@@ -281,6 +393,7 @@ pub(super) fn draw_measure_cross(
     scale: f64,
     clip_rect: egui::Rect,
     draft: bool,
+    color: egui::Color32,
 ) {
     if !(scale.is_finite() && scale > 0.0) {
         return;
@@ -295,11 +408,6 @@ pub(super) fn draw_measure_cross(
     if !(label_step > 0.0) || !(tick_step > 0.0) {
         return;
     }
-    let color = if draft {
-        MEASURE_LINE_COLOR
-    } else {
-        MEASURE_FIXED_COLOR
-    };
     let stroke = egui::Stroke::new(if draft { 1.5 } else { 1.25 }, color);
     let per_label = (label_step / tick_step).round().max(1.0) as i64;
     for axis in [0usize, 1usize] {
@@ -496,6 +604,7 @@ impl KddvApp {
             fixed: fixed_overlay,
             draft,
             density: self.viewer_settings.density,
+            colors: self.viewer_settings.colors,
         }
     }
 

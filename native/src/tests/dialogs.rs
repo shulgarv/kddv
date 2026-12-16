@@ -204,6 +204,7 @@ fn settings_apply_reset_cancel_and_write_error() {
         zoom_step_percent: 10,
         invert_pan: true,
         density: DensityMetrics::default(),
+        colors: settings::MeasurementColors::default(),
     };
     assert_eq!(app.viewer_settings, saved);
     assert_eq!(app.gestures.timing(), saved.timing);
@@ -239,6 +240,7 @@ fn settings_apply_reset_cancel_and_write_error() {
                 zoom_step_percent: 3,
                 invert_pan: false,
                 density: DensityMetrics::default(),
+                colors: settings::MeasurementColors::default(),
             })
         );
         dialog.reset_defaults();

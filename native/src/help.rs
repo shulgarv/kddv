@@ -306,6 +306,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
+        action: "Цвета измерений: отрезок, линейка, эллипс",
+        keys: "F12",
+        keywords: "измерение измерения цвет цвета rgb hex оттенок отрезок линейка эллипс настройки f12",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
         action: "Переключить активный конец отрезка",
         keys: "Space",
         keywords: "измерение линейка отрезок конец переключить space пробел",
@@ -355,7 +361,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_GENERAL,
-        action: "Открыть настройки управления (прокрутка, зум, инверсия, показатели эллипса)",
+        action: "Открыть настройки управления (прокрутка, зум, инверсия, показатели эллипса, цвета измерений)",
         keys: "F12",
         keywords: "настройки управление f12 прокрутка шаг зума инверсия показатели плотности эллипса settings",
     },
@@ -557,6 +563,14 @@ mod tests {
         assert!(actions("F12")
             .iter()
             .any(|action| action.contains("показатели эллипса")));
+        for query in ["цвета измерений", "цвет", "RGB", "оттенок"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Цвета измерений")),
+                "{query:?}"
+            );
+        }
         for query in ["D", "перекрёстная", "шкала", "поворот"] {
             assert!(
                 filter(query)

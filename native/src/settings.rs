@@ -35,7 +35,8 @@ pub const ZOOM_STEP_SLIDER_STEP: u32 = 1;
 
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
-const VERSION: u32 = 3;
+const VERSION_V3: u32 = 3;
+const VERSION: u32 = 4;
 const APP_DIR: &str = "kddv-native";
 const FILE_NAME: &str = "scroll.conf";
 const WINDOWS_FILE_NAME: &str = "windows.conf";
@@ -48,6 +49,97 @@ pub const WINDOWS_FILE_MAX_BYTES: usize = 8192;
 pub enum SaveError {
     Invalid,
     Io,
+}
+
+/// An opaque RGB colour edited in F12, stored normalized as `#RRGGBB`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+}
+
+/// N09 palette entry used when no user colour was chosen.
+pub const DEFAULT_LINE_COLOR: RgbColor = RgbColor::new(127, 215, 171);
+pub const DEFAULT_RULER_COLOR: RgbColor = RgbColor::new(127, 215, 171);
+pub const DEFAULT_ELLIPSE_COLOR: RgbColor = RgbColor::new(127, 215, 171);
+
+fn parse_hex_component(text: &str) -> Option<u8> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(text, 16).ok()
+}
+
+fn parse_decimal_component(text: &str) -> Option<u8> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: u16 = trimmed.parse().ok()?;
+    (value <= 255).then_some(value as u8)
+}
+
+/// Parse `#RRGGBB`, `RRGGBB` or `R,G,B` (decimal 0..255 with optional spaces).
+/// Alpha channels, extra components and out-of-range values are rejected.
+pub fn parse_rgb(text: &str) -> Option<RgbColor> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.contains(',') {
+        let mut parts = text.split(',');
+        let r = parse_decimal_component(parts.next()?)?;
+        let g = parse_decimal_component(parts.next()?)?;
+        let b = parse_decimal_component(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(RgbColor::new(r, g, b));
+    }
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(RgbColor::new(
+        parse_hex_component(&hex[0..2])?,
+        parse_hex_component(&hex[2..4])?,
+        parse_hex_component(&hex[4..6])?,
+    ))
+}
+
+/// Optional custom colours: `None` keeps the N09 palette for that type
+/// (temporary/fixed colours and active markers); `Some` applies one chosen
+/// colour to both temporary and fixed measurements of that type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MeasurementColors {
+    pub line: Option<RgbColor>,
+    pub ruler: Option<RgbColor>,
+    pub ellipse: Option<RgbColor>,
+}
+
+impl MeasurementColors {
+    pub fn line_color(self) -> RgbColor {
+        self.line.unwrap_or(DEFAULT_LINE_COLOR)
+    }
+
+    pub fn ruler_color(self) -> RgbColor {
+        self.ruler.unwrap_or(DEFAULT_RULER_COLOR)
+    }
+
+    pub fn ellipse_color(self) -> RgbColor {
+        self.ellipse.unwrap_or(DEFAULT_ELLIPSE_COLOR)
+    }
 }
 
 /// Independent metrics shown in an ellipse label. At least one is required;
@@ -88,6 +180,7 @@ pub struct ViewerSettings {
     pub zoom_step_percent: u32,
     pub invert_pan: bool,
     pub density: DensityMetrics,
+    pub colors: MeasurementColors,
 }
 
 impl Default for ViewerSettings {
@@ -97,6 +190,7 @@ impl Default for ViewerSettings {
             zoom_step_percent: ZOOM_STEP_DEFAULT_PERCENT,
             invert_pan: false,
             density: DensityMetrics::default(),
+            colors: MeasurementColors::default(),
         }
     }
 }
@@ -158,11 +252,12 @@ fn parse_v2<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
         zoom_step_percent,
         invert_pan,
         density: DensityMetrics::default(),
+        colors: MeasurementColors::default(),
     };
     valid(settings).then_some(settings)
 }
 
-fn parse_v3<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
+fn parse_density_and_base<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
     let start_ms = parse_value(lines.next()?, "start_ms=")?;
     let interval_ms = parse_value(lines.next()?, "interval_ms=")?;
     let zoom_step_percent = parse_value(lines.next()?, "zoom_step_percent=")?;
@@ -174,10 +269,7 @@ fn parse_v3<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
         sd: parse_bool(lines.next()?, "density_sd=")?,
         area: parse_bool(lines.next()?, "density_area=")?,
     };
-    if lines.next().is_some() {
-        return None;
-    }
-    let settings = ViewerSettings {
+    Some(ViewerSettings {
         timing: ScrollTiming {
             start_ms,
             interval_ms,
@@ -185,6 +277,38 @@ fn parse_v3<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
         zoom_step_percent,
         invert_pan,
         density,
+        colors: MeasurementColors::default(),
+    })
+}
+
+fn parse_color_line(line: &str, key: &str) -> Option<RgbColor> {
+    parse_rgb(line.strip_prefix(key)?)
+}
+
+fn custom_color(color: RgbColor, default: RgbColor) -> Option<RgbColor> {
+    (color != default).then_some(color)
+}
+
+fn parse_v3<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
+    let settings = parse_density_and_base(&mut lines)?;
+    if lines.next().is_some() {
+        return None;
+    }
+    valid(settings).then_some(settings)
+}
+
+fn parse_v4<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
+    let mut settings = parse_density_and_base(&mut lines)?;
+    let line = parse_color_line(lines.next()?, "line_color=")?;
+    let ruler = parse_color_line(lines.next()?, "ruler_color=")?;
+    let ellipse = parse_color_line(lines.next()?, "ellipse_color=")?;
+    if lines.next().is_some() {
+        return None;
+    }
+    settings.colors = MeasurementColors {
+        line: custom_color(line, DEFAULT_LINE_COLOR),
+        ruler: custom_color(ruler, DEFAULT_RULER_COLOR),
+        ellipse: custom_color(ellipse, DEFAULT_ELLIPSE_COLOR),
     };
     valid(settings).then_some(settings)
 }
@@ -197,7 +321,8 @@ fn parse_checked(text: &str) -> Option<ViewerSettings> {
     match version {
         VERSION_V1 => parse_v1(lines),
         VERSION_V2 => parse_v2(lines),
-        VERSION => parse_v3(lines),
+        VERSION_V3 => parse_v3(lines),
+        VERSION => parse_v4(lines),
         _ => None,
     }
 }
@@ -210,7 +335,7 @@ pub fn parse(text: &str) -> ViewerSettings {
 /// Serialize all parameters in the small versioned format.
 pub fn format(settings: ViewerSettings) -> String {
     format!(
-        "version={VERSION}\nstart_ms={}\ninterval_ms={}\nzoom_step_percent={}\ninvert_pan={}\ndensity_mean={}\ndensity_min={}\ndensity_max={}\ndensity_sd={}\ndensity_area={}\n",
+        "version={VERSION}\nstart_ms={}\ninterval_ms={}\nzoom_step_percent={}\ninvert_pan={}\ndensity_mean={}\ndensity_min={}\ndensity_max={}\ndensity_sd={}\ndensity_area={}\nline_color={}\nruler_color={}\nellipse_color={}\n",
         settings.timing.start_ms,
         settings.timing.interval_ms,
         settings.zoom_step_percent,
@@ -219,7 +344,10 @@ pub fn format(settings: ViewerSettings) -> String {
         u8::from(settings.density.min),
         u8::from(settings.density.max),
         u8::from(settings.density.sd),
-        u8::from(settings.density.area)
+        u8::from(settings.density.area),
+        settings.colors.line_color().to_hex(),
+        settings.colors.ruler_color().to_hex(),
+        settings.colors.ellipse_color().to_hex()
     )
 }
 
@@ -486,6 +614,11 @@ mod tests {
                 sd: false,
                 area: true,
             },
+            colors: MeasurementColors {
+                line: Some(RgbColor::new(1, 2, 3)),
+                ruler: Some(RgbColor::new(255, 128, 0)),
+                ellipse: Some(RgbColor::new(0, 0, 0)),
+            },
         }
     }
 
@@ -513,7 +646,7 @@ mod tests {
         let text = format(settings);
         assert_eq!(
             text,
-            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\n"
+            "version=4\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\n"
         );
         assert_eq!(parse(&text), settings);
         assert_eq!(
@@ -536,6 +669,7 @@ mod tests {
                 zoom_step_percent: 2,
                 invert_pan: false,
                 density: DensityMetrics::default(),
+                colors: MeasurementColors::default(),
             }
         );
         assert_eq!(parse(&format(loaded)), loaded);
@@ -562,7 +696,7 @@ mod tests {
         save_to(&path, updated).expect("write v3");
         assert_eq!(
             fs::read_to_string(&path).expect("read v3"),
-            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\n"
+            "version=4\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\n"
         );
         assert_eq!(load_from(&path), updated);
     }
@@ -673,6 +807,7 @@ mod tests {
                 zoom_step_percent: 5,
                 invert_pan: true,
                 density: DensityMetrics::default(),
+                colors: MeasurementColors::default(),
             }
         );
         // A version-2 profile keeps every old value and gets the new default
@@ -689,6 +824,7 @@ mod tests {
                 zoom_step_percent: 6,
                 invert_pan: true,
                 density: DensityMetrics::default(),
+                colors: MeasurementColors::default(),
             }
         );
         // A missing file and non-UTF-8 bytes also use safe defaults.
@@ -734,7 +870,7 @@ mod tests {
         assert_eq!(load_from(&path), settings);
         assert_eq!(
             fs::read_to_string(&path).expect("read saved file"),
-            "version=3\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\n"
+            "version=4\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\n"
         );
         let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -921,5 +1057,81 @@ mod tests {
             .filter(|name| name.to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty());
+    }
+    #[test]
+    fn color_parser_accepts_three_forms_and_rejects_alpha_extra_or_overflow() {
+        for text in ["#7FD7AB", "#7fd7ab", "7FD7AB", "7fd7ab", "  #7FD7AB  "] {
+            assert_eq!(parse_rgb(text), Some(RgbColor::new(127, 215, 171)));
+        }
+        for text in ["#10ff2A", "10FF2a", "  #10ff2A  "] {
+            assert_eq!(parse_rgb(text), Some(RgbColor::new(0x10, 0xff, 0x2a)));
+        }
+        assert_eq!(parse_rgb("127,215,171"), Some(RgbColor::new(127, 215, 171)));
+        assert_eq!(parse_rgb(" 0 , 05 ,255 "), Some(RgbColor::new(0, 5, 255)));
+        assert_eq!(parse_rgb("255,0,0"), Some(RgbColor::new(255, 0, 0)));
+        for bad in [
+            "",
+            "#",
+            "#FFF",
+            "FFF",
+            "#7FD7ABFF",
+            "7FD7ABFF",
+            "127,215,171,1",
+            "127,215",
+            "127,215,256",
+            "127,215,-1",
+            "127,215,+1",
+            "127,,171",
+            "127;215;171",
+            " 12 7,215,171",
+            "#GGGGGG",
+            "NaN,0,0",
+        ] {
+            assert_eq!(parse_rgb(bad), None, "{bad:?}");
+        }
+        let normalized = RgbColor::new(1, 2, 255).to_hex();
+        assert_eq!(normalized, "#0102FF");
+    }
+
+    #[test]
+    fn old_profiles_get_default_colors_and_v4_roundtrips_custom_colors() {
+        let old_v3 = "version=3\nstart_ms=90\ninterval_ms=42\nzoom_step_percent=6\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\n";
+        let loaded = parse(old_v3);
+        assert_eq!(loaded.timing.start_ms, 90);
+        assert_eq!(loaded.colors, MeasurementColors::default());
+        assert_eq!(loaded.colors.line_color(), DEFAULT_LINE_COLOR);
+        assert_eq!(loaded.colors.ruler_color(), DEFAULT_RULER_COLOR);
+        assert_eq!(loaded.colors.ellipse_color(), DEFAULT_ELLIPSE_COLOR);
+
+        let custom = ViewerSettings {
+            colors: MeasurementColors {
+                line: Some(RgbColor::new(1, 2, 3)),
+                ruler: Some(RgbColor::new(4, 5, 6)),
+                ellipse: Some(RgbColor::new(250, 251, 252)),
+            },
+            ..ViewerSettings::default()
+        };
+        let text = format(custom);
+        assert!(text.starts_with("version=4\n"));
+        assert!(text.contains("line_color=#010203\n"));
+        assert!(text.contains("ruler_color=#040506\n"));
+        assert!(text.contains("ellipse_color=#FAFBFC\n"));
+        assert_eq!(parse(&text), custom);
+
+        // Defaults serialize as the N09 palette and parse back as no custom
+        // colour, keeping the fixed/temporary two-tone palette.
+        let defaults = ViewerSettings::default();
+        let text = format(defaults);
+        assert!(text.contains("line_color=#7FD7AB\n"));
+        assert!(text.contains("ruler_color=#7FD7AB\n"));
+        assert!(text.contains("ellipse_color=#7FD7AB\n"));
+        assert_eq!(parse(&text), defaults);
+
+        for bad in [
+            "version=4\nstart_ms=0\ninterval_ms=15\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=bad\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\n",
+            "version=4\nstart_ms=0\ninterval_ms=15\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\nextra=1\n",
+        ] {
+            assert_eq!(parse(bad), ViewerSettings::default(), "{bad:?}");
+        }
     }
 }

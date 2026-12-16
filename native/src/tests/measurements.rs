@@ -1793,3 +1793,261 @@ fn n10r1_start_is_not_carried_to_another_frame_and_d_e_unchanged() {
     assert_eq!(app.active_tool.expect("ellipse").kind, ToolKind::Ellipse);
     let _ = active_ellipse(&app);
 }
+#[test]
+fn n10r2_ellipse_label_parts_one_and_five_metrics() {
+    let stats = EllipseStats {
+        count: 5,
+        mean: Some(4.0),
+        min: Some(1.0),
+        max: Some(7.0),
+        sd: Some(2.0),
+        area_mm2: 6.0 * std::f64::consts::PI,
+    };
+    let one = ellipse_label_parts(Some(stats), DensityMetrics::default());
+    assert_eq!(one, vec!["4.0 HU".to_string()]);
+    let all = DensityMetrics {
+        mean: true,
+        min: true,
+        max: true,
+        sd: true,
+        area: true,
+    };
+    let five = ellipse_label_parts(Some(stats), all);
+    assert_eq!(five.len(), 5);
+    assert_eq!(ellipse_label(Some(stats), all), five.join(" · "));
+    // Wrapping at metric boundaries keeps every metric intact.
+    let measure = |text: &str| text.chars().count() as f64 * 7.0;
+    let lines = kddv_native::label::wrap_label_parts(&five, 150.0, &measure);
+    assert!(lines.len() >= 2);
+    for line in &lines {
+        for part in line.split(" · ") {
+            assert!(five.iter().any(|metric| metric == part));
+        }
+    }
+}
+
+#[test]
+fn n10r2_color_change_applies_to_draft_and_fixed_without_recomputing_stats() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(1),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(key).len(), 1);
+    let overlay_before = app.prepare_tool_overlay();
+    let stats_before = overlay_before.fixed[0].ellipse_stats;
+    let cache_before: Vec<_> = app.ellipse_cache.iter().map(|(k, v)| (*k, *v)).collect();
+    assert_eq!(
+        overlay_before.colors,
+        settings::MeasurementColors::default()
+    );
+    assert_eq!(
+        measurement_color(ToolKind::Ellipse, true, overlay_before.colors),
+        MEASURE_LINE_COLOR
+    );
+    assert_eq!(
+        measurement_color(ToolKind::Ellipse, false, overlay_before.colors),
+        MEASURE_FIXED_COLOR
+    );
+
+    let black = settings::RgbColor::new(0, 0, 0);
+    let white = settings::RgbColor::new(255, 255, 255);
+    app.viewer_settings.colors = settings::MeasurementColors {
+        line: Some(settings::RgbColor::new(255, 0, 0)),
+        ruler: Some(settings::RgbColor::new(0, 255, 0)),
+        ellipse: Some(black),
+    };
+    let overlay_black = app.prepare_tool_overlay();
+    assert_eq!(overlay_black.fixed[0].ellipse_stats, stats_before);
+    let cache_black: Vec<_> = app.ellipse_cache.iter().map(|(k, v)| (*k, *v)).collect();
+    assert_eq!(cache_black, cache_before);
+    for draft in [true, false] {
+        assert_eq!(
+            measurement_color(ToolKind::Ellipse, draft, overlay_black.colors),
+            egui::Color32::from_rgb(0, 0, 0)
+        );
+        assert_eq!(
+            measurement_color(ToolKind::Ruler, draft, overlay_black.colors),
+            egui::Color32::from_rgb(255, 0, 0)
+        );
+        assert_eq!(
+            measurement_color(ToolKind::CrossRuler, draft, overlay_black.colors),
+            egui::Color32::from_rgb(0, 255, 0)
+        );
+    }
+    app.viewer_settings.colors.ellipse = Some(white);
+    let overlay_white = app.prepare_tool_overlay();
+    assert_eq!(overlay_white.fixed[0].ellipse_stats, stats_before);
+    for draft in [true, false] {
+        assert_eq!(
+            measurement_color(ToolKind::Ellipse, draft, overlay_white.colors),
+            egui::Color32::from_rgb(255, 255, 255)
+        );
+    }
+    // Reset returns the N09 two-tone palette without touching geometry.
+    app.viewer_settings.colors = settings::MeasurementColors::default();
+    let overlay_reset = app.prepare_tool_overlay();
+    assert_eq!(overlay_reset.fixed[0].ellipse_stats, stats_before);
+    assert_eq!(
+        measurement_color(ToolKind::Ellipse, true, overlay_reset.colors),
+        MEASURE_LINE_COLOR
+    );
+    assert_eq!(
+        measurement_color(ToolKind::Ellipse, false, overlay_reset.colors),
+        MEASURE_FIXED_COLOR
+    );
+}
+
+#[test]
+fn n10r2_f12_color_fields_validation_apply_reset_cancel_and_restart() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("n10r2-f12-colors");
+    let settings_file = dir.path().join("scroll.conf");
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    app.settings_path = Some(settings_file.clone());
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(1),
+        &ctx,
+    );
+    let stats_before = app
+        .prepare_tool_overlay()
+        .fixed
+        .first()
+        .and_then(|entry| entry.ellipse_stats)
+        .expect("ellipse stats");
+
+    let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+    let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+
+    app.process_early_input(&f12, ms(2), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 open");
+        assert_eq!(dialog.line_color_text, "#7FD7AB");
+        assert_eq!(dialog.ruler_color_text, "#7FD7AB");
+        assert_eq!(dialog.ellipse_color_text, "#7FD7AB");
+        dialog.line_color_text = "#ff0000".into();
+        dialog.ruler_color_text = " 0, 255, 0 ".into();
+        dialog.ellipse_color_text = "0000FF".into();
+    }
+    let early = app.process_early_input(&enter, ms(3), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(3)));
+    assert!(app.settings_modal.is_none());
+    let saved = settings::load_from(&settings_file);
+    assert_eq!(
+        saved.colors,
+        settings::MeasurementColors {
+            line: Some(settings::RgbColor::new(255, 0, 0)),
+            ruler: Some(settings::RgbColor::new(0, 255, 0)),
+            ellipse: Some(settings::RgbColor::new(0, 0, 255)),
+        }
+    );
+    assert_eq!(app.viewer_settings, saved);
+    let overlay = app.prepare_tool_overlay();
+    assert_eq!(overlay.fixed[0].ellipse_stats, Some(stats_before));
+    assert_eq!(
+        measurement_color(ToolKind::Ellipse, false, overlay.colors),
+        egui::Color32::from_rgb(0, 0, 255)
+    );
+    // A fresh dialog after restart shows normalized colors.
+    let reopened = ScrollSettingsDialog::new(settings::load_from(&settings_file));
+    assert_eq!(reopened.line_color_text, "#FF0000");
+    assert_eq!(reopened.ruler_color_text, "#00FF00");
+    assert_eq!(reopened.ellipse_color_text, "#0000FF");
+
+    // Invalid field: the error names the field, keeps the draft editable and
+    // does not apply or write anything.
+    let saved_bytes = std::fs::read(&settings_file).expect("saved file");
+    app.process_early_input(&f12, ms(4), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 reopen");
+        dialog.ellipse_color_text = "#0000FF80".into();
+        assert_eq!(dialog.parsed(), Err(ELLIPSE_COLOR_ERROR));
+        assert!(dialog.parsed().unwrap_err().contains("Эллипс (E)"));
+    }
+    let early = app.process_early_input(&enter, ms(5), &ctx);
+    assert!(early.apply_settings);
+    assert!(!app.try_apply_scroll_settings(ms(5)));
+    assert!(app.settings_modal.is_some());
+    assert_eq!(
+        app.settings_modal.as_ref().unwrap().error,
+        Some(ELLIPSE_COLOR_ERROR)
+    );
+    assert_eq!(
+        app.settings_modal.as_ref().unwrap().ellipse_color_text,
+        "#0000FF80"
+    );
+    assert_eq!(app.viewer_settings.colors, saved.colors);
+    assert_eq!(std::fs::read(&settings_file).unwrap(), saved_bytes);
+
+    // Other fields report their own names and reject overflow / alpha / extra.
+    for (field, value, expected) in [
+        (ColorField::Line, "127,215,171,1", LINE_COLOR_ERROR),
+        (ColorField::Ruler, "256,0,0", RULER_COLOR_ERROR),
+        (ColorField::Ellipse, "#FFF", ELLIPSE_COLOR_ERROR),
+    ] {
+        let dialog = app.settings_modal.as_mut().unwrap();
+        dialog.line_color_text = "#FF0000".into();
+        dialog.ruler_color_text = "#00FF00".into();
+        dialog.ellipse_color_text = "#0000FF".into();
+        match field {
+            ColorField::Line => dialog.line_color_text = value.into(),
+            ColorField::Ruler => dialog.ruler_color_text = value.into(),
+            ColorField::Ellipse => dialog.ellipse_color_text = value.into(),
+        }
+        assert_eq!(dialog.parsed(), Err(expected));
+        let early = app.process_early_input(&enter, ms(6), &ctx);
+        assert!(early.apply_settings);
+        assert!(!app.try_apply_scroll_settings(ms(6)));
+        assert!(app.settings_modal.is_some());
+        assert_eq!(app.settings_modal.as_ref().unwrap().error, Some(expected));
+    }
+    // Esc cancels without changing the applied colors or file.
+    let early = app.process_early_input(&esc, ms(7), &ctx);
+    assert!(early.blocking);
+    assert!(app.settings_modal.is_none());
+    assert_eq!(app.viewer_settings.colors, saved.colors);
+    assert_eq!(std::fs::read(&settings_file).unwrap(), saved_bytes);
+
+    // Reset restores the N09 palette and empty custom colors.
+    app.process_early_input(&f12, ms(8), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 reopen");
+        dialog.line_color_text = "#123456".into();
+        dialog.reset_defaults();
+        assert_eq!(dialog.line_color_text, "#7FD7AB");
+        assert_eq!(dialog.ruler_color_text, "#7FD7AB");
+        assert_eq!(dialog.ellipse_color_text, "#7FD7AB");
+        assert_eq!(dialog.parsed(), Ok(ViewerSettings::default()));
+    }
+    let early = app.process_early_input(&enter, ms(9), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(9)));
+    assert_eq!(
+        settings::load_from(&settings_file).colors,
+        settings::MeasurementColors::default()
+    );
+    let overlay = app.prepare_tool_overlay();
+    assert_eq!(overlay.colors, settings::MeasurementColors::default());
+    assert_eq!(
+        overlay.fixed.first().and_then(|entry| entry.ellipse_stats),
+        Some(stats_before)
+    );
+    assert_eq!(app.measurements.get(key).len(), 1);
+}
