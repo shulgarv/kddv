@@ -267,6 +267,47 @@ impl MprView {
         true
     }
 
+    /// Continuous pixel coordinates of the common point on a projection,
+    /// clipped nowhere: callers decide whether it is inside the visible image.
+    pub fn plane_pixel_for_point(&self, projection: MprProjection) -> Option<[f64; 2]> {
+        let plane = self.plane_geometry(projection)?;
+        Some(plane.patient_to_pixel(self.point_patient))
+    }
+
+    /// Move the common point by whole voxels in the active image plane:
+    /// `column_delta` right/left, `row_delta` down/up in screen/image pixels.
+    /// Bounds clamp on each voxel axis without wrapping; both other axes keep
+    /// their coordinates.
+    pub fn move_in_plane_pixels(&mut self, column_delta: i32, row_delta: i32) -> bool {
+        if column_delta == 0 && row_delta == 0 {
+            return false;
+        }
+        let (_, col_axis, col_sign, row_axis, row_sign) =
+            self.volume.geometry.plane_voxel_axes(self.active.kind());
+        let mut voxel = self.nearest_voxel();
+        let mut delta = [0i64; 3];
+        delta[col_axis] += i64::from(column_delta) * i64::from(col_sign);
+        delta[row_axis] += i64::from(row_delta) * i64::from(row_sign);
+        let mut changed = false;
+        for axis in 0..3 {
+            let limit = self.volume.geometry.dimensions[axis].saturating_sub(1) as i64;
+            let requested = voxel[axis] as i64 + delta[axis];
+            let clamped = requested.clamp(0, limit);
+            if clamped != voxel[axis] as i64 {
+                voxel[axis] = clamped as usize;
+                changed = true;
+            }
+        }
+        if changed {
+            self.point_patient = self.volume.geometry.voxel_to_patient([
+                voxel[0] as f64,
+                voxel[1] as f64,
+                voxel[2] as f64,
+            ]);
+        }
+        changed
+    }
+
     /// Move the common point by one voxel along a volume axis (used for
     /// in-plane crosshair movement; bounds clamp without wrapping).
     pub fn move_voxel_axis(&mut self, axis: usize, delta: i32) -> bool {
@@ -570,5 +611,120 @@ mod tests {
             Some(MprProjection::Axial)
         );
         assert_eq!(adjacent_projection(MprProjection::Sagittal, 0), None);
+    }
+    fn oriented_volume(dimensions: [usize; 3], orientation: [f64; 6]) -> Arc<MprVolume> {
+        let normal = crate::series::normal_from_orientation(orientation).unwrap();
+        let positions: Vec<[f64; 3]> = (0..dimensions[2])
+            .map(|z| {
+                [
+                    normal[0] * z as f64,
+                    normal[1] * z as f64,
+                    normal[2] * z as f64,
+                ]
+            })
+            .collect();
+        let geometry = VolumeGeometry {
+            origin: [0.0, 0.0, 0.0],
+            axis_x: [orientation[0], orientation[1], orientation[2]],
+            axis_y: [orientation[3], orientation[4], orientation[5]],
+            axis_z: normal,
+            spacing_mm: [0.6, 0.8, 1.25],
+            dimensions,
+            source_orientation: orientation,
+            source_positions: positions,
+            oblique: false,
+            tilt_deg: 0.0,
+        };
+        let [c, r, s] = dimensions;
+        let mut hu = Vec::with_capacity(c * r * s);
+        for z in 0..s {
+            for y in 0..r {
+                for x in 0..c {
+                    hu.push(1000.0 * x as f64 + 10.0 * y as f64 + z as f64 + 0.5);
+                }
+            }
+        }
+        Arc::new(MprVolume::new(geometry, hu).unwrap())
+    }
+
+    #[test]
+    fn in_plane_shift_moves_exactly_one_image_pixel_on_both_normal_signs() {
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        for orientation in [
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+        ] {
+            let volume = oriented_volume([5, 6, 4], orientation);
+            for projection in MprProjection::ALL {
+                let mut view = MprView::from_voxel(Arc::clone(&volume), key, [2, 3, 2]);
+                view.set_active_projection(projection);
+                let start_voxel = view.nearest_voxel();
+                for (dc, dr) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let before_pixel = view.plane_pixel_for_point(projection).expect("pixel");
+                    let before = view.nearest_voxel();
+                    assert!(view.move_in_plane_pixels(dc, dr));
+                    let after = view.nearest_voxel();
+                    let after_pixel = view.plane_pixel_for_point(projection).expect("pixel");
+                    if dc != 0 {
+                        assert!((after_pixel[0] - before_pixel[0] - f64::from(dc)).abs() < 1e-9);
+                        assert!((after_pixel[1] - before_pixel[1]).abs() < 1e-9);
+                        assert_eq!(
+                            after[projection_fixed(projection, &volume.geometry)],
+                            before[projection_fixed(projection, &volume.geometry)]
+                        );
+                    } else {
+                        assert!((after_pixel[1] - before_pixel[1] - f64::from(dr)).abs() < 1e-9);
+                        assert!((after_pixel[0] - before_pixel[0]).abs() < 1e-9);
+                    }
+                    // Only the mapped voxel axis changes; the image pixel of
+                    // the other axis is untouched.
+                    let changed_axes: Vec<usize> = (0..3)
+                        .filter(|axis| after[*axis] != before[*axis])
+                        .collect();
+                    assert_eq!(changed_axes.len(), 1, "{orientation:?} {projection:?}");
+                    // Return to the original point for the next direction.
+                    assert!(view.move_in_plane_pixels(-dc, -dr));
+                    assert_eq!(view.nearest_voxel(), start_voxel);
+                }
+            }
+        }
+    }
+
+    fn projection_fixed(projection: MprProjection, geometry: &VolumeGeometry) -> usize {
+        geometry.plane_fixed_axis(projection.kind())
+    }
+
+    #[test]
+    fn in_plane_movement_clamps_boundaries_without_wrapping() {
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let volume = oriented_volume([3, 3, 3], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let mut view = MprView::from_voxel(volume, key, [1, 1, 1]);
+        // Axial: right/left x, down/up y; z remains 1.
+        assert!(view.move_in_plane_pixels(-1, 0));
+        assert!(!view.move_in_plane_pixels(-1, 0));
+        assert_eq!(view.nearest_voxel(), [0, 1, 1]);
+        assert!(view.move_in_plane_pixels(1, 0));
+        assert!(view.move_in_plane_pixels(1, 0));
+        assert!(!view.move_in_plane_pixels(1, 0));
+        assert_eq!(view.nearest_voxel(), [2, 1, 1]);
+        assert!(view.move_in_plane_pixels(0, 1));
+        assert!(!view.move_in_plane_pixels(0, 1));
+        assert_eq!(view.nearest_voxel(), [2, 2, 1]);
+        // Sagittal: right/left y, down/up z (reversed by row_sign).
+        view.set_active_projection(MprProjection::Sagittal);
+        let before = view.nearest_voxel();
+        assert!(view.move_in_plane_pixels(0, 1));
+        assert!(!view.move_in_plane_pixels(0, 1));
+        let after = view.nearest_voxel();
+        assert_eq!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+        assert_eq!(after[2], 0);
     }
 }

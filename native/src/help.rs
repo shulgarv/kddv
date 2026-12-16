@@ -133,6 +133,18 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         keys: "H / L",
         keywords: "mpr панели выбор соседняя панель h l фокус активная панель",
     },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "MPR: перекрестье — показать или скрыть линии пересечений плоскостей",
+        keys: "C",
+        keywords: "mpr перекрестье линии пересечение видимость c скрыть показать крест",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "MPR: сдвинуть общую точку в плоскости активной панели (Shift+H/J/K/L)",
+        keys: "Shift+H / Shift+J / Shift+K / Shift+L",
+        keywords: "mpr точка сдвиг воксель плоскость активная панель shift+h shift+j shift+k shift+l удержание a",
+    },
     // Масштаб и перемещение
     HelpEntry {
         section: SECTION_ZOOM,
@@ -608,6 +620,23 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("соседнюю панель MPR")),
+                "{query:?}"
+            );
+        }
+        for query in ["C", "перекрестье", "линии пересечений"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("MPR: перекрестье")),
+                "{query:?}"
+            );
+        }
+        for query in ["Shift+H", "точка MPR", "воксель", "плоскость панели"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("сдвинуть общую точку")),
                 "{query:?}"
             );
         }

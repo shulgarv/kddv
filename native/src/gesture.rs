@@ -35,6 +35,8 @@ pub enum GestureAction {
     /// Tool-mode step for H/J/K/L or +/-. The active measurement decides
     /// what the key does; `shift` keeps Shift+H/J/K/L distinguishable.
     Tool(ViewerKey, bool),
+    /// MPR in-plane common-point step: (column/right, row/down) in voxels.
+    MovePoint(i32, i32),
 }
 
 /// Input to the pure gesture controller. System key repeats are filtered by
@@ -73,6 +75,7 @@ pub struct GestureController {
     a_held: bool,
     tool_mode: bool,
     tool_slice_keys: bool,
+    mpr_plane_mode: bool,
 }
 
 impl Default for GestureController {
@@ -91,6 +94,7 @@ impl GestureController {
             a_held: false,
             tool_mode: false,
             tool_slice_keys: false,
+            mpr_plane_mode: false,
         }
     }
 
@@ -140,6 +144,16 @@ impl GestureController {
     pub fn set_tool_slice_keys(&mut self, enabled: bool) {
         if self.tool_slice_keys != enabled {
             self.tool_slice_keys = enabled;
+            self.machine.clear_gesture();
+        }
+    }
+
+    /// In prepared MPR, Shift+H/J/K/L move the common point in the active
+    /// panel plane (held repeats and A use the same HoldMachine); plain J/K
+    /// keep scrolling along the normal and H/L stay free for panel focus.
+    pub fn set_mpr_plane_mode(&mut self, enabled: bool) {
+        if self.mpr_plane_mode != enabled {
+            self.mpr_plane_mode = enabled;
             self.machine.clear_gesture();
         }
     }
@@ -216,9 +230,10 @@ impl GestureController {
                     return None;
                 }
                 // Shift no longer accelerates and Shift+H/J/K/L without Ctrl
-                // or the Z mode stay free outside a measurement tool.
+                // or the Z mode stay free outside a measurement tool or MPR.
                 if shift
                     && !self.tool_mode
+                    && !self.mpr_plane_mode
                     && !self.ctrl_held
                     && !self.z_held
                     && matches!(
@@ -265,6 +280,18 @@ impl GestureController {
                         ViewerKey::Z | ViewerKey::A | ViewerKey::ArrowUp | ViewerKey::ArrowDown => {
                             None
                         }
+                    }
+                } else if self.mpr_plane_mode {
+                    match key {
+                        ViewerKey::H if shift => Some(GestureAction::MovePoint(-1, 0)),
+                        ViewerKey::J if shift => Some(GestureAction::MovePoint(0, 1)),
+                        ViewerKey::K if shift => Some(GestureAction::MovePoint(0, -1)),
+                        ViewerKey::L if shift => Some(GestureAction::MovePoint(1, 0)),
+                        ViewerKey::J | ViewerKey::ArrowUp => Some(GestureAction::Slice(-1)),
+                        ViewerKey::K | ViewerKey::ArrowDown => Some(GestureAction::Slice(1)),
+                        ViewerKey::ZoomIn => Some(GestureAction::Zoom(1)),
+                        ViewerKey::ZoomOut => Some(GestureAction::Zoom(-1)),
+                        ViewerKey::H | ViewerKey::L | ViewerKey::Z | ViewerKey::A => None,
                     }
                 } else {
                     match key {

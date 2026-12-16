@@ -29,6 +29,7 @@ pub(super) struct MprUi {
     pub(super) layout: MprLayout,
     pub(super) panel_geometries: [Option<ViewGeometry>; 3],
     pub(super) pointer_panel: Option<MprProjection>,
+    pub(super) crosshair_visible: bool,
 }
 
 fn plane_display_size(geometry: &kddv_native::mpr::PlaneGeometry) -> (f64, f64) {
@@ -63,6 +64,7 @@ impl MprUi {
             layout: initial_layout,
             panel_geometries: [None, None, None],
             pointer_panel: None,
+            crosshair_visible: false,
         }
     }
 
@@ -197,6 +199,7 @@ impl KddvApp {
         self.mpr_pending = None;
         self.mpr = None;
         self.mpr_notice = None;
+        self.gestures.set_mpr_plane_mode(false);
     }
 
     pub(super) fn mpr_frame_key(&self) -> Option<FrameKey> {
@@ -310,6 +313,17 @@ impl KddvApp {
         }
         if plain_key_pressed_once(events, egui::Key::M) {
             self.handle_mpr_layout_key();
+        }
+        if plain_key_pressed_once(events, egui::Key::C) {
+            self.handle_mpr_crosshair_key();
+        }
+    }
+
+    pub(super) fn handle_mpr_crosshair_key(&mut self) {
+        // Only visibility of prepared MPR lines changes; C never starts a
+        // volume load from ordinary 2D and does not touch point, cameras or W/C.
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.crosshair_visible = !mpr.crosshair_visible;
         }
     }
 
@@ -646,6 +660,21 @@ impl KddvApp {
         self.sync_mpr_session();
     }
 
+    pub(super) fn mpr_move_plane(&mut self, column_delta: i32, row_delta: i32, steps: u32) -> bool {
+        let Some(mpr) = self.mpr.as_mut() else {
+            return false;
+        };
+        let steps_i = steps.min(i32::MAX as u32) as i32;
+        let dc = column_delta.saturating_mul(steps_i);
+        let dr = row_delta.saturating_mul(steps_i);
+        if !mpr.view.move_in_plane_pixels(dc, dr) {
+            return false;
+        }
+        self.sync_mpr_frames();
+        self.sync_mpr_session();
+        true
+    }
+
     pub(super) fn mpr_scroll(&mut self, delta: i32, steps: u32) -> bool {
         let Some(mpr) = self.mpr.as_mut() else {
             return false;
@@ -775,13 +804,20 @@ pub(super) fn draw_mpr_pane(
             geometry: None,
         };
     };
-    draw_frame_image(
+    let available = ui.available_size();
+    let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+    let crosshair = mpr
+        .crosshair_visible
+        .then(|| pane.geometry.patient_to_pixel(mpr.view.point_patient()));
+    draw_frame_image_in_area(
         ui,
         &pane.frame,
         pane.texture.as_ref().map(|texture| texture.id()),
         camera,
         show_zoom_frame,
         overlay,
+        area,
+        crosshair,
     )
 }
 
@@ -795,6 +831,7 @@ fn draw_mpr_panel(
     overlay: &ToolOverlay,
     area: egui::Rect,
     active: bool,
+    crosshair_pixel: Option<[f64; 2]>,
 ) -> ImageDraw {
     let drawn = draw_frame_image_in_area(
         ui,
@@ -804,6 +841,7 @@ fn draw_mpr_panel(
         show_zoom_frame,
         overlay,
         area,
+        crosshair_pixel,
     );
     let panel_painter = ui.painter().with_clip_rect(area);
     let border = if active {
@@ -865,6 +903,9 @@ pub(super) fn draw_mpr_triptych(
             continue;
         };
         let label = mpr.view.projection_label(projection);
+        let crosshair = mpr
+            .crosshair_visible
+            .then(|| pane.geometry.patient_to_pixel(mpr.view.point_patient()));
         let drawn = draw_mpr_panel(
             ui,
             pane,
@@ -874,6 +915,7 @@ pub(super) fn draw_mpr_triptych(
             &overlays[index],
             rects[index],
             projection == active,
+            crosshair,
         );
         geometries[index] = drawn.geometry;
         if projection == active {
@@ -882,4 +924,50 @@ pub(super) fn draw_mpr_triptych(
         showed |= drawn.showed;
     }
     (showed, geometries, active_geometry)
+}
+
+/// Screen segments for the MPR crosshair: two thin orthogonal lines through
+/// `center` with a small gap around it, clipped to `clip`. Returns `None` when
+/// the common point is outside the visible image/panel (no fake edge center).
+pub(super) fn crosshair_segments(
+    clip: egui::Rect,
+    center: egui::Pos2,
+    gap: f32,
+) -> Option<Vec<[egui::Pos2; 2]>> {
+    if !center.x.is_finite()
+        || !center.y.is_finite()
+        || !gap.is_finite()
+        || gap < 0.0
+        || clip.width() <= 0.0
+        || clip.height() <= 0.0
+        || !clip.contains(center)
+    {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(4);
+    if center.y - gap > clip.min.y {
+        segments.push([
+            egui::pos2(center.x, clip.min.y),
+            egui::pos2(center.x, center.y - gap),
+        ]);
+    }
+    if center.y + gap < clip.max.y {
+        segments.push([
+            egui::pos2(center.x, center.y + gap),
+            egui::pos2(center.x, clip.max.y),
+        ]);
+    }
+    if center.x - gap > clip.min.x {
+        segments.push([
+            egui::pos2(clip.min.x, center.y),
+            egui::pos2(center.x - gap, center.y),
+        ]);
+    }
+    if center.x + gap < clip.max.x {
+        segments.push([
+            egui::pos2(center.x + gap, center.y),
+            egui::pos2(clip.max.x, center.y),
+        ]);
+    }
+    Some(segments)
 }

@@ -799,6 +799,7 @@ impl KddvApp {
         self.gestures.reset();
         self.gestures.set_tool_mode(false);
         self.gestures.set_tool_slice_keys(false);
+        self.gestures.set_mpr_plane_mode(self.mpr.is_some());
         self.active_tool = None;
         self.tool_drag = None;
         self.preserve_cross_scroll = false;
@@ -1040,7 +1041,9 @@ impl KddvApp {
         match action {
             GestureAction::Zoom(direction) => self.zoom_camera(direction, steps),
             GestureAction::Pan(dx, dy) => self.pan_camera(dx, dy, steps),
-            GestureAction::Slice(_) | GestureAction::Tool(..) => false,
+            GestureAction::Slice(_) | GestureAction::Tool(..) | GestureAction::MovePoint(..) => {
+                false
+            }
         }
     }
 
@@ -1920,6 +1923,13 @@ impl KddvApp {
                                     self.gestures.clear_active();
                                 }
                             }
+                            GestureAction::MovePoint(dx, dy) => {
+                                if self.mpr_move_plane(dx, dy, step.steps) {
+                                    changed = true;
+                                } else {
+                                    self.gestures.clear_active();
+                                }
+                            }
                             action => {
                                 if !self.has_viewer_image()
                                     || !self.apply_camera_action(action, step.steps)
@@ -2492,6 +2502,12 @@ impl KddvApp {
                     return None;
                 }
             }
+            GestureAction::MovePoint(..) => {
+                if self.mpr.is_none() {
+                    self.gestures.reset();
+                    return None;
+                }
+            }
         }
         let Some(step) = self.gestures.poll(now) else {
             return self.gestures.next_due().map(|due| due.saturating_sub(now));
@@ -2537,6 +2553,13 @@ impl KddvApp {
             }
             GestureAction::Tool(key, shift) => {
                 if !self.apply_tool_action(key, shift, step.steps) {
+                    self.gestures.clear_active();
+                    return None;
+                }
+                self.gestures.next_due().map(|due| due.saturating_sub(now))
+            }
+            GestureAction::MovePoint(dx, dy) => {
+                if !self.mpr_move_plane(dx, dy, step.steps) {
                     self.gestures.clear_active();
                     return None;
                 }
@@ -2836,6 +2859,7 @@ fn draw_frame_image(
         show_zoom_frame,
         overlay,
         area,
+        None,
     )
 }
 
@@ -2847,6 +2871,7 @@ fn draw_frame_image_in_area(
     show_zoom_frame: bool,
     overlay: &ToolOverlay,
     area: egui::Rect,
+    crosshair_pixel: Option<[f64; 2]>,
 ) -> ImageDraw {
     let image = frame_state.image();
     let width = image.display_width();
@@ -2913,6 +2938,27 @@ fn draw_frame_image_in_area(
         let panel_clip = area.intersect(ui.clip_rect());
         let label_painter = ui.painter().with_clip_rect(panel_clip);
         let spacing = image.pixel_spacing();
+        if let Some(pixel) = crosshair_pixel {
+            let physical = measure::pixel_to_physical(pixel, spacing);
+            if let Some(local) = camera.viewport_point_of(
+                physical,
+                f64::from(area.width()),
+                f64::from(area.height()),
+                width,
+                height,
+            ) {
+                let center = egui::pos2(area.min.x + local[0] as f32, area.min.y + local[1] as f32);
+                if let Some(segments) = crosshair_segments(image_clip, center, 6.0) {
+                    let stroke = egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(235, 245, 255, 155),
+                    );
+                    for [a, b] in segments {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            }
+        }
         let to_screen = |pixel: [f64; 2]| -> Option<egui::Pos2> {
             let physical = measure::pixel_to_physical(pixel, spacing);
             let local = camera.viewport_point_of(

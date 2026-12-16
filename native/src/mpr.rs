@@ -467,6 +467,20 @@ impl VolumeGeometry {
         }
     }
 
+    /// `(fixed_axis, column_axis, column_sign, row_axis, row_sign)` in volume
+    /// voxel coordinates for a projection. Signs map increasing image column/
+    /// row to increasing or decreasing voxel index of the corresponding axis.
+    pub fn plane_voxel_axes(&self, kind: PlaneKind) -> (usize, usize, i8, usize, i8) {
+        let layout = self.layout(kind);
+        (
+            layout.fixed_axis,
+            layout.col_axis,
+            layout.col_sign,
+            layout.row_axis,
+            layout.row_sign,
+        )
+    }
+
     /// Volume axis whose index selects the slice of an orthogonal section.
     /// Axial sections are indexed along z; sagittal/coronal use the layout's
     /// fixed axis (x/y, possibly swapped for permuted IOP).
