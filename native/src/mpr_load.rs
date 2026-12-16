@@ -1,0 +1,1026 @@
+//! Background preparation of one dense CPU volume for MPR.
+//!
+//! Only an explicit request starts reading; the first 2D frame and ordinary
+//! scrolling never touch this module. One bounded worker (`LatestPool`) builds
+//! at most one full volume at a time, reads frames through the existing
+//! decoder (`dicom::load_source`) without extracting ZIPs to disk, and stores
+//! HU in one pre-reserved `Vec<f64>` (no per-frame `Image` collection and no
+//! 3D texture). Results, errors and progress carry the study generation, series
+//! and request id so late work cannot replace a newer state.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::cancel::CancelFlag;
+use crate::dicom::{self, LoadError};
+use crate::frame::Image;
+use crate::mpr::{MprError, MprVolume, PlaneKind, VolumeGeometry};
+use crate::pool::{JobFn, LatestPool};
+use crate::series::{FrameRef, Series};
+
+/// Hard memory budget for one MPR preparation, including the dense HU buffer
+/// (`f64`, 8 bytes per voxel) and temporary per-frame decoder buffers (the
+/// largest allowed DICOM source buffer plus one decoded frame buffer). It is
+/// an estimate of peak allocation, not a measured process RSS.
+///
+/// Example 512x512x341: 89,391,104 voxels -> 715,128,832 bytes for HU, plus
+/// 67,108,864 bytes source buffer and 2,097,152 bytes decoded frame =
+/// 784,334,848 bytes (~748 MiB), which fits in the 1 GiB limit.
+pub const MPR_MEMORY_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
+/// Upper bound for pixels in any resulting 2D MPR plane. The planes are
+/// displayed one at a time and must remain practical 2D textures/buffers.
+pub const MPR_MAX_PLANE_PIXELS: usize = 16_000_000;
+
+/// Identity of the requested series in the active study generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MprSeriesKey {
+    pub generation: u64,
+    pub series: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MprLoadError {
+    Geometry(MprError),
+    BudgetExceeded,
+    Overflow,
+    PlaneTooLarge,
+    AllocationFailed,
+    Frame(LoadError),
+    FrameGeometry,
+}
+
+impl MprLoadError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Geometry(error) => error.message(),
+            Self::BudgetExceeded => "Превышен лимит памяти MPR.",
+            Self::Overflow => "Слишком большой объём MPR.",
+            Self::PlaneTooLarge => "Слишком большой размер плоскости MPR.",
+            Self::AllocationFailed => "Не удалось выделить память для MPR.",
+            Self::Frame(error) => error.message(),
+            Self::FrameGeometry => "Кадр не совпадает с геометрией серии.",
+        }
+    }
+}
+
+impl From<MprError> for MprLoadError {
+    fn from(error: MprError) -> Self {
+        Self::Geometry(error)
+    }
+}
+
+/// Checked memory and plane plan calculated before any allocation or read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumePlan {
+    pub voxels: usize,
+    pub frame_pixels: usize,
+    pub volume_bytes: usize,
+    pub temporary_bytes: usize,
+    pub peak_bytes: usize,
+    /// Pixels in axial, sagittal and coronal planes.
+    pub plane_pixels: [usize; 3],
+}
+
+/// Validate dimensions, plane sizes, checked arithmetic and the named budget.
+/// `dicom::MAX_FILE_BYTES` bounds the temporary source buffer of one frame;
+/// `frame_bytes` bounds the decoded slice. Nothing is allocated here.
+pub fn plan_volume(
+    geometry: &VolumeGeometry,
+    budget_bytes: usize,
+) -> Result<VolumePlan, MprLoadError> {
+    let [columns, rows, slices] = geometry.dimensions;
+    if columns == 0 || rows == 0 || slices == 0 {
+        return Err(MprLoadError::Geometry(MprError::IncompatibleGeometry));
+    }
+    let frame_pixels = columns.checked_mul(rows).ok_or(MprLoadError::Overflow)?;
+    let voxels = frame_pixels
+        .checked_mul(slices)
+        .ok_or(MprLoadError::Overflow)?;
+    let frame_bytes = frame_pixels
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(MprLoadError::Overflow)?;
+    let volume_bytes = voxels
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(MprLoadError::Overflow)?;
+    let source_buffer =
+        usize::try_from(dicom::MAX_FILE_BYTES).map_err(|_| MprLoadError::Overflow)?;
+    let temporary_bytes = frame_bytes
+        .checked_add(source_buffer)
+        .ok_or(MprLoadError::Overflow)?;
+    let peak_bytes = volume_bytes
+        .checked_add(temporary_bytes)
+        .ok_or(MprLoadError::Overflow)?;
+    if peak_bytes > budget_bytes {
+        return Err(MprLoadError::BudgetExceeded);
+    }
+    let mut plane_pixels = [0usize; 3];
+    for (slot, kind) in [PlaneKind::Axial, PlaneKind::Sagittal, PlaneKind::Coronal]
+        .into_iter()
+        .enumerate()
+    {
+        let plane = geometry
+            .plane_geometry(kind, 0)
+            .ok_or(MprLoadError::Geometry(MprError::OutOfRange))?;
+        let pixels = plane
+            .columns
+            .checked_mul(plane.rows)
+            .ok_or(MprLoadError::Overflow)?;
+        if pixels == 0 || pixels > MPR_MAX_PLANE_PIXELS {
+            return Err(MprLoadError::PlaneTooLarge);
+        }
+        plane_sizes(&plane); // checked 2D sizes stay valid
+        plane_pixels[slot] = pixels;
+    }
+    Ok(VolumePlan {
+        voxels,
+        frame_pixels,
+        volume_bytes,
+        temporary_bytes,
+        peak_bytes,
+        plane_pixels,
+    })
+}
+
+fn plane_sizes(plane: &crate::mpr::PlaneGeometry) -> (usize, usize) {
+    (plane.columns, plane.rows)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MprLoadPhase {
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+impl Default for MprLoadPhase {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MprProgressSnapshot {
+    pub generation: u64,
+    pub series: usize,
+    pub request_id: u64,
+    pub total: usize,
+    pub done: usize,
+    pub phase: MprLoadPhase,
+}
+
+struct MprProgress {
+    state: Mutex<MprProgressSnapshot>,
+}
+
+impl MprProgress {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MprProgressSnapshot::default()),
+        }
+    }
+
+    fn begin(&self, key: MprSeriesKey, request_id: u64, total: usize) {
+        *self.state.lock().expect("mpr progress lock") = MprProgressSnapshot {
+            generation: key.generation,
+            series: key.series,
+            request_id,
+            total,
+            done: 0,
+            phase: MprLoadPhase::Loading,
+        };
+    }
+
+    fn matches(&self, key: MprSeriesKey, request_id: u64) -> bool {
+        let state = self.state.lock().expect("mpr progress lock");
+        state.generation == key.generation
+            && state.series == key.series
+            && state.request_id == request_id
+    }
+
+    fn advance(&self, key: MprSeriesKey, request_id: u64, done: usize) -> bool {
+        let mut state = self.state.lock().expect("mpr progress lock");
+        if state.generation != key.generation
+            || state.series != key.series
+            || state.request_id != request_id
+            || state.phase != MprLoadPhase::Loading
+            || done > state.total
+            || done <= state.done
+        {
+            return false;
+        }
+        state.done = done;
+        true
+    }
+
+    fn finish(&self, key: MprSeriesKey, request_id: u64, phase: MprLoadPhase) {
+        let mut state = self.state.lock().expect("mpr progress lock");
+        if state.generation != key.generation
+            || state.series != key.series
+            || state.request_id != request_id
+            || state.phase != MprLoadPhase::Loading
+        {
+            return;
+        }
+        state.phase = phase;
+        if phase == MprLoadPhase::Ready {
+            state.done = state.total;
+        }
+    }
+
+    fn reset_idle(&self) {
+        let mut state = self.state.lock().expect("mpr progress lock");
+        *state = MprProgressSnapshot {
+            phase: MprLoadPhase::Idle,
+            ..MprProgressSnapshot::default()
+        };
+    }
+
+    fn snapshot(&self) -> MprProgressSnapshot {
+        *self.state.lock().expect("mpr progress lock")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MprOutcome {
+    pub key: MprSeriesKey,
+    pub request_id: u64,
+    pub result: Result<Arc<MprVolume>, MprLoadError>,
+}
+
+#[derive(Clone, Debug)]
+struct MprRequest {
+    key: MprSeriesKey,
+    request_id: u64,
+    series: Series,
+    budget_bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+struct MprBuildResult {
+    key: MprSeriesKey,
+    request_id: u64,
+    result: Result<Arc<MprVolume>, MprLoadError>,
+}
+
+struct CachedVolume {
+    key: MprSeriesKey,
+    volume: Arc<MprVolume>,
+}
+
+/// Injectable frame reader. The default reads through `dicom::load_source`,
+/// which handles both ordinary files and ZIP entries without extraction.
+pub type FrameReader =
+    Arc<dyn Fn(&FrameRef, &CancelFlag) -> Result<Image, LoadError> + Send + Sync>;
+
+fn default_reader() -> FrameReader {
+    Arc::new(|frame: &FrameRef, _cancel: &CancelFlag| dicom::load_source(&frame.source))
+}
+
+/// Bounded background loader for one MPR volume per requested series.
+pub struct MprLoader {
+    pool: LatestPool<MprRequest, MprBuildResult>,
+    progress: Arc<MprProgress>,
+    cache: Arc<Mutex<Option<CachedVolume>>>,
+    next_id: AtomicU64,
+}
+
+impl MprLoader {
+    pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+        Self::spawn_with_reader("kddv-mpr", wake, default_reader())
+    }
+
+    pub fn spawn_with_reader(
+        prefix: &str,
+        wake: impl Fn() + Send + Sync + 'static,
+        reader: FrameReader,
+    ) -> Option<Self> {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let progress = Arc::new(MprProgress::new());
+        let cache = Arc::new(Mutex::new(None));
+        let job_progress = Arc::clone(&progress);
+        let job_cache = Arc::clone(&cache);
+        let job_wake = Arc::clone(&wake);
+        let job: JobFn<MprRequest, MprBuildResult> = Arc::new(move |request, cancel| {
+            let key = request.key;
+            let request_id = request.request_id;
+            if cancel.is_cancelled() {
+                return None;
+            }
+            // A ready volume for the same generation and series is reused
+            // without reading any frame again.
+            let cached = {
+                let guard = job_cache.lock().expect("mpr cache lock");
+                guard
+                    .as_ref()
+                    .filter(|cached: &&CachedVolume| cached.key == key)
+                    .map(|cached| Arc::clone(&cached.volume))
+            };
+            if let Some(volume) = cached {
+                job_progress.finish(key, request_id, MprLoadPhase::Ready);
+                (job_wake)();
+                return Some(MprBuildResult {
+                    key,
+                    request_id,
+                    result: Ok(volume),
+                });
+            }
+            if !job_progress.matches(key, request_id) {
+                return None;
+            }
+            let result = build_volume(
+                &request,
+                reader.as_ref(),
+                job_progress.as_ref(),
+                job_wake.as_ref(),
+                cancel,
+            );
+            let Some(result) = result else {
+                return None;
+            };
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if let Ok(volume) = &result {
+                let mut guard = job_cache.lock().expect("mpr cache lock");
+                *guard = Some(CachedVolume {
+                    key,
+                    volume: Arc::clone(volume),
+                });
+            }
+            let phase = if result.is_ok() {
+                MprLoadPhase::Ready
+            } else {
+                MprLoadPhase::Failed
+            };
+            job_progress.finish(key, request_id, phase);
+            (job_wake)();
+            Some(MprBuildResult {
+                key,
+                request_id,
+                result,
+            })
+        });
+        let pool_wake = Arc::clone(&wake);
+        LatestPool::spawn(prefix, 1, move || pool_wake(), job).map(|pool| Self {
+            pool,
+            progress,
+            cache,
+            next_id: AtomicU64::new(0),
+        })
+    }
+
+    /// Request preparation for an explicit series in the active generation.
+    /// A cached volume is kept only for the same key; a changed series or study
+    /// drops the previous volume before the new request is queued.
+    pub fn submit(&self, key: MprSeriesKey, series: Series) -> u64 {
+        self.submit_with_budget(key, series, MPR_MEMORY_BUDGET_BYTES)
+    }
+
+    pub fn submit_with_budget(
+        &self,
+        key: MprSeriesKey,
+        series: Series,
+        budget_bytes: usize,
+    ) -> u64 {
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut guard = self.cache.lock().expect("mpr cache lock");
+            if guard.as_ref().is_some_and(|cached| cached.key != key) {
+                *guard = None;
+            }
+        }
+        self.progress.begin(key, request_id, series.frames.len());
+        self.pool.submit(
+            request_id,
+            MprRequest {
+                key,
+                request_id,
+                series,
+                budget_bytes,
+            },
+        );
+        request_id
+    }
+
+    /// Cancel active/pending work and clear the current progress. A cancelled
+    /// build publishes neither a partial volume nor an error.
+    pub fn cancel(&self) {
+        let reset_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.pool.reset(reset_id);
+        self.progress.reset_idle();
+    }
+
+    pub fn progress(&self) -> MprProgressSnapshot {
+        self.progress.snapshot()
+    }
+
+    pub fn take_result(&self) -> Option<MprOutcome> {
+        let (request_id, result) = self.pool.take_result()?;
+        if result.request_id != request_id {
+            return None;
+        }
+        Some(MprOutcome {
+            key: result.key,
+            request_id: result.request_id,
+            result: result.result,
+        })
+    }
+
+    /// Free the cached volume explicitly (study/series change or shutdown).
+    pub fn clear_cache(&self) {
+        *self.cache.lock().expect("mpr cache lock") = None;
+    }
+
+    /// True when the cache currently holds a volume for this exact key.
+    pub fn has_cached_volume(&self, key: MprSeriesKey) -> bool {
+        self.cache
+            .lock()
+            .expect("mpr cache lock")
+            .as_ref()
+            .is_some_and(|cached| cached.key == key)
+    }
+}
+
+/// Build one dense volume without publishing anything. `None` means
+/// cancellation between frames or before publication.
+fn build_volume(
+    request: &MprRequest,
+    reader: &(dyn Fn(&FrameRef, &CancelFlag) -> Result<Image, LoadError> + Send + Sync),
+    progress: &MprProgress,
+    wake: &(dyn Fn() + Send + Sync),
+    cancel: &CancelFlag,
+) -> Option<Result<Arc<MprVolume>, MprLoadError>> {
+    let geometry = match VolumeGeometry::from_series(&request.series) {
+        Ok(geometry) => geometry,
+        Err(error) => return Some(Err(MprLoadError::Geometry(error))),
+    };
+    let plan = match plan_volume(&geometry, request.budget_bytes) {
+        Ok(plan) => plan,
+        Err(error) => return Some(Err(error)),
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let mut hu: Vec<f64> = Vec::new();
+    if hu.try_reserve_exact(plan.voxels).is_err() {
+        return Some(Err(MprLoadError::AllocationFailed));
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let [columns, rows, _] = geometry.dimensions;
+    for (index, frame) in request.series.frames.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let image = match reader(frame, cancel) {
+            Ok(image) => image,
+            Err(error) => return Some(Err(MprLoadError::Frame(error))),
+        };
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if image.columns() != columns
+            || image.rows() != rows
+            || image.hu().len() != plan.frame_pixels
+            || (image.pixel_spacing()[0] - frame.pixel_spacing[0]).abs() > 1e-4
+            || (image.pixel_spacing()[1] - frame.pixel_spacing[1]).abs() > 1e-4
+        {
+            return Some(Err(MprLoadError::FrameGeometry));
+        }
+        if hu
+            .len()
+            .checked_add(image.hu().len())
+            .is_none_or(|len| len > plan.voxels)
+        {
+            return Some(Err(MprLoadError::FrameGeometry));
+        }
+        hu.extend_from_slice(image.hu());
+        if progress.advance(request.key, request.request_id, index + 1) {
+            wake();
+        }
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    if hu.len() != plan.voxels {
+        return Some(Err(MprLoadError::FrameGeometry));
+    }
+    let volume = match MprVolume::new(geometry, hu) {
+        Some(volume) => volume,
+        None => return Some(Err(MprLoadError::FrameGeometry)),
+    };
+    Some(Ok(Arc::new(volume)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::Image;
+    use crate::source::FrameSource;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    fn wait_for<F: FnMut() -> bool>(mut condition: F) {
+        for _ in 0..1000 {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("condition was not reached in time");
+    }
+
+    fn test_series(prefix: &str, dimensions: [usize; 3]) -> Series {
+        let [columns, rows, slices] = dimensions;
+        let orientation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let frames = (0..slices)
+            .map(|z| FrameRef {
+                path: PathBuf::from(format!("{prefix}-{z}.dcm")),
+                source: FrameSource::File(PathBuf::from(format!("{prefix}-{z}.dcm"))),
+                sop_instance_uid: format!("{prefix}.{z}"),
+                instance_number: Some(z as i64 + 1),
+                projection_mm: z as f64,
+                position: [0.0, 0.0, z as f64],
+                orientation,
+                pixel_spacing: [1.0, 1.0],
+                rows,
+                columns,
+            })
+            .collect();
+        Series {
+            study_instance_uid: "study".to_string(),
+            series_instance_uid: format!("series-{prefix}"),
+            series_number: Some(1),
+            frames,
+        }
+    }
+
+    fn synthetic_image(dimensions: [usize; 3], frame_index: usize) -> Image {
+        let [columns, rows, _] = dimensions;
+        let mut hu = Vec::with_capacity(columns * rows);
+        for y in 0..rows {
+            for x in 0..columns {
+                hu.push(100.0 * frame_index as f64 + 10.0 * y as f64 + x as f64 + 0.25);
+            }
+        }
+        Image::new(columns, rows, [1.0, 1.0], hu).expect("valid image")
+    }
+
+    fn counting_reader(
+        dimensions: [usize; 3],
+        counter: Arc<AtomicUsize>,
+        fail_on: usize,
+    ) -> FrameReader {
+        Arc::new(move |frame, _cancel| {
+            let index = counter.fetch_add(1, AtomicOrdering::SeqCst);
+            // Frame index derived from the file name suffix in the stub.
+            let z = frame
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.rsplit('-').next())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(index);
+            if z == fail_on {
+                return Err(LoadError::Corrupt);
+            }
+            Ok(synthetic_image(dimensions, z))
+        })
+    }
+
+    fn outcome_timeout(loader: &MprLoader) -> MprOutcome {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(outcome) = loader.take_result() {
+                return outcome;
+            }
+            assert!(Instant::now() < deadline, "no MPR outcome in time");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn no_build_without_request_and_success_progress_cache_reuse() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let wake = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake);
+        let loader = MprLoader::spawn_with_reader(
+            "kddv-test-mpr-idle",
+            move || {
+                wake_counter.fetch_add(1, AtomicOrdering::SeqCst);
+            },
+            counting_reader([4, 3, 2], Arc::clone(&reads), usize::MAX),
+        )
+        .expect("spawn loader");
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(loader.progress().phase, MprLoadPhase::Idle);
+        assert!(loader.take_result().is_none());
+
+        let key = MprSeriesKey {
+            generation: 7,
+            series: 0,
+        };
+        loader.submit(key, test_series("s", [4, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.key, key);
+        assert_eq!(outcome.request_id, 1);
+        let volume = outcome.result.expect("volume");
+        assert_eq!(volume.geometry.dimensions, [4, 3, 2]);
+        assert_eq!(volume.hu.len(), 4 * 3 * 2);
+        assert_eq!(volume.hu[0], 0.25);
+        assert_eq!(volume.hu[1], 1.25);
+        assert_eq!(volume.hu[4 * 3 + 1], 101.25);
+        assert!(volume.hu.iter().any(|value| value.fract() == 0.25));
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 2);
+        let progress = loader.progress();
+        assert_eq!(progress.phase, MprLoadPhase::Ready);
+        assert_eq!((progress.total, progress.done), (2, 2));
+        assert_eq!(
+            (progress.generation, progress.series, progress.request_id),
+            (7, 0, 1)
+        );
+        assert!(wake.load(AtomicOrdering::SeqCst) >= 2);
+        assert!(loader.has_cached_volume(key));
+
+        // Repeating the same request after warmup reuses the volume and does
+        // not read any frame again.
+        loader.submit(key, test_series("s", [4, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.request_id, 2);
+        assert!(outcome.result.is_ok());
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(loader.progress().phase, MprLoadPhase::Ready);
+        assert_eq!(loader.progress().done, 2);
+        assert_eq!(loader.progress().request_id, 2);
+    }
+
+    #[test]
+    fn budget_overflow_plane_limit_and_allocation_happen_before_any_read() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let loader = MprLoader::spawn_with_reader(
+            "kddv-test-mpr-budget",
+            || {},
+            counting_reader([4, 3, 2], Arc::clone(&reads), usize::MAX),
+        )
+        .unwrap();
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        // Tiny budget rejects before reading a frame.
+        loader.submit_with_budget(key, test_series("b", [4, 3, 2]), 1024);
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.result.unwrap_err(), MprLoadError::BudgetExceeded);
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(loader.progress().phase, MprLoadPhase::Failed);
+
+        // Dimension multiplication overflow is rejected without allocation or
+        // reading, even with a huge budget.
+        let huge = Series {
+            study_instance_uid: "study".to_string(),
+            series_instance_uid: "huge".to_string(),
+            series_number: Some(1),
+            frames: (0..2)
+                .map(|z| FrameRef {
+                    path: PathBuf::from(format!("h-{z}.dcm")),
+                    source: FrameSource::File(PathBuf::from(format!("h-{z}.dcm"))),
+                    sop_instance_uid: format!("h.{z}"),
+                    instance_number: None,
+                    projection_mm: z as f64,
+                    position: [0.0, 0.0, z as f64],
+                    orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    pixel_spacing: [1.0, 1.0],
+                    rows: 2,
+                    columns: usize::MAX / 2,
+                })
+                .collect(),
+        };
+        loader.submit_with_budget(
+            MprSeriesKey {
+                generation: 2,
+                series: 0,
+            },
+            huge,
+            usize::MAX,
+        );
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.result.unwrap_err(), MprLoadError::Overflow);
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 0);
+
+        // Plane pixel limit uses checked sizes before reading as well.
+        let plane_geometry = VolumeGeometry {
+            origin: [0.0; 3],
+            axis_x: [1.0, 0.0, 0.0],
+            axis_y: [0.0, 1.0, 0.0],
+            axis_z: [0.0, 0.0, 1.0],
+            spacing_mm: [1.0, 1.0, 1.0],
+            dimensions: [1, 1, MPR_MAX_PLANE_PIXELS + 1],
+            source_orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            source_positions: Vec::new(),
+            oblique: false,
+            tilt_deg: 0.0,
+        };
+        assert_eq!(
+            plan_volume(&plane_geometry, usize::MAX).unwrap_err(),
+            MprLoadError::PlaneTooLarge
+        );
+
+        // 512x512x341 example fits the named 1 GiB estimate.
+        let example = VolumeGeometry {
+            origin: [0.0; 3],
+            axis_x: [1.0, 0.0, 0.0],
+            axis_y: [0.0, 1.0, 0.0],
+            axis_z: [0.0, 0.0, 1.0],
+            spacing_mm: [1.0, 1.0, 1.0],
+            dimensions: [512, 512, 341],
+            source_orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            source_positions: Vec::new(),
+            oblique: false,
+            tilt_deg: 0.0,
+        };
+        let plan = plan_volume(&example, MPR_MEMORY_BUDGET_BYTES).unwrap();
+        assert_eq!(plan.voxels, 89_391_104);
+        assert_eq!(plan.volume_bytes, 715_128_832);
+        assert_eq!(plan.peak_bytes, 784_334_848);
+        assert_eq!(plan.plane_pixels, [262_144, 174_592, 174_592]);
+        assert!(plan.peak_bytes <= MPR_MEMORY_BUDGET_BYTES);
+        assert_eq!(
+            plan_volume(&example, plan.peak_bytes - 1).unwrap_err(),
+            MprLoadError::BudgetExceeded
+        );
+    }
+
+    #[test]
+    fn frame_error_midway_returns_failure_without_partial_volume_or_cache() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let loader = MprLoader::spawn_with_reader(
+            "kddv-test-mpr-mid",
+            || {},
+            counting_reader([3, 2, 3], Arc::clone(&reads), 1),
+        )
+        .unwrap();
+        let key = MprSeriesKey {
+            generation: 3,
+            series: 4,
+        };
+        loader.submit(key, test_series("mid", [3, 2, 3]));
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.key, key);
+        assert_eq!(
+            outcome.result.unwrap_err(),
+            MprLoadError::Frame(LoadError::Corrupt)
+        );
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 2);
+        let progress = loader.progress();
+        assert_eq!(progress.phase, MprLoadPhase::Failed);
+        assert_eq!(progress.done, 1);
+        assert_eq!(progress.total, 3);
+        assert!(!loader.has_cached_volume(key));
+        assert!(loader.take_result().is_none());
+
+        // Retrying after the error reads the series again, not a partial cache.
+        loader.submit(key, test_series("mid", [3, 2, 3]));
+        let outcome = outcome_timeout(&loader);
+        assert!(outcome.result.is_err());
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    #[test]
+    fn frame_geometry_mismatch_is_rejected_without_publishing_volume() {
+        let reader: FrameReader = Arc::new(|frame, _cancel| {
+            let z = frame
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.rsplit('-').next())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            // Wrong spacing in the decoded image.
+            Ok(Image::new(4, 3, [2.0, 1.0], vec![0.0; 12 * (z + 1)]).unwrap())
+        });
+        let loader = MprLoader::spawn_with_reader("kddv-test-mpr-geom", || {}, reader).unwrap();
+        loader.submit(
+            MprSeriesKey {
+                generation: 1,
+                series: 0,
+            },
+            test_series("g", [4, 3, 2]),
+        );
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.result.unwrap_err(), MprLoadError::FrameGeometry);
+        assert_eq!(loader.progress().phase, MprLoadPhase::Failed);
+    }
+
+    #[test]
+    fn cancel_between_frames_and_before_publication_returns_none() {
+        // Block on the second frame until cancel is observed; a cancelled
+        // build must publish no result and no error.
+        struct Gate {
+            reached: (Mutex<bool>, Condvar),
+            release: (Mutex<bool>, Condvar),
+            cancelled_seen: AtomicUsize,
+        }
+        let gate = Arc::new(Gate {
+            reached: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+            cancelled_seen: AtomicUsize::new(0),
+        });
+        let gate_reader = Arc::clone(&gate);
+        let reader: FrameReader = Arc::new(move |frame, cancel| {
+            let z = frame
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.rsplit('-').next())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if z == 1 {
+                {
+                    let mut reached = gate_reader.reached.0.lock().unwrap();
+                    *reached = true;
+                    gate_reader.reached.1.notify_all();
+                }
+                let mut release = gate_reader.release.0.lock().unwrap();
+                while !*release && !cancel.is_cancelled() {
+                    release = gate_reader.release.1.wait(release).unwrap();
+                }
+                if cancel.is_cancelled() {
+                    gate_reader
+                        .cancelled_seen
+                        .fetch_add(1, AtomicOrdering::SeqCst);
+                    return Err(LoadError::Io);
+                }
+            }
+            Ok(synthetic_image([4, 3, 2], z))
+        });
+        let loader = MprLoader::spawn_with_reader("kddv-test-mpr-cancel", || {}, reader).unwrap();
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        loader.submit(key, test_series("c", [4, 3, 2]));
+        wait_for(|| *gate.reached.0.lock().unwrap());
+        loader.cancel();
+        *gate.release.0.lock().unwrap() = true;
+        gate.release.1.notify_all();
+        wait_for(|| gate.cancelled_seen.load(AtomicOrdering::SeqCst) == 1);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(loader.take_result().is_none());
+        assert_eq!(loader.progress().phase, MprLoadPhase::Idle);
+        assert!(!loader.has_cached_volume(key));
+    }
+
+    #[test]
+    fn late_success_or_error_from_old_request_cannot_replace_new_request() {
+        for late_error in [false, true] {
+            struct Gate {
+                started: (Mutex<bool>, Condvar),
+                release: (Mutex<bool>, Condvar),
+            }
+            let gate = Arc::new(Gate {
+                started: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+            });
+            let gate_reader = Arc::clone(&gate);
+            let reader: FrameReader = Arc::new(move |frame, _cancel| {
+                let name = frame
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if name.starts_with("A-") {
+                    {
+                        let mut started = gate_reader.started.0.lock().unwrap();
+                        *started = true;
+                        gate_reader.started.1.notify_all();
+                    }
+                    let mut release = gate_reader.release.0.lock().unwrap();
+                    while !*release {
+                        release = gate_reader.release.1.wait(release).unwrap();
+                    }
+                    if late_error {
+                        return Err(LoadError::Corrupt);
+                    }
+                }
+                let z = name
+                    .rsplit('-')
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                Ok(synthetic_image([4, 3, 2], z))
+            });
+            let loader = MprLoader::spawn_with_reader("kddv-test-mpr-late", || {}, reader).unwrap();
+            let key_a = MprSeriesKey {
+                generation: 1,
+                series: 0,
+            };
+            let key_b = MprSeriesKey {
+                generation: 1,
+                series: 1,
+            };
+            loader.submit(key_a, test_series("A", [4, 3, 2]));
+            wait_for(|| *gate.started.0.lock().unwrap());
+            let request_b = loader.submit(key_b, test_series("B", [4, 3, 2]));
+            assert_eq!(loader.progress().generation, key_b.generation);
+            assert_eq!(loader.progress().series, key_b.series);
+            assert_eq!(loader.progress().request_id, request_b);
+            *gate.release.0.lock().unwrap() = true;
+            gate.release.1.notify_all();
+            let outcome = outcome_timeout(&loader);
+            assert_eq!(outcome.key, key_b);
+            assert_eq!(outcome.request_id, request_b);
+            assert!(outcome.result.is_ok(), "late error={late_error}");
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(loader.take_result().is_none());
+            assert!(loader.has_cached_volume(key_b));
+            assert!(!loader.has_cached_volume(key_a));
+            assert_eq!(loader.progress().series, key_b.series);
+            assert_eq!(loader.progress().phase, MprLoadPhase::Ready);
+        }
+    }
+
+    #[test]
+    fn cancel_a_then_b_uses_latest_bounded_request_and_ignores_a() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let loader = MprLoader::spawn_with_reader(
+            "kddv-test-mpr-ab",
+            || {},
+            counting_reader([3, 3, 2], Arc::clone(&reads), usize::MAX),
+        )
+        .unwrap();
+        let key_a = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let key_b = MprSeriesKey {
+            generation: 1,
+            series: 1,
+        };
+        loader.submit(key_a, test_series("A", [3, 3, 2]));
+        let request_b = loader.submit(key_b, test_series("B", [3, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.key, key_b);
+        assert_eq!(outcome.request_id, request_b);
+        assert!(outcome.result.is_ok());
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 2);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(loader.take_result().is_none());
+        assert!(!loader.has_cached_volume(key_a));
+        assert!(loader.has_cached_volume(key_b));
+        // Changing the study generation frees the old cached volume.
+        let key_new = MprSeriesKey {
+            generation: 2,
+            series: 1,
+        };
+        loader.submit(key_new, test_series("N", [3, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        assert!(outcome.result.is_ok());
+        assert!(!loader.has_cached_volume(key_b));
+        assert!(loader.has_cached_volume(key_new));
+    }
+
+    #[test]
+    #[ignore = "needs synthetic fixtures: set KDDV_N04_FIXTURES to the fixture root"]
+    fn external_folder_and_zip_give_the_same_volume_for_both_series() {
+        use crate::series::index_directory;
+        let root = std::env::var_os("KDDV_N04_FIXTURES").expect("KDDV_N04_FIXTURES is not set");
+        let root = PathBuf::from(root);
+        let loader = MprLoader::spawn(|| {}).expect("spawn loader");
+        let mut request = 0u64;
+        for (name, archive) in [
+            ("mpr-superior", "superior.zip"),
+            ("mpr-inferior", "inferior.zip"),
+        ] {
+            let folder_catalog = index_directory(&root.join(name)).expect("index folder");
+            let zip_catalog = crate::zip::index_archive(&root.join(archive)).expect("index zip");
+            assert_eq!(folder_catalog.skipped, 0);
+            assert_eq!(zip_catalog.skipped, 0);
+            let folder_series = folder_catalog.series[0].clone();
+            let zip_series = zip_catalog.series[0].clone();
+            request += 1;
+            let folder_key = MprSeriesKey {
+                generation: request,
+                series: 0,
+            };
+            loader.submit(folder_key, folder_series);
+            let folder_volume = outcome_timeout(&loader).result.expect("folder volume");
+            request += 1;
+            let zip_key = MprSeriesKey {
+                generation: request,
+                series: 0,
+            };
+            loader.submit(zip_key, zip_series);
+            let zip_volume = outcome_timeout(&loader).result.expect("zip volume");
+            assert_eq!(folder_volume.geometry, zip_volume.geometry);
+            assert_eq!(folder_volume.hu, zip_volume.hu);
+            assert_eq!(folder_volume.geometry.dimensions, [64, 64, 64]);
+            assert!((folder_volume.geometry.spacing_mm[2] - 1.25).abs() < 1e-9);
+            assert!(folder_volume.hu.iter().any(|value| *value == 216.0));
+            assert!(folder_volume.hu.iter().any(|value| *value == -99.0));
+        }
+    }
+}
