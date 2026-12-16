@@ -11,6 +11,7 @@ pub mod loader;
 pub mod measure;
 pub mod mpr;
 pub mod mpr_load;
+pub mod mpr_view;
 pub mod open;
 pub mod picker;
 pub mod pool;

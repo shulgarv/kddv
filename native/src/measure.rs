@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::frame::Image;
+use crate::mpr::PlaneKind;
 
 /// Continuous position in image pixel-centre coordinates.
 pub type PixelPoint = [f64; 2];
@@ -22,6 +23,14 @@ pub enum FrameKey {
         generation: u64,
         series: usize,
         slice: usize,
+    },
+    /// Measurement fixed on one MPR plane at one integer layer. Separate from
+    /// `Series` so equal slice/plane indices never collide.
+    Mpr {
+        generation: u64,
+        series: usize,
+        plane: PlaneKind,
+        index: usize,
     },
 }
 

@@ -467,6 +467,13 @@ impl VolumeGeometry {
         }
     }
 
+    /// Volume axis whose index selects the slice of an orthogonal section.
+    /// Axial sections are indexed along z; sagittal/coronal use the layout's
+    /// fixed axis (x/y, possibly swapped for permuted IOP).
+    pub fn plane_fixed_axis(&self, kind: PlaneKind) -> usize {
+        self.layout(kind).fixed_axis
+    }
+
     pub fn plane_geometry(&self, kind: PlaneKind, index: usize) -> Option<PlaneGeometry> {
         if index >= self.plane_dimension(kind) {
             return None;

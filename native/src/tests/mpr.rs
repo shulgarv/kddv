@@ -1,0 +1,717 @@
+//! MPR projection, navigation, cancellation and measurement tests for the
+//! binary UI; pure geometry/loading has its own library tests.
+
+use super::common::*;
+use crate::*;
+use kddv_native::cancel::CancelFlag;
+use kddv_native::mpr::{MprVolume, PlaneKind, VolumeGeometry};
+use kddv_native::mpr_load::{FrameReader, MprLoader};
+use kddv_native::mpr_view::MprProjection;
+use kddv_native::series::{Catalog, FrameRef, Series};
+use kddv_native::source::FrameSource;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone)]
+struct Synthetic {
+    dimensions: [usize; 3],
+    spacing: [f64; 3],
+    orientation: [f64; 6],
+}
+
+impl Synthetic {
+    fn standard(dimensions: [usize; 3], spacing: [f64; 3]) -> Self {
+        Self {
+            dimensions,
+            spacing,
+            orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        }
+    }
+
+    fn hu(&self, index: [usize; 3]) -> f64 {
+        1000.0 + 100.0 * index[2] as f64 + 10.0 * index[1] as f64 + index[0] as f64 + 0.5
+    }
+
+    fn columns(&self) -> usize {
+        self.dimensions[0]
+    }
+
+    fn rows(&self) -> usize {
+        self.dimensions[1]
+    }
+
+    fn slices(&self) -> usize {
+        self.dimensions[2]
+    }
+
+    fn frames(&self, reverse_instance: bool) -> Vec<FrameRef> {
+        let normal = kddv_native::series::normal_from_orientation(self.orientation)
+            .expect("valid orientation");
+        (0..self.slices())
+            .map(|z| {
+                let position = [
+                    normal[0] * z as f64 * self.spacing[2],
+                    normal[1] * z as f64 * self.spacing[2],
+                    normal[2] * z as f64 * self.spacing[2],
+                ];
+                let instance = if reverse_instance {
+                    (self.slices() - z) as i64
+                } else {
+                    z as i64 + 1
+                };
+                self.frame_with_position(z, instance, position)
+            })
+            .collect()
+    }
+
+    fn frame_with_position(&self, z: usize, instance: i64, position: [f64; 3]) -> FrameRef {
+        FrameRef {
+            path: PathBuf::from(format!("f{z}.dcm")),
+            source: FrameSource::File(PathBuf::from(format!("f{z}.dcm"))),
+            sop_instance_uid: format!("sop.{z}"),
+            instance_number: Some(instance),
+            projection_mm: z as f64 * self.spacing[2],
+            position,
+            orientation: self.orientation,
+            pixel_spacing: [self.spacing[1], self.spacing[0]],
+            rows: self.rows(),
+            columns: self.columns(),
+        }
+    }
+
+    fn series(&self, reverse_instance: bool) -> Series {
+        Series {
+            study_instance_uid: "study".into(),
+            series_instance_uid: "series".into(),
+            series_number: Some(1),
+            frames: self.frames(reverse_instance),
+        }
+    }
+
+    fn slice_hu(&self, z: usize) -> Vec<f64> {
+        let mut hu = Vec::with_capacity(self.columns() * self.rows());
+        for y in 0..self.rows() {
+            for x in 0..self.columns() {
+                hu.push(self.hu([x, y, z]));
+            }
+        }
+        hu
+    }
+
+    fn image(&self, z: usize, instance: i64) -> frame::Image {
+        frame::Image::new(
+            self.columns(),
+            self.rows(),
+            [self.spacing[1], self.spacing[0]],
+            self.slice_hu(z),
+        )
+        .expect("valid image")
+        .with_instance_number(Some(instance))
+    }
+
+    fn reader(&self) -> FrameReader {
+        let synthetic = self.clone();
+        Arc::new(move |frame: &FrameRef, _cancel: &CancelFlag| {
+            let z = frame
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.strip_prefix('f'))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let instance = frame.instance_number.unwrap_or(z as i64 + 1);
+            Ok(synthetic.image(z, instance))
+        })
+    }
+
+    #[allow(dead_code)]
+    fn volume(&self, series: &Series) -> MprVolume {
+        let geometry = VolumeGeometry::from_series(series).expect("geometry");
+        let mut hu = Vec::with_capacity(self.columns() * self.rows() * self.slices());
+        for z in 0..self.slices() {
+            hu.extend(self.slice_hu(z));
+        }
+        MprVolume::new(geometry, hu).expect("volume")
+    }
+}
+
+fn app_with_mpr_loader(
+    ctx: &egui::Context,
+    synthetic: &Synthetic,
+    reverse_instance: bool,
+    shown_slice: usize,
+    loader: MprLoader,
+) -> KddvApp {
+    let series = synthetic.series(reverse_instance);
+    let mut app = directory_app_with_series(&[0]);
+    app.mpr_loader = Some(loader);
+    let catalog = Catalog {
+        series: vec![series],
+        skipped: 0,
+    };
+    let mut session = kddv_native::session::Session::new(catalog);
+    let req = session.sync().expect("initial request");
+    let img0 = synthetic.image(
+        0,
+        if reverse_instance {
+            synthetic.slices() as i64
+        } else {
+            1
+        },
+    );
+    assert!(matches!(
+        session.handle_response(
+            DecodeResponse {
+                generation: 0,
+                id: req.id,
+                result: Ok(img0),
+            },
+            8192,
+        ),
+        ResponseOutcome::Shown { .. }
+    ));
+    if shown_slice != 0 {
+        assert!(session.navigate_slice(shown_slice as i32));
+        let req = session.sync().expect("next request");
+        let instance = if reverse_instance {
+            (synthetic.slices() - shown_slice) as i64
+        } else {
+            shown_slice as i64 + 1
+        };
+        assert!(matches!(
+            session.handle_response(
+                DecodeResponse {
+                    generation: 0,
+                    id: req.id,
+                    result: Ok(synthetic.image(shown_slice, instance)),
+                },
+                8192,
+            ),
+            ResponseOutcome::Shown { .. }
+        ));
+    }
+    let shown_instance = if reverse_instance {
+        (synthetic.slices() - shown_slice) as i64
+    } else {
+        shown_slice as i64 + 1
+    };
+    let frame = FrameState::from_image_with_window(
+        synthetic.image(shown_slice, shown_instance),
+        WindowSlot::default(),
+        default_window_values(WindowSlot::default()),
+    );
+    let width = frame.image().display_width();
+    let height = frame.image().display_height();
+    let texture = ctx.load_texture(
+        "mpr-test-shown",
+        gray_image(&frame),
+        egui::TextureOptions::LINEAR,
+    );
+    app.state = ViewState::Directory(DirectoryView {
+        session,
+        shown: Some(LoadedView { frame, texture }),
+        skipped: 0,
+    });
+    app.view_geometry = Some(ViewGeometry {
+        area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),
+        image_width: width,
+        image_height: height,
+    });
+    app.camera.reset_fit(width, height);
+    app.camera_key = Some(CameraKey::Series {
+        generation: 0,
+        series: 0,
+    });
+    app
+}
+
+fn wait_for_mpr(app: &mut KddvApp, ctx: &egui::Context) -> bool {
+    for step in 0..600 {
+        app.poll_mpr(ctx, ms(100 + step));
+        if app.mpr.is_some() || app.mpr_pending.is_none() {
+            return app.mpr.is_some();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+fn press_tab(app: &mut KddvApp, ctx: &egui::Context, at: u64) {
+    app.process_early_input(&[press(egui::Key::Tab, Some(egui::Key::Tab))], ms(at), ctx);
+}
+
+fn enter_mpr(app: &mut KddvApp, ctx: &egui::Context) {
+    press_tab(app, ctx, 0);
+    assert!(wait_for_mpr(app, ctx), "MPR should become ready");
+}
+
+#[test]
+fn n10a_tab_enters_sagittal_from_visible_center_and_cycles_with_cameras() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([8, 6, 5], [0.6, 0.8, 1.25]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader_reads = Arc::clone(&reads);
+    let base_reader = synthetic.reader();
+    let reader: FrameReader = Arc::new(move |frame, cancel| {
+        reader_reads.fetch_add(1, Ordering::SeqCst);
+        base_reader(frame, cancel)
+    });
+    let loader = MprLoader::spawn_with_reader("kddv-test-n10a-center", || {}, reader).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 2, loader);
+    // Shift the camera and place the pointer elsewhere: the entry point must
+    // come from the visible image centre on the shown slice, not the cursor.
+    assert!(app.zoom_camera(1, 4));
+    assert!(app.pan_camera(1, -1, 2));
+    app.last_pointer_pos = Some([777.0, 555.0]);
+    let geometry = app.view_geometry.unwrap();
+    let center = app
+        .visible_image_center_pixel([0.8, 0.6], geometry)
+        .expect("visible center");
+    let expected_voxel = [
+        center[0].round().clamp(0.0, 7.0) as usize,
+        center[1].round().clamp(0.0, 5.0) as usize,
+        2usize,
+    ];
+    press_tab(&mut app, &ctx, 0);
+    assert!(app.mpr_pending.is_some());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+    assert!(app.mpr.is_none());
+    assert!(wait_for_mpr(&mut app, &ctx));
+    assert_eq!(reads.load(Ordering::SeqCst), 5);
+    let mpr = app.mpr.as_ref().expect("mpr active");
+    assert_eq!(mpr.view.active_projection(), MprProjection::Sagittal);
+    assert_eq!(mpr.view.nearest_voxel(), expected_voxel);
+    let point = mpr.view.point_patient();
+    assert_eq!(
+        mpr.view.plane_index(MprProjection::Sagittal),
+        expected_voxel[0]
+    );
+    assert_eq!(
+        mpr.view.plane_index(MprProjection::Coronal),
+        expected_voxel[1]
+    );
+    assert_eq!(
+        mpr.view.plane_index(MprProjection::Axial),
+        expected_voxel[2]
+    );
+    // Sagittal plane: columns along patient +Y (0.8 mm), rows down patient -Z
+    // (1.25 mm), physical aspect preserved and source frame/Im unchanged.
+    let pane = mpr.active_pane().expect("active pane");
+    assert_eq!(pane.geometry.columns, 6);
+    assert_eq!(pane.geometry.rows, 5);
+    assert_eq!(pane.geometry.column_spacing_mm, 0.8);
+    assert_eq!(pane.geometry.row_spacing_mm, 1.25);
+    assert!(pane.geometry.orientation[1] > 0.99);
+    assert!(pane.geometry.orientation[5] < -0.99);
+    let image = pane.frame.image();
+    assert_eq!(image.pixel_spacing(), [1.25, 0.8]);
+    assert_eq!(image.columns(), 6);
+    assert_eq!(image.rows(), 5);
+    assert!((image.display_width() - 4.8).abs() < 1e-9);
+    assert!((image.display_height() - 6.25).abs() < 1e-9);
+    // HU comes from the shown plane voxels, not a rescaled/window copy.
+    assert_eq!(
+        *image.hu().first().unwrap(),
+        synthetic.hu([expected_voxel[0], 0, 4])
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some(
+            format!(
+                "Сагиттал {}/8 · Исх. срез 3/5 · Im 3",
+                expected_voxel[0] + 1
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        app.current_frame_key(),
+        Some(FrameKey::Mpr {
+            generation: 0,
+            series: 0,
+            plane: PlaneKind::Sagittal,
+            index: expected_voxel[0],
+        })
+    );
+    let meta = app.current_image_meta().unwrap();
+    assert_eq!(meta.1, [1.25, 0.8]);
+    assert_eq!((meta.2, meta.3), (6, 5));
+    if let ViewState::Directory(directory) = &app.state {
+        assert_eq!(
+            directory.session.requested_position().slice,
+            expected_voxel[2]
+        );
+        assert_eq!(
+            directory.session.shown().unwrap().position.slice,
+            expected_voxel[2]
+        );
+    }
+    assert_eq!(app.mpr_notice, None);
+
+    // Separate per-projection cameras and no extra reads on Tab cycles.
+    assert!(app.zoom_camera(1, 3));
+    let sagittal_camera = app.camera;
+    press_tab(&mut app, &ctx, 1);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    assert_ne!(app.camera, sagittal_camera);
+    assert!(app.zoom_camera(-1, 2));
+    let coronal_camera = app.camera;
+    press_tab(&mut app, &ctx, 2);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    let axial_camera = app.camera;
+    press_tab(&mut app, &ctx, 3);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert_eq!(app.camera, sagittal_camera);
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    press_tab(&mut app, &ctx, 4);
+    assert_eq!(app.camera, coronal_camera);
+    press_tab(&mut app, &ctx, 5);
+    assert_eq!(app.camera, axial_camera);
+    assert_eq!(reads.load(Ordering::SeqCst), 5);
+    assert!(app.mpr_pending.is_none());
+}
+
+#[test]
+fn n10a_axial_navigation_updates_source_im_session_and_returns_same_frame() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([5, 4, 4], [0.6, 0.8, 1.25]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let rr = Arc::clone(&reads);
+    let base = synthetic.reader();
+    let reader: FrameReader = Arc::new(move |frame, cancel| {
+        rr.fetch_add(1, Ordering::SeqCst);
+        base(frame, cancel)
+    });
+    let loader = MprLoader::spawn_with_reader("kddv-test-n10a-scroll", || {}, reader).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, true, 0, loader);
+    // Reverse instance numbers: source frame 0 is Im 4, last is Im 1.
+    enter_mpr(&mut app, &ctx);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Сагиттал 3/5 · Исх. срез 1/4 · Im 4")
+    );
+    let initial = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    // Tab from sagittal -> coronal -> axial.
+    press_tab(&mut app, &ctx, 1);
+    press_tab(&mut app, &ctx, 2);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 1/4 · Исх. срез 1/4 · Im 4")
+    );
+    // K / arrow / wheel / pointer drag advance along the plane normal, keeping
+    // x/y voxel coordinates and updating Session + Im together.
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(3), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(4), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.nearest_voxel(),
+        [initial[0], initial[1], 1]
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 3")
+    );
+    if let ViewState::Directory(directory) = &app.state {
+        assert_eq!(directory.session.requested_position().slice, 1);
+        assert_eq!(directory.session.shown().unwrap().position.slice, 1);
+    }
+    // Return to sagittal then axial without moving the point: same frame.
+    press_tab(&mut app, &ctx, 5);
+    press_tab(&mut app, &ctx, 6);
+    press_tab(&mut app, &ctx, 7);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    assert_eq!(app.mpr.as_ref().unwrap().view.active_plane_index(), 1);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 3")
+    );
+    // Next step starts from this frame, not the old slice 0.
+    app.process_early_input(
+        &[press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown))],
+        ms(8),
+        &ctx,
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.nearest_voxel(),
+        [initial[0], initial[1], 2]
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 3/4 · Исх. срез 3/4 · Im 2")
+    );
+    // Wheel moves to the last slice, and the boundary stops.
+    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(9), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.nearest_voxel(),
+        [initial[0], initial[1], 3]
+    );
+    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(10), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.nearest_voxel(),
+        [initial[0], initial[1], 3]
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 4/4 · Исх. срез 4/4 · Im 1")
+    );
+    // Pointer drag and gg/Shift+G navigate the active plane as well.
+    let geometry = app.view_geometry.unwrap();
+    let start = geometry.area.min + egui::vec2(300.0, 300.0);
+    let threshold = slice_drag_threshold(geometry.area.height() as f64, 4) as f32;
+    let end = start + egui::vec2(0.0, threshold + 2.0);
+    app.process_pointer_events(
+        &[
+            pointer_button(start, egui::PointerButton::Primary, true),
+            pointer_moved(start),
+            pointer_moved(
+                end - egui::vec2(0.0, threshold + 2.0) + egui::vec2(0.0, threshold + 2.0),
+            ),
+        ],
+        ms(11),
+    );
+    // Drag upward from the last slice cannot move, then jump to first with gg.
+    app.process_pointer_events(
+        &[pointer_button(end, egui::PointerButton::Primary, false)],
+        ms(12),
+    );
+    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(20), &ctx);
+    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(30), &ctx);
+    let first = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    assert_eq!(first, [initial[0], initial[1], 0]);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 1/4 · Исх. срез 1/4 · Im 4")
+    );
+    let shift_g = key_event(
+        egui::Key::G,
+        Some(egui::Key::G),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_g], ms(40), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.nearest_voxel(),
+        [initial[0], initial[1], 3]
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn n10a_unavailable_cancel_repeated_tab_and_retry_after_error() {
+    let ctx = egui::Context::default();
+    // Synthetic and single-file/frames are not volumes; 2D stays visible.
+    let mut app = directory_app_with_series(&[1]);
+    app.state = ViewState::Synthetic(LoadedView {
+        frame: FrameState::new(),
+        texture: ctx.load_texture(
+            "mpr-unavailable",
+            gray_image(&FrameState::new()),
+            egui::TextureOptions::LINEAR,
+        ),
+    });
+    app.camera.reset_fit(
+        FrameState::new().image().display_width(),
+        FrameState::new().image().display_height(),
+    );
+    press_tab(&mut app, &ctx, 0);
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(matches!(app.state, ViewState::Synthetic(_)));
+    assert!(app
+        .mpr_notice
+        .as_deref()
+        .is_some_and(|text| text.contains("MPR недоступна")));
+
+    // One-slice directory: loader reports geometry refusal without replacing
+    // the shown 2D frame.
+    let single = Synthetic::standard([4, 4, 1], [1.0, 1.0, 1.0]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n10a-single", || {}, single.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &single, false, 0, loader);
+    press_tab(&mut app, &ctx, 1);
+    assert!(!wait_for_mpr(&mut app, &ctx));
+    assert!(app.mpr.is_none());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+    assert!(app
+        .mpr_notice
+        .as_deref()
+        .is_some_and(|text| text.contains("MPR недоступна")));
+
+    // Repeated Tab while preparation is blocked does not submit another load;
+    // Esc cancels it and keeps 2D.
+    struct Gate {
+        started: (std::sync::Mutex<bool>, std::sync::Condvar),
+        release: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+    let gate = Arc::new(Gate {
+        started: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        release: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let gate_reader = Arc::clone(&gate);
+    let synthetic = Synthetic::standard([4, 4, 3], [1.0, 1.0, 1.0]);
+    let base = synthetic.reader();
+    let failed_first = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::clone(&failed_first);
+    let reader: FrameReader = Arc::new(move |frame, cancel| {
+        {
+            let mut started = gate_reader.started.0.lock().unwrap();
+            *started = true;
+            gate_reader.started.1.notify_all();
+        }
+        let mut release = gate_reader.release.0.lock().unwrap();
+        while !*release && !cancel.is_cancelled() {
+            release = gate_reader.release.1.wait(release).unwrap();
+        }
+        drop(release);
+        if cancel.is_cancelled() {
+            return Err(LoadError::Io);
+        }
+        if failed.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(LoadError::Corrupt);
+        }
+        base(frame, cancel)
+    });
+    let loader = MprLoader::spawn_with_reader("kddv-test-n10a-cancel", || {}, reader).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 1, loader);
+    press_tab(&mut app, &ctx, 10);
+    let pending_id = app.mpr_pending.unwrap().request_id;
+    for _ in 0..200 {
+        if *gate.started.0.lock().unwrap() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press_tab(&mut app, &ctx, 11);
+    press_tab(&mut app, &ctx, 12);
+    assert_eq!(app.mpr_pending.unwrap().request_id, pending_id);
+    // Esc cancels preparation, no result is published after releasing A.
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+    let early = app.process_early_input(&esc, ms(13), &ctx);
+    assert!(early.blocking);
+    assert!(!early.close_window);
+    assert!(app.mpr_pending.is_none());
+    *gate.release.0.lock().unwrap() = true;
+    gate.release.1.notify_all();
+    std::thread::sleep(Duration::from_millis(30));
+    app.poll_mpr(&ctx, ms(200));
+    assert!(app.mpr.is_none());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+
+    // Retry after a preparation error works without restarting: first attempt
+    // publishes an error notice, second builds the volume.
+    press_tab(&mut app, &ctx, 14);
+    assert!(!wait_for_mpr(&mut app, &ctx));
+    assert!(app.mpr.is_none());
+    assert!(app
+        .mpr_notice
+        .as_deref()
+        .is_some_and(|text| text.contains("MPR недоступна")));
+    press_tab(&mut app, &ctx, 15);
+    assert!(wait_for_mpr(&mut app, &ctx));
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+}
+
+#[test]
+fn n10a_measurements_are_per_projection_frame_and_transitions_cancel_draft() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([5, 5, 4], [0.6, 0.8, 1.25]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n10a-measure", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 1, loader);
+    enter_mpr(&mut app, &ctx);
+    // Sagittal shown: physical steps are row=1.25 mm, column=0.8 mm.
+    let meta = app.current_image_meta().unwrap();
+    assert_eq!(meta.1, [1.25, 0.8]);
+    let sagittal_key = app.current_frame_key().unwrap();
+    assert_eq!(
+        sagittal_key,
+        FrameKey::Mpr {
+            generation: 0,
+            series: 0,
+            plane: PlaneKind::Sagittal,
+            index: meta_key_index(&app),
+        }
+    );
+    // Start an ellipse and check HU/statistics come from this plane.
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(1), &ctx);
+    let ellipse = active_ellipse(&app);
+    let image = app.current_image_ref().unwrap().clone();
+    let expected_stats = measure::ellipse_stats(&image, &ellipse);
+    let overlay = app.prepare_tool_overlay();
+    assert_eq!(
+        overlay.draft.as_ref().unwrap().ellipse_stats,
+        Some(expected_stats)
+    );
+    // Transition cancels the draft/input capture but keeps fixed data.
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(2),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(3), &ctx);
+    assert!(app.active_tool.is_some());
+    press_tab(&mut app, &ctx, 4);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    assert!(app.active_tool.is_none());
+    assert!(app.pointer_gesture.is_none());
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+    let coronal_key = app.current_frame_key().unwrap();
+    assert_ne!(coronal_key, sagittal_key);
+    assert!(matches!(
+        coronal_key,
+        FrameKey::Mpr {
+            plane: PlaneKind::Coronal,
+            ..
+        }
+    ));
+    assert!(app.measurements.get(coronal_key).is_empty());
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+    // Axial and back to sagittal: the fixed measurement is visible on its
+    // own plane/frame again.
+    press_tab(&mut app, &ctx, 5);
+    press_tab(&mut app, &ctx, 6);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert_eq!(app.current_frame_key(), Some(sagittal_key));
+    let overlay = app.prepare_tool_overlay();
+    assert_eq!(overlay.fixed.len(), 1);
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+    assert!(app.measurements.get(coronal_key).is_empty());
+    // Same integer index on another projection has a distinct cache key.
+    let key_coronal = FrameKey::Mpr {
+        generation: 0,
+        series: 0,
+        plane: PlaneKind::Coronal,
+        index: 0,
+    };
+    assert_ne!(sagittal_key, key_coronal);
+}
+
+fn meta_key_index(app: &KddvApp) -> usize {
+    app.mpr.as_ref().unwrap().view.active_plane_index()
+}

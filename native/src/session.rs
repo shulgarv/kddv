@@ -196,6 +196,33 @@ impl Session {
         true
     }
 
+    /// Align the requested and logically shown source slice with the MPR
+    /// common point without decoding. Any outstanding decode becomes stale so
+    /// a late 2D response cannot move the shown position backwards.
+    pub fn align_shown_source_slice(&mut self, slice: usize) -> bool {
+        let current = self.requested;
+        let Some(series) = self.catalog.series.get(current.series) else {
+            return false;
+        };
+        let Some(frame) = series.frames.get(slice) else {
+            return false;
+        };
+        let changed = self.requested.slice != slice
+            || self.shown.as_ref().is_some_and(|shown| {
+                shown.position.slice != slice || shown.sop_instance_uid != frame.sop_instance_uid
+            });
+        self.outstanding = None;
+        self.error = None;
+        self.requested.slice = slice;
+        if let Some(shown) = &mut self.shown {
+            if shown.position.series == current.series {
+                shown.position.slice = slice;
+                shown.sop_instance_uid = frame.sop_instance_uid.clone();
+            }
+        }
+        changed
+    }
+
     /// Switch to the next/previous series starting at its first slice.
     pub fn navigate_series(&mut self, delta: i32) -> bool {
         if delta == 0 || self.catalog.series.is_empty() {

@@ -16,6 +16,8 @@ use kddv_native::measure::{
     CrossRulerMeasurement, EllipseMeasurement, EllipseStats, FrameKey, LineDraft, LineMeasurement,
     Measurement, MeasurementStore, CROSS_MIN_LABEL_GAP_POINTS, CROSS_MIN_TICK_GAP_POINTS,
 };
+use kddv_native::mpr_load::{MprLoader, MprSeriesKey};
+use kddv_native::mpr_view::{MprProjection, MprView};
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
@@ -25,6 +27,9 @@ use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 
 mod measure_ui;
 use measure_ui::*;
+
+mod mpr_ui;
+use mpr_ui::*;
 
 mod settings_ui;
 use settings_ui::*;
@@ -639,6 +644,10 @@ struct KddvApp {
     settings_path: Option<PathBuf>,
     windows_modal: Option<WindowsDialog>,
     windows_path: Option<PathBuf>,
+    mpr_loader: Option<MprLoader>,
+    mpr_pending: Option<MprPending>,
+    mpr: Option<MprUi>,
+    mpr_notice: Option<String>,
 }
 
 impl KddvApp {
@@ -660,6 +669,11 @@ impl KddvApp {
         let list_pool = ListPool::spawn(list_wake);
         let open_pool = OpenPool::spawn(open_wake);
         let decode_worker = DecodeWorker::spawn(cc.egui_ctx.clone());
+        let mpr_wake = {
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        };
+        let mpr_loader = MprLoader::spawn(mpr_wake);
         let (start_dir, fallback) = picker::start_directories();
         let settings_path = settings::config_file_path();
         let viewer_settings = settings_path
@@ -710,6 +724,10 @@ impl KddvApp {
             settings_path,
             windows_modal: None,
             windows_path,
+            mpr_loader,
+            mpr_pending: None,
+            mpr: None,
+            mpr_notice: None,
         };
 
         match startup {
@@ -800,6 +818,9 @@ impl KddvApp {
     }
 
     fn has_viewer_image(&self) -> bool {
+        if self.mpr.is_some() {
+            return true;
+        }
         match &self.state {
             ViewState::Synthetic(_) | ViewState::Image(_) => true,
             ViewState::Directory(directory) => directory.shown.is_some(),
@@ -808,6 +829,9 @@ impl KddvApp {
     }
 
     fn current_frame_key(&self) -> Option<FrameKey> {
+        if let Some(key) = self.mpr_frame_key() {
+            return Some(key);
+        }
         match &self.state {
             ViewState::Synthetic(_) => Some(FrameKey::Synthetic),
             ViewState::Image(_) => Some(FrameKey::File(self.generation)),
@@ -823,6 +847,9 @@ impl KddvApp {
     }
 
     fn current_image_meta(&self) -> Option<(FrameKey, [f64; 2], usize, usize)> {
+        if let Some(meta) = self.mpr_image_meta() {
+            return Some(meta);
+        }
         let key = self.current_frame_key()?;
         let image = match &self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => view.frame.image(),
@@ -894,6 +921,9 @@ impl KddvApp {
     }
 
     fn current_info_prefix(&self) -> Option<String> {
+        if let Some(info) = self.mpr_info_prefix() {
+            return Some(info);
+        }
         match &self.state {
             ViewState::Synthetic(_) => Some("SYNTHETIC".to_string()),
             ViewState::Image(view) => Some(single_file_info_prefix(view.frame.image())),
@@ -913,6 +943,9 @@ impl KddvApp {
     }
 
     fn current_image_ref(&self) -> Option<&kddv_native::frame::Image> {
+        if let Some(image) = self.mpr_image_ref() {
+            return Some(image);
+        }
         match &self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => Some(view.frame.image()),
             ViewState::Directory(directory) => {
@@ -1099,6 +1132,9 @@ impl KddvApp {
 
     fn apply_window_to_views(&mut self, slot: WindowSlot, values: WindowValues) -> bool {
         let mut changed = false;
+        if let Some(mpr) = &mut self.mpr {
+            changed |= mpr.apply_window(slot, values);
+        }
         match &mut self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => {
                 if view.frame.set_preset(slot, values) {
@@ -1358,6 +1394,14 @@ impl KddvApp {
         }
 
         if escape {
+            if self.cancel_mpr_preparation() {
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
             if self.active_tool.is_some() {
                 // First Esc cancels the temporary measurement and never also
                 // closes the application.
@@ -1404,6 +1448,7 @@ impl KddvApp {
                     )) {
                         self.show_info = !self.show_info;
                     }
+                    self.handle_mpr_shortcuts(events);
                     // Pointer and held-W state are processed before key/wheel
                     // gestures so the same frame cannot both start a mouse
                     // gesture and correct W/C, or scroll with the wheel while
@@ -1432,6 +1477,9 @@ impl KddvApp {
                     if changed && matches!(self.state, ViewState::Directory(_)) {
                         self.sync_directory_now(now, owner);
                     }
+                    if self.mpr.is_some() {
+                        self.sync_mpr_frames();
+                    }
                 }
             }
         }
@@ -1440,6 +1488,7 @@ impl KddvApp {
 
     fn return_to_picker(&mut self, ctx: &egui::Context) {
         let now = self.animation_clock.elapsed();
+        self.reset_mpr();
         self.reset_scroll_abort(now);
         self.measurements.clear();
         self.ellipse_cache.clear();
@@ -1462,6 +1511,7 @@ impl KddvApp {
 
     fn open_study(&mut self, path: PathBuf) {
         let now = self.animation_clock.elapsed();
+        self.reset_mpr();
         self.reset_scroll_abort(now);
         self.measurements.clear();
         self.ellipse_cache.clear();
@@ -1568,6 +1618,13 @@ impl KddvApp {
     /// series matches the shown one: an unfinished series switch must not
     /// start a drag against the old series still on screen.
     fn slice_drag_context(&self) -> Option<(usize, usize)> {
+        if let Some(mpr) = &self.mpr {
+            let projection = mpr.view.active_projection();
+            return Some((
+                mpr.view.plane_dimension(projection),
+                mpr.view.active_plane_index(),
+            ));
+        }
         let ViewState::Directory(directory) = &self.state else {
             return None;
         };
@@ -1605,6 +1662,47 @@ impl KddvApp {
             self.pointer_gesture = None;
             return false;
         };
+        if self.mpr.is_some() {
+            let mut steps = 0;
+            let at_first = current_slice == 0;
+            let at_last = current_slice + 1 >= slice_count;
+            let mut new_remainder = if !dy.is_finite() || slice_count <= 1 {
+                0.0
+            } else if (at_last && dy > 0.0) || (at_first && dy < 0.0) {
+                0.0
+            } else {
+                let threshold =
+                    slice_drag_threshold(f64::from(geometry.area.height()), slice_count);
+                let (computed, rest) = accumulate_slice_drag(remainder, dy, threshold);
+                steps = computed;
+                rest
+            };
+            let mut changed = false;
+            if steps != 0 {
+                let before = current_slice as i64;
+                self.mpr_scroll(steps, 1);
+                let after = self
+                    .mpr
+                    .as_ref()
+                    .map_or(before, |mpr| mpr.view.active_plane_index() as i64);
+                let moved = after - before;
+                if moved == 0 {
+                    new_remainder = 0.0;
+                } else {
+                    changed = true;
+                    let at_last_after = after + 1 >= slice_count as i64;
+                    let at_first_after = after == 0;
+                    if moved != i64::from(steps) || at_last_after || at_first_after {
+                        new_remainder = 0.0;
+                    }
+                }
+            }
+            self.pointer_gesture = Some(PointerGesture::Scroll {
+                last_y: pointer_y,
+                remainder: new_remainder,
+            });
+            return changed;
+        }
         let mut steps = 0;
         let at_first = current_slice == 0;
         let at_last = current_slice + 1 >= slice_count;
@@ -1762,7 +1860,17 @@ impl KddvApp {
                     if let Some(step) = step {
                         match step.action {
                             GestureAction::Slice(direction) => {
-                                if directory_view {
+                                if self.mpr.is_some() {
+                                    if self.mpr_scroll(direction, step.steps) {
+                                        changed = true;
+                                    } else if self.gestures.is_active() {
+                                        let was = self.gestures.is_slice_active();
+                                        self.gestures.clear_active();
+                                        if was {
+                                            self.scroll_trace.end_hold(now, true);
+                                        }
+                                    }
+                                } else if directory_view {
                                     let cross_tool = self
                                         .active_tool
                                         .is_some_and(|tool| tool.kind == ToolKind::CrossRuler);
@@ -1842,6 +1950,7 @@ impl KddvApp {
                     if self.navigate_series_requested(delta) {
                         changed = true;
                         owner = None;
+                        self.reset_mpr();
                         let was_slice = self.gestures.is_slice_active();
                         self.reset_gestures();
                         if was_slice {
@@ -1855,7 +1964,11 @@ impl KddvApp {
                         // While physical W is held the mouse belongs to W/C.
                         continue;
                     }
-                    if self.navigate_slice_requested(delta) != 0 {
+                    if self.mpr.is_some() {
+                        if self.mpr_scroll(delta, 1) {
+                            changed = true;
+                        }
+                    } else if self.navigate_slice_requested(delta) != 0 {
                         if self.active_tool.is_some() {
                             self.reset_gestures();
                         }
@@ -1902,6 +2015,39 @@ impl KddvApp {
                         || !matches!(self.state, ViewState::Directory(_))
                     {
                         self.gg_prefix = None;
+                        continue;
+                    }
+                    if self.mpr.is_some() {
+                        let was_slice = self.gestures.is_slice_active();
+                        self.gestures.cancel_holds();
+                        self.pointer_gesture = None;
+                        self.last_middle_click = None;
+                        if was_slice {
+                            self.scroll_trace.end_hold(now, true);
+                        }
+                        if shift {
+                            self.gg_prefix = None;
+                            if self.mpr_jump_boundary(true) {
+                                changed = true;
+                                owner = None;
+                            }
+                            continue;
+                        }
+                        if let Some(start) = self.gg_prefix {
+                            if now.checked_sub(start).is_some_and(|elapsed| {
+                                elapsed <= Duration::from_millis(GG_PAIR_WINDOW_MS)
+                            }) {
+                                self.gg_prefix = None;
+                                if self.mpr_jump_boundary(false) {
+                                    changed = true;
+                                    owner = None;
+                                }
+                            } else {
+                                self.gg_prefix = Some(now);
+                            }
+                        } else {
+                            self.gg_prefix = Some(now);
+                        }
                         continue;
                     }
                     if shift {
@@ -2276,9 +2422,13 @@ impl KddvApp {
         };
         match action {
             GestureAction::Slice(_) => {
-                let (is_directory, ready) = match &self.state {
-                    ViewState::Directory(directory) => (true, !directory.session.is_loading()),
-                    _ => (false, false),
+                let (is_directory, ready) = if self.mpr.is_some() {
+                    (true, true)
+                } else {
+                    match &self.state {
+                        ViewState::Directory(directory) => (true, !directory.session.is_loading()),
+                        _ => (false, false),
+                    }
                 };
                 if !is_directory {
                     let was_slice = self.gestures.is_slice_active();
@@ -2310,6 +2460,17 @@ impl KddvApp {
         };
         match step.action {
             GestureAction::Slice(direction) => {
+                if self.mpr.is_some() {
+                    if !self.mpr_scroll(direction, step.steps) {
+                        let was_slice = self.gestures.is_slice_active();
+                        self.gestures.clear_active();
+                        if was_slice {
+                            self.scroll_trace.end_hold(now, true);
+                        }
+                        return None;
+                    }
+                    return self.gestures.next_due().map(|due| due.saturating_sub(now));
+                }
                 let cross_tool = self
                     .active_tool
                     .is_some_and(|tool| tool.kind == ToolKind::CrossRuler);
@@ -2398,6 +2559,7 @@ impl KddvApp {
         let max_side = ctx.input(|input| input.max_texture_side);
         // A new study starts with the active slot's preset, never with a
         // manual window left from the previous study.
+        self.reset_mpr();
         self.measurements.clear();
         self.active_tool = None;
         self.tool_drag = None;
@@ -2557,7 +2719,9 @@ impl KddvApp {
                     generation: self.generation,
                     series: position.series,
                 };
-                self.begin_camera_for_frame(key, image.display_width(), image.display_height());
+                if self.mpr.is_none() {
+                    self.begin_camera_for_frame(key, image.display_width(), image.display_height());
+                }
                 let frame = FrameState::from_image_with_window(image, slot, values);
                 let colors = gray_image(&frame);
                 if let ViewState::Directory(directory) = &mut self.state {
@@ -2606,9 +2770,27 @@ fn draw_image(
     show_zoom_frame: bool,
     overlay: &ToolOverlay,
 ) -> ImageDraw {
+    draw_frame_image(
+        ui,
+        &view.frame,
+        Some(view.texture.id()),
+        camera,
+        show_zoom_frame,
+        overlay,
+    )
+}
+
+fn draw_frame_image(
+    ui: &mut egui::Ui,
+    frame_state: &FrameState,
+    texture: Option<egui::TextureId>,
+    camera: &Camera,
+    show_zoom_frame: bool,
+    overlay: &ToolOverlay,
+) -> ImageDraw {
     let available = ui.available_size();
     let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-    let image = view.frame.image();
+    let image = frame_state.image();
     let width = image.display_width();
     let height = image.display_height();
     if !width.is_finite()
@@ -2657,13 +2839,15 @@ fn draw_image(
     }
     let draw_rect = egui::Rect::from_min_max(min, max);
     let clip = area.intersect(ui.clip_rect());
-    if clip.width() > 0.0 && clip.height() > 0.0 {
-        ui.painter().with_clip_rect(clip).image(
-            view.texture.id(),
-            draw_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
+    if let Some(texture) = texture {
+        if clip.width() > 0.0 && clip.height() > 0.0 {
+            ui.painter().with_clip_rect(clip).image(
+                texture,
+                draw_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
     }
     let image_clip = area.intersect(ui.clip_rect()).intersect(draw_rect);
     if image_clip.width() > 0.0 && image_clip.height() > 0.0 {
@@ -3374,7 +3558,16 @@ fn directory_info_prefix(
 }
 
 fn draw_info(ui: &mut egui::Ui, view: &LoadedView, prefix: Option<&str>, window_display: &str) {
-    let image = view.frame.image();
+    draw_info_frame(ui, &view.frame, prefix, window_display);
+}
+
+fn draw_info_frame(
+    ui: &mut egui::Ui,
+    frame: &FrameState,
+    prefix: Option<&str>,
+    window_display: &str,
+) {
+    let image = frame.image();
     ui.horizontal_wrapped(|ui| {
         if let Some(prefix) = prefix {
             ui.label(prefix);
@@ -3840,6 +4033,9 @@ impl eframe::App for KddvApp {
         self.poll_list();
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
+        self.poll_mpr(&ctx, now);
+        self.sync_mpr_frames();
+        self.ensure_mpr_textures(&ctx);
         let scroll_repaint = if self.settings_modal.is_some()
             || self.help_modal.is_some()
             || self.windows_modal.is_some()
@@ -3849,9 +4045,16 @@ impl eframe::App for KddvApp {
             self.auto_scroll_step(now)
         };
 
+        if self.mpr.is_some() {
+            self.sync_mpr_frames();
+            self.ensure_mpr_textures(&ctx);
+        }
         let window_display = self.current_window_display();
         let overlay = self.prepare_tool_overlay();
         let info_prefix = self.current_info_prefix();
+        let mpr_progress_label = self.mpr_progress_label();
+        let mpr_notice = self.mpr_notice.clone();
+        let mpr_ref = self.mpr.as_ref();
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
         let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
@@ -3888,9 +4091,34 @@ impl eframe::App for KddvApp {
                     let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
                     showed_image = drawn.showed;
                     drawn_geometry = drawn.geometry;
+                    if let Some(notice) = &mpr_notice {
+                        if let Some(geometry) = drawn.geometry {
+                            ui.painter().text(
+                                geometry.area.min + egui::vec2(8.0, 8.0),
+                                egui::Align2::LEFT_TOP,
+                                notice,
+                                egui::FontId::proportional(12.0),
+                                SETTINGS_ERROR_COLOR,
+                            );
+                        }
+                    }
                 }
                 ViewState::Directory(directory) => {
-                    if let (Some(view), true) =
+                    if let Some(mpr) = mpr_ref {
+                        if let Some(pane) = mpr.active_pane() {
+                            if self.show_info {
+                                draw_info_frame(
+                                    ui,
+                                    &pane.frame,
+                                    info_prefix.as_deref(),
+                                    &window_display,
+                                );
+                            }
+                            let drawn = draw_mpr_pane(ui, mpr, &camera, show_zoom_frame, &overlay);
+                            showed_image = drawn.showed;
+                            drawn_geometry = drawn.geometry;
+                        }
+                    } else if let (Some(view), true) =
                         (&directory.shown, directory.session.shown().is_some())
                     {
                         if self.show_info {
@@ -3902,6 +4130,28 @@ impl eframe::App for KddvApp {
                         let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
                         showed_image = drawn.showed;
                         drawn_geometry = drawn.geometry;
+                        if let Some(label) = &mpr_progress_label {
+                            if let Some(geometry) = drawn.geometry {
+                                ui.painter().text(
+                                    geometry.area.min + egui::vec2(8.0, 8.0),
+                                    egui::Align2::LEFT_TOP,
+                                    label,
+                                    egui::FontId::proportional(12.0),
+                                    LOADER_PRIMARY,
+                                );
+                            }
+                        }
+                        if let Some(notice) = &mpr_notice {
+                            if let Some(geometry) = drawn.geometry {
+                                ui.painter().text(
+                                    geometry.area.min + egui::vec2(8.0, 26.0),
+                                    egui::Align2::LEFT_TOP,
+                                    notice,
+                                    egui::FontId::proportional(12.0),
+                                    SETTINGS_ERROR_COLOR,
+                                );
+                            }
+                        }
                     } else if let Some(message) = directory.session.error_message() {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("Ошибка").strong());

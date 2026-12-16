@@ -115,6 +115,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         keys: "2, затем Shift+. / Shift+,",
         keywords: "серия серии реконструкция реконструкции обе реконструкции общая папка следующая предыдущая с первого среза физические клавиши ю б shift+. shift+, series reconstruction одна серия",
     },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Проекция MPR: исходная, сагиттальная, корональная (Tab)",
+        keys: "Tab",
+        keywords: "mpr кт объём проекция аксиальная сагиттальная корональная срез tab переключить вид",
+    },
     // Масштаб и перемещение
     HelpEntry {
         section: SECTION_ZOOM,
@@ -569,6 +575,14 @@ mod tests {
         assert!(actions("F12")
             .iter()
             .any(|action| action.contains("показатели эллипса")));
+        for query in ["Tab", "MPR", "проекция", "сагиттальная"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Проекция MPR")),
+                "{query:?}"
+            );
+        }
         for query in ["цвета измерений", "цвет", "RGB", "оттенок"] {
             assert!(
                 actions(query)

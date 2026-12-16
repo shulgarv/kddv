@@ -8,4 +8,5 @@ mod info;
 mod input;
 mod loading;
 mod measurements;
+mod mpr;
 mod windows;

@@ -113,6 +113,10 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         settings_path: None,
         windows_modal: None,
         windows_path: None,
+        mpr_loader: kddv_native::mpr_load::MprLoader::spawn(|| {}),
+        mpr_pending: None,
+        mpr: None,
+        mpr_notice: None,
     }
 }
 
