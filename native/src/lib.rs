@@ -7,6 +7,7 @@ pub mod frame;
 pub mod gesture;
 pub mod help;
 pub mod loader;
+pub mod measure;
 pub mod open;
 pub mod picker;
 pub mod pool;

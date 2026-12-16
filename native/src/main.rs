@@ -10,6 +10,9 @@ use kddv_native::frame::{self, FrameState, WindowLevel, WindowLevels, WindowSlot
 use kddv_native::gesture::{GestureAction, GestureController, GestureInput, ViewerKey};
 use kddv_native::help;
 use kddv_native::loader::{self, LoadingVisual};
+use kddv_native::measure::{
+    self, FrameKey, LineDraft, LineMeasurement, Measurement, MeasurementStore,
+};
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
@@ -34,6 +37,13 @@ const WINDOW_WIDTH_ERROR: &str = "Ширина W: целое число 1-32000.
 const WINDOW_CENTER_ERROR: &str = "Центр C: целое число от -32000 до 32000.";
 // KDDV holds Z frame highlight: hsl(42 95% 60%) from app-config.js.
 const ZOOM_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(250, 192, 56);
+// Temporary measurement mode frame and overlay colours.
+const TOOL_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(190, 140, 255);
+const MEASURE_LINE_COLOR: egui::Color32 = egui::Color32::from_rgb(127, 215, 171);
+const MEASURE_FIXED_COLOR: egui::Color32 = egui::Color32::from_rgb(186, 224, 208);
+const MEASURE_ACTIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 228, 150);
+const MEASURE_MARKER_RADIUS: f32 = 4.0;
+const MEASURE_HIT_RADIUS: f32 = 10.0;
 const MIDDLE_DOUBLE_CLICK_MS: u64 = 300;
 const MIDDLE_CLICK_MAX_DIST: f32 = 6.0;
 /// Two physical G presses within this monotonic interval jump to the first
@@ -309,6 +319,7 @@ enum PointerGesture {
         last_y: f64,
         remainder: f64,
     },
+    ToolDrag,
 }
 
 /// Anchor of a manual W/C correction while physical W is held: the pointer
@@ -367,6 +378,34 @@ enum ViewState {
         message: &'static str,
         skipped: Option<usize>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolKind {
+    Ruler,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ToolDraft {
+    Ruler(LineDraft),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ActiveTool {
+    key: FrameKey,
+    kind: ToolKind,
+    draft: ToolDraft,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolCommand {
+    Ruler,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ToolOverlay {
+    fixed: Vec<Measurement>,
+    draft: Option<(ToolKind, ToolDraft)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -691,6 +730,8 @@ struct KddvApp {
     camera: Camera,
     camera_key: Option<CameraKey>,
     view_geometry: Option<ViewGeometry>,
+    measurements: MeasurementStore,
+    active_tool: Option<ActiveTool>,
     pointer_gesture: Option<PointerGesture>,
     last_middle_click: Option<MiddleClick>,
     gg_prefix: Option<Duration>,
@@ -757,6 +798,8 @@ impl KddvApp {
             camera: Camera::default(),
             camera_key: None,
             view_geometry: None,
+            measurements: MeasurementStore::default(),
+            active_tool: None,
             pointer_gesture: None,
             last_middle_click: None,
             gg_prefix: None,
@@ -836,6 +879,8 @@ impl KddvApp {
 
     fn reset_gestures(&mut self) {
         self.gestures.reset();
+        self.gestures.set_tool_mode(false);
+        self.active_tool = None;
         self.pointer_gesture = None;
         self.last_middle_click = None;
         self.gg_prefix = None;
@@ -856,6 +901,300 @@ impl KddvApp {
             ViewState::Synthetic(_) | ViewState::Image(_) => true,
             ViewState::Directory(directory) => directory.shown.is_some(),
             ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => false,
+        }
+    }
+
+    fn current_frame_key(&self) -> Option<FrameKey> {
+        match &self.state {
+            ViewState::Synthetic(_) => Some(FrameKey::Synthetic),
+            ViewState::Image(_) => Some(FrameKey::File(self.generation)),
+            ViewState::Directory(directory) => {
+                directory.session.shown().map(|shown| FrameKey::Series {
+                    generation: self.generation,
+                    series: shown.position.series,
+                    slice: shown.position.slice,
+                })
+            }
+            ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => None,
+        }
+    }
+
+    fn current_image_meta(&self) -> Option<(FrameKey, [f64; 2], usize, usize)> {
+        let key = self.current_frame_key()?;
+        let image = match &self.state {
+            ViewState::Synthetic(view) | ViewState::Image(view) => view.frame.image(),
+            ViewState::Directory(directory) => directory.shown.as_ref()?.frame.image(),
+            ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => return None,
+        };
+        Some((key, image.pixel_spacing(), image.columns(), image.rows()))
+    }
+
+    fn active_tool_on_shown_frame(&self) -> bool {
+        self.active_tool
+            .as_ref()
+            .is_some_and(|tool| Some(tool.key) == self.current_frame_key())
+    }
+
+    fn visible_image_center_pixel(
+        &self,
+        spacing: [f64; 2],
+        geometry: ViewGeometry,
+    ) -> Option<[f64; 2]> {
+        let vw = geometry.viewport_width();
+        let vh = geometry.viewport_height();
+        let rect = self
+            .camera
+            .screen_rect(vw, vh, geometry.image_width, geometry.image_height)?;
+        let min_x = rect.min[0].max(0.0).min(vw);
+        let max_x = rect.max[0].clamp(0.0, vw);
+        let min_y = rect.min[1].max(0.0).min(vh);
+        let max_y = rect.max[1].clamp(0.0, vh);
+        if max_x <= min_x || max_y <= min_y {
+            return None;
+        }
+        let local = [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5];
+        let physical = self.camera.image_point_at(
+            local,
+            vw,
+            vh,
+            geometry.image_width,
+            geometry.image_height,
+        )?;
+        Some(measure::physical_to_pixel(physical, spacing))
+    }
+
+    fn pointer_image_pixel(&self, pos: egui::Pos2, geometry: ViewGeometry) -> Option<[f64; 2]> {
+        let (_, spacing, columns, rows) = self.current_image_meta()?;
+        let local = [
+            f64::from(pos.x - geometry.area.min.x),
+            f64::from(pos.y - geometry.area.min.y),
+        ];
+        let physical = self.camera.image_point_at(
+            local,
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            geometry.image_width,
+            geometry.image_height,
+        )?;
+        if physical[0] < 0.0
+            || physical[1] < 0.0
+            || physical[0] > geometry.image_width
+            || physical[1] > geometry.image_height
+        {
+            return None;
+        }
+        Some(measure::clamp_pixel(
+            measure::physical_to_pixel(physical, spacing),
+            columns,
+            rows,
+        ))
+    }
+
+    fn pixel_screen_pos(&self, point: [f64; 2], geometry: ViewGeometry) -> Option<egui::Pos2> {
+        let (_, spacing, _, _) = self.current_image_meta()?;
+        let physical = measure::pixel_to_physical(point, spacing);
+        let local = self.camera.viewport_point_of(
+            physical,
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            geometry.image_width,
+            geometry.image_height,
+        )?;
+        Some(egui::pos2(
+            geometry.area.min.x + local[0] as f32,
+            geometry.area.min.y + local[1] as f32,
+        ))
+    }
+
+    fn draft_endpoint_at(&self, pos: egui::Pos2, geometry: ViewGeometry) -> Option<usize> {
+        let tool = self.active_tool.as_ref()?;
+        if Some(tool.key) != self.current_frame_key() {
+            return None;
+        }
+        let ToolDraft::Ruler(draft) = tool.draft;
+        let mut best: Option<(f32, usize)> = None;
+        for (index, point) in [draft.line.a, draft.line.b].into_iter().enumerate() {
+            let screen = self.pixel_screen_pos(point, geometry)?;
+            let distance = screen.distance(pos);
+            if distance <= MEASURE_HIT_RADIUS
+                && best.is_none_or(|(previous, _)| distance < previous)
+            {
+                best = Some((distance, index));
+            }
+        }
+        best.map(|(_, index)| index)
+    }
+
+    fn tool_anchor_viewport(&self) -> Option<[f64; 2]> {
+        let tool = self.active_tool.as_ref()?;
+        if Some(tool.key) != self.current_frame_key() {
+            return None;
+        }
+        let geometry = self.view_geometry?;
+        let (_, spacing, _, _) = self.current_image_meta()?;
+        let ToolDraft::Ruler(draft) = tool.draft;
+        let physical = measure::pixel_to_physical(draft.line.midpoint(), spacing);
+        self.camera.viewport_point_of(
+            physical,
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            geometry.image_width,
+            geometry.image_height,
+        )
+    }
+
+    fn start_tool(&mut self, kind: ToolKind, now: Duration) -> bool {
+        let Some((key, spacing, columns, rows)) = self.current_image_meta() else {
+            return false;
+        };
+        let Some(geometry) = self.view_geometry else {
+            return false;
+        };
+        let Some(center) = self.visible_image_center_pixel(spacing, geometry) else {
+            return false;
+        };
+        let draft = match kind {
+            ToolKind::Ruler => {
+                let Some(draft) = LineDraft::centered(center, spacing, columns, rows) else {
+                    return false;
+                };
+                ToolDraft::Ruler(draft)
+            }
+        };
+        let was_slice = self.gestures.is_slice_active();
+        self.reset_gestures();
+        if was_slice {
+            self.scroll_trace.end_hold(now, true);
+        }
+        self.gestures.set_tool_mode(true);
+        self.active_tool = Some(ActiveTool { key, kind, draft });
+        true
+    }
+
+    fn toggle_tool(&mut self, kind: ToolKind, now: Duration) -> bool {
+        if self
+            .active_tool
+            .as_ref()
+            .is_some_and(|tool| tool.kind == kind)
+        {
+            self.reset_gestures();
+            false
+        } else {
+            self.start_tool(kind, now)
+        }
+    }
+
+    fn switch_tool_end(&mut self) -> bool {
+        if !self.active_tool_on_shown_frame() {
+            return false;
+        }
+        let Some(tool) = self.active_tool.as_mut() else {
+            return false;
+        };
+        match &mut tool.draft {
+            ToolDraft::Ruler(draft) => {
+                draft.switch_end();
+                true
+            }
+        }
+    }
+
+    fn commit_active_tool(&mut self) -> bool {
+        let Some(tool) = self.active_tool.as_ref() else {
+            return false;
+        };
+        if Some(tool.key) != self.current_frame_key() {
+            return false;
+        }
+        let measurement = match &tool.draft {
+            ToolDraft::Ruler(draft) => draft.commit(),
+        };
+        let Some(measurement) = measurement else {
+            return false;
+        };
+        let key = tool.key;
+        self.measurements.push(key, measurement);
+        self.reset_gestures();
+        true
+    }
+
+    fn delete_last_measurement(&mut self) -> bool {
+        if self.active_tool.is_some() {
+            return false;
+        }
+        let Some(key) = self.current_frame_key() else {
+            return false;
+        };
+        self.measurements.pop(key).is_some()
+    }
+
+    fn apply_tool_action(&mut self, key: ViewerKey, _shift: bool, steps: u32) -> bool {
+        if !self.active_tool_on_shown_frame() {
+            return false;
+        }
+        match key {
+            ViewerKey::H | ViewerKey::J | ViewerKey::K | ViewerKey::L => {
+                let Some((_, _, columns, rows)) = self.current_image_meta() else {
+                    return false;
+                };
+                let (dx, dy) = match key {
+                    ViewerKey::H => (-1.0, 0.0),
+                    ViewerKey::J => (0.0, 1.0),
+                    ViewerKey::K => (0.0, -1.0),
+                    ViewerKey::L => (1.0, 0.0),
+                    _ => unreachable!(),
+                };
+                let steps = f64::from(steps);
+                let Some(tool) = self.active_tool.as_mut() else {
+                    return false;
+                };
+                match &mut tool.draft {
+                    ToolDraft::Ruler(draft) => {
+                        draft.move_active(dx * steps, dy * steps, columns, rows)
+                    }
+                }
+            }
+            ViewerKey::ZoomIn => self.zoom_camera(1, steps),
+            ViewerKey::ZoomOut => self.zoom_camera(-1, steps),
+            ViewerKey::Z | ViewerKey::A | ViewerKey::ArrowUp | ViewerKey::ArrowDown => false,
+        }
+    }
+
+    fn pointer_pixel_clamped(&self, pos: egui::Pos2, geometry: ViewGeometry) -> Option<[f64; 2]> {
+        let (_, spacing, columns, rows) = self.current_image_meta()?;
+        let local = [
+            f64::from(pos.x - geometry.area.min.x),
+            f64::from(pos.y - geometry.area.min.y),
+        ];
+        let physical = self.camera.image_point_at(
+            local,
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            geometry.image_width,
+            geometry.image_height,
+        )?;
+        Some(measure::clamp_pixel(
+            measure::physical_to_pixel(physical, spacing),
+            columns,
+            rows,
+        ))
+    }
+
+    fn update_tool_drag(&mut self, pos: egui::Pos2, geometry: ViewGeometry) -> bool {
+        if !self.active_tool_on_shown_frame() {
+            return false;
+        }
+        let Some((_, _, columns, rows)) = self.current_image_meta() else {
+            return false;
+        };
+        let Some(pixel) = self.pointer_pixel_clamped(pos, geometry) else {
+            return false;
+        };
+        let Some(tool) = self.active_tool.as_mut() else {
+            return false;
+        };
+        match &mut tool.draft {
+            ToolDraft::Ruler(draft) => draft.set_active_point(pixel, columns, rows),
         }
     }
 
@@ -881,6 +1220,9 @@ impl KddvApp {
         let Some(geometry) = self.view_geometry else {
             return false;
         };
+        let anchor = self
+            .tool_anchor_viewport()
+            .unwrap_or_else(|| geometry.center_anchor());
         self.camera.zoom_by_steps(
             direction,
             steps,
@@ -889,7 +1231,7 @@ impl KddvApp {
             geometry.image_height,
             geometry.viewport_width(),
             geometry.viewport_height(),
-            geometry.center_anchor(),
+            anchor,
         )
     }
 
@@ -919,7 +1261,7 @@ impl KddvApp {
         match action {
             GestureAction::Zoom(direction) => self.zoom_camera(direction, steps),
             GestureAction::Pan(dx, dy) => self.pan_camera(dx, dy, steps),
-            GestureAction::Slice(_) => false,
+            GestureAction::Slice(_) | GestureAction::Tool(..) => false,
         }
     }
 
@@ -1270,6 +1612,17 @@ impl KddvApp {
         }
 
         if escape {
+            if self.active_tool.is_some() {
+                // First Esc cancels the temporary measurement and never also
+                // closes the application.
+                self.reset_gestures();
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
             return EarlyInput {
                 blocking: true,
                 close_window: true,
@@ -1310,7 +1663,25 @@ impl KddvApp {
                     // gesture and correct W/C, or scroll with the wheel while
                     // W owns the mouse.
                     self.process_pointer_events(events, now);
-                    let viewer_events = parsed_viewer_events(events);
+                    let viewer_events = if ctx.memory(|memory| memory.focused().is_some()) {
+                        let filtered: Vec<egui::Event> = events
+                            .iter()
+                            .filter(|event| {
+                                !matches!(
+                                    event,
+                                    egui::Event::Key {
+                                        key,
+                                        physical_key,
+                                        ..
+                                    } if physical_key.unwrap_or(*key) == egui::Key::Delete
+                                )
+                            })
+                            .cloned()
+                            .collect();
+                        parsed_viewer_events(&filtered)
+                    } else {
+                        parsed_viewer_events(events)
+                    };
                     let (changed, owner) = self.process_viewer_events(&viewer_events, now);
                     if changed && matches!(self.state, ViewState::Directory(_)) {
                         self.sync_directory_now(now, owner);
@@ -1324,6 +1695,7 @@ impl KddvApp {
     fn return_to_picker(&mut self, ctx: &egui::Context) {
         let now = self.animation_clock.elapsed();
         self.reset_scroll_abort(now);
+        self.measurements.clear();
         self.manual_window = None;
         self.camera = Camera::default();
         self.camera_key = None;
@@ -1344,6 +1716,7 @@ impl KddvApp {
     fn open_study(&mut self, path: PathBuf) {
         let now = self.animation_clock.elapsed();
         self.reset_scroll_abort(now);
+        self.measurements.clear();
         self.manual_window = None;
         self.camera = Camera::default();
         self.camera_key = None;
@@ -1664,6 +2037,11 @@ impl KddvApp {
                                     self.gestures.clear_active();
                                 }
                             }
+                            GestureAction::Tool(key, shift) => {
+                                if !self.apply_tool_action(key, shift, step.steps) {
+                                    self.gestures.clear_active();
+                                }
+                            }
                             action => {
                                 if !self.has_viewer_image()
                                     || !self.apply_camera_action(action, step.steps)
@@ -1694,6 +2072,8 @@ impl KddvApp {
                 ViewerEvent::FocusLost => {
                     let was_slice = self.gestures.is_slice_active();
                     self.gestures.handle(GestureInput::FocusLost, now);
+                    self.gestures.set_tool_mode(false);
+                    self.active_tool = None;
                     self.pointer_gesture = None;
                     self.last_middle_click = None;
                     self.gg_prefix = None;
@@ -1721,8 +2101,29 @@ impl KddvApp {
                         continue;
                     }
                     if self.navigate_slice_requested(delta) != 0 {
+                        if self.active_tool.is_some() {
+                            self.reset_gestures();
+                        }
                         changed = true;
                     }
+                }
+                ViewerEvent::ToolCommand(command) => match command {
+                    ToolCommand::Ruler => {
+                        self.gg_prefix = None;
+                        self.toggle_tool(ToolKind::Ruler, now);
+                    }
+                },
+                ViewerEvent::ToolSpace => {
+                    self.gg_prefix = None;
+                    self.switch_tool_end();
+                }
+                ViewerEvent::CommitTool => {
+                    self.gg_prefix = None;
+                    self.commit_active_tool();
+                }
+                ViewerEvent::DeleteLast => {
+                    self.gg_prefix = None;
+                    self.delete_last_measurement();
                 }
                 ViewerEvent::BreakGg => {
                     self.gg_prefix = None;
@@ -1744,6 +2145,9 @@ impl KddvApp {
                         // Shift+G jumps to the last slice immediately.
                         self.gg_prefix = None;
                         if self.jump_to_slice_boundary(true, now) {
+                            if self.active_tool.is_some() {
+                                self.reset_gestures();
+                            }
                             changed = true;
                             owner = None;
                         }
@@ -1755,6 +2159,9 @@ impl KddvApp {
                         }) {
                             self.gg_prefix = None;
                             if self.jump_to_slice_boundary(false, now) {
+                                if self.active_tool.is_some() {
+                                    self.reset_gestures();
+                                }
                                 changed = true;
                                 owner = None;
                             }
@@ -1836,9 +2243,35 @@ impl KddvApp {
                         self.pointer_gesture = None;
                         continue;
                     };
+                    let tool_active = self.active_tool_on_shown_frame();
                     match (*button, *pressed) {
                         (egui::PointerButton::Primary, true) => {
-                            if self.pointer_gesture.is_none()
+                            if tool_active && modifiers.is_none() && geometry.area.contains(*pos) {
+                                if let Some(pixel) = self.pointer_image_pixel(*pos, geometry) {
+                                    let Some(end) = self.draft_endpoint_at(*pos, geometry) else {
+                                        let Some(tool) = self.active_tool.as_mut() else {
+                                            continue;
+                                        };
+                                        match &mut tool.draft {
+                                            ToolDraft::Ruler(draft) => {
+                                                draft.line = LineMeasurement { a: pixel, b: pixel };
+                                                draft.active_end = 1;
+                                            }
+                                        }
+                                        self.pointer_gesture = Some(PointerGesture::ToolDrag);
+                                        continue;
+                                    };
+                                    if let Some(tool) = self.active_tool.as_mut() {
+                                        match &mut tool.draft {
+                                            ToolDraft::Ruler(draft) => {
+                                                draft.active_end = end;
+                                            }
+                                        }
+                                    }
+                                    self.pointer_gesture = Some(PointerGesture::ToolDrag);
+                                }
+                            } else if !tool_active
+                                && self.pointer_gesture.is_none()
                                 && modifiers.is_none()
                                 && geometry.area.contains(*pos)
                                 && self.slice_drag_context().is_some()
@@ -1850,16 +2283,19 @@ impl KddvApp {
                             }
                         }
                         (egui::PointerButton::Primary, false) => {
-                            if matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. })) {
+                            if matches!(
+                                self.pointer_gesture,
+                                Some(PointerGesture::Scroll { .. } | PointerGesture::ToolDrag)
+                            ) {
                                 self.pointer_gesture = None;
                             }
                         }
                         (egui::PointerButton::Secondary, true) => {
                             if self.pointer_gesture.is_none() && geometry.area.contains(*pos) {
-                                let anchor = [
+                                let anchor = self.tool_anchor_viewport().unwrap_or([
                                     f64::from(pos.x - geometry.area.min.x),
                                     f64::from(pos.y - geometry.area.min.y),
-                                ];
+                                ]);
                                 self.pointer_gesture = Some(PointerGesture::Zoom {
                                     anchor,
                                     start_camera: self.camera,
@@ -1929,6 +2365,14 @@ impl KddvApp {
                         }
                         continue;
                     }
+                    if matches!(self.pointer_gesture, Some(PointerGesture::ToolDrag)) {
+                        if has_image {
+                            if let Some(geometry) = geometry {
+                                self.update_tool_drag(*pos, geometry);
+                            }
+                        }
+                        continue;
+                    }
                     let Some(gesture) = self.pointer_gesture else {
                         continue;
                     };
@@ -1976,6 +2420,7 @@ impl KddvApp {
                                 slice_changed = true;
                             }
                         }
+                        PointerGesture::ToolDrag => {}
                     }
                 }
                 egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
@@ -2039,6 +2484,12 @@ impl KddvApp {
                     return None;
                 }
             }
+            GestureAction::Tool(..) => {
+                if !self.has_viewer_image() || !self.active_tool_on_shown_frame() {
+                    self.reset_gestures();
+                    return None;
+                }
+            }
         }
         let Some(step) = self.gestures.poll(now) else {
             return self.gestures.next_due().map(|due| due.saturating_sub(now));
@@ -2064,6 +2515,13 @@ impl KddvApp {
                 } else {
                     self.gestures.next_due().map(|due| due.saturating_sub(now))
                 }
+            }
+            GestureAction::Tool(key, shift) => {
+                if !self.apply_tool_action(key, shift, step.steps) {
+                    self.gestures.clear_active();
+                    return None;
+                }
+                self.gestures.next_due().map(|due| due.saturating_sub(now))
             }
             action => {
                 if !self.apply_camera_action(action, step.steps) {
@@ -2120,6 +2578,8 @@ impl KddvApp {
         let max_side = ctx.input(|input| input.max_texture_side);
         // A new study starts with the active slot's preset, never with a
         // manual window left from the previous study.
+        self.measurements.clear();
+        self.active_tool = None;
         self.manual_window = None;
         self.reset_w_gesture();
         match target {
@@ -2230,6 +2690,14 @@ impl KddvApp {
     ) {
         let shown = matches!(outcome, ResponseOutcome::Shown { .. });
         self.scroll_trace.response(response_id, shown, now);
+        if !matches!(&outcome, ResponseOutcome::Stale)
+            && self
+                .active_tool
+                .as_ref()
+                .is_some_and(|tool| Some(tool.key) != self.current_frame_key())
+        {
+            self.reset_gestures();
+        }
         match outcome {
             ResponseOutcome::Stale => {}
             ResponseOutcome::Shown {
@@ -2281,11 +2749,56 @@ struct ImageDraw {
     geometry: Option<ViewGeometry>,
 }
 
+fn draw_measure_line(
+    painter: &egui::Painter,
+    line: &LineMeasurement,
+    spacing: [f64; 2],
+    to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
+    active_end: Option<usize>,
+    draft: bool,
+) {
+    let (Some(a), Some(b)) = (to_screen(line.a), to_screen(line.b)) else {
+        return;
+    };
+    let color = if draft {
+        MEASURE_LINE_COLOR
+    } else {
+        MEASURE_FIXED_COLOR
+    };
+    painter.line_segment(
+        [a, b],
+        egui::Stroke::new(if draft { 2.0 } else { 1.5 }, color),
+    );
+    for (index, point) in [a, b].into_iter().enumerate() {
+        let active = active_end == Some(index);
+        let marker_color = if active { MEASURE_ACTIVE_COLOR } else { color };
+        painter.circle_filled(
+            point,
+            if active {
+                MEASURE_MARKER_RADIUS + 1.0
+            } else {
+                MEASURE_MARKER_RADIUS
+            },
+            marker_color,
+        );
+    }
+    let text = format!("{:.1} мм", line.length_mm(spacing));
+    let midpoint = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    painter.text(
+        midpoint + egui::vec2(8.0, -8.0),
+        egui::Align2::LEFT_BOTTOM,
+        text,
+        egui::FontId::proportional(12.0),
+        color,
+    );
+}
+
 fn draw_image(
     ui: &mut egui::Ui,
     view: &LoadedView,
     camera: &Camera,
     show_zoom_frame: bool,
+    overlay: &ToolOverlay,
 ) -> ImageDraw {
     let available = ui.available_size();
     let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
@@ -2346,7 +2859,55 @@ fn draw_image(
             egui::Color32::WHITE,
         );
     }
-    if show_zoom_frame {
+    let image_clip = area.intersect(ui.clip_rect()).intersect(draw_rect);
+    if image_clip.width() > 0.0 && image_clip.height() > 0.0 {
+        let painter = ui.painter().with_clip_rect(image_clip);
+        let spacing = image.pixel_spacing();
+        let to_screen = |pixel: [f64; 2]| -> Option<egui::Pos2> {
+            let physical = measure::pixel_to_physical(pixel, spacing);
+            let local = camera.viewport_point_of(
+                physical,
+                f64::from(area.width()),
+                f64::from(area.height()),
+                width,
+                height,
+            )?;
+            Some(egui::pos2(
+                area.min.x + local[0] as f32,
+                area.min.y + local[1] as f32,
+            ))
+        };
+        for measurement in &overlay.fixed {
+            match measurement {
+                Measurement::Line(line) => {
+                    draw_measure_line(&painter, line, spacing, &to_screen, None, false);
+                }
+            }
+        }
+        if let Some((kind, draft)) = overlay.draft {
+            match (kind, draft) {
+                (ToolKind::Ruler, ToolDraft::Ruler(draft)) => {
+                    draw_measure_line(
+                        &painter,
+                        &draft.line,
+                        spacing,
+                        &to_screen,
+                        Some(draft.active_end),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+    let tool_frame = overlay.draft.is_some();
+    if tool_frame {
+        ui.painter().rect_stroke(
+            area,
+            0.0,
+            egui::Stroke::new(2.0, TOOL_FRAME_COLOR),
+            egui::StrokeKind::Inside,
+        );
+    } else if show_zoom_frame {
         ui.painter().rect_stroke(
             area,
             0.0,
@@ -3430,6 +3991,10 @@ enum ViewerEvent {
         ctrl: bool,
         blocked: bool,
     },
+    ToolCommand(ToolCommand),
+    ToolSpace,
+    CommitTool,
+    DeleteLast,
     BreakGg,
 }
 
@@ -3527,6 +4092,28 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                         blocked: blocked_modifiers(*modifiers),
                     });
                     continue;
+                }
+                if *pressed && !*repeat {
+                    let ctrl = ctrl_modifier(*modifiers);
+                    let blocked = blocked_modifiers(*modifiers);
+                    if effective_key == Some(egui::Key::D) && modifiers.shift && !ctrl && !blocked {
+                        parsed.push(ViewerEvent::ToolCommand(ToolCommand::Ruler));
+                        continue;
+                    }
+                    if *modifiers == egui::Modifiers::NONE {
+                        if effective_key == Some(egui::Key::Space) {
+                            parsed.push(ViewerEvent::ToolSpace);
+                            continue;
+                        }
+                        if effective_key == Some(egui::Key::Enter) {
+                            parsed.push(ViewerEvent::CommitTool);
+                            continue;
+                        }
+                        if effective_key == Some(egui::Key::Delete) {
+                            parsed.push(ViewerEvent::DeleteLast);
+                            continue;
+                        }
+                    }
                 }
                 if let Some(viewer_key) = effective_key.and_then(viewer_key_from_key) {
                     if *repeat {
@@ -3647,6 +4234,16 @@ impl eframe::App for KddvApp {
         };
 
         let window_display = self.current_window_display();
+        let overlay = ToolOverlay {
+            fixed: self
+                .current_frame_key()
+                .map(|key| self.measurements.get(key).to_vec())
+                .unwrap_or_default(),
+            draft: self
+                .active_tool
+                .filter(|tool| Some(tool.key) == self.current_frame_key())
+                .map(|tool| (tool.kind, tool.draft)),
+        };
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
         let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
@@ -3685,7 +4282,7 @@ impl eframe::App for KddvApp {
                             &window_display,
                         );
                     }
-                    let drawn = draw_image(ui, view, &camera, show_zoom_frame);
+                    let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
                     showed_image = drawn.showed;
                     drawn_geometry = drawn.geometry;
                 }
@@ -3706,7 +4303,7 @@ impl eframe::App for KddvApp {
                         if let Some(message) = directory.session.error_message() {
                             ui.label(message);
                         }
-                        let drawn = draw_image(ui, view, &camera, show_zoom_frame);
+                        let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
                         showed_image = drawn.showed;
                         drawn_geometry = drawn.geometry;
                     } else if let Some(message) = directory.session.error_message() {
@@ -4431,6 +5028,8 @@ mod tests {
             camera: Camera::default(),
             camera_key: None,
             view_geometry: None,
+            measurements: MeasurementStore::default(),
+            active_tool: None,
             pointer_gesture: None,
             last_middle_click: None,
             gg_prefix: None,
@@ -9623,5 +10222,527 @@ mod tests {
         assert!(columns.width > 0.0);
         assert!(columns.center > 0.0);
         assert!(columns.key + columns.name + columns.width + columns.center + 18.0 <= 240.0 + 0.01);
+    }
+
+    fn measurement_app(columns: usize, rows: usize, spacing: [f64; 2]) -> KddvApp {
+        let mut app = directory_app(1);
+        let image =
+            kddv_native::frame::Image::new(columns, rows, spacing, vec![0.0; columns * rows])
+                .expect("valid synthetic image");
+        let (width, height) = (image.display_width(), image.display_height());
+        let ctx = egui::Context::default();
+        let frame = FrameState::from_image(image.clone());
+        let texture = ctx.load_texture(
+            "measurement-test-frame",
+            gray_image(&frame),
+            egui::TextureOptions::LINEAR,
+        );
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not a directory");
+        };
+        let request = directory.session.sync().expect("initial request");
+        let outcome = directory.session.handle_response(
+            DecodeResponse {
+                generation: directory.session.generation(),
+                id: request.id,
+                result: Ok(image),
+            },
+            8192,
+        );
+        assert!(matches!(outcome, ResponseOutcome::Shown { .. }));
+        directory.shown = Some(LoadedView { frame, texture });
+        app.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),
+            image_width: width,
+            image_height: height,
+        });
+        app.camera.reset_fit(width, height);
+        app.camera_key = Some(CameraKey::Series {
+            generation: app.generation,
+            series: 0,
+        });
+        app
+    }
+
+    fn active_ruler(app: &KddvApp) -> LineDraft {
+        let tool = app.active_tool.expect("active tool");
+        let ToolDraft::Ruler(draft) = tool.draft;
+        draft
+    }
+
+    fn release_key(key: egui::Key) -> egui::Event {
+        key_event(key, Some(key), false, egui::Modifiers::NONE)
+    }
+
+    #[test]
+    fn n09a_ruler_keyboard_moves_switches_and_commits_on_shown_frame() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [1.0, 1.0]);
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        assert_eq!(app.current_frame_key(), Some(key));
+        let slice_before = requested_position(&app).slice;
+
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d], ms(0), &ctx);
+        let tool = app.active_tool.expect("ruler started");
+        assert_eq!(tool.kind, ToolKind::Ruler);
+        assert_eq!(tool.key, key);
+        let draft = active_ruler(&app);
+        assert_eq!(draft.active_end, 1);
+        assert!(draft.line.a[1] == draft.line.b[1]);
+        assert!(draft.line.is_non_degenerate());
+
+        let before = active_ruler(&app).line;
+        let h = [press(egui::Key::H, Some(egui::Key::H))];
+        app.process_early_input(&h, ms(1), &ctx);
+        assert_eq!(active_ruler(&app).line.a, before.a);
+        assert_eq!(active_ruler(&app).line.b, [before.b[0] - 1.0, before.b[1]]);
+        app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+
+        let space = [press(egui::Key::Space, Some(egui::Key::Space))];
+        app.process_early_input(&space, ms(3), &ctx);
+        assert_eq!(active_ruler(&app).active_end, 0);
+        let j = [press(egui::Key::J, Some(egui::Key::J))];
+        app.process_early_input(&j, ms(4), &ctx);
+        assert_eq!(active_ruler(&app).line.a, [before.a[0], before.a[1] + 1.0]);
+        app.process_early_input(&[release_key(egui::Key::J)], ms(5), &ctx);
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+        app.process_early_input(&enter, ms(6), &ctx);
+        assert!(app.active_tool.is_none());
+        assert!(!app.gestures.tool_mode());
+        let fixed = app.measurements.get(key);
+        assert_eq!(fixed.len(), 1);
+        assert_eq!(
+            fixed[0],
+            Measurement::Line(LineMeasurement {
+                a: [before.a[0], before.a[1] + 1.0],
+                b: [before.b[0] - 1.0, before.b[1]],
+            })
+        );
+        assert_eq!(requested_position(&app).slice, slice_before);
+    }
+
+    #[test]
+    fn n09a_repeat_and_esc_cancel_without_closing_or_double_action() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(32, 32, [1.0, 1.0]);
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d.clone()], ms(0), &ctx);
+        assert!(app.active_tool.is_some());
+        app.process_early_input(&[shift_d], ms(1), &ctx);
+        assert!(app.active_tool.is_none());
+        assert!(app.measurements.get(key).is_empty());
+        assert!(matches!(app.state, ViewState::Directory(_)));
+
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d], ms(2), &ctx);
+        assert!(app.active_tool.is_some());
+        let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+        let early = app.process_early_input(&esc, ms(3), &ctx);
+        assert!(early.blocking);
+        assert!(!early.close_window);
+        assert!(app.active_tool.is_none());
+        assert!(app.measurements.get(key).is_empty());
+        assert!(matches!(app.state, ViewState::Directory(_)));
+        assert!(!app.gestures.tool_mode());
+    }
+
+    #[test]
+    fn n09a_two_commits_and_delete_last_one_per_press() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [0.8, 0.6]);
+        let key = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        let shift_d = || {
+            key_event(
+                egui::Key::D,
+                Some(egui::Key::D),
+                true,
+                egui::Modifiers::SHIFT,
+            )
+        };
+        let enter = || press(egui::Key::Enter, Some(egui::Key::Enter));
+        app.process_early_input(&[shift_d()], ms(0), &ctx);
+        app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(1), &ctx);
+        app.process_early_input(&[release_key(egui::Key::K)], ms(2), &ctx);
+        app.process_early_input(&[enter()], ms(3), &ctx);
+        app.process_early_input(&[shift_d()], ms(4), &ctx);
+        app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(5), &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
+        app.process_early_input(&[enter()], ms(7), &ctx);
+        assert_eq!(app.measurements.get(key).len(), 2);
+        assert!(app.active_tool.is_none());
+
+        let delete = [press(egui::Key::Delete, Some(egui::Key::Delete))];
+        app.process_early_input(&delete, ms(8), &ctx);
+        assert_eq!(app.measurements.get(key).len(), 1);
+        app.process_early_input(&delete, ms(9), &ctx);
+        assert_eq!(app.measurements.get(key).len(), 0);
+        app.process_early_input(&delete, ms(10), &ctx);
+        assert!(app.measurements.get(key).is_empty());
+    }
+
+    #[test]
+    fn n09a_hold_and_accelerator_move_without_slicing_and_mouse_drag_does_not_commit() {
+        let ctx = egui::Context::default();
+        let mut app = measurement_app(64, 64, [1.0, 1.0]);
+        let slice_before = requested_position(&app).slice;
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d], ms(0), &ctx);
+        let initial = active_ruler(&app).line;
+        app.process_early_input(
+            &[
+                press(egui::Key::A, Some(egui::Key::A)),
+                press(egui::Key::L, Some(egui::Key::L)),
+            ],
+            ms(1),
+            &ctx,
+        );
+        assert_eq!(active_ruler(&app).line.b[0], initial.b[0] + 1.0);
+        assert!(app.gestures.accelerated());
+        let due = app.auto_scroll_step(ms(2)).expect("tool repeat scheduled");
+        assert!(due > Duration::ZERO);
+        app.auto_scroll_step(ms(2) + due);
+        assert_eq!(active_ruler(&app).line.b[0], initial.b[0] + 2.0);
+        app.process_early_input(
+            &[release_key(egui::Key::L), release_key(egui::Key::A)],
+            ms(3),
+            &ctx,
+        );
+        assert!(!app.gestures.is_active());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        let geometry = app.view_geometry.unwrap();
+        let draft = active_ruler(&app);
+        let endpoint = app
+            .pixel_screen_pos(draft.line.b, geometry)
+            .expect("screen endpoint");
+        app.process_pointer_events(
+            &[
+                pointer_button(endpoint, egui::PointerButton::Primary, true),
+                pointer_moved(endpoint + egui::vec2(10.0, 5.0)),
+            ],
+            ms(4),
+        );
+        assert!(matches!(
+            app.pointer_gesture,
+            Some(PointerGesture::ToolDrag)
+        ));
+        assert!(active_ruler(&app).line.b != draft.line.b);
+        app.process_pointer_events(
+            &[pointer_button(
+                endpoint + egui::vec2(10.0, 5.0),
+                egui::PointerButton::Primary,
+                false,
+            )],
+            ms(5),
+        );
+        assert!(app.pointer_gesture.is_none());
+        assert!(app.active_tool.is_some());
+        assert!(app
+            .measurements
+            .get(FrameKey::Series {
+                generation: 0,
+                series: 0,
+                slice: 0
+            })
+            .is_empty());
+        assert_eq!(requested_position(&app).slice, slice_before);
+
+        // A drag from free image space replaces only the draft.
+        let free = geometry.area.min + egui::vec2(300.0, 200.0);
+        app.process_pointer_events(
+            &[
+                pointer_button(free, egui::PointerButton::Primary, true),
+                pointer_moved(free + egui::vec2(25.0, 0.0)),
+                pointer_button(
+                    free + egui::vec2(25.0, 0.0),
+                    egui::PointerButton::Primary,
+                    false,
+                ),
+            ],
+            ms(6),
+        );
+        assert_eq!(app.active_tool.unwrap().kind, ToolKind::Ruler);
+        assert_eq!(
+            app.measurements
+                .get(FrameKey::Series {
+                    generation: 0,
+                    series: 0,
+                    slice: 0
+                })
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
+        let mut app = directory_app_with_series(&[2, 2]);
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        // Show series 0, slice 0.
+        let request = directory.session.sync().expect("initial request");
+        let image = kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap();
+        let outcome = directory.session.handle_response(
+            DecodeResponse {
+                generation: directory.session.generation(),
+                id: request.id,
+                result: Ok(image.clone()),
+            },
+            8192,
+        );
+        assert!(matches!(outcome, ResponseOutcome::Shown { .. }));
+        let ctx = egui::Context::default();
+        let frame = FrameState::from_image(image);
+        let texture = ctx.load_texture(
+            "n09a-frame",
+            gray_image(&frame),
+            egui::TextureOptions::LINEAR,
+        );
+        directory.shown = Some(LoadedView { frame, texture });
+        app.view_geometry = Some(ViewGeometry {
+            area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),
+            image_width: 32.0,
+            image_height: 32.0,
+        });
+        app.camera.reset_fit(32.0, 32.0);
+        app.camera_key = Some(CameraKey::Series {
+            generation: 0,
+            series: 0,
+        });
+        let key0 = FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        };
+        assert_eq!(app.current_frame_key(), Some(key0));
+
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d], ms(0), &ctx);
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(1),
+            &ctx,
+        );
+        assert_eq!(app.measurements.get(key0).len(), 1);
+
+        // Start a draft, then switch to the next slice: shown change cancels it.
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d], ms(2), &ctx);
+        assert!(app.active_tool.is_some());
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(1));
+            let request = directory.session.sync().expect("next request");
+            let outcome = directory.session.handle_response(
+                DecodeResponse {
+                    generation: directory.session.generation(),
+                    id: request.id,
+                    result: Ok(kddv_native::frame::Image::new(
+                        32,
+                        32,
+                        [1.0, 1.0],
+                        vec![0.0; 32 * 32],
+                    )
+                    .unwrap()),
+                },
+                8192,
+            );
+            app.apply_decode_outcome(
+                &ctx,
+                request.id,
+                outcome,
+                WindowSlot::One,
+                default_window_values(WindowSlot::One),
+                ms(3),
+            );
+        }
+        assert_eq!(
+            app.current_frame_key(),
+            Some(FrameKey::Series {
+                generation: 0,
+                series: 0,
+                slice: 1
+            })
+        );
+        assert!(app.active_tool.is_none());
+        assert!(app
+            .measurements
+            .get(app.current_frame_key().unwrap())
+            .is_empty());
+
+        // Return to slice 0: the fixed measurement is visible again.
+        if let ViewState::Directory(directory) = &mut app.state {
+            assert!(directory.session.navigate_slice(-1));
+            let request = directory.session.sync().expect("return request");
+            let outcome = directory.session.handle_response(
+                DecodeResponse {
+                    generation: directory.session.generation(),
+                    id: request.id,
+                    result: Ok(kddv_native::frame::Image::new(
+                        32,
+                        32,
+                        [1.0, 1.0],
+                        vec![0.0; 32 * 32],
+                    )
+                    .unwrap()),
+                },
+                8192,
+            );
+            app.apply_decode_outcome(
+                &ctx,
+                request.id,
+                outcome,
+                WindowSlot::One,
+                default_window_values(WindowSlot::One),
+                ms(4),
+            );
+        }
+        assert_eq!(app.current_frame_key(), Some(key0));
+        assert_eq!(app.measurements.get(key0).len(), 1);
+
+        // Focus loss and a modal cancel the draft without committing.
+        let mut app = measurement_app(32, 32, [1.0, 1.0]);
+        app.process_early_input(
+            &[key_event(
+                egui::Key::D,
+                Some(egui::Key::D),
+                true,
+                egui::Modifiers::SHIFT,
+            )],
+            ms(0),
+            &ctx,
+        );
+        let focus_loss = parsed_viewer_events(&[egui::Event::WindowFocused(false)]);
+        app.process_viewer_events(&focus_loss, ms(1));
+        assert!(app.active_tool.is_none());
+        assert!(!app.gestures.tool_mode());
+
+        app.process_early_input(
+            &[key_event(
+                egui::Key::D,
+                Some(egui::Key::D),
+                true,
+                egui::Modifiers::SHIFT,
+            )],
+            ms(2),
+            &ctx,
+        );
+        app.open_scroll_settings(ms(3));
+        assert!(app.active_tool.is_none());
+        assert!(app.measurements.get(key0).is_empty());
+
+        // F5 clears fixed measurements from the previous study.
+        app.settings_modal = None;
+        if let ViewState::Directory(directory) = &mut app.state {
+            let _ = directory.session.navigate_slice(-1);
+        }
+        app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(4), &ctx);
+        assert!(app.measurements.is_empty());
+        assert!(matches!(app.state, ViewState::Picker));
+    }
+
+    #[test]
+    fn n09a_zoom_and_pan_keep_tool_anchor_and_inverse_mapping() {
+        let mut app = measurement_app(300, 400, [0.8, 0.6]);
+        let ctx = egui::Context::default();
+        let shift_d = key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        );
+        app.process_early_input(&[shift_d], ms(0), &ctx);
+        let before = active_ruler(&app).line;
+        // Move one endpoint so the midpoint is not the viewport centre.
+        app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+        let draft = active_ruler(&app);
+        let geometry = app.view_geometry.unwrap();
+        let midpoint_screen = app
+            .pixel_screen_pos(draft.line.midpoint(), geometry)
+            .unwrap();
+
+        // Zoom around the tool anchor: the midpoint stays on the same screen point.
+        assert!(app.zoom_camera(1, 3));
+        let after_zoom = app
+            .pixel_screen_pos(
+                active_ruler(&app).line.midpoint(),
+                app.view_geometry.unwrap(),
+            )
+            .unwrap();
+        assert!(close(f64::from(after_zoom.x), f64::from(midpoint_screen.x)));
+        assert!(close(f64::from(after_zoom.y), f64::from(midpoint_screen.y)));
+
+        // Pan and map the point back through the same camera: same pixel, new screen point.
+        let moved_px = active_ruler(&app).line.b;
+        assert!(app.pan_camera(1, 1, 2));
+        let geometry = app.view_geometry.unwrap();
+        let moved_screen = app.pixel_screen_pos(moved_px, geometry).unwrap();
+        let local = [
+            f64::from(moved_screen.x - geometry.area.min.x),
+            f64::from(moved_screen.y - geometry.area.min.y),
+        ];
+        let physical = app
+            .camera
+            .image_point_at(
+                local,
+                geometry.viewport_width(),
+                geometry.viewport_height(),
+                geometry.image_width,
+                geometry.image_height,
+            )
+            .unwrap();
+        let back = measure::physical_to_pixel(physical, [0.8, 0.6]);
+        assert!((back[0] - moved_px[0]).abs() < 1e-3);
+        assert!((back[1] - moved_px[1]).abs() < 1e-3);
+        assert_eq!(active_ruler(&app).line.midpoint(), draft.line.midpoint());
+        assert_eq!(active_ruler(&app).line.b, draft.line.b);
+        assert_eq!(before.a, active_ruler(&app).line.a);
     }
 }

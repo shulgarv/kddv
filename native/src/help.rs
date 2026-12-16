@@ -5,6 +5,7 @@ pub const SECTION_PICKER: &str = "Выбор файлов";
 pub const SECTION_SERIES: &str = "Серии и срезы";
 pub const SECTION_ZOOM: &str = "Масштаб и перемещение";
 pub const SECTION_WC: &str = "Окна W/C";
+pub const SECTION_MEASURE: &str = "Измерения";
 pub const SECTION_GENERAL: &str = "Общее";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +231,55 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         keys: "W + мышь",
         keywords: "мышь движение яркость контраст ширина центр window level w/c w ц зажать коррекция ручная без кнопки",
     },
+    // Измерения
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Начать или отменить отрезок (линейку)",
+        keys: "Shift+D",
+        keywords: "измерение измерения линейка отрезок длина мм ruler line measure shift+d начать отменить",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Двигать выбранный конец отрезка; в эллипсе — центр или размеры",
+        keys: "H / J / K / L",
+        keywords: "измерение линейка отрезок конец двигать влево вниз вверх вправо h j k l move end",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Переключить активный конец отрезка",
+        keys: "Space",
+        keywords: "измерение линейка отрезок конец переключить space пробел",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Зафиксировать временное измерение на показанном кадре",
+        keys: "Enter",
+        keywords: "измерение линейка отрезок эллипс зафиксировать оставить enter фиксация",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Отменить временное измерение или выйти из инструмента",
+        keys: "Esc / повтор инструмента",
+        keywords: "измерение линейка отрезок эллипс отмена отменить выход esc escape повтор",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Удалить последнее зафиксированное измерение текущего кадра",
+        keys: "Delete",
+        keywords: "измерение измерения удалить последнее delete кадр",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Двигать конец отрезка или задать новый протяжкой ЛКМ по изображению",
+        keys: "Мышь",
+        keywords: "мышь лкм маркер конец отрезок измерение тянуть drag mouse",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
+        action: "Удерживая Z, приблизить или отдалить относительно якоря инструмента",
+        keys: "Z + J / K",
+        keywords: "измерение зум zoom масштаб якорь инструмент z j k",
+    },
     // Общее
     HelpEntry {
         section: SECTION_GENERAL,
@@ -340,7 +390,12 @@ mod tests {
             assert!(!entry.keywords.is_empty());
             assert!(matches!(
                 entry.section,
-                SECTION_PICKER | SECTION_SERIES | SECTION_ZOOM | SECTION_WC | SECTION_GENERAL
+                SECTION_PICKER
+                    | SECTION_SERIES
+                    | SECTION_ZOOM
+                    | SECTION_WC
+                    | SECTION_MEASURE
+                    | SECTION_GENERAL
             ));
         }
         for section in [
@@ -348,6 +403,7 @@ mod tests {
             SECTION_SERIES,
             SECTION_ZOOM,
             SECTION_WC,
+            SECTION_MEASURE,
             SECTION_GENERAL,
         ] {
             assert!(
@@ -419,6 +475,20 @@ mod tests {
         assert!(actions("F5")
             .iter()
             .any(|action| action.contains("Вернуться к выбору")));
+        for query in ["Shift+D", "линейка", "отрезок", "мм"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("отрезок")),
+                "{query:?}"
+            );
+        }
+        assert!(actions("Delete")
+            .iter()
+            .any(|action| action.contains("Удалить последнее")));
+        assert!(actions("Space")
+            .iter()
+            .any(|action| action.contains("активный конец")));
         for query in ["zip", "архив", "ZIP"] {
             assert!(
                 actions(query)

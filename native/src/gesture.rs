@@ -32,6 +32,9 @@ pub enum GestureAction {
     Zoom(i32),
     /// Image-only pan in logical screen points: `dx`, `dy` (y down).
     Pan(i32, i32),
+    /// Tool-mode step for H/J/K/L or +/-. The active measurement decides
+    /// what the key does; `shift` keeps Shift+H/J/K/L distinguishable.
+    Tool(ViewerKey, bool),
 }
 
 /// Input to the pure gesture controller. System key repeats are filtered by
@@ -68,6 +71,7 @@ pub struct GestureController {
     ctrl_held: bool,
     blocked: bool,
     a_held: bool,
+    tool_mode: bool,
 }
 
 impl Default for GestureController {
@@ -84,6 +88,7 @@ impl GestureController {
             ctrl_held: false,
             blocked: false,
             a_held: false,
+            tool_mode: false,
         }
     }
 
@@ -113,6 +118,19 @@ impl GestureController {
 
     pub fn next_due(&self) -> Option<Duration> {
         self.machine.next_due()
+    }
+
+    pub fn tool_mode(&self) -> bool {
+        self.tool_mode
+    }
+
+    /// Enable measurement-tool key mapping. Changing the mode cancels the
+    /// currently held gesture, so releasing an old key cannot step anything.
+    pub fn set_tool_mode(&mut self, enabled: bool) {
+        if self.tool_mode != enabled {
+            self.tool_mode = enabled;
+            self.machine.clear_gesture();
+        }
     }
 
     pub fn z_held(&self) -> bool {
@@ -187,8 +205,9 @@ impl GestureController {
                     return None;
                 }
                 // Shift no longer accelerates and Shift+H/J/K/L without Ctrl
-                // or the Z mode stay free instead of starting a gesture.
+                // or the Z mode stay free outside a measurement tool.
                 if shift
+                    && !self.tool_mode
                     && !self.ctrl_held
                     && !self.z_held
                     && matches!(
@@ -217,6 +236,18 @@ impl GestureController {
                             Some(GestureAction::Zoom(-1))
                         }
                         ViewerKey::H | ViewerKey::L | ViewerKey::Z | ViewerKey::A => None,
+                    }
+                } else if self.tool_mode {
+                    match key {
+                        ViewerKey::H
+                        | ViewerKey::J
+                        | ViewerKey::K
+                        | ViewerKey::L
+                        | ViewerKey::ZoomIn
+                        | ViewerKey::ZoomOut => Some(GestureAction::Tool(key, shift)),
+                        ViewerKey::Z | ViewerKey::A | ViewerKey::ArrowUp | ViewerKey::ArrowDown => {
+                            None
+                        }
                     }
                 } else {
                     match key {
