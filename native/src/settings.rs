@@ -36,7 +36,8 @@ pub const ZOOM_STEP_SLIDER_STEP: u32 = 1;
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
 const VERSION_V3: u32 = 3;
-const VERSION: u32 = 4;
+const VERSION_V4: u32 = 4;
+const VERSION: u32 = 5;
 const APP_DIR: &str = "kddv-native";
 const FILE_NAME: &str = "scroll.conf";
 const WINDOWS_FILE_NAME: &str = "windows.conf";
@@ -142,6 +143,81 @@ impl MeasurementColors {
     }
 }
 
+pub const ELLIPSE_MOVE_MIN_PX: f64 = 0.1;
+pub const ELLIPSE_MOVE_MAX_PX: f64 = 5.0;
+pub const ELLIPSE_MOVE_STEP_PX: f64 = 0.1;
+pub const ELLIPSE_MOVE_DEFAULT_PX: f64 = 1.0;
+pub const ELLIPSE_RESIZE_MIN_MM: f64 = 0.1;
+pub const ELLIPSE_RESIZE_MAX_MM: f64 = 5.0;
+pub const ELLIPSE_RESIZE_STEP_MM: f64 = 0.1;
+pub const ELLIPSE_RESIZE_DEFAULT_MM: f64 = 1.0;
+pub const ELLIPSE_SCALE_MIN_PERCENT: f64 = 1.0;
+pub const ELLIPSE_SCALE_MAX_PERCENT: f64 = 50.0;
+pub const ELLIPSE_SCALE_STEP_PERCENT: f64 = 1.0;
+pub const ELLIPSE_SCALE_DEFAULT_PERCENT: f64 = 10.0;
+
+/// Independent keyboard step sizes for the ellipse tool in F12.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EllipseSpeed {
+    /// Center movement for H/J/K/L in image pixels per step.
+    pub move_px: f64,
+    /// One semi-axis change for Shift+H/J/K/L in millimetres per step.
+    pub resize_mm: f64,
+    /// Proportional +/- semi-axis change in percent per step.
+    pub scale_percent: f64,
+}
+
+impl Default for EllipseSpeed {
+    fn default() -> Self {
+        Self {
+            move_px: ELLIPSE_MOVE_DEFAULT_PX,
+            resize_mm: ELLIPSE_RESIZE_DEFAULT_MM,
+            scale_percent: ELLIPSE_SCALE_DEFAULT_PERCENT,
+        }
+    }
+}
+
+fn valid_speed(value: f64, min: f64, max: f64) -> bool {
+    value.is_finite() && value >= min && value <= max
+}
+
+/// Parse a finite decimal number written with a dot or a comma. Signs,
+/// exponents, NaN, infinities and empty strings are rejected before range
+/// validation, matching the F12 numeric fields.
+pub fn parse_decimal(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let separators = text
+        .bytes()
+        .filter(|byte| *byte == b'.' || *byte == b',')
+        .count();
+    if separators > 1
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.' || byte == b',')
+    {
+        return None;
+    }
+    if let Some(index) = text.find(['.', ',']) {
+        if index == 0 || index + 1 == text.len() {
+            return None;
+        }
+    }
+    let normalized = text.replace(',', ".");
+    let value: f64 = normalized.parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn format_decimal_value(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    let rounded = (value * 1_000_000.0).round() / 1_000_000.0;
+    format!("{rounded}")
+}
+
 /// Independent metrics shown in an ellipse label. At least one is required;
 /// a new profile and F12 reset enable only the mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,13 +250,14 @@ impl DensityMetrics {
 /// All values edited by F12 "Управление". Scroll timing stays the same
 /// `ScrollTiming` used by the repeat scheduler; zoom step and pan inversion
 /// only affect camera gestures; density metrics only affect ellipse labels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewerSettings {
     pub timing: ScrollTiming,
     pub zoom_step_percent: u32,
     pub invert_pan: bool,
     pub density: DensityMetrics,
     pub colors: MeasurementColors,
+    pub ellipse_speed: EllipseSpeed,
 }
 
 impl Default for ViewerSettings {
@@ -191,6 +268,7 @@ impl Default for ViewerSettings {
             invert_pan: false,
             density: DensityMetrics::default(),
             colors: MeasurementColors::default(),
+            ellipse_speed: EllipseSpeed::default(),
         }
     }
 }
@@ -202,6 +280,21 @@ pub fn valid(settings: ViewerSettings) -> bool {
         && (INTERVAL_MIN_MS..=INTERVAL_MAX_MS).contains(&settings.timing.interval_ms)
         && (ZOOM_STEP_MIN_PERCENT..=ZOOM_STEP_MAX_PERCENT).contains(&settings.zoom_step_percent)
         && settings.density.any_enabled()
+        && valid_speed(
+            settings.ellipse_speed.move_px,
+            ELLIPSE_MOVE_MIN_PX,
+            ELLIPSE_MOVE_MAX_PX,
+        )
+        && valid_speed(
+            settings.ellipse_speed.resize_mm,
+            ELLIPSE_RESIZE_MIN_MM,
+            ELLIPSE_RESIZE_MAX_MM,
+        )
+        && valid_speed(
+            settings.ellipse_speed.scale_percent,
+            ELLIPSE_SCALE_MIN_PERCENT,
+            ELLIPSE_SCALE_MAX_PERCENT,
+        )
 }
 
 fn parse_value(line: &str, key: &str) -> Option<u32> {
@@ -253,6 +346,7 @@ fn parse_v2<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
         invert_pan,
         density: DensityMetrics::default(),
         colors: MeasurementColors::default(),
+        ellipse_speed: EllipseSpeed::default(),
     };
     valid(settings).then_some(settings)
 }
@@ -278,6 +372,7 @@ fn parse_density_and_base<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Opti
         invert_pan,
         density,
         colors: MeasurementColors::default(),
+        ellipse_speed: EllipseSpeed::default(),
     })
 }
 
@@ -297,18 +392,43 @@ fn parse_v3<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
     valid(settings).then_some(settings)
 }
 
-fn parse_v4<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
-    let mut settings = parse_density_and_base(&mut lines)?;
+fn parse_speed_line(line: &str, key: &str) -> Option<f64> {
+    parse_decimal(line.strip_prefix(key)?)
+}
+
+fn parse_colors<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Option<MeasurementColors> {
     let line = parse_color_line(lines.next()?, "line_color=")?;
     let ruler = parse_color_line(lines.next()?, "ruler_color=")?;
     let ellipse = parse_color_line(lines.next()?, "ellipse_color=")?;
-    if lines.next().is_some() {
-        return None;
-    }
-    settings.colors = MeasurementColors {
+    Some(MeasurementColors {
         line: custom_color(line, DEFAULT_LINE_COLOR),
         ruler: custom_color(ruler, DEFAULT_RULER_COLOR),
         ellipse: custom_color(ellipse, DEFAULT_ELLIPSE_COLOR),
+    })
+}
+
+fn parse_v4<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
+    let mut settings = parse_density_and_base(&mut lines)?;
+    settings.colors = parse_colors(&mut lines)?;
+    if lines.next().is_some() {
+        return None;
+    }
+    valid(settings).then_some(settings)
+}
+
+fn parse_v5<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
+    let mut settings = parse_density_and_base(&mut lines)?;
+    settings.colors = parse_colors(&mut lines)?;
+    let move_px = parse_speed_line(lines.next()?, "ellipse_move_px=")?;
+    let resize_mm = parse_speed_line(lines.next()?, "ellipse_resize_mm=")?;
+    let scale_percent = parse_speed_line(lines.next()?, "ellipse_scale_percent=")?;
+    if lines.next().is_some() {
+        return None;
+    }
+    settings.ellipse_speed = EllipseSpeed {
+        move_px,
+        resize_mm,
+        scale_percent,
     };
     valid(settings).then_some(settings)
 }
@@ -322,7 +442,8 @@ fn parse_checked(text: &str) -> Option<ViewerSettings> {
         VERSION_V1 => parse_v1(lines),
         VERSION_V2 => parse_v2(lines),
         VERSION_V3 => parse_v3(lines),
-        VERSION => parse_v4(lines),
+        VERSION_V4 => parse_v4(lines),
+        VERSION => parse_v5(lines),
         _ => None,
     }
 }
@@ -335,7 +456,7 @@ pub fn parse(text: &str) -> ViewerSettings {
 /// Serialize all parameters in the small versioned format.
 pub fn format(settings: ViewerSettings) -> String {
     format!(
-        "version={VERSION}\nstart_ms={}\ninterval_ms={}\nzoom_step_percent={}\ninvert_pan={}\ndensity_mean={}\ndensity_min={}\ndensity_max={}\ndensity_sd={}\ndensity_area={}\nline_color={}\nruler_color={}\nellipse_color={}\n",
+        "version={VERSION}\nstart_ms={}\ninterval_ms={}\nzoom_step_percent={}\ninvert_pan={}\ndensity_mean={}\ndensity_min={}\ndensity_max={}\ndensity_sd={}\ndensity_area={}\nline_color={}\nruler_color={}\nellipse_color={}\nellipse_move_px={}\nellipse_resize_mm={}\nellipse_scale_percent={}\n",
         settings.timing.start_ms,
         settings.timing.interval_ms,
         settings.zoom_step_percent,
@@ -347,7 +468,10 @@ pub fn format(settings: ViewerSettings) -> String {
         u8::from(settings.density.area),
         settings.colors.line_color().to_hex(),
         settings.colors.ruler_color().to_hex(),
-        settings.colors.ellipse_color().to_hex()
+        settings.colors.ellipse_color().to_hex(),
+        format_decimal_value(settings.ellipse_speed.move_px),
+        format_decimal_value(settings.ellipse_speed.resize_mm),
+        format_decimal_value(settings.ellipse_speed.scale_percent)
     )
 }
 
@@ -619,6 +743,11 @@ mod tests {
                 ruler: Some(RgbColor::new(255, 128, 0)),
                 ellipse: Some(RgbColor::new(0, 0, 0)),
             },
+            ellipse_speed: EllipseSpeed {
+                move_px: 0.3,
+                resize_mm: 2.5,
+                scale_percent: 25.0,
+            },
         }
     }
 
@@ -646,7 +775,7 @@ mod tests {
         let text = format(settings);
         assert_eq!(
             text,
-            "version=4\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\n"
+            "version=5\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\n"
         );
         assert_eq!(parse(&text), settings);
         assert_eq!(
@@ -670,6 +799,7 @@ mod tests {
                 invert_pan: false,
                 density: DensityMetrics::default(),
                 colors: MeasurementColors::default(),
+                ellipse_speed: EllipseSpeed::default(),
             }
         );
         assert_eq!(parse(&format(loaded)), loaded);
@@ -696,7 +826,7 @@ mod tests {
         save_to(&path, updated).expect("write v3");
         assert_eq!(
             fs::read_to_string(&path).expect("read v3"),
-            "version=4\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\n"
+            "version=5\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\nellipse_move_px=1\nellipse_resize_mm=1\nellipse_scale_percent=10\n"
         );
         assert_eq!(load_from(&path), updated);
     }
@@ -808,6 +938,7 @@ mod tests {
                 invert_pan: true,
                 density: DensityMetrics::default(),
                 colors: MeasurementColors::default(),
+                ellipse_speed: EllipseSpeed::default(),
             }
         );
         // A version-2 profile keeps every old value and gets the new default
@@ -825,6 +956,7 @@ mod tests {
                 invert_pan: true,
                 density: DensityMetrics::default(),
                 colors: MeasurementColors::default(),
+                ellipse_speed: EllipseSpeed::default(),
             }
         );
         // A missing file and non-UTF-8 bytes also use safe defaults.
@@ -870,7 +1002,7 @@ mod tests {
         assert_eq!(load_from(&path), settings);
         assert_eq!(
             fs::read_to_string(&path).expect("read saved file"),
-            "version=4\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\n"
+            "version=5\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\n"
         );
         let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -1112,10 +1244,11 @@ mod tests {
             ..ViewerSettings::default()
         };
         let text = format(custom);
-        assert!(text.starts_with("version=4\n"));
+        assert!(text.starts_with("version=5\n"));
         assert!(text.contains("line_color=#010203\n"));
         assert!(text.contains("ruler_color=#040506\n"));
         assert!(text.contains("ellipse_color=#FAFBFC\n"));
+        assert!(text.contains("ellipse_move_px=1\nellipse_resize_mm=1\nellipse_scale_percent=10\n"));
         assert_eq!(parse(&text), custom);
 
         // Defaults serialize as the N09 palette and parse back as no custom
@@ -1130,8 +1263,105 @@ mod tests {
         for bad in [
             "version=4\nstart_ms=0\ninterval_ms=15\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=bad\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\n",
             "version=4\nstart_ms=0\ninterval_ms=15\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\nextra=1\n",
+            "version=5\nstart_ms=0\ninterval_ms=15\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\nellipse_move_px=0.1\nellipse_scale_percent=10\n",
+            "version=5\nstart_ms=0\ninterval_ms=15\nzoom_step_percent=2\ninvert_pan=0\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\nellipse_move_px=0\nellipse_resize_mm=1\nellipse_scale_percent=10\n",
         ] {
             assert_eq!(parse(bad), ViewerSettings::default(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn ellipse_speed_parsing_ranges_decimal_separator_and_old_profiles() {
+        for (text, expected) in [
+            ("1", 1.0),
+            ("1.0", 1.0),
+            ("0,5", 0.5),
+            ("0.5", 0.5),
+            (" 5 ", 5.0),
+            ("0.1", 0.1),
+            (" 2,25 ", 2.25),
+        ] {
+            assert_eq!(parse_decimal(text), Some(expected), "{text:?}");
+        }
+        for bad in [
+            "", " ", "0,", ",5", "1,2,3", "NaN", "nan", "inf", "Infinity", "-1", "+1", "1e1",
+            "1 2", "abc", ".", ",",
+        ] {
+            assert_eq!(parse_decimal(bad), None, "{bad:?}");
+        }
+
+        let defaults = ViewerSettings::default();
+        assert_eq!(defaults.ellipse_speed.move_px, 1.0);
+        assert_eq!(defaults.ellipse_speed.resize_mm, 1.0);
+        assert_eq!(defaults.ellipse_speed.scale_percent, 10.0);
+        assert!(valid(defaults));
+
+        // Version 4 profile keeps colors and gets default ellipse speeds.
+        let v4 = "version=4\nstart_ms=90\ninterval_ms=42\nzoom_step_percent=6\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#010203\nruler_color=#7FD7AB\nellipse_color=#FAFBFC\n";
+        let loaded = parse(v4);
+        assert_eq!(loaded.timing.start_ms, 90);
+        assert_eq!(loaded.colors.line, Some(RgbColor::new(1, 2, 3)));
+        assert_eq!(loaded.colors.ellipse, Some(RgbColor::new(250, 251, 252)));
+        assert_eq!(loaded.colors.ruler, None);
+        assert_eq!(loaded.ellipse_speed, EllipseSpeed::default());
+
+        // Each speed roundtrips independently, including fractional values.
+        for speed in [
+            EllipseSpeed {
+                move_px: 0.1,
+                resize_mm: 0.2,
+                scale_percent: 1.0,
+            },
+            EllipseSpeed {
+                move_px: 5.0,
+                resize_mm: 4.3,
+                scale_percent: 50.0,
+            },
+            EllipseSpeed {
+                move_px: 2.25,
+                resize_mm: 1.75,
+                scale_percent: 12.5,
+            },
+        ] {
+            let settings = ViewerSettings {
+                ellipse_speed: speed,
+                ..defaults
+            };
+            assert!(valid(settings));
+            let text = format(settings);
+            assert_eq!(parse(&text), settings, "{text}");
+        }
+
+        // Invalid speeds are rejected by validation and by the strict parser.
+        for speed in [
+            EllipseSpeed {
+                move_px: 0.0,
+                ..EllipseSpeed::default()
+            },
+            EllipseSpeed {
+                move_px: 5.1,
+                ..EllipseSpeed::default()
+            },
+            EllipseSpeed {
+                resize_mm: f64::NAN,
+                ..EllipseSpeed::default()
+            },
+            EllipseSpeed {
+                resize_mm: f64::INFINITY,
+                ..EllipseSpeed::default()
+            },
+            EllipseSpeed {
+                scale_percent: 0.0,
+                ..EllipseSpeed::default()
+            },
+            EllipseSpeed {
+                scale_percent: 50.1,
+                ..EllipseSpeed::default()
+            },
+        ] {
+            assert!(!valid(ViewerSettings {
+                ellipse_speed: speed,
+                ..defaults
+            }));
         }
     }
 }

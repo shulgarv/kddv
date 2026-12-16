@@ -15,7 +15,6 @@ use kddv_native::measure::{
     self, cross_axis_direction, cross_label_step_mm, cross_tick_step_mm, ellipse_stats,
     CrossRulerMeasurement, EllipseMeasurement, EllipseStats, FrameKey, LineDraft, LineMeasurement,
     Measurement, MeasurementStore, CROSS_MIN_LABEL_GAP_POINTS, CROSS_MIN_TICK_GAP_POINTS,
-    ELLIPSE_SCALE_STEP, ELLIPSE_SIZE_STEP_MM,
 };
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};

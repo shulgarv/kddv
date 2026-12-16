@@ -312,6 +312,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
+        action: "Скорости эллипса: смещение центра, изменение полуоси и пропорциональный шаг",
+        keys: "F12",
+        keywords: "измерение эллипс скорость шаг смещение центра полуось радиус диаметр пропорционально проценты настройки f12",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
         action: "Переключить активный конец отрезка",
         keys: "Space",
         keywords: "измерение линейка отрезок конец переключить space пробел",
@@ -568,6 +574,15 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("Цвета измерений")),
+                "{query:?}"
+            );
+        }
+        for query in ["скорость эллипса", "полуось", "радиус", "диаметр"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Скорости эллипса")),
                 "{query:?}"
             );
         }

@@ -68,10 +68,25 @@ pub struct EllipseMeasurement {
 
 /// Smallest positive semi-axis after interactive resizing.
 pub const ELLIPSE_MIN_RADIUS_MM: f64 = 0.05;
-/// Proportional `+`/`-` scale step for both semi-axes.
-pub const ELLIPSE_SCALE_STEP: f64 = 1.1;
-/// One-pixel style `Shift+H/J/K/L` semi-axis step in millimetres.
-pub const ELLIPSE_SIZE_STEP_MM: f64 = 1.0;
+
+/// Multiplicative factor for proportional `+`/`-` ellipse scaling:
+/// `(1 + percent/100)^steps` in and its reciprocal out. Returns `None`
+/// for non-finite or non-positive percentages and no steps.
+pub fn ellipse_scale_factor(direction: i32, steps: u32, percent: f64) -> Option<f64> {
+    if direction == 0 || steps == 0 || !percent.is_finite() || percent <= 0.0 {
+        return None;
+    }
+    let base = 1.0 + percent / 100.0;
+    if !base.is_finite() || base <= 0.0 {
+        return None;
+    }
+    let factor = if direction > 0 {
+        base.powf(f64::from(steps))
+    } else {
+        (1.0 / base).powf(f64::from(steps))
+    };
+    (factor.is_finite() && factor > 0.0).then_some(factor)
+}
 
 impl EllipseMeasurement {
     pub fn new(center: PixelPoint, radii_mm: [f64; 2]) -> Option<Self> {
@@ -1096,5 +1111,65 @@ mod tests {
         for step in CROSS_LABEL_STEPS_MM {
             assert!(cross_subdivisions(step) >= 4.0);
         }
+    }
+    #[test]
+    fn ellipse_scale_factor_uses_percent_and_inverts_outward() {
+        let plus = ellipse_scale_factor(1, 1, 10.0).unwrap();
+        assert!((plus - 1.1).abs() < 1e-12);
+        let minus = ellipse_scale_factor(-1, 1, 10.0).unwrap();
+        assert!((minus - 1.0 / 1.1).abs() < 1e-12);
+        assert!((plus * minus - 1.0).abs() < 1e-12);
+        let repeated = ellipse_scale_factor(1, 3, 25.0).unwrap();
+        assert!((repeated - 1.25_f64.powi(3)).abs() < 1e-12);
+        let inverse = ellipse_scale_factor(-1, 3, 25.0).unwrap();
+        assert!((repeated * inverse - 1.0).abs() < 1e-12);
+        assert!(ellipse_scale_factor(1, 1, 1.0).is_some());
+        assert!(ellipse_scale_factor(1, 1, 50.0).is_some());
+        for (direction, steps, percent) in [
+            (0, 1, 10.0),
+            (1, 0, 10.0),
+            (1, 1, 0.0),
+            (1, 1, -5.0),
+            (1, 1, f64::NAN),
+            (1, 1, f64::INFINITY),
+        ] {
+            assert!(
+                ellipse_scale_factor(direction, steps, percent).is_none(),
+                "{direction}/{steps}/{percent}"
+            );
+        }
+        // Away from bounds +/- with the configured percent are reversible.
+        let mut ellipse = EllipseMeasurement::new([20.0, 20.0], [4.0, 2.0]).unwrap();
+        let start = ellipse;
+        assert!(ellipse.scale_radii(
+            ellipse_scale_factor(1, 1, 25.0).unwrap(),
+            [1.0, 1.0],
+            64,
+            64
+        ));
+        assert!(ellipse.scale_radii(
+            ellipse_scale_factor(-1, 1, 25.0).unwrap(),
+            [1.0, 1.0],
+            64,
+            64
+        ));
+        assert!((ellipse.radii_mm[0] - start.radii_mm[0]).abs() < 1e-9);
+        assert!((ellipse.radii_mm[1] - start.radii_mm[1]).abs() < 1e-9);
+        // Ten fractional 0.1-pixel moves keep the fractional position.
+        let mut moving = EllipseMeasurement::new([32.0, 32.0], [2.0, 2.0]).unwrap();
+        for _ in 0..10 {
+            assert!(moving.move_center(-0.1, 0.0, [1.0, 1.0], 64, 64));
+        }
+        assert!(
+            (moving.center[0] - 31.0).abs() < 1e-9,
+            "{}",
+            moving.center[0]
+        );
+        let mut resized = EllipseMeasurement::new([32.0, 32.0], [2.0, 2.0]).unwrap();
+        for _ in 0..10 {
+            assert!(resized.resize_width_mm(0.1, [1.0, 1.0], 64, 64));
+        }
+        assert!((resized.radii_mm[0] - 3.0).abs() < 1e-9);
+        assert_eq!(resized.radii_mm[1], 2.0);
     }
 }

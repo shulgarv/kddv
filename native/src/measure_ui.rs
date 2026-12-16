@@ -205,6 +205,7 @@ pub(super) fn ellipse_label_parts(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn ellipse_label(stats: Option<EllipseStats>, metrics: DensityMetrics) -> String {
     ellipse_label_parts(stats, metrics).join(" · ")
 }
@@ -779,6 +780,7 @@ impl KddvApp {
             return false;
         };
         let kind = tool.kind;
+        let speed = self.viewer_settings.ellipse_speed;
         match key {
             ViewerKey::H | ViewerKey::J | ViewerKey::K | ViewerKey::L => {
                 let Some((_, spacing, columns, rows)) = self.current_image_meta() else {
@@ -838,25 +840,25 @@ impl KddvApp {
                         if kind == ToolKind::Ellipse && shift {
                             match key {
                                 ViewerKey::H => ellipse.resize_width_mm(
-                                    -ELLIPSE_SIZE_STEP_MM * steps_f,
+                                    -speed.resize_mm * steps_f,
                                     spacing,
                                     columns,
                                     rows,
                                 ),
                                 ViewerKey::L => ellipse.resize_width_mm(
-                                    ELLIPSE_SIZE_STEP_MM * steps_f,
+                                    speed.resize_mm * steps_f,
                                     spacing,
                                     columns,
                                     rows,
                                 ),
                                 ViewerKey::J => ellipse.resize_height_mm(
-                                    ELLIPSE_SIZE_STEP_MM * steps_f,
+                                    speed.resize_mm * steps_f,
                                     spacing,
                                     columns,
                                     rows,
                                 ),
                                 ViewerKey::K => ellipse.resize_height_mm(
-                                    -ELLIPSE_SIZE_STEP_MM * steps_f,
+                                    -speed.resize_mm * steps_f,
                                     spacing,
                                     columns,
                                     rows,
@@ -864,15 +866,25 @@ impl KddvApp {
                                 _ => false,
                             }
                         } else {
-                            ellipse.move_center(dx * steps_f, dy * steps_f, spacing, columns, rows)
+                            ellipse.move_center(
+                                dx * steps_f * speed.move_px,
+                                dy * steps_f * speed.move_px,
+                                spacing,
+                                columns,
+                                rows,
+                            )
                         }
                     }
                 }
             }
             ViewerKey::ZoomIn | ViewerKey::ZoomOut => {
                 if kind == ToolKind::Ellipse {
-                    let direction = if key == ViewerKey::ZoomIn { 1.0 } else { -1.0 };
-                    let factor = ELLIPSE_SCALE_STEP.powf(direction * f64::from(steps));
+                    let direction = if key == ViewerKey::ZoomIn { 1 } else { -1 };
+                    let Some(factor) =
+                        measure::ellipse_scale_factor(direction, steps, speed.scale_percent)
+                    else {
+                        return false;
+                    };
                     let Some((_, spacing, columns, rows)) = self.current_image_meta() else {
                         return false;
                     };

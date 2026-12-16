@@ -9,6 +9,10 @@ pub(super) const RULER_COLOR_ERROR: &str =
     "Линейка (D): цвет в виде #RRGGBB, RRGGBB или R,G,B (0…255).";
 pub(super) const ELLIPSE_COLOR_ERROR: &str =
     "Эллипс (E): цвет в виде #RRGGBB, RRGGBB или R,G,B (0…255).";
+pub(super) const ELLIPSE_MOVE_ERROR: &str = "Смещение центра эллипса: число от 0,1 до 5 px.";
+pub(super) const ELLIPSE_RESIZE_ERROR: &str = "Изменение полуоси эллипса: число от 0,1 до 5 мм.";
+pub(super) const ELLIPSE_SCALE_ERROR: &str =
+    "Пропорциональное изменение эллипса: число от 1 до 50 %.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColorField {
@@ -35,7 +39,7 @@ impl ColorField {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ScrollSettingsDialog {
     pub(super) start_text: String,
     pub(super) interval_text: String,
@@ -49,6 +53,12 @@ pub(super) struct ScrollSettingsDialog {
     pub(super) line_color_text: String,
     pub(super) ruler_color_text: String,
     pub(super) ellipse_color_text: String,
+    pub(super) ellipse_move_text: String,
+    pub(super) ellipse_resize_text: String,
+    pub(super) ellipse_scale_text: String,
+    pub(super) last_ellipse_move: f64,
+    pub(super) last_ellipse_resize: f64,
+    pub(super) last_ellipse_scale: f64,
     pub(super) last_start: u32,
     pub(super) last_interval: u32,
     pub(super) last_zoom: u32,
@@ -70,6 +80,12 @@ impl ScrollSettingsDialog {
             line_color_text: settings.colors.line_color().to_hex(),
             ruler_color_text: settings.colors.ruler_color().to_hex(),
             ellipse_color_text: settings.colors.ellipse_color().to_hex(),
+            ellipse_move_text: format_float_setting(settings.ellipse_speed.move_px),
+            ellipse_resize_text: format_float_setting(settings.ellipse_speed.resize_mm),
+            ellipse_scale_text: format_float_setting(settings.ellipse_speed.scale_percent),
+            last_ellipse_move: settings.ellipse_speed.move_px,
+            last_ellipse_resize: settings.ellipse_speed.resize_mm,
+            last_ellipse_scale: settings.ellipse_speed.scale_percent,
             last_start: settings.timing.start_ms,
             last_interval: settings.timing.interval_ms,
             last_zoom: settings.zoom_step_percent,
@@ -91,6 +107,12 @@ impl ScrollSettingsDialog {
         self.line_color_text = defaults.colors.line_color().to_hex();
         self.ruler_color_text = defaults.colors.ruler_color().to_hex();
         self.ellipse_color_text = defaults.colors.ellipse_color().to_hex();
+        self.ellipse_move_text = format_float_setting(defaults.ellipse_speed.move_px);
+        self.ellipse_resize_text = format_float_setting(defaults.ellipse_speed.resize_mm);
+        self.ellipse_scale_text = format_float_setting(defaults.ellipse_speed.scale_percent);
+        self.last_ellipse_move = defaults.ellipse_speed.move_px;
+        self.last_ellipse_resize = defaults.ellipse_speed.resize_mm;
+        self.last_ellipse_scale = defaults.ellipse_speed.scale_percent;
         self.last_start = defaults.timing.start_ms;
         self.last_interval = defaults.timing.interval_ms;
         self.last_zoom = defaults.zoom_step_percent;
@@ -136,6 +158,24 @@ impl ScrollSettingsDialog {
         let custom = |color: settings::RgbColor, field: ColorField| {
             (color != field.default_color()).then_some(color)
         };
+        let move_px = parse_float_in_range(
+            &self.ellipse_move_text,
+            settings::ELLIPSE_MOVE_MIN_PX,
+            settings::ELLIPSE_MOVE_MAX_PX,
+        )
+        .ok_or(ELLIPSE_MOVE_ERROR)?;
+        let resize_mm = parse_float_in_range(
+            &self.ellipse_resize_text,
+            settings::ELLIPSE_RESIZE_MIN_MM,
+            settings::ELLIPSE_RESIZE_MAX_MM,
+        )
+        .ok_or(ELLIPSE_RESIZE_ERROR)?;
+        let scale_percent = parse_float_in_range(
+            &self.ellipse_scale_text,
+            settings::ELLIPSE_SCALE_MIN_PERCENT,
+            settings::ELLIPSE_SCALE_MAX_PERCENT,
+        )
+        .ok_or(ELLIPSE_SCALE_ERROR)?;
         Ok(ViewerSettings {
             timing: ScrollTiming {
                 start_ms,
@@ -149,8 +189,78 @@ impl ScrollSettingsDialog {
                 ruler: custom(ruler, ColorField::Ruler),
                 ellipse: custom(ellipse, ColorField::Ellipse),
             },
+            ellipse_speed: settings::EllipseSpeed {
+                move_px,
+                resize_mm,
+                scale_percent,
+            },
         })
     }
+}
+
+pub(super) fn parse_float_in_range(text: &str, min: f64, max: f64) -> Option<f64> {
+    let value = settings::parse_decimal(text)?;
+    (value.is_finite() && value >= min && value <= max).then_some(value)
+}
+
+pub(super) fn format_float_setting(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let rounded = (value * 1000.0).round() / 1000.0;
+    format!("{rounded}")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_float_setting_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    unit: &str,
+    char_limit: usize,
+    hint: &str,
+    text: &mut String,
+    last_valid: &mut f64,
+    min: f64,
+    max: f64,
+    step: f64,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(unit);
+            let edit = ui.add(
+                egui::TextEdit::singleline(text)
+                    .desired_width(52.0)
+                    .char_limit(char_limit)
+                    .align(egui::Align2::RIGHT_CENTER)
+                    .text_color(egui::Color32::from_rgb(232, 240, 236)),
+            );
+            if edit.changed() {
+                changed = true;
+            }
+        });
+    });
+
+    let parsed = parse_float_in_range(text, min, max);
+    if let Some(value) = parsed {
+        *last_valid = value;
+    }
+    let mut slider_value = parsed.unwrap_or(*last_valid).clamp(min, max);
+    ui.spacing_mut().slider_width = ui.available_width();
+    let slider = ui.add(
+        egui::Slider::new(&mut slider_value, min..=max)
+            .step_by(step)
+            .show_value(false)
+            .trailing_fill(true),
+    );
+    if slider.changed() {
+        *text = format_float_setting(slider_value);
+        *last_valid = slider_value;
+        changed = true;
+    }
+    ui.label(egui::RichText::new(hint).small().weak());
+    changed
 }
 
 pub(super) fn parse_setting_value(text: &str, min: u32, max: u32) -> Option<u32> {
@@ -470,6 +580,50 @@ pub(super) fn draw_scroll_settings_modal(
                         &mut dialog.ellipse_color_text,
                         ColorField::Ellipse,
                     );
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Эллипс").strong());
+                    changed |= draw_float_setting_row(
+                        ui,
+                        "Смещение центра H/J/K/L",
+                        "px",
+                        6,
+                        "Шаг смещения центра эллипса за шаг удержания, в пикселях изображения.",
+                        &mut dialog.ellipse_move_text,
+                        &mut dialog.last_ellipse_move,
+                        settings::ELLIPSE_MOVE_MIN_PX,
+                        settings::ELLIPSE_MOVE_MAX_PX,
+                        settings::ELLIPSE_MOVE_STEP_PX,
+                    );
+                    ui.add_space(4.0);
+                    changed |= draw_float_setting_row(
+                        ui,
+                        "Изменение полуоси Shift+H/J/K/L",
+                        "мм",
+                        6,
+                        "Изменяется одна полуось (радиус), а не диаметр; шаг в миллиметрах.",
+                        &mut dialog.ellipse_resize_text,
+                        &mut dialog.last_ellipse_resize,
+                        settings::ELLIPSE_RESIZE_MIN_MM,
+                        settings::ELLIPSE_RESIZE_MAX_MM,
+                        settings::ELLIPSE_RESIZE_STEP_MM,
+                    );
+                    ui.add_space(4.0);
+                    changed |= draw_float_setting_row(
+                        ui,
+                        "Пропорциональное изменение +/−",
+                        "%",
+                        6,
+                        "Обе полуоси (радиусы): для + множитель 1+p/100, для − обратный.",
+                        &mut dialog.ellipse_scale_text,
+                        &mut dialog.last_ellipse_scale,
+                        settings::ELLIPSE_SCALE_MIN_PERCENT,
+                        settings::ELLIPSE_SCALE_MAX_PERCENT,
+                        settings::ELLIPSE_SCALE_STEP_PERCENT,
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
 
                     let accelerated_interval = parse_setting_value(
                         &dialog.interval_text,

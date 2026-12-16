@@ -1218,7 +1218,7 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
         true,
         egui::Modifiers::SHIFT,
     );
-    app.process_early_input(&[shift_l], ms(3), &ctx);
+    app.process_early_input(&[shift_l.clone()], ms(3), &ctx);
     app.process_early_input(&[release_key(egui::Key::L)], ms(4), &ctx);
     assert_eq!(active_cross(&app).angle_deg, 1.0);
     assert_eq!(active_cross(&app).center, moved.center);
@@ -2050,4 +2050,329 @@ fn n10r2_f12_color_fields_validation_apply_reset_cancel_and_restart() {
         Some(stats_before)
     );
     assert_eq!(app.measurements.get(key).len(), 1);
+}
+#[test]
+fn n10r3_f12_ellipse_speed_validation_apply_reset_cancel_and_restart() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("n10r3-f12-speed");
+    let settings_file = dir.path().join("scroll.conf");
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    app.settings_path = Some(settings_file.clone());
+    let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+    let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+
+    app.process_early_input(&f12, ms(0), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("F12 open");
+        assert_eq!(dialog.ellipse_move_text, "1");
+        assert_eq!(dialog.ellipse_resize_text, "1");
+        assert_eq!(dialog.ellipse_scale_text, "10");
+        dialog.ellipse_move_text = "0,5".into();
+        dialog.ellipse_resize_text = "2.5".into();
+        dialog.ellipse_scale_text = "25".into();
+    }
+    // Draft edits do not affect the viewer before confirmation.
+    assert_eq!(
+        app.viewer_settings.ellipse_speed,
+        settings::EllipseSpeed::default()
+    );
+    assert!(!settings_file.exists());
+    let early = app.process_early_input(&enter, ms(1), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(1)));
+    assert!(app.settings_modal.is_none());
+    let expected = settings::EllipseSpeed {
+        move_px: 0.5,
+        resize_mm: 2.5,
+        scale_percent: 25.0,
+    };
+    assert_eq!(app.viewer_settings.ellipse_speed, expected);
+    assert_eq!(settings::load_from(&settings_file).ellipse_speed, expected);
+    let saved_bytes = std::fs::read(&settings_file).expect("saved config");
+    let saved_text = String::from_utf8(saved_bytes.clone()).unwrap();
+    assert!(saved_text.contains("ellipse_move_px=0.5\n"));
+    assert!(saved_text.contains("ellipse_resize_mm=2.5\n"));
+    assert!(saved_text.contains("ellipse_scale_percent=25\n"));
+    // Reopened dialog after restart shows the stored values.
+    let reopened = ScrollSettingsDialog::new(settings::load_from(&settings_file));
+    assert_eq!(reopened.ellipse_move_text, "0.5");
+    assert_eq!(reopened.ellipse_resize_text, "2.5");
+    assert_eq!(reopened.ellipse_scale_text, "25");
+
+    // Esc cancels draft edits without changing settings or the file.
+    app.process_early_input(&f12, ms(2), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().unwrap();
+        dialog.ellipse_move_text = "4".into();
+        dialog.ellipse_resize_text = "3".into();
+        dialog.ellipse_scale_text = "40".into();
+    }
+    let early = app.process_early_input(&esc, ms(3), &ctx);
+    assert!(early.blocking);
+    assert!(app.settings_modal.is_none());
+    assert_eq!(app.viewer_settings.ellipse_speed, expected);
+    assert_eq!(std::fs::read(&settings_file).unwrap(), saved_bytes);
+
+    // Invalid values (zero, overflow, NaN, infinity, bad fraction) name the
+    // field, keep the draft editable and never write the file.
+    app.process_early_input(&f12, ms(4), &ctx);
+    for (field, value, expected_error) in [
+        (0, "0", ELLIPSE_MOVE_ERROR),
+        (0, "5.1", ELLIPSE_MOVE_ERROR),
+        (0, "NaN", ELLIPSE_MOVE_ERROR),
+        (0, "1,2,3", ELLIPSE_MOVE_ERROR),
+        (1, "0,05", ELLIPSE_RESIZE_ERROR),
+        (1, "5,1", ELLIPSE_RESIZE_ERROR),
+        (1, "inf", ELLIPSE_RESIZE_ERROR),
+        (2, "0", ELLIPSE_SCALE_ERROR),
+        (2, "51", ELLIPSE_SCALE_ERROR),
+        (2, "-10", ELLIPSE_SCALE_ERROR),
+    ] {
+        {
+            let dialog = app.settings_modal.as_mut().unwrap();
+            dialog.ellipse_move_text = "0.5".into();
+            dialog.ellipse_resize_text = "2.5".into();
+            dialog.ellipse_scale_text = "25".into();
+            match field {
+                0 => dialog.ellipse_move_text = value.into(),
+                1 => dialog.ellipse_resize_text = value.into(),
+                _ => dialog.ellipse_scale_text = value.into(),
+            }
+            assert_eq!(dialog.parsed(), Err(expected_error), "{value}");
+        }
+        let early = app.process_early_input(&enter, ms(5), &ctx);
+        assert!(early.apply_settings);
+        assert!(!app.try_apply_scroll_settings(ms(5)), "{value}");
+        assert!(app.settings_modal.is_some());
+        assert_eq!(
+            app.settings_modal.as_ref().unwrap().error,
+            Some(expected_error)
+        );
+        assert_eq!(app.viewer_settings.ellipse_speed, expected);
+        assert_eq!(std::fs::read(&settings_file).unwrap(), saved_bytes);
+    }
+    // Correcting the draft keeps it editable and accepts comma/dot forms.
+    {
+        let dialog = app.settings_modal.as_mut().unwrap();
+        dialog.ellipse_move_text = "0.2".into();
+        dialog.ellipse_resize_text = "3,5".into();
+        dialog.ellipse_scale_text = "12".into();
+        assert_eq!(
+            dialog.parsed().map(|s| s.ellipse_speed),
+            Ok(settings::EllipseSpeed {
+                move_px: 0.2,
+                resize_mm: 3.5,
+                scale_percent: 12.0,
+            })
+        );
+    }
+    let early = app.process_early_input(&enter, ms(6), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(6)));
+    assert_eq!(
+        settings::load_from(&settings_file).ellipse_speed,
+        settings::EllipseSpeed {
+            move_px: 0.2,
+            resize_mm: 3.5,
+            scale_percent: 12.0,
+        }
+    );
+
+    // Reset returns all three defaults and saves them.
+    app.process_early_input(&f12, ms(7), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().unwrap();
+        dialog.ellipse_move_text = "4,4".into();
+        dialog.ellipse_resize_text = "1,1".into();
+        dialog.ellipse_scale_text = "2".into();
+        dialog.reset_defaults();
+        assert_eq!(dialog.ellipse_move_text, "1");
+        assert_eq!(dialog.ellipse_resize_text, "1");
+        assert_eq!(dialog.ellipse_scale_text, "10");
+        assert_eq!(dialog.parsed(), Ok(ViewerSettings::default()));
+    }
+    let early = app.process_early_input(&enter, ms(8), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(8)));
+    assert_eq!(
+        settings::load_from(&settings_file).ellipse_speed,
+        settings::EllipseSpeed::default()
+    );
+    assert_eq!(
+        app.viewer_settings.ellipse_speed,
+        settings::EllipseSpeed::default()
+    );
+}
+
+#[test]
+fn n10r3_ellipse_speed_controls_are_independent_and_preserve_n09_defaults() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 2.0]);
+    assert_eq!(
+        app.viewer_settings.ellipse_speed,
+        settings::EllipseSpeed::default()
+    );
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    let initial = active_ellipse(&app);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+    let moved = active_ellipse(&app);
+    assert!((moved.center[0] - (initial.center[0] - 1.0)).abs() < 1e-9);
+    assert_eq!(moved.radii_mm, initial.radii_mm);
+    let shift_l = key_event(
+        egui::Key::L,
+        Some(egui::Key::L),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_l.clone()], ms(3), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(4), &ctx);
+    let resized = active_ellipse(&app);
+    assert!((resized.radii_mm[0] - (moved.radii_mm[0] + 1.0)).abs() < 1e-9);
+    assert_eq!(resized.radii_mm[1], moved.radii_mm[1]);
+    assert_eq!(resized.center, moved.center);
+    app.process_early_input(
+        &[press(egui::Key::Equals, Some(egui::Key::Equals))],
+        ms(5),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::Equals)], ms(6), &ctx);
+    let scaled = active_ellipse(&app);
+    assert!((scaled.radii_mm[0] - resized.radii_mm[0] * 1.1).abs() < 1e-9);
+    assert!((scaled.radii_mm[1] - resized.radii_mm[1] * 1.1).abs() < 1e-9);
+
+    // Independent custom speeds: center movement, one semi-axis, and
+    // proportional scaling do not affect each other.
+    let mut app = measurement_app(64, 64, [1.0, 2.0]);
+    app.viewer_settings.ellipse_speed = settings::EllipseSpeed {
+        move_px: 0.5,
+        resize_mm: 0.3,
+        scale_percent: 25.0,
+    };
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(10), &ctx);
+    let start = active_ellipse(&app);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(11), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(12), &ctx);
+    let moved = active_ellipse(&app);
+    assert!((moved.center[0] - (start.center[0] + 0.5)).abs() < 1e-9);
+    assert_eq!(moved.radii_mm, start.radii_mm);
+    app.process_early_input(&[shift_l], ms(13), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(14), &ctx);
+    let resized = active_ellipse(&app);
+    assert!((resized.radii_mm[0] - (moved.radii_mm[0] + 0.3)).abs() < 1e-9);
+    assert_eq!(resized.radii_mm[1], moved.radii_mm[1]);
+    assert_eq!(resized.center, moved.center);
+    // Only the selected semi-axis changes with Shift+J/K as well.
+    let shift_j = key_event(
+        egui::Key::J,
+        Some(egui::Key::J),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_j], ms(15), &ctx);
+    app.process_early_input(&[release_key(egui::Key::J)], ms(16), &ctx);
+    let taller = active_ellipse(&app);
+    assert!((taller.radii_mm[1] - (resized.radii_mm[1] + 0.3)).abs() < 1e-9);
+    assert_eq!(taller.radii_mm[0], resized.radii_mm[0]);
+    // +/- with 25% multiplies both semi-axes by 1.25 and reverses away from
+    // bounds, preserving proportions.
+    let ratio = taller.radii_mm[0] / taller.radii_mm[1];
+    app.process_early_input(
+        &[press(egui::Key::Equals, Some(egui::Key::Equals))],
+        ms(17),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::Equals)], ms(18), &ctx);
+    let plus = active_ellipse(&app);
+    assert!((plus.radii_mm[0] - taller.radii_mm[0] * 1.25).abs() < 1e-9);
+    assert!((plus.radii_mm[1] - taller.radii_mm[1] * 1.25).abs() < 1e-9);
+    assert!((plus.radii_mm[0] / plus.radii_mm[1] - ratio).abs() < 1e-9);
+    app.process_early_input(
+        &[press(egui::Key::Minus, Some(egui::Key::Minus))],
+        ms(19),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::Minus)], ms(20), &ctx);
+    let minus = active_ellipse(&app);
+    assert!((minus.radii_mm[0] - taller.radii_mm[0]).abs() < 1e-9);
+    assert!((minus.radii_mm[1] - taller.radii_mm[1]).abs() < 1e-9);
+    assert_eq!(minus.center, taller.center);
+}
+
+#[test]
+fn n10r3_ten_fractional_steps_hold_with_a_limits_and_restart_values() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 2.0]);
+    app.viewer_settings.ellipse_speed = settings::EllipseSpeed {
+        move_px: 0.1,
+        resize_mm: 0.1,
+        scale_percent: 10.0,
+    };
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    let start = active_ellipse(&app);
+    for step in 0..10 {
+        let press_at = ms(1 + step * 2);
+        let release_at = ms(2 + step * 2);
+        app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], press_at, &ctx);
+        app.process_early_input(&[release_key(egui::Key::H)], release_at, &ctx);
+        if step == 0 {
+            let after_one = active_ellipse(&app);
+            assert!((after_one.center[0] - (start.center[0] - 0.1)).abs() < 1e-9);
+            assert!(after_one.center[0].fract() != 0.0);
+        }
+    }
+    let moved = active_ellipse(&app);
+    assert!((moved.center[0] - (start.center[0] - 1.0)).abs() < 1e-9);
+
+    // Hold with A repeats the configured fractional step without rounding.
+    let before_hold = moved.center[0];
+    app.process_early_input(
+        &[
+            press(egui::Key::A, Some(egui::Key::A)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(30),
+        &ctx,
+    );
+    assert!((active_ellipse(&app).center[0] - (before_hold + 0.1)).abs() < 1e-9);
+    assert!(app.gestures.accelerated());
+    let due = app
+        .auto_scroll_step(ms(31))
+        .expect("ellipse repeat scheduled");
+    assert!(due > Duration::ZERO);
+    app.auto_scroll_step(ms(31) + due);
+    assert!((active_ellipse(&app).center[0] - (before_hold + 0.2)).abs() < 1e-9);
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::A)],
+        ms(32),
+        &ctx,
+    );
+    assert!(!app.gestures.is_active());
+
+    // Moving to the edge clamps the center without leaving the image.
+    for step in 0..200 {
+        let at = ms(40 + step * 2);
+        app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], at, &ctx);
+        app.process_early_input(&[release_key(egui::Key::L)], ms(41 + step * 2), &ctx);
+    }
+    let edge = active_ellipse(&app);
+    let rx_px = edge.radii_mm[0] / 2.0;
+    assert!(edge.center[0] <= 64.0 - 0.5 - rx_px + 1e-9);
+    assert!(edge.center[0] + rx_px <= 64.0 - 0.5 + 1e-9);
+
+    // Shrinking reaches the minimum semi-axis instead of collapsing.
+    app.viewer_settings.ellipse_speed.scale_percent = 50.0;
+    for step in 0..20 {
+        let at = ms(500 + step * 2);
+        app.process_early_input(&[press(egui::Key::Minus, Some(egui::Key::Minus))], at, &ctx);
+        app.process_early_input(&[release_key(egui::Key::Minus)], ms(501 + step * 2), &ctx);
+    }
+    let smallest = active_ellipse(&app);
+    assert!(
+        smallest.radii_mm[0] >= measure::ELLIPSE_MIN_RADIUS_MM - 1e-9,
+        "{:?}",
+        smallest.radii_mm
+    );
+    assert!(smallest.radii_mm[0] > 0.0 && smallest.radii_mm[1] > 0.0);
 }

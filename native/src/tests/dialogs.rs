@@ -205,6 +205,7 @@ fn settings_apply_reset_cancel_and_write_error() {
         invert_pan: true,
         density: DensityMetrics::default(),
         colors: settings::MeasurementColors::default(),
+        ellipse_speed: settings::EllipseSpeed::default(),
     };
     assert_eq!(app.viewer_settings, saved);
     assert_eq!(app.gestures.timing(), saved.timing);
@@ -241,6 +242,7 @@ fn settings_apply_reset_cancel_and_write_error() {
                 invert_pan: false,
                 density: DensityMetrics::default(),
                 colors: settings::MeasurementColors::default(),
+                ellipse_speed: settings::EllipseSpeed::default(),
             })
         );
         dialog.reset_defaults();
