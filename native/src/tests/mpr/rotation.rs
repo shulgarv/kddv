@@ -1295,9 +1295,14 @@ fn n12c_series_change_during_hold_stops_motion_and_restores_exact_2d_source() {
         let ViewState::Directory(directory) = &app.state else {
             panic!("not a directory view");
         };
+        let shown_position = directory
+            .session
+            .shown()
+            .expect("restored 2D shown position")
+            .position;
+        assert_eq!(shown_position.series, 0);
+        assert_eq!(shown_position.slice, 2);
         let shown = directory.shown.as_ref().expect("restored 2D shown frame");
-        assert_eq!(shown.position.series, 0);
-        assert_eq!(shown.position.slice, 2);
         let expected = synthetic.image_with_instance(2, Some(3));
         assert_image_bits_equal(shown.frame.image(), &expected);
         assert_eq!(shown.frame.image().coverage(), expected.coverage());
