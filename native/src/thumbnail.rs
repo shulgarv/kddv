@@ -9,10 +9,11 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, LoadError};
-use crate::frame::{Image, LinearWindow, WindowLevels, WindowSlot};
+use crate::frame::{Image, WindowLevels, WindowSlot};
 use crate::pool::{BoundedPool, JobFn};
 use crate::series_list::SeriesKey;
 use crate::source::FrameSource;
+use crate::LinearWindow;
 
 /// Longest side of a generated navigation thumbnail, in pixels.
 pub const THUMBNAIL_MAX_SIDE: usize = 64;
