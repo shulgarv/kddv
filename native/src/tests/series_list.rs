@@ -104,6 +104,8 @@ fn multi_study_catalog_offers_list_grouped_by_study_and_single_study_does_not() 
         .series_list_modal
         .as_ref()
         .expect("multiple studies offer list right after indexing");
+    assert_eq!(dialog.target.place, PlaceId::ONE);
+    assert_eq!(dialog.target.generation, multi.generation);
     let groups = dialog.model.groups();
     assert_eq!(
         groups

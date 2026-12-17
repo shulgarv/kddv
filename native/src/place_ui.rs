@@ -332,7 +332,7 @@ pub(super) struct PlacesDrawOutcome {
     pub(super) geometries: [Option<ViewGeometry>; 4],
 }
 
-fn draw_compact_label(ui: &egui::Ui, area: egui::Rect, label: &str) {
+fn draw_compact_label(ui: &egui::Ui, area: egui::Rect, label: &str) -> egui::Rect {
     let painter = ui.painter().with_clip_rect(area);
     let color = egui::Color32::from_gray(235);
     let font = egui::FontId::proportional(12.0);
@@ -343,6 +343,23 @@ fn draw_compact_label(ui: &egui::Ui, area: egui::Rect, label: &str) {
     let bg = egui::Rect::from_min_size(origin, galley.size() + egui::vec2(pad * 2.0, pad * 2.0));
     painter.rect_filled(bg, 2.0, egui::Color32::from_black_alpha(170));
     painter.galley(origin + egui::vec2(pad, pad), galley, color);
+    bg
+}
+
+fn click_opens_series_list(ui: &egui::Ui, rect: egui::Rect, place_id: PlaceId) -> bool {
+    if !rect.width().is_finite()
+        || !rect.height().is_finite()
+        || rect.width() <= 0.0
+        || rect.height() <= 0.0
+    {
+        return false;
+    }
+    ui.interact(
+        rect,
+        egui::Id::new(("kddv-place-open-series", place_id)),
+        egui::Sense::click(),
+    )
+    .clicked()
 }
 
 fn draw_place_placeholder(ui: &egui::Ui, area: egui::Rect, text: &str, error: bool) {
@@ -572,16 +589,21 @@ pub(super) fn draw_directory_places(
                 }
                 if options.compact_labels {
                     if let Some(label) = compact_series_label(catalog, shown.position.series) {
-                        draw_compact_label(ui, cell, &label);
+                        let label_rect = draw_compact_label(ui, cell, &label);
+                        if click_opens_series_list(ui, label_rect, place_id) {
+                            if let Some(actions) = options.actions.as_mut() {
+                                actions.push(UiAction::OpenSeriesListAt(place_id));
+                            }
+                        }
                     }
                 }
                 if display == PlaceDisplay::Replacing {
                     let painter = ui.painter().with_clip_rect(cell);
                     if let Some(message) = session.error_message() {
                         painter.text(
-                            cell.center(),
-                            egui::Align2::CENTER_CENTER,
-                            format!("Загрузка… · {message}"),
+                            cell.max - egui::vec2(8.0, 8.0),
+                            egui::Align2::RIGHT_BOTTOM,
+                            format!("Ошибка: {message}"),
                             egui::FontId::proportional(12.0),
                             SETTINGS_ERROR_COLOR,
                         );
@@ -615,6 +637,13 @@ pub(super) fn draw_directory_places(
                 }
                 PlaceDisplay::Shown | PlaceDisplay::Replacing => {
                     draw_loading_placeholder(ui, cell);
+                }
+            }
+            if matches!(display, PlaceDisplay::Empty | PlaceDisplay::Failed)
+                && click_opens_series_list(ui, cell, place_id)
+            {
+                if let Some(actions) = options.actions.as_mut() {
+                    actions.push(UiAction::OpenSeriesListAt(place_id));
                 }
             }
         }

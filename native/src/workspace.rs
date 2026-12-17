@@ -326,6 +326,46 @@ impl Workspace {
             .select_series_key(study_instance_uid, series_instance_uid)
     }
 
+    /// Assign a series key while keeping the previous frame and navigation
+    /// until the new series actually decodes; on failure the assignment rolls
+    /// back and the place keeps a local error for retry.
+    pub fn assign_series_key_transactional(
+        &mut self,
+        place: PlaceId,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> bool {
+        self.place_mut(place)
+            .session_mut()
+            .assign_series_key_transactional(study_instance_uid, series_instance_uid)
+    }
+
+    /// In a visible non-expanded grid move focus cyclically to the next free
+    /// place after `origin`, skipping occupied and already loading places.
+    /// Without a free place, in 1×1 or when expanded, stay where focus is.
+    pub fn focus_next_free_after(&mut self, origin: PlaceId) -> bool {
+        if self.layout == Layout::Single || self.expanded {
+            return false;
+        }
+        let visible = self.visible().to_vec();
+        let Some(start) = visible.iter().position(|&place| place == origin) else {
+            return false;
+        };
+        for step in 1..=visible.len() {
+            let candidate = visible[(start + step) % visible.len()];
+            let place = self.place(candidate);
+            if place.is_filled() || place.session().is_loading() {
+                continue;
+            }
+            if self.active == candidate {
+                return false;
+            }
+            self.active = candidate;
+            return true;
+        }
+        false
+    }
+
     pub fn clear_place(&mut self, place: PlaceId) -> bool {
         let cleared = self.place_mut(place).session_mut().clear_assignment();
         if cleared && place == self.active {

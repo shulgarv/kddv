@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::series::{Catalog, Series, SliceThickness, StudyDate};
+use crate::workspace::PlaceId;
 
 /// Stable identity of a catalog series within a study session.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -22,6 +23,15 @@ impl SeriesKey {
             series_instance_uid: series.series_instance_uid.clone(),
         }
     }
+}
+
+/// Place and revision fixed when the series list is opened. A commit is
+/// applied only while the same generation and place revision are still live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeriesListTarget {
+    pub generation: u64,
+    pub place: PlaceId,
+    pub assignment_revision: u64,
 }
 
 /// One study group in display order.

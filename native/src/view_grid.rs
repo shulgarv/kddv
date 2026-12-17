@@ -217,21 +217,20 @@ pub enum PlaceDisplay {
 
 impl PlaceDisplay {
     pub fn from_session(session: &Session) -> Self {
-        if session.assigned_series().is_none() {
-            return Self::Empty;
-        }
+        let error = session.error_message().is_some();
         if let Some(shown) = session.shown() {
-            let pending = session.is_loading()
-                || session.requested() != Some(shown.position)
-                || session.error_message().is_some();
+            let pending =
+                session.is_loading() || session.requested() != Some(shown.position) || error;
             return if pending {
                 Self::Replacing
             } else {
                 Self::Shown
             };
         }
-        if session.error_message().is_some() {
+        if error {
             Self::Failed
+        } else if session.assigned_series().is_none() {
+            Self::Empty
         } else {
             Self::Loading
         }

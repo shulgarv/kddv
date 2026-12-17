@@ -136,8 +136,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Открыть временный список серий",
-        keys: "S / клик по строке снимка",
-        keywords: "серия серии список список серий временный каталог выбрать переключить s строка снимка мышь",
+        keys: "S / клик по строке снимка, подписи или пустому месту",
+        keywords: "серия серии список список серий временный каталог выбрать переключить s строка снимка подпись пустое место окно место цель мышь",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -147,9 +147,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Список серий: открыть серию с фокусом",
+        action: "Список серий: открыть серию с фокусом в целевом месте",
         keys: "Enter / клик",
-        keywords: "серия серии список список серий временный открыть выбрать enter клик мышь",
+        keywords: "серия серии список список серий временный открыть выбрать enter клик мышь цель место окно назначить повтор",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -648,6 +648,8 @@ mod tests {
             assert!(!filter(query).is_empty(), "{query:?}");
         }
         assert!(actions("строка снимка").contains(&"Открыть временный список серий"));
+        assert!(actions("подпись").contains(&"Открыть временный список серий"));
+        assert!(actions("пустое место").contains(&"Открыть временный список серий"));
         assert!(actions("клик по фону").contains(&"Список серий: закрыть без изменений"));
         assert!(actions("чекбокс").iter().any(|a| a.contains("квадрату")));
         assert!(actions("список серий")

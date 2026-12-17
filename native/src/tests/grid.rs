@@ -3,9 +3,9 @@
 use super::common::*;
 use crate::*;
 use kddv_native::series::{Catalog, FrameRef, Series, StudyDate};
-use kddv_native::series_list::compact_series_label;
+use kddv_native::series_list::{compact_series_label, SeriesKey};
 use kddv_native::view_grid::{GridRect, PlaceDisplay, PlaceRects};
-use kddv_native::workspace::Layout;
+use kddv_native::workspace::{Layout, Workspace};
 
 fn image(
     columns: usize,
@@ -87,6 +87,67 @@ fn grid_app(series_frames: &[usize]) -> KddvApp {
     };
     assert!(directory.workspace.set_layout(Layout::Grid));
     app
+}
+
+fn empty_grid_app(series_frames: &[usize]) -> KddvApp {
+    let mut app = directory_app_with_series(series_frames);
+    let ViewState::Directory(directory) = &mut app.state else {
+        panic!("not directory");
+    };
+    let catalog = directory.workspace.catalog().clone();
+    let mut workspace = Workspace::new(app.generation, catalog);
+    assert!(workspace.set_layout(Layout::Grid));
+    directory.workspace = workspace;
+    directory.shown = None;
+    directory.other_views = [None, None, None];
+    app
+}
+
+fn series_key(app: &KddvApp, series_index: usize) -> SeriesKey {
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    SeriesKey::new(&directory.workspace.catalog().series[series_index])
+}
+
+fn commit_series_key(app: &mut KddvApp, key: &SeriesKey, now: Duration) {
+    app.apply_series_list_action(SeriesListModalAction::Commit(key.clone()), now);
+}
+
+fn finish_pending_place(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    place: PlaceId,
+    result: Result<frame::Image, kddv_native::dicom::LoadError>,
+    now: Duration,
+) {
+    let levels = app.window_levels.clone();
+    let (id, slot, values, outcome) = {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        let choice = directory.workspace.place(place).window_choice();
+        let session = directory.workspace.place_mut(place).session_mut();
+        let id = session.outstanding_id().expect("pending request");
+        let generation = session.generation();
+        let outcome = session.handle_response(
+            DecodeResponse {
+                generation,
+                id,
+                result,
+            },
+            8192,
+        );
+        (id, choice.preset(), choice.values(&levels), outcome)
+    };
+    app.apply_decode_outcome_for_place(ctx, place, id, outcome, slot, values, now);
+}
+
+fn place_outstanding(app: &KddvApp, place: PlaceId) -> Option<u64> {
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    directory.workspace.place(place).session().outstanding_id()
 }
 
 #[test]
@@ -566,4 +627,445 @@ fn n14c_compact_label_keeps_date_series_and_session_without_uids() {
         assert!(!label.contains("secret-series"));
     }
     assert_eq!(compact_series_label(&catalog, 99), None);
+}
+
+#[test]
+fn n14d_keyboard_fills_four_places_before_responses_and_moves_focus() {
+    let ctx = egui::Context::default();
+    let mut app = empty_grid_app(&[2, 2, 2, 2]);
+    let s_key = [press(egui::Key::S, Some(egui::Key::S))];
+    let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+    let mut step = 0u64;
+    for (place, expected_after) in [
+        (PlaceId::ONE, PlaceId::TWO),
+        (PlaceId::TWO, PlaceId::THREE),
+        (PlaceId::THREE, PlaceId::FOUR),
+        (PlaceId::FOUR, PlaceId::FOUR),
+    ] {
+        let before = match &app.state {
+            ViewState::Directory(directory) => directory.workspace.active(),
+            _ => panic!("not directory"),
+        };
+        assert_eq!(before, place);
+        app.process_early_input(&s_key, ms(step), &ctx);
+        step += 1;
+        assert!(app.series_list_modal.is_some());
+        app.process_early_input(&enter, ms(step), &ctx);
+        step += 1;
+        assert!(app.series_list_modal.is_none());
+        let after = match &app.state {
+            ViewState::Directory(directory) => directory.workspace.active(),
+            _ => panic!("not directory"),
+        };
+        assert_eq!(after, expected_after);
+    }
+
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        for place in PlaceId::ALL {
+            let place_ref = directory.workspace.place(place);
+            assert_eq!(place_ref.session().assigned_series(), Some(0));
+            assert!(place_ref.session().is_loading());
+            assert!(place_ref.session().shown().is_none());
+            assert!(place_ref.session().outstanding_id().is_some());
+            assert_eq!(
+                PlaceDisplay::from_session(place_ref.session()),
+                PlaceDisplay::Loading
+            );
+        }
+    }
+
+    // Re-selecting the current series closes the list without another request.
+    let outstanding_before = place_outstanding(&app, PlaceId::FOUR).expect("four pending");
+    let revision_before = match &app.state {
+        ViewState::Directory(directory) => directory
+            .workspace
+            .place(PlaceId::FOUR)
+            .assignment_revision(),
+        _ => panic!("not directory"),
+    };
+    app.process_early_input(&s_key, ms(step), &ctx);
+    step += 1;
+    app.process_early_input(&enter, ms(step), &ctx);
+    step += 1;
+    assert!(app.series_list_modal.is_none());
+    assert_eq!(
+        place_outstanding(&app, PlaceId::FOUR),
+        Some(outstanding_before)
+    );
+    let revision_after = match &app.state {
+        ViewState::Directory(directory) => directory
+            .workspace
+            .place(PlaceId::FOUR)
+            .assignment_revision(),
+        _ => panic!("not directory"),
+    };
+    assert_eq!(revision_after, revision_before);
+
+    // Out-of-order success responses do not move focus away from place four.
+    for (offset, place) in [PlaceId::FOUR, PlaceId::ONE, PlaceId::THREE, PlaceId::TWO]
+        .into_iter()
+        .enumerate()
+    {
+        finish_pending_place(
+            &mut app,
+            &ctx,
+            place,
+            Ok(image(
+                8,
+                8,
+                [1.0, 1.0],
+                100.0 + offset as f64,
+                place.index() as i64 + 1,
+            )),
+            ms(step),
+        );
+        step += 1;
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        assert_eq!(directory.workspace.active(), PlaceId::FOUR);
+        assert_eq!(
+            directory
+                .workspace
+                .place(place)
+                .session()
+                .shown()
+                .expect("shown")
+                .position
+                .series,
+            0
+        );
+        assert!(directory.view(place).is_some());
+    }
+}
+
+#[test]
+fn n14d_replacement_keeps_old_view_rolls_back_and_retries() {
+    let ctx = egui::Context::default();
+    let mut app = grid_app(&[2, 2, 1]);
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.assign_series(PlaceId::TWO, 1));
+    }
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::ONE,
+        image(64, 32, [1.0, 2.0], -500.0, 11),
+        ms(1),
+    );
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::TWO,
+        image(40, 40, [1.0, 1.0], 700.0, 22),
+        ms(2),
+    );
+    let key0 = series_key(&app, 0);
+    let key1 = series_key(&app, 1);
+    let (camera_before, window_before) = {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        let place = directory.workspace.place_mut(PlaceId::ONE);
+        place
+            .camera_mut()
+            .zoom_by_factor(2.0, 100.0, 100.0, 100.0, 100.0, [50.0, 50.0]);
+        assert!(place.set_manual_window(WindowValues::new(800, 100).unwrap()));
+        (place.camera(), place.window_choice())
+    };
+    let pixels_before = {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        directory
+            .view(PlaceId::ONE)
+            .expect("one view")
+            .frame
+            .pixels()
+            .to_vec()
+    };
+    let info_before = app.current_info_prefix();
+    assert_eq!(app.shown_series_key_for(PlaceId::ONE), Some(key0.clone()));
+    assert_eq!(app.shown_series_key_for(PlaceId::TWO), Some(key1.clone()));
+    assert_eq!(app.shown_series_key_for(PlaceId::THREE), None);
+
+    app.apply_ui_action(UiAction::OpenSeriesListAt(PlaceId::ONE), &ctx);
+    let dialog = app.series_list_modal.as_ref().expect("list");
+    assert_eq!(dialog.target.place, PlaceId::ONE);
+    assert_eq!(dialog.target.generation, app.generation);
+    assert_eq!(dialog.model.focused_key(), Some(key0.clone()));
+    commit_series_key(&mut app, &key1, ms(10));
+
+    let pending = place_outstanding(&app, PlaceId::ONE).expect("pending replacement");
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        let place = directory.workspace.place(PlaceId::ONE);
+        assert_eq!(place.session().requested().expect("requested").series, 1);
+        assert_eq!(place.session().shown().expect("shown").position.series, 0);
+        assert_eq!(place.session().assigned_series(), Some(1));
+        assert_eq!(place.camera(), camera_before);
+        assert_eq!(place.window_choice(), window_before);
+        assert_eq!(
+            PlaceDisplay::from_session(place.session()),
+            PlaceDisplay::Replacing
+        );
+        assert_eq!(
+            directory
+                .view(PlaceId::ONE)
+                .expect("old view")
+                .frame
+                .pixels(),
+            pixels_before.as_slice()
+        );
+    }
+    assert_eq!(app.current_info_prefix(), info_before);
+    assert_eq!(app.shown_series_key_for(PlaceId::ONE), Some(key0.clone()));
+
+    // Selecting the committed series again cancels the pending replacement.
+    let revision_before_cancel = match &app.state {
+        ViewState::Directory(directory) => directory
+            .workspace
+            .place(PlaceId::ONE)
+            .assignment_revision(),
+        _ => panic!("not directory"),
+    };
+    app.apply_ui_action(UiAction::OpenSeriesListAt(PlaceId::ONE), &ctx);
+    commit_series_key(&mut app, &key0, ms(11));
+    let revision_after_cancel = match &app.state {
+        ViewState::Directory(directory) => directory
+            .workspace
+            .place(PlaceId::ONE)
+            .assignment_revision(),
+        _ => panic!("not directory"),
+    };
+    assert!(revision_after_cancel > revision_before_cancel);
+    assert!(place_outstanding(&app, PlaceId::ONE).is_none());
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        let place = directory.workspace.place(PlaceId::ONE);
+        assert_eq!(place.session().requested().expect("requested").series, 0);
+        assert_eq!(place.session().shown().expect("shown").position.series, 0);
+        assert_eq!(place.session().assigned_series(), Some(0));
+        assert_eq!(place.session().error_message(), None);
+        assert_eq!(place.camera(), camera_before);
+        assert_eq!(place.window_choice(), window_before);
+    }
+    let stale = {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        let session = directory.workspace.place_mut(PlaceId::ONE).session_mut();
+        let generation = session.generation();
+        session.handle_response(
+            DecodeResponse {
+                generation,
+                id: pending,
+                result: Ok(image(8, 8, [1.0, 1.0], 1.0, 1)),
+            },
+            8192,
+        )
+    };
+    assert!(matches!(stale, ResponseOutcome::Stale));
+
+    // Failure rolls back to the old series while keeping its shown frame.
+    app.apply_ui_action(UiAction::OpenSeriesListAt(PlaceId::ONE), &ctx);
+    commit_series_key(&mut app, &key1, ms(12));
+    let failed_id = place_outstanding(&app, PlaceId::ONE).expect("replacement pending");
+    assert!(failed_id > pending);
+    finish_pending_place(
+        &mut app,
+        &ctx,
+        PlaceId::ONE,
+        Err(LoadError::Corrupt),
+        ms(13),
+    );
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        let place = directory.workspace.place(PlaceId::ONE);
+        assert_eq!(place.session().requested().expect("requested").series, 0);
+        assert_eq!(place.session().shown().expect("shown").position.series, 0);
+        assert_eq!(place.session().assigned_series(), Some(0));
+        assert_eq!(
+            place.session().error_message(),
+            Some(LoadError::Corrupt.message())
+        );
+        assert_eq!(place.camera(), camera_before);
+        assert_eq!(place.window_choice(), window_before);
+        assert_eq!(
+            PlaceDisplay::from_session(place.session()),
+            PlaceDisplay::Replacing
+        );
+        assert_eq!(
+            directory
+                .view(PlaceId::ONE)
+                .expect("old view kept")
+                .frame
+                .pixels(),
+            pixels_before.as_slice()
+        );
+    }
+    assert_eq!(app.current_info_prefix(), info_before);
+    assert_eq!(app.shown_series_key_for(PlaceId::ONE), Some(key0.clone()));
+
+    // Retry the same series and succeed.
+    app.apply_ui_action(UiAction::OpenSeriesListAt(PlaceId::ONE), &ctx);
+    commit_series_key(&mut app, &key1, ms(14));
+    let retry_id = place_outstanding(&app, PlaceId::ONE).expect("retry pending");
+    assert!(retry_id > failed_id);
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        let place = directory.workspace.place(PlaceId::ONE);
+        assert_eq!(place.session().requested().expect("requested").series, 1);
+        assert_eq!(place.session().shown().expect("shown").position.series, 0);
+        assert_eq!(place.session().error_message(), None);
+    }
+    finish_pending_place(
+        &mut app,
+        &ctx,
+        PlaceId::ONE,
+        Ok(image(32, 32, [1.0, 1.0], 300.0, 33)),
+        ms(15),
+    );
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        let place = directory.workspace.place(PlaceId::ONE);
+        assert_eq!(place.session().requested().expect("requested").series, 1);
+        assert_eq!(place.session().shown().expect("shown").position.series, 1);
+        assert_eq!(place.session().assigned_series(), Some(1));
+        assert_eq!(place.session().error_message(), None);
+        assert_eq!(
+            PlaceDisplay::from_session(place.session()),
+            PlaceDisplay::Shown
+        );
+        assert_eq!(place.window_choice(), window_before);
+        assert_ne!(place.camera(), camera_before);
+        assert_ne!(
+            directory
+                .view(PlaceId::ONE)
+                .expect("new view")
+                .frame
+                .pixels(),
+            pixels_before.as_slice()
+        );
+    }
+    assert_ne!(app.current_info_prefix(), info_before);
+}
+
+#[test]
+fn n14d_empty_assignment_failure_rolls_back_with_error_and_retry() {
+    let ctx = egui::Context::default();
+    let mut app = grid_app(&[2, 2, 2]);
+    let key1 = series_key(&app, 1);
+    app.apply_ui_action(UiAction::OpenSeriesListAt(PlaceId::TWO), &ctx);
+    let dialog = app.series_list_modal.as_ref().expect("list");
+    assert_eq!(dialog.target.place, PlaceId::TWO);
+    commit_series_key(&mut app, &key1, ms(1));
+    let failed_id = place_outstanding(&app, PlaceId::TWO).expect("empty pending");
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        assert_eq!(directory.workspace.active(), PlaceId::THREE);
+        let place = directory.workspace.place(PlaceId::TWO);
+        assert_eq!(place.session().requested().expect("requested").series, 1);
+        assert_eq!(place.session().shown(), None);
+        assert_eq!(
+            PlaceDisplay::from_session(place.session()),
+            PlaceDisplay::Loading
+        );
+    }
+    finish_pending_place(&mut app, &ctx, PlaceId::TWO, Err(LoadError::Corrupt), ms(2));
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        assert_eq!(directory.workspace.active(), PlaceId::THREE);
+        let place = directory.workspace.place(PlaceId::TWO);
+        assert_eq!(place.session().requested(), None);
+        assert_eq!(place.session().assigned_series(), None);
+        assert_eq!(place.session().shown(), None);
+        assert_eq!(
+            place.session().error_message(),
+            Some(LoadError::Corrupt.message())
+        );
+        assert_eq!(
+            PlaceDisplay::from_session(place.session()),
+            PlaceDisplay::Failed
+        );
+        assert!(directory.view(PlaceId::TWO).is_none());
+    }
+
+    app.apply_ui_action(UiAction::OpenSeriesListAt(PlaceId::TWO), &ctx);
+    commit_series_key(&mut app, &key1, ms(3));
+    let retry_id = place_outstanding(&app, PlaceId::TWO).expect("retry pending");
+    assert!(retry_id > failed_id);
+    finish_pending_place(
+        &mut app,
+        &ctx,
+        PlaceId::TWO,
+        Ok(image(16, 16, [1.0, 1.0], 200.0, 7)),
+        ms(4),
+    );
+    {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        assert_eq!(directory.workspace.active(), PlaceId::THREE);
+        let place = directory.workspace.place(PlaceId::TWO);
+        assert_eq!(place.session().shown().expect("shown").position.series, 1);
+        assert_eq!(place.session().error_message(), None);
+        assert_eq!(
+            PlaceDisplay::from_session(place.session()),
+            PlaceDisplay::Shown
+        );
+        assert!(directory.view(PlaceId::TWO).is_some());
+    }
+
+    // F5 with the list still open cancels the generation and closes it.
+    app.apply_ui_action(UiAction::OpenSeriesListAt(PlaceId::TWO), &ctx);
+    assert!(app.series_list_modal.is_some());
+    let generation_before = app.generation;
+    let early = app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(5), &ctx);
+    assert!(early.blocking);
+    assert!(matches!(app.state, ViewState::Picker));
+    assert!(app.series_list_modal.is_none());
+    assert_eq!(app.generation, generation_before + 1);
+    assert_eq!(app.thumbnails.generation(), app.generation);
+}
+
+#[test]
+fn n14d_series_list_target_generation_place_and_revision_are_fixed_at_open() {
+    let ctx = egui::Context::default();
+    let mut app = empty_grid_app(&[2, 2]);
+    let key1 = series_key(&app, 1);
+    app.open_series_list_for(PlaceId::ONE, ms(0));
+    let dialog = app.series_list_modal.as_ref().expect("list");
+    assert_eq!(dialog.target.place, PlaceId::ONE);
+    assert_eq!(dialog.target.generation, app.generation);
+    assert_eq!(dialog.target.assignment_revision, 0);
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.assign_series(PlaceId::ONE, 0));
+    }
+    commit_series_key(&mut app, &key1, ms(1));
+    assert!(app.series_list_modal.is_none());
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    let place = directory.workspace.place(PlaceId::ONE);
+    assert_eq!(place.session().assigned_series(), Some(0));
+    assert_eq!(place.session().requested().expect("requested").series, 0);
+    assert!(place.session().outstanding_id().is_none());
 }

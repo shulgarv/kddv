@@ -11,13 +11,15 @@ pub(super) enum SeriesListInput {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SeriesListDialog {
     pub(super) model: SeriesListModel,
+    pub(super) target: SeriesListTarget,
     pub(super) scroll_to_focus: bool,
 }
 
 impl SeriesListDialog {
-    pub(super) fn new(model: SeriesListModel) -> Self {
+    pub(super) fn new(model: SeriesListModel, target: SeriesListTarget) -> Self {
         Self {
             model,
+            target,
             scroll_to_focus: true,
         }
     }

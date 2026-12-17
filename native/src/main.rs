@@ -27,7 +27,7 @@ use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
-use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel};
+use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel, SeriesListTarget};
 use kddv_native::session::{fits_texture, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
@@ -308,6 +308,7 @@ enum UiAction {
     PickerToggleMark(usize),
     PickerBack,
     OpenSeriesList,
+    OpenSeriesListAt(PlaceId),
 }
 
 fn parse_window_width(text: &str) -> Option<u32> {
@@ -1244,6 +1245,14 @@ impl KddvApp {
     }
 
     fn open_series_list(&mut self, now: Duration) {
+        let place = match &self.state {
+            ViewState::Directory(directory) => directory.workspace.active(),
+            _ => return,
+        };
+        self.open_series_list_for(place, now);
+    }
+
+    fn open_series_list_for(&mut self, place: PlaceId, now: Duration) {
         if self.help_modal.is_some()
             || self.settings_modal.is_some()
             || self.windows_modal.is_some()
@@ -1251,31 +1260,60 @@ impl KddvApp {
         {
             return;
         }
-        let model = match &self.state {
-            ViewState::Directory(directory) => SeriesListModel::for_assignment(
-                directory.session().catalog(),
-                directory.session().assigned_series(),
-            ),
+        let (model, target) = match &self.state {
+            ViewState::Directory(directory) => {
+                let current = directory.workspace.place(place).session().assigned_series();
+                let model = SeriesListModel::for_assignment(directory.workspace.catalog(), current);
+                let target = SeriesListTarget {
+                    generation: directory.workspace.generation(),
+                    place,
+                    assignment_revision: directory.workspace.place(place).assignment_revision(),
+                };
+                (model, target)
+            }
             _ => return,
         };
         if model.is_empty() {
             return;
         }
         self.stop_gestures_for_series_list(now);
-        self.series_list_modal = Some(SeriesListDialog::new(model));
+        self.series_list_modal = Some(SeriesListDialog::new(model, target));
+    }
+
+    fn shown_series_key_for(&self, place: PlaceId) -> Option<SeriesKey> {
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        let series_index = if let Some(mpr) = &self.mpr {
+            if place == directory.workspace.active() {
+                mpr.view.key.series
+            } else {
+                directory
+                    .workspace
+                    .place(place)
+                    .session()
+                    .shown()?
+                    .position
+                    .series
+            }
+        } else {
+            directory
+                .workspace
+                .place(place)
+                .session()
+                .shown()?
+                .position
+                .series
+        };
+        let series = directory.workspace.catalog().series.get(series_index)?;
+        Some(SeriesKey::new(series))
     }
 
     fn current_shown_series_key(&self) -> Option<SeriesKey> {
         let ViewState::Directory(directory) = &self.state else {
             return None;
         };
-        let series_index = if let Some(mpr) = &self.mpr {
-            mpr.view.key.series
-        } else {
-            directory.session().shown()?.position.series
-        };
-        let series = directory.session().catalog().series.get(series_index)?;
-        Some(SeriesKey::new(series))
+        self.shown_series_key_for(directory.workspace.active())
     }
 
     /// Leave MPR through the existing series-switch rules after the requested
@@ -1293,20 +1331,68 @@ impl KddvApp {
     }
 
     fn commit_series_list(&mut self, key: &SeriesKey, now: Duration) {
-        self.series_list_modal = None;
+        let Some(dialog) = self.series_list_modal.take() else {
+            return;
+        };
         self.cancel_thumbnail_work();
+        let target = dialog.target;
+        let mut grid_assignment = false;
+        let mut focus_target = None;
         let changed = match &mut self.state {
-            ViewState::Directory(directory) => directory
-                .session_mut()
-                .select_series_key(&key.study_instance_uid, &key.series_instance_uid),
+            ViewState::Directory(directory) => {
+                if directory.workspace.generation() != target.generation {
+                    return;
+                }
+                let place = target.place;
+                if directory.workspace.place(place).assignment_revision()
+                    != target.assignment_revision
+                {
+                    return;
+                }
+                let expanded = directory.workspace.expanded();
+                let grid_mode = directory.workspace.layout() != Layout::Single || expanded;
+                let was_empty = !directory.workspace.place(place).is_filled();
+                let changed = if grid_mode {
+                    directory.workspace.assign_series_key_transactional(
+                        place,
+                        &key.study_instance_uid,
+                        &key.series_instance_uid,
+                    )
+                } else {
+                    directory
+                        .workspace
+                        .place_mut(place)
+                        .session_mut()
+                        .select_series_key(&key.study_instance_uid, &key.series_instance_uid)
+                };
+                if changed {
+                    grid_assignment = grid_mode;
+                    if grid_mode && !expanded && was_empty {
+                        focus_target = Some(place);
+                    }
+                }
+                changed
+            }
             _ => false,
         };
         if !changed {
             return;
         }
-        self.apply_series_switch(now);
-        if matches!(self.state, ViewState::Directory(_)) {
+        if grid_assignment {
+            if let Some(worker) = &self.decode_worker {
+                let _ = worker.cancel_place(target.place);
+            }
             self.sync_directory_now(now, None);
+            if let Some(place) = focus_target {
+                if let ViewState::Directory(directory) = &mut self.state {
+                    directory.workspace.focus_next_free_after(place);
+                }
+            }
+        } else {
+            self.apply_series_switch(now);
+            if matches!(self.state, ViewState::Directory(_)) {
+                self.sync_directory_now(now, None);
+            }
         }
     }
 
@@ -1364,7 +1450,11 @@ impl KddvApp {
     }
 
     fn draw_series_list(&mut self, ctx: &egui::Context) -> SeriesListModalAction {
-        let shown_key = self.current_shown_series_key();
+        let target_place = self
+            .series_list_modal
+            .as_ref()
+            .map(|dialog| dialog.target.place);
+        let shown_key = target_place.and_then(|place| self.shown_series_key_for(place));
         let mut output = SeriesListModalOutput {
             action: SeriesListModalAction::None,
             visible: Vec::new(),
@@ -1473,6 +1563,7 @@ impl KddvApp {
         let f1 = key_pressed_once(events, egui::Key::F1);
         let f12 = key_pressed_once(events, egui::Key::F12);
         let f2 = key_pressed_once(events, egui::Key::F2);
+        let f5 = key_pressed_once(events, egui::Key::F5);
         let escape = key_pressed_once(events, egui::Key::Escape);
         let enter = key_pressed_once(events, egui::Key::Enter);
         if let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) {
@@ -1480,6 +1571,15 @@ impl KddvApp {
         }
 
         if self.series_list_modal.is_some() {
+            if f5 {
+                self.return_to_picker(ctx);
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
             if escape {
                 self.series_list_modal = None;
                 self.cancel_thumbnail_work();
@@ -1638,7 +1738,6 @@ impl KddvApp {
                 self.apply_picker_input(input);
             }
         } else {
-            let f5 = key_pressed_once(events, egui::Key::F5);
             if f5 {
                 self.return_to_picker(ctx);
             } else {
@@ -1902,6 +2001,10 @@ impl KddvApp {
             UiAction::OpenSeriesList => {
                 let now = self.animation_clock.elapsed();
                 self.open_series_list(now);
+            }
+            UiAction::OpenSeriesListAt(place) => {
+                let now = self.animation_clock.elapsed();
+                self.open_series_list_for(place, now);
             }
         }
     }
@@ -3145,7 +3248,7 @@ impl KddvApp {
                         let now = self.animation_clock.elapsed();
                         self.sync_directory_now(now, None);
                         if multiple_studies {
-                            self.open_series_list(now);
+                            self.open_series_list_for(PlaceId::ONE, now);
                         }
                     } else {
                         self.state = ViewState::Error {
@@ -3399,19 +3502,35 @@ impl KddvApp {
                 }
             }
             ResponseOutcome::Failed { .. } => {
-                // Old pixels must not be presented as the failed slice. The
-                // camera and manual W/C are deliberately kept: an error does
-                // not recentre or reset the window.
-                if active_place {
-                    self.pointer_gesture = None;
-                    self.last_middle_click = None;
-                    self.reset_w_gesture();
-                }
-                if let Some(worker) = &self.decode_worker {
-                    let _ = worker.clear_displayed(place);
-                }
-                if let ViewState::Directory(directory) = &mut self.state {
-                    *directory.view_mut(place) = None;
+                // A failed grid series assignment has rolled back to the
+                // previous frame; keep its pixels, camera, W/C and budget
+                // reservation together for retry. A failed slice still drops
+                // old pixels so they are not shown as the new slice.
+                let rolled_back = match &self.state {
+                    ViewState::Directory(directory) => directory
+                        .workspace
+                        .place(place)
+                        .session()
+                        .assignment_error_message()
+                        .is_some(),
+                    _ => false,
+                };
+                if rolled_back {
+                    // Resume the restored previous navigation if it still
+                    // needs a frame; the old shown frame simply stays put.
+                    self.sync_directory_now(now, None);
+                } else {
+                    if active_place {
+                        self.pointer_gesture = None;
+                        self.last_middle_click = None;
+                        self.reset_w_gesture();
+                    }
+                    if let Some(worker) = &self.decode_worker {
+                        let _ = worker.clear_displayed(place);
+                    }
+                    if let ViewState::Directory(directory) = &mut self.state {
+                        *directory.view_mut(place) = None;
+                    }
                 }
             }
         }

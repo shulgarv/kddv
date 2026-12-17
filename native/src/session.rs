@@ -72,6 +72,15 @@ struct Outstanding {
     assignment_revision: u64,
 }
 
+/// State of the committed assignment/navigation while a grid place waits for
+/// a newly selected series to decode.
+#[derive(Clone, Debug)]
+struct AssignmentRollback {
+    requested: Option<Position>,
+    shown: Option<ShownFrame>,
+    error: Option<(&'static str, Position)>,
+}
+
 /// Navigation and in-flight request state for one active place/single view.
 ///
 /// `requested` is the target the user navigated to; `shown` is the frame whose
@@ -88,6 +97,8 @@ pub struct Session {
     error: Option<(&'static str, Position)>,
     next_request_id: u64,
     assignment_revision: u64,
+    assignment_rollback: Option<AssignmentRollback>,
+    assignment_error: Option<&'static str>,
 }
 
 impl Session {
@@ -112,6 +123,8 @@ impl Session {
             error: None,
             next_request_id: 1,
             assignment_revision: 1,
+            assignment_rollback: None,
+            assignment_error: None,
         }
     }
 
@@ -126,6 +139,8 @@ impl Session {
             error: None,
             next_request_id: 1,
             assignment_revision: 0,
+            assignment_rollback: None,
+            assignment_error: None,
         }
     }
 
@@ -185,6 +200,8 @@ impl Session {
         self.shown = None;
         self.outstanding = None;
         self.error = None;
+        self.assignment_rollback = None;
+        self.assignment_error = None;
         self.assignment_revision += 1;
         true
     }
@@ -203,7 +220,15 @@ impl Session {
     }
 
     pub fn error_message(&self) -> Option<&'static str> {
-        self.error.map(|(message, _)| message)
+        self.error
+            .map(|(message, _)| message)
+            .or(self.assignment_error)
+    }
+
+    /// True when the last failure rolled a grid series assignment back to
+    /// the previous assignment/navigation instead of dropping the frame.
+    pub fn assignment_error_message(&self) -> Option<&'static str> {
+        self.assignment_error
     }
 
     pub fn series_count(&self) -> usize {
@@ -219,6 +244,7 @@ impl Session {
 
     fn set_requested(&mut self, position: Position) {
         if self.requested != Some(position) {
+            self.assignment_error = None;
             if self.requested.map(|current| current.series) != Some(position.series) {
                 self.assignment_revision += 1;
                 // A → B → A may happen before sync. Never reuse the first
@@ -334,6 +360,10 @@ impl Session {
         if self.assigned_series() == Some(next) {
             return false;
         }
+        // Direct series stepping always replaces the previous assignment;
+        // only list assignment in a grid keeps a rollback transaction.
+        self.assignment_rollback = None;
+        self.assignment_error = None;
         self.set_requested(Position {
             series: next,
             slice: 0,
@@ -370,6 +400,48 @@ impl Session {
             Some(index) => self.select_series_index(index),
             None => false,
         }
+    }
+
+    /// Assign a stable series key for a grid place. The committed frame,
+    /// camera, W/C and navigation stay intact until the new series decodes.
+    /// Failure restores the previous assignment and exposes a local error.
+    pub fn assign_series_key_transactional(
+        &mut self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> bool {
+        let index = self.catalog.series.iter().position(|series| {
+            series.study_instance_uid == study_instance_uid
+                && series.series_instance_uid == series_instance_uid
+        });
+        let Some(index) = index else {
+            return false;
+        };
+        if self.assigned_series() == Some(index) {
+            return false;
+        }
+        let cancels_pending = self.assignment_rollback.as_ref().is_some_and(|rollback| {
+            rollback.requested.map(|position| position.series) == Some(index)
+        });
+        if cancels_pending {
+            // Choosing the committed series again cancels the pending
+            // replacement without decoding it.
+            self.restore_assignment_rollback(None);
+            return true;
+        }
+        if self.assignment_rollback.is_none() {
+            self.assignment_rollback = Some(AssignmentRollback {
+                requested: self.requested,
+                shown: self.shown.clone(),
+                error: self.error,
+            });
+        }
+        self.assignment_error = None;
+        self.set_requested(Position {
+            series: index,
+            slice: 0,
+        });
+        true
     }
 
     /// Return a decode request if the requested target is neither shown nor
@@ -514,6 +586,10 @@ impl Session {
             return false;
         }
         self.outstanding = None;
+        if self.assignment_rollback.is_some() {
+            self.restore_assignment_rollback(Some(message));
+            return true;
+        }
         self.error = Some((message, requested));
         true
     }
@@ -577,6 +653,8 @@ impl Session {
         match result {
             Ok(image) if fits_texture(image.columns(), image.rows(), max_texture_side) => {
                 self.error = None;
+                self.assignment_error = None;
+                self.assignment_rollback = None;
                 self.shown = Some(ShownFrame {
                     position,
                     sop_instance_uid: sop_instance_uid.clone(),
@@ -587,20 +665,32 @@ impl Session {
                     sop_instance_uid,
                 }
             }
-            Ok(_) => {
-                let message = "Image exceeds GPU texture size limit";
-                self.error = Some((message, position));
-                // Old pixels must not be shown as the new slice.
-                self.shown = None;
-                ResponseOutcome::Failed { position, message }
-            }
-            Err(error) => {
-                let message = error.message();
-                self.error = Some((message, position));
-                self.shown = None;
-                ResponseOutcome::Failed { position, message }
-            }
+            Ok(_) => self.fail_response(position, "Image exceeds GPU texture size limit"),
+            Err(error) => self.fail_response(position, error.message()),
         }
+    }
+
+    fn fail_response(&mut self, position: Position, message: &'static str) -> ResponseOutcome {
+        if self.assignment_rollback.is_some() {
+            self.restore_assignment_rollback(Some(message));
+            return ResponseOutcome::Failed { position, message };
+        }
+        self.error = Some((message, position));
+        // Old pixels must not be shown as the new slice.
+        self.shown = None;
+        ResponseOutcome::Failed { position, message }
+    }
+
+    fn restore_assignment_rollback(&mut self, message: Option<&'static str>) {
+        let Some(rollback) = self.assignment_rollback.take() else {
+            return;
+        };
+        self.requested = rollback.requested;
+        self.shown = rollback.shown;
+        self.error = rollback.error;
+        self.outstanding = None;
+        self.assignment_revision += 1;
+        self.assignment_error = message;
     }
 }
 
