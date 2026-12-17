@@ -1730,13 +1730,16 @@ fn n11a_app(
     let mut app = app_with_mpr_loader(ctx, synthetic, false, shown_slice, loader);
     enter_mpr(&mut app, ctx);
     if triptych {
-        let (geometries, _, _) = render_triptych(ctx, &mut app, egui::vec2(900.0, 720.0));
-        let active = app.mpr.as_ref().unwrap().view.active_projection();
-        if let Some(geometry) = geometries[active.index()] {
-            app.view_geometry = Some(geometry);
-        }
+        // Tab starts in a single sagittal pane. Expand it before drawing.
+        app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(0), ctx);
+        assert!(app.mpr.as_ref().unwrap().layout.is_triptych());
     }
     app.ensure_mpr_textures(ctx);
+    if triptych {
+        let (geometries, active, _) = render_triptych(ctx, &mut app, egui::vec2(900.0, 720.0));
+        assert!(geometries.iter().all(Option::is_some));
+        app.view_geometry = Some(active.expect("active panel geometry"));
+    }
     n11a_reset_counts(&mut app);
     app
 }
@@ -1897,7 +1900,8 @@ fn n11a_boundary_reversal_keeps_no_debt_and_matches_split_packets() {
     let synthetic = Synthetic::standard([6, 4, 3], [0.6, 0.8, 1.25]);
     let run = |name: &str, chunks: &[usize]| {
         let mut app = n11a_app(&ctx, name, &synthetic, 1, false);
-        set_view_area_height(&mut app, 60.0);
+        // Six planes use the minimum divisor of eight: 80 / 8 = 10 points.
+        set_view_area_height(&mut app, 80.0);
         assert!(app.mpr_scroll(-1, 100));
         app.flush_mpr_target();
         let geometry = app.view_geometry.expect("geometry");
