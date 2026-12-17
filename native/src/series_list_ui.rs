@@ -63,17 +63,19 @@ pub(super) fn draw_series_list_modal(
     thumbnail_textures: &mut HashMap<SeriesKey, egui::TextureHandle>,
 ) -> SeriesListModalOutput {
     let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::unique("kddv-series-list-backdrop"))
+    let backdrop = egui::Area::new(egui::Id::unique("kddv-series-list-backdrop"))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
-            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            let (rect, response) =
+                ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
             ui.painter().rect_filled(
                 rect,
                 egui::CornerRadius::same(0),
                 egui::Color32::from_black_alpha(110),
             );
+            response.clicked()
         });
 
     let modal_width = series_list_modal_width(screen);
@@ -81,7 +83,11 @@ pub(super) fn draw_series_list_modal(
     let focus = dialog.model.focus();
     let total_rows = dialog.model.len();
     let scroll_to_focus = dialog.scroll_to_focus;
-    let mut action = SeriesListModalAction::None;
+    let mut action = if backdrop.inner {
+        SeriesListModalAction::Cancel
+    } else {
+        SeriesListModalAction::None
+    };
     let mut visible = Vec::new();
     let frame = egui::Frame::new()
         .fill(LOADER_BACKGROUND)
@@ -115,13 +121,6 @@ pub(super) fn draw_series_list_modal(
                     ui.label(format!("Всего серий: {total_rows}"));
                 });
             });
-            ui.label(
-                egui::RichText::new(
-                    "J/K или колесо — прокрутка · Enter или клик — открыть · Esc — отмена",
-                )
-                .small()
-                .weak(),
-            );
             ui.add_space(4.0);
             ui.spacing_mut().scroll.floating = true;
             let mut clicked: Option<SeriesKey> = None;
@@ -256,30 +255,25 @@ pub(super) fn draw_series_list_modal(
                                         egui::Color32::from_gray(120),
                                     );
                                 }
-                                let mut title = row.number_label();
-                                if let Some(description) = &row.description {
-                                    title.push_str(" · ");
-                                    title.push_str(description);
-                                }
-                                let subtitle = format!(
-                                    "{} · {}",
-                                    row.thickness_label(),
-                                    row.frame_count_label()
-                                );
+                                let (title, subtitle) = row.display_lines();
                                 let text_left = rect.left() + 50.0;
+                                let mut text_rect = rect;
+                                text_rect.max.x -= if is_shown { 76.0 } else { 6.0 };
+                                let text_painter =
+                                    painter.with_clip_rect(text_rect.intersect(ui.clip_rect()));
                                 let title_color = if is_focused {
                                     egui::Color32::from_rgb(232, 240, 236)
                                 } else {
                                     egui::Color32::from_rgb(190, 196, 206)
                                 };
-                                painter.text(
+                                text_painter.text(
                                     egui::pos2(text_left, rect.center().y - 9.0),
                                     egui::Align2::LEFT_CENTER,
                                     title,
                                     title_font,
                                     title_color,
                                 );
-                                painter.text(
+                                text_painter.text(
                                     egui::pos2(text_left, rect.center().y + 10.0),
                                     egui::Align2::LEFT_CENTER,
                                     subtitle,
@@ -308,12 +302,6 @@ pub(super) fn draw_series_list_modal(
             if let Some(key) = clicked {
                 action = SeriesListModalAction::Commit(key);
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Отмена (Esc)").clicked() {
-                    action = SeriesListModalAction::Cancel;
-                }
-            });
         });
     if scroll_to_focus {
         dialog.scroll_to_focus = false;

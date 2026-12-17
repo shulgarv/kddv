@@ -28,6 +28,7 @@ const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
 const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
 const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
+const TAG_PROTOCOL_NAME: Tag = Tag(0x0018, 0x1030);
 const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
@@ -93,6 +94,7 @@ pub struct HeaderMeta {
     pub study_date: Option<String>,
     /// Bounded, sanitized SeriesDescription (0008,103E) display hint.
     pub series_description: Option<String>,
+    pub protocol_name: Option<String>,
     /// SliceThickness (0018,0050) in millimetres; never used for geometry.
     pub slice_thickness_mm: Option<f64>,
     pub instance_number: Option<i64>,
@@ -617,11 +619,11 @@ fn optional_slice_thickness_mm(obj: &DefaultDicomObject) -> Option<f64> {
     parse_slice_thickness(&text)
 }
 
-fn optional_series_description(obj: &DefaultDicomObject) -> Option<String> {
+fn optional_display_text(obj: &DefaultDicomObject, tag: Tag) -> Option<String> {
     if !character_set_supported(obj) {
         return None;
     }
-    let element = obj.get(TAG_SERIES_DESCRIPTION)?;
+    let element = obj.get(tag)?;
     let text = element.value().to_str().ok()?;
     // A backslash separates multiple values or marks bytes the codec could
     // not map; neither is a reliable single description.
@@ -655,7 +657,7 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
     };
     let instance_number = optional_instance_number(obj);
     let study_date = optional_study_date(obj);
-    let series_description = optional_series_description(obj);
+    let series_description = optional_display_text(obj, TAG_SERIES_DESCRIPTION);
     let slice_thickness_mm = optional_slice_thickness_mm(obj);
 
     let position_values = required_position(obj, TAG_IMAGE_POSITION_PATIENT, 3)?;
@@ -678,6 +680,7 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
         series_number,
         study_date,
         series_description,
+        protocol_name: optional_display_text(obj, TAG_PROTOCOL_NAME),
         slice_thickness_mm,
         instance_number,
         rows: common.rows,
@@ -825,6 +828,7 @@ mod tests {
         series_number: Option<String>,
         study_date: Option<String>,
         series_description: Option<Vec<u8>>,
+        protocol_name: Option<Vec<u8>>,
         specific_character_set: Option<String>,
         slice_thickness: Option<String>,
         instance_number: Option<String>,
@@ -860,6 +864,7 @@ mod tests {
                 series_number: Some("1".to_string()),
                 study_date: Some("20240115".to_string()),
                 series_description: Some(b"Chest CT".to_vec()),
+                protocol_name: None,
                 specific_character_set: None,
                 slice_thickness: Some("5".to_string()),
                 instance_number: Some("1".to_string()),
@@ -930,6 +935,12 @@ mod tests {
                 elements.push((
                     (0x0008, 0x103E),
                     elem_text((0x0008, 0x103E), b"LO", description, b' '),
+                ));
+            }
+            if let Some(name) = &self.protocol_name {
+                elements.push((
+                    (0x0018, 0x1030),
+                    elem_text((0x0018, 0x1030), b"LO", name, b' '),
                 ));
             }
             if let Some(thickness) = &self.slice_thickness {
@@ -1547,8 +1558,10 @@ mod tests {
         let mut utf8 = TestDicom::valid();
         utf8.specific_character_set = Some("ISO_IR 192".to_string());
         utf8.series_description = Some("Грудь".as_bytes().to_vec());
+        utf8.protocol_name = Some("  КТ\n  ".as_bytes().to_vec());
         let header = parse_header_ok(&utf8);
         assert_eq!(header.series_description.as_deref(), Some("Грудь"));
+        assert_eq!(header.protocol_name.as_deref(), Some("КТ"));
         assert_eq!(header.study_date.as_deref(), Some("20240115"));
         assert_eq!(header.slice_thickness_mm, Some(5.0));
         assert!(parse_bytes(&utf8.build()).is_ok());

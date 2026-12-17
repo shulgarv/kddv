@@ -104,7 +104,7 @@ pub struct Series {
     pub series_number: Option<i64>,
     /// StudyDate summary; a display hint and never part of the series identity.
     pub study_date: StudyDate,
-    /// Bounded sanitized SeriesDescription hint, stored once per series.
+    /// SeriesDescription or explicitly labelled ProtocolName fallback.
     pub series_description: Option<String>,
     /// SliceThickness summary for display only. Never used for geometry,
     /// slice ordering or MPR.
@@ -338,6 +338,8 @@ pub(crate) fn build_catalog_with_sources(
         let mut thickness_equal = true;
         let mut thickness_count = 0usize;
         let mut descriptions: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut protocol = None;
+        let mut conflicting_protocol = false;
         for (_, _, _, header) in &projected {
             if let Some(value) = header.study_date.as_deref() {
                 match date {
@@ -356,6 +358,10 @@ pub(crate) fn build_catalog_with_sources(
             }
             if let Some(value) = header.series_description.as_deref() {
                 *descriptions.entry(value).or_insert(0) += 1;
+            }
+            if let Some(name) = header.protocol_name.as_deref() {
+                conflicting_protocol |= protocol.is_some_and(|previous| previous != name);
+                protocol = Some(name);
             }
         }
         let study_date = if conflicting_date {
@@ -379,7 +385,13 @@ pub(crate) fn build_catalog_with_sources(
                 best_description = Some((value, count));
             }
         }
-        let series_description = best_description.map(|(value, _)| value.to_string());
+        let series_description = best_description
+            .map(|(value, _)| value.to_string())
+            .or_else(|| {
+                protocol
+                    .filter(|_| !conflicting_protocol)
+                    .map(|name| format!("Протокол: {name}"))
+            });
 
         let frames = projected
             .into_iter()
@@ -653,6 +665,7 @@ mod tests {
             series_number: Some(1),
             study_date: None,
             series_description: None,
+            protocol_name: None,
             slice_thickness_mm: None,
             instance_number: None,
             rows: 2,
@@ -1414,6 +1427,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(7), Some(7), None]
         );
+    }
+
+    #[test]
+    fn protocol_is_only_a_fallback_for_the_whole_series() {
+        let mut a = header("sop.a", [0.0, 0.0, 0.0]);
+        let mut b = header("sop.b", [0.0, 0.0, 1.0]);
+        a.protocol_name = Some("CT".into());
+        let title = |a, b| {
+            let catalog = build_catalog(vec![(PathBuf::from("a"), a), (PathBuf::from("b"), b)], 0);
+            catalog.series[0].series_description.clone()
+        };
+        assert_eq!(title(a.clone(), b.clone()).as_deref(), Some("Протокол: CT"));
+        b.protocol_name = Some("Other".into());
+        assert_eq!(title(a.clone(), b.clone()), None);
+        b.series_description = Some("Venous".into());
+        assert_eq!(title(a, b).as_deref(), Some("Venous"));
     }
 
     #[test]

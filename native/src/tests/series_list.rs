@@ -147,7 +147,7 @@ fn multi_study_catalog_offers_list_grouped_by_study_and_single_study_does_not() 
     assert_eq!(requested_position(&multi).series, 0);
     assert_eq!(requested_position(&multi).slice, 0);
 
-    // The button/mouse path opens the same model in 2D.
+    // The info-line mouse path opens the same model in 2D.
     multi.apply_ui_action(UiAction::OpenSeriesList, &ctx);
     assert!(multi.series_list_modal.is_some());
     assert_eq!(
@@ -251,7 +251,7 @@ fn keyboard_focus_boundaries_cancel_keep_camera_tool_and_measurements() {
     let dialog = mouse
         .series_list_modal
         .as_mut()
-        .expect("list opened by button");
+        .expect("list opened from info line");
     assert!(!dialog.model.focus_key(&key("study.1", "s0")));
     let target = key("study.1", "s2");
     assert!(dialog.model.focus_key(&target));

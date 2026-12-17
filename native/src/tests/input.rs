@@ -378,6 +378,28 @@ fn mpr_rotation_keys_physical_r_and_shift_r_reset_parse_once() {
 }
 
 #[test]
+fn picker_checkbox_toggles_without_opening_the_row() {
+    for double in [false, true] {
+        assert_eq!(
+            picker_row_action(2, false, double, 10.0),
+            UiAction::PickerToggleMark(2)
+        );
+        assert_eq!(
+            picker_row_action(2, true, double, 52.0),
+            UiAction::PickerToggleMark(2)
+        );
+    }
+    assert_eq!(
+        picker_row_action(2, false, false, 20.0),
+        UiAction::PickerSelect(2)
+    );
+    assert_eq!(
+        picker_row_action(2, false, true, 52.0),
+        UiAction::PickerActivate(2)
+    );
+}
+
+#[test]
 fn picker_mark_clear_and_directory_keys() {
     let events = [
         press(egui::Key::Space, Some(egui::Key::Space)),

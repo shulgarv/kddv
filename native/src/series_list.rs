@@ -52,6 +52,14 @@ pub struct SeriesRow {
 }
 
 impl SeriesRow {
+    pub fn display_lines(&self) -> (String, String) {
+        let stats = format!("{} · {}", self.thickness_label(), self.frame_count_label());
+        match &self.description {
+            Some(name) => (name.clone(), format!("{} · {stats}", self.number_label())),
+            None => (self.number_label(), stats),
+        }
+    }
+
     pub fn number_label(&self) -> String {
         match self.series_number {
             Some(number) => format!("Серия {number}"),
@@ -352,6 +360,9 @@ mod tests {
         assert_eq!(rows[0].frame_count_label(), "кадров: 2");
         assert_eq!(rows[1].number_label(), "Серия без номера");
         assert_eq!(rows[1].description, None);
+        assert_eq!(rows[0].display_lines().0, "Лёгкие");
+        assert!(rows[0].display_lines().1.starts_with("Серия 7 · "));
+        assert_eq!(rows[1].display_lines().0, "Серия без номера");
         assert_eq!(rows[1].thickness_label(), "толщина —");
         assert_eq!(rows[1].frame_count_label(), "кадров: 3");
         assert_eq!(rows[2].thickness_label(), "толщина разная");

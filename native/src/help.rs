@@ -68,9 +68,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_PICKER,
-        action: "Клик по строке; Ctrl+клик переключает отметку; двойной клик открывает или входит в папку",
+        action: "Клик по квадрату отмечает источник; на строке Ctrl+клик переключает отметку, двойной клик открывает",
         keys: "Мышь",
-        keywords: "мышь выбор файл папка click клик ctrl+клик отметить отметка двойной double mouse",
+        keywords: "мышь выбор файл папка квадрат чекбокс click клик ctrl+клик отметить отметка двойной double mouse",
     },
     // Серии и срезы
     HelpEntry {
@@ -136,8 +136,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Открыть временный список серий",
-        keys: "S / кнопка «Серии»",
-        keywords: "серия серии список список серий временный каталог выбрать переключить s кнопка серии мышь",
+        keys: "S / клик по строке снимка",
+        keywords: "серия серии список список серий временный каталог выбрать переключить s строка снимка мышь",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -154,8 +154,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Список серий: закрыть без изменений",
-        keys: "Esc / Отмена",
-        keywords: "серия серии список список серий временный отмена закрыть esc кнопка",
+        keys: "Esc / клик по фону",
+        keywords: "серия серии список список серий временный отмена закрыть esc фон",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -647,6 +647,9 @@ mod tests {
         {
             assert!(!filter(query).is_empty(), "{query:?}");
         }
+        assert!(actions("строка снимка").contains(&"Открыть временный список серий"));
+        assert!(actions("клик по фону").contains(&"Список серий: закрыть без изменений"));
+        assert!(actions("чекбокс").iter().any(|a| a.contains("квадрату")));
         assert!(actions("список серий")
             .iter()
             .any(|action| action.contains("Открыть временный список серий")));
