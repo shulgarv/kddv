@@ -8,6 +8,8 @@
     "result",
     "result-*"
   ],
+  "lsp": { "disabledServers": ["rust"] },
+  "dispatch": { "disabledRunners": ["rust-clippy"] },
   "format": {
     "enabled": false
   },
