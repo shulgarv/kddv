@@ -33,6 +33,7 @@ pub const MPR_MAX_PLANE_PIXELS: usize = 16_000_000;
 pub const SAMPLE_EXACT_TOLERANCE_MM: f64 = 1e-7;
 const MASK_WORD_BITS: usize = u64::BITS as usize;
 const CANCEL_CHECK_MASK: usize = 0x0FFF;
+const PARALLEL_MIN_PIXELS: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MprError {
@@ -1659,6 +1660,22 @@ impl PlaneMask {
         }
     }
 
+    fn or_words(&mut self, first_word: usize, words: &[u64]) {
+        for (offset, &word) in words.iter().enumerate() {
+            if let Some(slot) = self.bits.get_mut(first_word + offset) {
+                *slot |= word;
+            }
+        }
+    }
+
+    fn recount_valid(&mut self) {
+        self.valid_count = self
+            .bits
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum();
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -1923,6 +1940,46 @@ struct PlaneTransform {
     depth_column_step: f64,
     depth_row_step: f64,
     frames: Vec<PlaneFrameTransform>,
+}
+
+trait PlaneMaskSink {
+    fn mark(&mut self, index: usize);
+}
+
+struct DirectMask<'a>(&'a mut PlaneMask);
+
+impl PlaneMaskSink for DirectMask<'_> {
+    #[inline]
+    fn mark(&mut self, index: usize) {
+        self.0.mark_valid(index);
+    }
+}
+
+struct LocalMask {
+    first_word: usize,
+    words: Vec<u64>,
+}
+
+impl LocalMask {
+    fn new(first_word: usize, word_count: usize) -> Result<Self, SampleError> {
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(word_count)
+            .map_err(|_| SampleError::AllocationFailed)?;
+        words.resize(word_count, 0);
+        Ok(Self { first_word, words })
+    }
+}
+
+impl PlaneMaskSink for LocalMask {
+    #[inline]
+    fn mark(&mut self, index: usize) {
+        let word = index / MASK_WORD_BITS - self.first_word;
+        let bit = 1u64 << (index % MASK_WORD_BITS);
+        if let Some(slot) = self.words.get_mut(word) {
+            *slot |= bit;
+        }
+    }
 }
 
 trait SampleValue: Copy {
@@ -2344,11 +2401,24 @@ impl<'a> StackSampler<'a> {
     /// bit `0` and `hu_at` returns `None`; no extrapolation, edge stretching or
     /// zero-HU substitution is performed. Size shares `MPR_MAX_PLANE_PIXELS`
     /// with N11f and cancellation is polled before allocation, per row and
-    /// every 4096 pixels.
+    /// every 4096 pixels. Large planes split independent rows across available
+    /// threads; results are bit-identical to the sequential path.
     pub fn sample_plane(
         &self,
         spec: &PlaneSampleSpec,
         cancel: &CancelFlag,
+    ) -> Result<SampledPlane, SampleError> {
+        let threads = std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get())
+            .unwrap_or(1);
+        self.sample_plane_with_threads(spec, cancel, threads)
+    }
+
+    fn sample_plane_with_threads(
+        &self,
+        spec: &PlaneSampleSpec,
+        cancel: &CancelFlag,
+        max_threads: usize,
     ) -> Result<SampledPlane, SampleError> {
         if cancel.is_cancelled() {
             return Err(SampleError::Cancelled);
@@ -2370,19 +2440,106 @@ impl<'a> StackSampler<'a> {
         // Invalid slots are not HU; the mask is authoritative. NaN only poisons
         // accidental direct reads and is never a coverage marker.
         values.resize(pixels, f64::NAN);
+        let threads = max_threads.max(1).min(spec.rows);
+        if threads <= 1 || pixels < PARALLEL_MIN_PIXELS {
+            let mut sink = DirectMask(&mut mask);
+            self.sample_rows(
+                &transform,
+                spec,
+                0,
+                spec.rows,
+                &mut values,
+                cancel,
+                &mut sink,
+            )?;
+            return Ok(SampledPlane {
+                spec: *spec,
+                values,
+                mask,
+            });
+        }
+        let rows_per_band = (spec.rows + threads - 1) / threads;
+        let band_pixels = rows_per_band
+            .checked_mul(spec.columns)
+            .ok_or(SampleError::Overflow)?;
+        let transform_ref = &transform;
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = values
+                .chunks_mut(band_pixels)
+                .enumerate()
+                .map(|(band, chunk)| {
+                    let start_row = band * rows_per_band;
+                    let band_rows = chunk.len() / spec.columns;
+                    let first_pixel = start_row * spec.columns;
+                    let end_pixel = (start_row + band_rows) * spec.columns;
+                    let first_word = first_pixel / MASK_WORD_BITS;
+                    let word_count = (end_pixel + MASK_WORD_BITS - 1) / MASK_WORD_BITS - first_word;
+                    scope.spawn(move || -> Result<LocalMask, SampleError> {
+                        let mut sink = LocalMask::new(first_word, word_count)?;
+                        self.sample_rows(
+                            transform_ref,
+                            spec,
+                            start_row,
+                            band_rows,
+                            chunk,
+                            cancel,
+                            &mut sink,
+                        )?;
+                        Ok(sink)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(result) => result,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect::<Vec<Result<LocalMask, SampleError>>>()
+        });
+        let mut sinks = Vec::with_capacity(results.len());
+        for result in results {
+            sinks.push(result?);
+        }
+        for sink in sinks {
+            mask.or_words(sink.first_word, &sink.words);
+        }
+        mask.recount_valid();
+        Ok(SampledPlane {
+            spec: *spec,
+            values,
+            mask,
+        })
+    }
+
+    fn sample_rows<S: PlaneMaskSink>(
+        &self,
+        transform: &PlaneTransform,
+        spec: &PlaneSampleSpec,
+        start_row: usize,
+        band_rows: usize,
+        values: &mut [f64],
+        cancel: &CancelFlag,
+        sink: &mut S,
+    ) -> Result<(), SampleError> {
+        debug_assert_eq!(values.len(), band_rows * spec.columns);
         let forward = transform.depth_column_step >= 0.0;
         let initial_cursor = if forward {
             1usize.min(self.depths.len().saturating_sub(1))
         } else {
             self.depths.len().saturating_sub(1)
         };
-        for row in 0..spec.rows {
+        for local_row in 0..band_rows {
+            let row = start_row + local_row;
             if cancel.is_cancelled() {
                 return Err(SampleError::Cancelled);
             }
             let row_f = row as f64;
             let depth_row = transform.depth_base + transform.depth_row_step * row_f;
-            let row_base_index = row.checked_mul(spec.columns).ok_or(SampleError::Overflow)?;
+            let local_base = local_row
+                .checked_mul(spec.columns)
+                .ok_or(SampleError::Overflow)?;
+            let global_base = row.checked_mul(spec.columns).ok_or(SampleError::Overflow)?;
             let mut cursor = initial_cursor;
             for column in 0..spec.columns {
                 if (column & CANCEL_CHECK_MASK) == 0 && cancel.is_cancelled() {
@@ -2394,19 +2551,14 @@ impl<'a> StackSampler<'a> {
                 else {
                     continue;
                 };
-                let sampled = self.sample_plane_point(&transform, bracket, column_f, row_f);
+                let sampled = self.sample_plane_point(transform, bracket, column_f, row_f);
                 if let Some(value) = sampled {
-                    let index = row_base_index + column;
-                    values[index] = value;
-                    mask.mark_valid(index);
+                    values[local_base + column] = value;
+                    sink.mark(global_base + column);
                 }
             }
         }
-        Ok(SampledPlane {
-            spec: *spec,
-            values,
-            mask,
-        })
+        Ok(())
     }
 }
 
@@ -4609,6 +4761,50 @@ mod tests {
         assert_eq!(
             sampler.sample_plane(&too_large, &cancel).unwrap_err(),
             SampleError::PlaneTooLarge
+        );
+    }
+
+    #[test]
+    fn n12b_parallel_plane_sampling_matches_sequential_bits_and_mask() {
+        let coeff = [0.75_f64, -0.5, 0.125];
+        let base = 17.25_f64;
+        let frames = variable_shifted_frames([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let (stack, store) = stack_with_linear_store(frames, coeff, base);
+        let sampler = StackSampler::new(&stack, &store).expect("sampler");
+        let origin = n12b_add3(stack.origin, scale3(stack.axis_column, 0.5));
+        let spec = PlaneSampleSpec {
+            origin,
+            column_dir: stack.normal,
+            row_dir: stack.axis_row,
+            column_step_mm: 0.01,
+            row_step_mm: 0.005,
+            columns: 512,
+            rows: 300,
+        };
+        assert!(spec.columns * spec.rows >= PARALLEL_MIN_PIXELS);
+        let cancel = CancelFlag::new();
+        let sequential = sampler
+            .sample_plane_with_threads(&spec, &cancel, 1)
+            .expect("sequential plane");
+        let parallel = sampler
+            .sample_plane_with_threads(&spec, &cancel, 4)
+            .expect("parallel plane");
+        let default = sampler.sample_plane(&spec, &cancel).expect("default plane");
+        assert!(sequential.mask.valid_count() > 0);
+        assert!(sequential.mask.invalid_count() > 0);
+        for other in [&parallel, &default] {
+            assert_eq!(other.mask, sequential.mask);
+            for (expected, actual) in sequential.values.iter().zip(&other.values) {
+                assert_eq!(expected.to_bits(), actual.to_bits());
+            }
+        }
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
+        assert_eq!(
+            sampler
+                .sample_plane_with_threads(&spec, &cancelled, 4)
+                .unwrap_err(),
+            SampleError::Cancelled
         );
     }
 
