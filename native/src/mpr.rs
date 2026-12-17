@@ -5,6 +5,7 @@
 //! order. No rescale, window or interpolation is applied when sampling the
 //! orthogonal planes at integer voxel indices.
 
+use crate::hu_store::{HuFormat, HuStore, HuStoreBuilder};
 use crate::series::{normal_from_orientation, Series};
 
 /// Orientation unit length and orthogonality tolerance (same as the catalog).
@@ -664,34 +665,81 @@ impl PlaneGeometry {
     }
 }
 
-/// One dense source volume plus its validated geometry. HU values stay `f64`
-/// without lossy integer conversion; all plane samples are exact integer voxels.
+fn valid_volume_geometry(geometry: &VolumeGeometry) -> bool {
+    finite3(geometry.origin)
+        && [geometry.axis_x, geometry.axis_y, geometry.axis_z]
+            .iter()
+            .all(|axis| finite3(*axis))
+        && geometry
+            .spacing_mm
+            .iter()
+            .all(|spacing| spacing.is_finite() && *spacing > 0.0)
+}
+
+/// One source volume plus its validated geometry. Source slices are stored
+/// independently in the smallest exact `i16`/`f32`/`f64` representation;
+/// access restores the original `f64` bits and all plane samples are exact
+/// integer voxels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MprVolume {
     pub geometry: VolumeGeometry,
-    /// Dense HU buffer: index `z * columns * rows + y * columns + x`.
-    pub hu: Vec<f64>,
+    hu: HuStore,
 }
 
 impl MprVolume {
+    /// Build a volume from row-major frame slices. Values are stored per
+    /// source slice in the smallest exact representation (`hu_store`).
     pub fn new(geometry: VolumeGeometry, hu: Vec<f64>) -> Option<Self> {
         let [columns, rows, slices] = geometry.dimensions;
-        let expected = columns.checked_mul(rows)?.checked_mul(slices)?;
-        if expected == 0 || hu.len() != expected {
+        let frame_pixels = columns.checked_mul(rows)?;
+        let expected = frame_pixels.checked_mul(slices)?;
+        if expected == 0 || hu.len() != expected || !valid_volume_geometry(&geometry) {
             return None;
         }
-        if !finite3(geometry.origin)
-            || ![geometry.axis_x, geometry.axis_y, geometry.axis_z]
-                .iter()
-                .all(|axis| finite3(*axis))
-            || !geometry
-                .spacing_mm
-                .iter()
-                .all(|spacing| spacing.is_finite() && *spacing > 0.0)
+        let mut builder = HuStoreBuilder::new(geometry.dimensions).ok()?;
+        for slice in hu.chunks(frame_pixels) {
+            builder.push_frame(slice).ok()?;
+        }
+        Self::from_store(geometry, builder.finish())
+    }
+
+    /// Wrap an already compactly built store after validating dimensions and
+    /// geometry. No second dense copy is created.
+    pub fn from_store(geometry: VolumeGeometry, hu: HuStore) -> Option<Self> {
+        let [columns, rows, slices] = geometry.dimensions;
+        let expected = columns.checked_mul(rows)?.checked_mul(slices)?;
+        if expected == 0
+            || hu.dimensions() != geometry.dimensions
+            || hu.frame_count() != slices
+            || hu.voxel_count()? != expected
+            || !valid_volume_geometry(&geometry)
         {
             return None;
         }
         Some(Self { geometry, hu })
+    }
+
+    pub fn frame_format(&self, slice: usize) -> Option<HuFormat> {
+        self.hu.frame_format(slice)
+    }
+
+    pub fn voxel_count(&self) -> Option<usize> {
+        self.hu.voxel_count()
+    }
+
+    /// Actual allocated bytes of the compact HU data buffers.
+    pub fn data_bytes(&self) -> usize {
+        self.hu.data_bytes()
+    }
+
+    /// Actual allocated bytes of the per-slice metadata vector.
+    pub fn metadata_bytes(&self) -> usize {
+        self.hu.metadata_bytes()
+    }
+
+    /// Actual allocated bytes of the HU storage including metadata.
+    pub fn bytes_used(&self) -> usize {
+        self.hu.bytes_used()
     }
 
     pub fn linear_index(&self, index: [usize; 3]) -> Option<usize> {
@@ -712,8 +760,7 @@ impl MprVolume {
     }
 
     pub fn hu_at_index(&self, index: [usize; 3]) -> Option<f64> {
-        let linear = self.linear_index(index)?;
-        self.hu.get(linear).copied()
+        self.hu.hu_at_index(index)
     }
 
     pub fn plane_dimension(&self, kind: PlaneKind) -> usize {
@@ -757,7 +804,7 @@ impl MprVolume {
         row: usize,
     ) -> Option<f64> {
         let voxel = self.plane_pixel_voxel(kind, index, column, row)?;
-        self.hu_at_index(voxel)
+        self.hu.hu_at_index(voxel)
     }
 
     /// Extract one plane at integer voxel indices. The source plane returns
@@ -767,9 +814,11 @@ impl MprVolume {
         let geometry = self.geometry.plane_geometry(kind, index)?;
         if kind == PlaneKind::Axial {
             let slice_size = geometry.columns.checked_mul(geometry.rows)?;
-            let start = index.checked_mul(slice_size)?;
-            let end = start.checked_add(slice_size)?;
-            return self.hu.get(start..end).map(<[f64]>::to_vec);
+            let mut pixels = Vec::with_capacity(slice_size);
+            if !self.hu.copy_frame_into(index, &mut pixels) {
+                return None;
+            }
+            return Some(pixels);
         }
         let (origin, col_step, row_step, columns, rows) =
             self.geometry.voxel_mapping(kind, index)?;
@@ -819,7 +868,8 @@ impl MprVolume {
             min_linear = min_linear.min(at);
             max_linear = max_linear.max(at);
         }
-        if min_linear < 0 || max_linear >= self.hu.len() as i64 {
+        let volume_len = self.hu.voxel_count()?;
+        if min_linear < 0 || max_linear >= i64::try_from(volume_len).ok()? {
             return None;
         }
         let start = linear(origin);
@@ -830,24 +880,50 @@ impl MprVolume {
             + i64::from(row_step[1]) * stride_y
             + i64::from(row_step[2]) * stride_z;
         let mut pixels = Vec::with_capacity(columns.checked_mul(rows)?);
-        let hu = &self.hu;
         if col_linear == 1 {
             for row in 0..rows {
-                let row_start = (start + row_linear * row as i64) as usize;
-                pixels.extend_from_slice(&hu[row_start..row_start + columns]);
+                let row_start = start + row_linear * row as i64;
+                let slice = row_start / stride_z;
+                let local = row_start % stride_z;
+                if slice < 0 || local < 0 {
+                    return None;
+                }
+                if !self.hu.copy_frame_range_into(
+                    slice as usize,
+                    local as usize,
+                    columns,
+                    false,
+                    &mut pixels,
+                ) {
+                    return None;
+                }
             }
         } else if col_linear == -1 {
             for row in 0..rows {
-                let row_end = (start + row_linear * row as i64) as usize;
-                let row_begin = row_end + 1 - columns;
-                pixels.extend(hu[row_begin..row_end + 1].iter().rev().copied());
+                let row_end = start + row_linear * row as i64;
+                let row_begin = row_end + 1 - columns as i64;
+                let slice = row_begin / stride_z;
+                let local = row_begin % stride_z;
+                if slice < 0 || local < 0 {
+                    return None;
+                }
+                if !self.hu.copy_frame_range_into(
+                    slice as usize,
+                    local as usize,
+                    columns,
+                    true,
+                    &mut pixels,
+                ) {
+                    return None;
+                }
             }
         } else {
             for row in 0..rows {
                 let row_start = start + row_linear * row as i64;
                 for column in 0..columns {
                     let at = row_start + col_linear * column as i64;
-                    pixels.push(hu[at as usize]);
+                    let linear = usize::try_from(at).ok()?;
+                    pixels.push(self.hu.hu_at_linear(linear)?);
                 }
             }
         }
@@ -1052,6 +1128,163 @@ mod tests {
                     volume.plane_pixels(kind, past_end).is_none(),
                     "{orientation:?} {kind:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn n11e_compact_mixed_storage_matches_f64_reference_all_planes_wc_and_ellipse_stats() {
+        let dimensions = [5usize, 4, 5];
+        let spacing = [0.6_f64, 0.8, 1.25];
+        let origin = [3.0_f64, -7.0, 11.0];
+        let orientation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let series = synthetic_series(dimensions, spacing, origin, orientation);
+        let geometry = VolumeGeometry::from_series(&series).unwrap();
+        let [columns, rows, slices] = dimensions;
+        let frame_pixels = columns * rows;
+        let formats = [
+            HuFormat::I16,
+            HuFormat::F32,
+            HuFormat::F64,
+            HuFormat::I16,
+            HuFormat::F64,
+        ];
+        let mut reference = Vec::with_capacity(columns * rows * slices);
+        for z in 0..slices {
+            for y in 0..rows {
+                for x in 0..columns {
+                    let local = y * columns + x;
+                    let value = match formats[z] {
+                        HuFormat::I16 => match (x, y, z) {
+                            (0, 0, 0) => -32768.0,
+                            (1, 0, 0) => 32767.0,
+                            _ => (local as f64 - 7.0) * 100.0 + z as f64,
+                        },
+                        HuFormat::F32 => match (x + y + z) % 4 {
+                            0 => -0.0,
+                            1 => 0.5,
+                            2 => -999.5,
+                            _ => 32768.0,
+                        },
+                        HuFormat::F64 => match (x + y + z) % 3 {
+                            0 => 0.1,
+                            1 => f64::from_bits(1.0_f64.to_bits() + 1),
+                            _ => 16777217.0,
+                        },
+                    };
+                    reference.push(value);
+                }
+            }
+        }
+        let volume = MprVolume::new(geometry.clone(), reference.clone()).unwrap();
+        for z in 0..slices {
+            assert_eq!(volume.frame_format(z), Some(formats[z]), "z={z}");
+        }
+        for z in 0..slices {
+            for y in 0..rows {
+                for x in 0..columns {
+                    let expected = reference[z * frame_pixels + y * columns + x];
+                    let actual = volume.hu_at_index([x, y, z]).unwrap();
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "HU {x}/{y}/{z}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+        let expected_data: usize = formats
+            .iter()
+            .map(|format| format.encoded_bytes(frame_pixels).unwrap())
+            .sum();
+        assert_eq!(volume.data_bytes(), expected_data);
+        let metadata = crate::hu_store::metadata_bytes(slices).unwrap();
+        assert_eq!(volume.metadata_bytes(), metadata);
+        assert_eq!(volume.bytes_used(), expected_data + metadata);
+
+        let reference_plane = |kind: PlaneKind, index: usize| -> Vec<f64> {
+            let plane = geometry.plane_geometry(kind, index).unwrap();
+            let mut pixels = Vec::with_capacity(plane.columns * plane.rows);
+            for row in 0..plane.rows {
+                for column in 0..plane.columns {
+                    let patient = plane.pixel_patient_position(column as f64, row as f64);
+                    let voxel = geometry.patient_to_voxel(patient);
+                    let rounded = [voxel[0].round(), voxel[1].round(), voxel[2].round()];
+                    for axis in 0..3 {
+                        assert!(
+                            (voxel[axis] - rounded[axis]).abs() < 1e-6,
+                            "{kind:?} {index} pixel {column},{row} axis {axis}: {voxel:?}"
+                        );
+                    }
+                    let x = rounded[0] as usize;
+                    let y = rounded[1] as usize;
+                    let z = rounded[2] as usize;
+                    pixels.push(reference[z * frame_pixels + y * columns + x]);
+                }
+            }
+            pixels
+        };
+        for kind in PlaneKind::ALL {
+            for index in 0..volume.plane_dimension(kind) {
+                let actual = volume.plane_pixels(kind, index).unwrap();
+                let expected = reference_plane(kind, index);
+                assert_eq!(actual.len(), expected.len(), "{kind:?} {index}");
+                for (pixel, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{kind:?} {index} pixel {pixel}: {got} vs {want}"
+                    );
+                }
+                let plane = volume.plane_geometry(kind, index).unwrap();
+                let plane_spacing = [plane.row_spacing_mm, plane.column_spacing_mm];
+                let actual_image =
+                    crate::frame::Image::new(plane.columns, plane.rows, plane_spacing, actual)
+                        .unwrap();
+                let expected_image =
+                    crate::frame::Image::new(plane.columns, plane.rows, plane_spacing, expected)
+                        .unwrap();
+                for (width, center) in [(12.0, -1.0), (80.0, 0.0), (400.0, 40.0)] {
+                    let window = crate::LinearWindow::new(width, center).unwrap();
+                    assert_eq!(
+                        actual_image.render(window),
+                        expected_image.render(window),
+                        "{kind:?} {index} W/C {width}/{center}"
+                    );
+                }
+                let ellipse = crate::measure::EllipseMeasurement::centered(
+                    [
+                        plane.columns as f64 * 0.5 - 0.5,
+                        plane.rows as f64 * 0.5 - 0.5,
+                    ],
+                    plane_spacing,
+                    plane.columns,
+                    plane.rows,
+                )
+                .unwrap();
+                let actual_stats = crate::measure::ellipse_stats(&actual_image, &ellipse);
+                let expected_stats = crate::measure::ellipse_stats(&expected_image, &ellipse);
+                assert_eq!(actual_stats.count, expected_stats.count);
+                assert_eq!(
+                    actual_stats.area_mm2.to_bits(),
+                    expected_stats.area_mm2.to_bits()
+                );
+                for (name, got, want) in [
+                    ("mean", actual_stats.mean, expected_stats.mean),
+                    ("min", actual_stats.min, expected_stats.min),
+                    ("max", actual_stats.max, expected_stats.max),
+                    ("sd", actual_stats.sd, expected_stats.sd),
+                ] {
+                    match (got, want) {
+                        (Some(got), Some(want)) => assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{kind:?} {index} ellipse {name}: {got} vs {want}"
+                        ),
+                        (None, None) => {}
+                        _ => panic!("{kind:?} {index} ellipse {name}: {got:?} vs {want:?}"),
+                    }
+                }
             }
         }
     }
@@ -1594,6 +1827,59 @@ mod tests {
             let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
             println!(
                 "N11B_LARGE kind={kind:?} index={index} pixels={} samples_us={times:?} median_us={median} p95_us={p95}",
+                plane.columns * plane.rows
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "release timing and storage probe for the 512x512x341 synthetic volume"]
+    fn n11e_large_storage_and_plane_sampling_timing() {
+        let dimensions = [512usize, 512, 341];
+        let spacing = [0.6_f64, 0.8, 1.25];
+        let origin = [0.0_f64; 3];
+        let orientation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let series = synthetic_series(dimensions, spacing, origin, orientation);
+        let geometry = VolumeGeometry::from_series(&series).unwrap();
+        let [columns, rows, slices] = dimensions;
+        let mut builder = HuStoreBuilder::new(dimensions).unwrap();
+        for z in 0..slices {
+            let mut frame = Vec::with_capacity(columns * rows);
+            for y in 0..rows {
+                for x in 0..columns {
+                    frame.push(1000.0 + 100.0 * x as f64 + 10.0 * y as f64 + z as f64 + 0.25);
+                }
+            }
+            builder.push_frame(&frame).unwrap();
+        }
+        let volume = MprVolume::from_store(geometry, builder.finish()).unwrap();
+        println!(
+            "N11E_STORAGE voxels={} data_bytes={} metadata_bytes={} total_bytes={} format0={:?}",
+            volume.voxel_count().unwrap(),
+            volume.data_bytes(),
+            volume.metadata_bytes(),
+            volume.bytes_used(),
+            volume.frame_format(0)
+        );
+        for (kind, index) in [
+            (PlaneKind::Axial, 170),
+            (PlaneKind::Sagittal, 256),
+            (PlaneKind::Coronal, 256),
+        ] {
+            let plane = volume.plane_geometry(kind, index).unwrap();
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                let pixels = volume.plane_pixels(kind, index).unwrap();
+                times.push(started.elapsed().as_micros());
+                assert_eq!(pixels.len(), plane.columns * plane.rows);
+            }
+            let mut sorted = times.clone();
+            sorted.sort_unstable();
+            let median = sorted[sorted.len() / 2];
+            let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+            println!(
+                "N11E_LARGE kind={kind:?} index={index} pixels={} samples_us={times:?} median_us={median} p95_us={p95}",
                 plane.columns * plane.rows
             );
         }

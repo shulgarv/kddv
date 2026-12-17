@@ -6,6 +6,7 @@ pub mod dicom;
 pub mod frame;
 pub mod gesture;
 pub mod help;
+pub mod hu_store;
 pub mod label;
 pub mod loader;
 pub mod measure;

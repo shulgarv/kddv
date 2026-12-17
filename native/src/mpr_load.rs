@@ -4,9 +4,11 @@
 //! scrolling never touch this module. One bounded worker (`LatestPool`) builds
 //! at most one full volume at a time, reads frames through the existing
 //! decoder (`dicom::load_source`) without extracting ZIPs to disk, and stores
-//! HU in one pre-reserved `Vec<f64>` (no per-frame `Image` collection and no
-//! 3D texture). Results, errors and progress carry the study generation, series
-//! and request id so late work cannot replace a newer state.
+//! each source slice independently in `hu_store::HuStore` (`i16`/`f32`/`f64`
+//! selected per slice with bitwise roundtrip; no full `f64` volume first, no
+//! per-frame `Image` collection, no 3D texture). Results, errors and progress
+//! carry the study generation, series and request id so late work cannot
+//! replace a newer state.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,18 +16,23 @@ use std::sync::{Arc, Mutex};
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, LoadError};
 use crate::frame::Image;
+use crate::hu_store::{
+    classify_frame, metadata_bytes as hu_metadata_bytes, HuFormat, HuStoreBuilder, HuStoreError,
+};
 use crate::mpr::{MprError, MprVolume, PlaneKind, VolumeGeometry};
 use crate::pool::{JobFn, LatestPool};
 use crate::series::{FrameRef, Series};
 
-/// Hard memory budget for one MPR preparation, including the dense HU buffer
-/// (`f64`, 8 bytes per voxel) and temporary per-frame decoder buffers (the
-/// largest allowed DICOM source buffer plus one decoded frame buffer). It is
-/// an estimate of peak allocation, not a measured process RSS.
+/// Hard memory budget for one MPR preparation, including the exact compact
+/// HU storage (`i16`/`f32`/`f64` per source slice), its per-slice metadata and
+/// temporary per-frame decoder buffers (the largest allowed DICOM source
+/// buffer plus one decoded `f64` frame buffer). Planning checks a lower bound
+/// (2 bytes per voxel plus metadata); build refines it before every read and
+/// allocation. It is an estimate of peak allocation, not a measured RSS.
 ///
-/// Example 512x512x341: 89,391,104 voxels -> 715,128,832 bytes for HU, plus
-/// 67,108,864 bytes source buffer and 2,097,152 bytes decoded frame =
-/// 784,334,848 bytes (~748 MiB), which fits in the 1 GiB limit.
+/// Example 512x512x341: 89,391,104 voxels -> at least 178,782,208 bytes for
+/// HU data plus 341 metadata entries, and 69,206,016 temporary bytes, which
+/// fits in the 1 GiB limit.
 pub const MPR_MEMORY_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 /// Upper bound for pixels in any resulting 2D MPR plane. The planes are
 /// displayed one at a time and must remain practical 2D textures/buffers.
@@ -74,16 +81,22 @@ impl From<MprError> for MprLoadError {
 pub struct VolumePlan {
     pub voxels: usize,
     pub frame_pixels: usize,
-    pub volume_bytes: usize,
+    /// Lower bound for compact HU data (i16) plus per-slice metadata.
+    pub min_volume_bytes: usize,
+    /// Per-slice metadata reserved up front for the whole volume.
+    pub metadata_bytes: usize,
     pub temporary_bytes: usize,
-    pub peak_bytes: usize,
+    /// Lower bound for peak allocation before reading any frame.
+    pub min_peak_bytes: usize,
     /// Pixels in axial, sagittal and coronal planes.
     pub plane_pixels: [usize; 3],
 }
 
 /// Validate dimensions, plane sizes, checked arithmetic and the named budget.
 /// `dicom::MAX_FILE_BYTES` bounds the temporary source buffer of one frame;
-/// `frame_bytes` bounds the decoded slice. Nothing is allocated here.
+/// `frame_bytes` bounds the decoded slice. The volume estimate is a lower
+/// bound: actual compact storage is checked per frame during build.
+/// Nothing is allocated here.
 pub fn plan_volume(
     geometry: &VolumeGeometry,
     budget_bytes: usize,
@@ -99,18 +112,22 @@ pub fn plan_volume(
     let frame_bytes = frame_pixels
         .checked_mul(std::mem::size_of::<f64>())
         .ok_or(MprLoadError::Overflow)?;
-    let volume_bytes = voxels
-        .checked_mul(std::mem::size_of::<f64>())
+    let min_data_bytes = voxels
+        .checked_mul(HuFormat::I16.bytes_per_value())
+        .ok_or(MprLoadError::Overflow)?;
+    let metadata_bytes = hu_metadata_bytes(slices).ok_or(MprLoadError::Overflow)?;
+    let min_volume_bytes = min_data_bytes
+        .checked_add(metadata_bytes)
         .ok_or(MprLoadError::Overflow)?;
     let source_buffer =
         usize::try_from(dicom::MAX_FILE_BYTES).map_err(|_| MprLoadError::Overflow)?;
     let temporary_bytes = frame_bytes
         .checked_add(source_buffer)
         .ok_or(MprLoadError::Overflow)?;
-    let peak_bytes = volume_bytes
+    let min_peak_bytes = min_volume_bytes
         .checked_add(temporary_bytes)
         .ok_or(MprLoadError::Overflow)?;
-    if peak_bytes > budget_bytes {
+    if min_peak_bytes > budget_bytes {
         return Err(MprLoadError::BudgetExceeded);
     }
     let mut plane_pixels = [0usize; 3];
@@ -134,9 +151,10 @@ pub fn plan_volume(
     Ok(VolumePlan {
         voxels,
         frame_pixels,
-        volume_bytes,
+        min_volume_bytes,
+        metadata_bytes,
         temporary_bytes,
-        peak_bytes,
+        min_peak_bytes,
         plane_pixels,
     })
 }
@@ -462,17 +480,26 @@ fn build_volume(
     if cancel.is_cancelled() {
         return None;
     }
-    let mut hu: Vec<f64> = Vec::new();
-    if hu.try_reserve_exact(plan.voxels).is_err() {
-        return Some(Err(MprLoadError::AllocationFailed));
-    }
+    let mut store = match HuStoreBuilder::new(geometry.dimensions) {
+        Ok(store) => store,
+        Err(HuStoreError::AllocationFailed) => return Some(Err(MprLoadError::AllocationFailed)),
+        Err(HuStoreError::Geometry) => return Some(Err(MprLoadError::FrameGeometry)),
+    };
     if cancel.is_cancelled() {
         return None;
     }
-    let [columns, rows, _] = geometry.dimensions;
+    let [columns, rows, slices] = geometry.dimensions;
+    let temporary_bytes = plan.temporary_bytes;
     for (index, frame) in request.series.frames.iter().enumerate() {
         if cancel.is_cancelled() {
             return None;
+        }
+        let pre_read = match store.bytes_used().checked_add(temporary_bytes) {
+            Some(bytes) => bytes,
+            None => return Some(Err(MprLoadError::Overflow)),
+        };
+        if pre_read > request.budget_bytes {
+            return Some(Err(MprLoadError::BudgetExceeded));
         }
         let image = match reader(frame, cancel) {
             Ok(image) => image,
@@ -489,14 +516,29 @@ fn build_volume(
         {
             return Some(Err(MprLoadError::FrameGeometry));
         }
-        if hu
-            .len()
-            .checked_add(image.hu().len())
-            .is_none_or(|len| len > plan.voxels)
+        let format = classify_frame(image.hu());
+        let frame_storage_bytes = match format.encoded_bytes(image.hu().len()) {
+            Some(bytes) => bytes,
+            None => return Some(Err(MprLoadError::Overflow)),
+        };
+        let allocation_peak = match store
+            .bytes_used()
+            .checked_add(frame_storage_bytes)
+            .and_then(|bytes| bytes.checked_add(temporary_bytes))
         {
-            return Some(Err(MprLoadError::FrameGeometry));
+            Some(bytes) => bytes,
+            None => return Some(Err(MprLoadError::Overflow)),
+        };
+        if allocation_peak > request.budget_bytes {
+            return Some(Err(MprLoadError::BudgetExceeded));
         }
-        hu.extend_from_slice(image.hu());
+        match store.push_frame(image.hu()) {
+            Ok(pushed) => debug_assert_eq!(pushed, format),
+            Err(HuStoreError::AllocationFailed) => {
+                return Some(Err(MprLoadError::AllocationFailed))
+            }
+            Err(HuStoreError::Geometry) => return Some(Err(MprLoadError::FrameGeometry)),
+        }
         if progress.advance(request.key, request.request_id, index + 1) {
             wake();
         }
@@ -504,10 +546,10 @@ fn build_volume(
     if cancel.is_cancelled() {
         return None;
     }
-    if hu.len() != plan.voxels {
+    if store.frame_count() != slices {
         return Some(Err(MprLoadError::FrameGeometry));
     }
-    let volume = match MprVolume::new(geometry, hu) {
+    let volume = match MprVolume::from_store(geometry, store.finish()) {
         Some(volume) => volume,
         None => return Some(Err(MprLoadError::FrameGeometry)),
     };
@@ -630,11 +672,18 @@ mod tests {
         assert_eq!(outcome.request_id, 1);
         let volume = outcome.result.expect("volume");
         assert_eq!(volume.geometry.dimensions, [4, 3, 2]);
-        assert_eq!(volume.hu.len(), 4 * 3 * 2);
-        assert_eq!(volume.hu[0], 0.25);
-        assert_eq!(volume.hu[1], 1.25);
-        assert_eq!(volume.hu[4 * 3 + 1], 101.25);
-        assert!(volume.hu.iter().any(|value| value.fract() == 0.25));
+        assert_eq!(volume.voxel_count(), Some(4 * 3 * 2));
+        assert_eq!(volume.frame_format(0), Some(HuFormat::F32));
+        assert_eq!(volume.frame_format(1), Some(HuFormat::F32));
+        let bits = |x: usize, y: usize, z: usize| volume.hu_at_index([x, y, z]).unwrap().to_bits();
+        assert_eq!(bits(0, 0, 0), 0.25_f64.to_bits());
+        assert_eq!(bits(1, 0, 0), 1.25_f64.to_bits());
+        assert_eq!(bits(1, 0, 1), 101.25_f64.to_bits());
+        assert_eq!(volume.data_bytes(), 4 * 3 * 2 * 4);
+        assert_eq!(
+            volume.metadata_bytes(),
+            crate::hu_store::metadata_bytes(2).unwrap()
+        );
         assert_eq!(reads.load(AtomicOrdering::SeqCst), 2);
         let progress = loader.progress();
         assert_eq!(progress.phase, MprLoadPhase::Ready);
@@ -744,14 +793,88 @@ mod tests {
         };
         let plan = plan_volume(&example, MPR_MEMORY_BUDGET_BYTES).unwrap();
         assert_eq!(plan.voxels, 89_391_104);
-        assert_eq!(plan.volume_bytes, 715_128_832);
-        assert_eq!(plan.peak_bytes, 784_334_848);
-        assert_eq!(plan.plane_pixels, [262_144, 174_592, 174_592]);
-        assert!(plan.peak_bytes <= MPR_MEMORY_BUDGET_BYTES);
+        let metadata = crate::hu_store::metadata_bytes(341).unwrap();
+        assert_eq!(plan.metadata_bytes, metadata);
+        assert_eq!(plan.min_volume_bytes, 89_391_104 * 2 + metadata);
         assert_eq!(
-            plan_volume(&example, plan.peak_bytes - 1).unwrap_err(),
+            plan.temporary_bytes,
+            512 * 512 * 8 + usize::try_from(dicom::MAX_FILE_BYTES).unwrap()
+        );
+        assert_eq!(
+            plan.min_peak_bytes,
+            plan.min_volume_bytes + plan.temporary_bytes
+        );
+        assert!(plan.min_volume_bytes < 89_391_104 * 8);
+        assert_eq!(plan.plane_pixels, [262_144, 174_592, 174_592]);
+        assert!(plan.min_peak_bytes <= MPR_MEMORY_BUDGET_BYTES);
+        assert_eq!(
+            plan_volume(&example, plan.min_peak_bytes - 1).unwrap_err(),
             MprLoadError::BudgetExceeded
         );
+    }
+
+    #[test]
+    fn n11e_compact_mixed_frames_refine_budget_before_each_allocation() {
+        let frames = Arc::new(vec![
+            vec![-32768.0, 32767.0, -1000.0, 40.0],
+            vec![-0.0, 0.5, 32768.0, -1.5],
+            vec![0.1, 1.0, f64::from_bits(1.0_f64.to_bits() + 1), -0.0],
+        ]);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader_frames = Arc::clone(&frames);
+        let reader_reads = Arc::clone(&reads);
+        let reader: FrameReader = Arc::new(move |frame, _cancel| {
+            reader_reads.fetch_add(1, AtomicOrdering::SeqCst);
+            let z = frame
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.rsplit('-').next())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            Ok(Image::new(2, 2, [1.0, 1.0], reader_frames[z].clone()).unwrap())
+        });
+        let loader = MprLoader::spawn_with_reader("kddv-test-n11e-budget", || {}, reader).unwrap();
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let series = test_series("mix", [2, 2, 3]);
+        let geometry = VolumeGeometry::from_series(&series).unwrap();
+        let plan = plan_volume(&geometry, MPR_MEMORY_BUDGET_BYTES).unwrap();
+        let metadata = crate::hu_store::metadata_bytes(3).unwrap();
+        assert_eq!(plan.metadata_bytes, metadata);
+        let before_last = metadata + 4 * 2 + 4 * 4;
+        let required_peak = before_last + 4 * 8 + plan.temporary_bytes;
+        assert!(required_peak > plan.min_peak_bytes);
+
+        loader.submit_with_budget(key, series.clone(), required_peak - 1);
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.result.unwrap_err(), MprLoadError::BudgetExceeded);
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 3);
+        assert!(!loader.has_cached_volume(key));
+        assert_eq!(loader.progress().phase, MprLoadPhase::Failed);
+
+        loader.submit_with_budget(key, series, required_peak);
+        let outcome = outcome_timeout(&loader);
+        let volume = outcome.result.expect("volume");
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 6);
+        assert_eq!(volume.frame_format(0), Some(HuFormat::I16));
+        assert_eq!(volume.frame_format(1), Some(HuFormat::F32));
+        assert_eq!(volume.frame_format(2), Some(HuFormat::F64));
+        assert_eq!(volume.data_bytes(), 4 * 2 + 4 * 4 + 4 * 8);
+        assert_eq!(volume.metadata_bytes(), metadata);
+        for (z, frame) in frames.iter().enumerate() {
+            for (local, expected) in frame.iter().enumerate() {
+                let x = local % 2;
+                let y = local / 2;
+                assert_eq!(
+                    volume.hu_at_index([x, y, z]).unwrap().to_bits(),
+                    expected.to_bits(),
+                    "z={z} local={local}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1016,11 +1139,27 @@ mod tests {
             loader.submit(zip_key, zip_series);
             let zip_volume = outcome_timeout(&loader).result.expect("zip volume");
             assert_eq!(folder_volume.geometry, zip_volume.geometry);
-            assert_eq!(folder_volume.hu, zip_volume.hu);
             assert_eq!(folder_volume.geometry.dimensions, [64, 64, 64]);
             assert!((folder_volume.geometry.spacing_mm[2] - 1.25).abs() < 1e-9);
-            assert!(folder_volume.hu.iter().any(|value| *value == 216.0));
-            assert!(folder_volume.hu.iter().any(|value| *value == -99.0));
+            assert_eq!(folder_volume.data_bytes(), zip_volume.data_bytes());
+            assert_eq!(folder_volume.bytes_used(), zip_volume.bytes_used());
+            let mut has_216 = false;
+            let mut has_neg99 = false;
+            for z in 0..64 {
+                assert_eq!(folder_volume.frame_format(z), zip_volume.frame_format(z));
+                assert_eq!(folder_volume.frame_format(z), Some(HuFormat::I16));
+                for y in 0..64 {
+                    for x in 0..64 {
+                        let folder = folder_volume.hu_at_index([x, y, z]).unwrap();
+                        let zip = zip_volume.hu_at_index([x, y, z]).unwrap();
+                        assert_eq!(folder.to_bits(), zip.to_bits(), "{name} {x}/{y}/{z}");
+                        has_216 |= folder == 216.0;
+                        has_neg99 |= folder == -99.0;
+                    }
+                }
+            }
+            assert!(has_216);
+            assert!(has_neg99);
         }
     }
 }
