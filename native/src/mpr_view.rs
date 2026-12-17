@@ -4,8 +4,11 @@
 
 use std::sync::Arc;
 
-use crate::mpr::{MprVolume, PlaneGeometry, PlaneKind};
+use crate::cancel::CancelFlag;
+use crate::frame::Image;
+use crate::mpr::{MprVolume, PlaneGeometry, PlaneKind, SampleError};
 use crate::mpr_load::MprSeriesKey;
+use crate::mpr_orientation::{MovementRanges, MprOrientation, ObliquePlane, PixelLine};
 use crate::series::FrameRef;
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -127,6 +130,7 @@ pub struct MprView {
     pub volume: Arc<MprVolume>,
     point_patient: [f64; 3],
     active: MprProjection,
+    orientation: Option<MprOrientation>,
 }
 
 impl MprView {
@@ -152,11 +156,13 @@ impl MprView {
                 clamped[2] as f64,
             ])
         };
+        let orientation = MprOrientation::from_volume(&volume);
         Self {
             key,
             volume,
             point_patient,
             active: MprProjection::Axial,
+            orientation,
         }
     }
 
@@ -308,6 +314,17 @@ impl MprView {
         if delta == 0 || steps == 0 {
             return false;
         }
+        if self.is_oblique() {
+            let Some(orientation) = self.orientation.as_ref() else {
+                return false;
+            };
+            let normal = orientation.frame(self.active.kind()).normal;
+            let Some(step) = MprOrientation::physical_step(&self.volume, normal) else {
+                return false;
+            };
+            let distance = f64::from(delta) * f64::from(steps) * step;
+            return self.shift_active_axis(2, distance);
+        }
         if self.volume.is_sampled() {
             let current = self.plane_index(self.active);
             let dimension = self.plane_dimension(self.active);
@@ -341,6 +358,31 @@ impl MprView {
     /// Jump to the first/last plane of the active projection along its normal,
     /// preserving the other physical/voxel coordinates.
     pub fn jump_active_boundary(&mut self, last: bool) -> bool {
+        if self.is_oblique() {
+            let Some(orientation) = self.orientation.as_ref() else {
+                return false;
+            };
+            let normal = orientation.frame(self.active.kind()).normal;
+            let Some((lower, upper)) =
+                MprOrientation::movement_range(&self.volume, self.point_patient, normal)
+            else {
+                return false;
+            };
+            let distance = if last { upper } else { lower };
+            if distance.abs() <= 1e-12 {
+                return false;
+            }
+            let moved = [
+                self.point_patient[0] + normal[0] * distance,
+                self.point_patient[1] + normal[1] * distance,
+                self.point_patient[2] + normal[2] * distance,
+            ];
+            if !moved.iter().all(|value| value.is_finite()) || moved == self.point_patient {
+                return false;
+            }
+            self.point_patient = moved;
+            return true;
+        }
         if self.volume.is_sampled() {
             let current = self.plane_index(self.active);
             let dimension = self.plane_dimension(self.active);
@@ -386,6 +428,16 @@ impl MprView {
     pub fn move_in_plane_pixels(&mut self, column_delta: i32, row_delta: i32) -> bool {
         if column_delta == 0 && row_delta == 0 {
             return false;
+        }
+        if self.is_oblique() {
+            let mut changed = false;
+            if column_delta != 0 {
+                changed |= self.move_local_axis(0, column_delta);
+            }
+            if row_delta != 0 {
+                changed |= self.move_local_axis(1, row_delta);
+            }
+            return changed;
         }
         if self.volume.is_sampled() {
             let Some(geometry) = self.plane_geometry(self.active) else {
@@ -540,6 +592,156 @@ impl MprView {
             self.active_projection_label(),
             self.source_slice_label(frames)
         )
+    }
+
+    /// Current orthonormal plane basis; `None` only if the volume geometry
+    /// could not provide a valid series basis.
+    pub fn orientation(&self) -> Option<&MprOrientation> {
+        self.orientation.as_ref()
+    }
+
+    /// True after a non-zero rotation from the series basis.
+    pub fn is_oblique(&self) -> bool {
+        self.orientation
+            .as_ref()
+            .is_some_and(|orientation| !orientation.is_series_basis())
+    }
+
+    /// Rotate the two other planes around the active plane normal through the
+    /// common point. A positive angle is clockwise on the active image; the
+    /// active plane frame and image stay bit-exact.
+    pub fn rotate_active(&mut self, angle_deg: f64) -> bool {
+        let Some(orientation) = self.orientation.as_mut() else {
+            return false;
+        };
+        orientation.rotate(self.active.kind(), angle_deg)
+    }
+
+    /// Restore the exact series basis and snap the common point along the
+    /// active base normal to the nearest base plane (nearest actual source
+    /// frame for axial; ties choose the smaller index), preserving the two
+    /// in-plane physical coordinates.
+    pub fn reset_orientation(&mut self) -> bool {
+        let Some(orientation) = self.orientation.as_mut() else {
+            return false;
+        };
+        let changed_orientation = orientation.reset();
+        let snapped =
+            orientation.snap_to_series_plane(&self.volume, self.point_patient, self.active.kind());
+        let mut changed_point = false;
+        if let Some((point, _)) = snapped {
+            if point != self.point_patient {
+                self.point_patient = point;
+                changed_point = true;
+            }
+        }
+        changed_orientation || changed_point
+    }
+
+    /// Physical plane through the common point for one projection, with
+    /// direct/sampled path selection, coverage-aware dimensions and cache key.
+    pub fn oblique_plane(&self, projection: MprProjection) -> Result<ObliquePlane, SampleError> {
+        self.oblique_plane_for_kind(projection.kind())
+    }
+
+    pub fn oblique_plane_for_kind(&self, kind: PlaneKind) -> Result<ObliquePlane, SampleError> {
+        let orientation = self.orientation.as_ref().ok_or(SampleError::Geometry)?;
+        orientation.plane(&self.volume, self.point_patient, kind)
+    }
+
+    /// Build the image for a physical plane (direct path when grids coincide,
+    /// N11h patient sampling with coverage mask otherwise).
+    pub fn sample_oblique_plane(
+        &self,
+        plane: &ObliquePlane,
+        cancel: &CancelFlag,
+    ) -> Result<Image, SampleError> {
+        plane.sample_image(&self.volume, cancel)
+    }
+
+    pub fn oblique_plane_image(
+        &self,
+        projection: MprProjection,
+        cancel: &CancelFlag,
+    ) -> Result<Image, SampleError> {
+        let plane = self.oblique_plane(projection)?;
+        self.sample_oblique_plane(&plane, cancel)
+    }
+
+    /// Physical intersections of the requested plane with the other two
+    /// planes, in its continuous `[column, row]` pixel coordinates for drawing.
+    pub fn intersection_pixel_lines(
+        &self,
+        projection: MprProjection,
+    ) -> Option<[(MprProjection, PixelLine); 2]> {
+        let orientation = self.orientation.as_ref()?;
+        let plane = self.oblique_plane(projection).ok()?;
+        let mut lines = Vec::with_capacity(2);
+        for other in MprProjection::ALL {
+            if other == projection {
+                continue;
+            }
+            let direction = orientation.intersection_direction(projection.kind(), other.kind())?;
+            let line = plane.pixel_line_from_direction(self.point_patient, direction)?;
+            lines.push((other, line));
+        }
+        let first = *lines.first()?;
+        let second = *lines.get(1)?;
+        Some([first, second])
+    }
+
+    /// Physical displacement ranges from the current common point along the
+    /// active plane's local column, row and normal axes.
+    pub fn active_movement_ranges(&self) -> Option<MovementRanges> {
+        let orientation = self.orientation.as_ref()?;
+        orientation.local_movement_ranges(&self.volume, self.point_patient, self.active.kind())
+    }
+
+    /// Physical local step in millimetres for axis 0=column, 1=row, 2=normal.
+    pub fn active_local_step(&self, axis: usize) -> Option<f64> {
+        let orientation = self.orientation.as_ref()?;
+        let frame = orientation.frame(self.active.kind());
+        let direction = match axis {
+            0 => frame.column,
+            1 => frame.row,
+            2 => frame.normal,
+            _ => return None,
+        };
+        MprOrientation::physical_step(&self.volume, direction)
+    }
+
+    /// Move the common point in the active plane's local system by an exact
+    /// physical distance in millimetres, clamped to the source coverage box.
+    pub fn shift_active_axis(&mut self, axis: usize, distance_mm: f64) -> bool {
+        let Some(orientation) = self.orientation.as_ref() else {
+            return false;
+        };
+        let frame = orientation.frame(self.active.kind());
+        let direction = match axis {
+            0 => frame.column,
+            1 => frame.row,
+            2 => frame.normal,
+            _ => return false,
+        };
+        let Some(moved) =
+            MprOrientation::moved_point(&self.volume, self.point_patient, direction, distance_mm)
+        else {
+            return false;
+        };
+        self.point_patient = moved;
+        true
+    }
+
+    /// Move the common point by whole local steps (axis 0=column, 1=row,
+    /// 2=normal) in physical coordinates without rounding to a source voxel.
+    pub fn move_local_axis(&mut self, axis: usize, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let Some(step) = self.active_local_step(axis) else {
+            return false;
+        };
+        self.shift_active_axis(axis, f64::from(delta) * step)
     }
 }
 
@@ -1032,5 +1234,108 @@ mod tests {
         assert_eq!(after[2], before[2]);
         assert!(view.move_voxel_axis(0, -1));
         assert!(!view.move_voxel_axis(3, 1));
+    }
+
+    #[test]
+    fn n11j_oblique_movement_keeps_active_plane_and_uses_physical_steps() {
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let volume = oriented_volume([5, 6, 4], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let mut view = MprView::from_voxel(volume, key, [2, 3, 2]);
+        assert!(!view.is_oblique());
+        assert!(view.rotate_active(30.0));
+        assert!(view.is_oblique());
+        let active_before = view.oblique_plane(MprProjection::Axial).expect("plane");
+        let point_before = view.point_patient();
+        let step = view.active_local_step(0).expect("column step");
+        assert!((step - 0.6).abs() < 1e-12);
+        assert!(view.move_in_plane_pixels(1, 0));
+        let point_after = view.point_patient();
+        assert_ne!(point_after, point_before);
+        let plane_after = view.oblique_plane(MprProjection::Axial).expect("plane");
+        assert_eq!(plane_after.position, active_before.position);
+        assert_eq!(plane_after.column_dir, active_before.column_dir);
+        assert_eq!(plane_after.row_dir, active_before.row_dir);
+        assert_eq!(plane_after.normal, active_before.normal);
+        assert_eq!(plane_after.columns, active_before.columns);
+        assert_eq!(plane_after.rows, active_before.rows);
+        assert_eq!(
+            plane_after.column_spacing_mm,
+            active_before.column_spacing_mm
+        );
+        assert_eq!(plane_after.row_spacing_mm, active_before.row_spacing_mm);
+        assert_eq!(plane_after.path, active_before.path);
+        assert_ne!(plane_after.point_pixel, active_before.point_pixel);
+        let delta = [
+            point_after[0] - point_before[0],
+            point_after[1] - point_before[1],
+            point_after[2] - point_before[2],
+        ];
+        assert!((dot3(delta, active_before.column_dir) - step).abs() <= 1e-9);
+        assert!(dot3(delta, active_before.row_dir).abs() <= 1e-9);
+        assert!(dot3(delta, active_before.normal).abs() <= 1e-9);
+        let lines = view
+            .intersection_pixel_lines(MprProjection::Axial)
+            .expect("lines");
+        for (_, line) in lines {
+            assert!((line.point[0] - active_before.point_pixel[0]).abs() <= 1e-9);
+            assert!((line.point[1] - active_before.point_pixel[1]).abs() <= 1e-9);
+        }
+        let ranges = view.active_movement_ranges().expect("ranges");
+        assert!(ranges.normal.0 <= 0.0 && ranges.normal.1 >= 0.0);
+        let before_scroll = view.point_patient();
+        let normal = active_before.normal;
+        assert!(view.scroll_active(1, 1));
+        let after_scroll = view.point_patient();
+        let scroll = [
+            after_scroll[0] - before_scroll[0],
+            after_scroll[1] - before_scroll[1],
+            after_scroll[2] - before_scroll[2],
+        ];
+        let normal_step = MprOrientation::physical_step(&view.volume, normal).expect("normal step");
+        assert!((dot3(scroll, normal) - normal_step).abs() <= 1e-9);
+        let scrolled_plane = view.oblique_plane(MprProjection::Axial).expect("scrolled");
+        assert_ne!(scrolled_plane, active_before);
+    }
+
+    #[test]
+    fn n11j_reset_snaps_between_frames_and_restores_direct_axial_bits() {
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let mut view = MprView::from_voxel(volume([5, 4, 3]), key, [2, 1, 1]);
+        let before = view.point_patient();
+        assert!((before[2] - 1.25).abs() <= 1e-12);
+        assert!(view.rotate_active(25.0));
+        assert!(view.shift_active_axis(2, 0.625));
+        let between = view.point_patient();
+        assert!((between[2] - 1.875).abs() <= 1e-12);
+        assert!(view.reset_orientation());
+        assert!(!view.is_oblique());
+        let after = view.point_patient();
+        assert!((after[0] - before[0]).abs() <= 1e-12);
+        assert!((after[1] - before[1]).abs() <= 1e-12);
+        assert!((after[2] - 1.25).abs() <= 1e-12);
+        let plane = view.oblique_plane(MprProjection::Axial).expect("plane");
+        assert!(matches!(
+            plane.path,
+            crate::mpr_orientation::PlanePath::SourceFrame(1)
+        ));
+        let cancel = CancelFlag::new();
+        let image = view
+            .oblique_plane_image(MprProjection::Axial, &cancel)
+            .expect("image");
+        let direct = view
+            .volume
+            .plane_pixels(PlaneKind::Axial, 1)
+            .expect("direct");
+        assert_eq!(image.hu().len(), direct.len());
+        for (actual, expected) in image.hu().iter().zip(direct.iter()) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        assert!(!view.reset_orientation());
     }
 }

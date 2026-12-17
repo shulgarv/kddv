@@ -612,6 +612,77 @@ fn valid_volume_geometry(geometry: &VolumeGeometry) -> bool {
             .all(|spacing| spacing.is_finite() && *spacing > 0.0)
 }
 
+/// Build the N11h frame model for an exact regular N10 grid. The stored HU
+/// slices are the original frames; no resampling or second volume is created.
+/// Only the sampler borrows this geometry, so the stack is rebuilt on demand.
+fn sampling_stack_for_geometry(geometry: &VolumeGeometry) -> Option<SliceStack> {
+    if !valid_volume_geometry(geometry) {
+        return None;
+    }
+    let [columns, rows, slices] = geometry.dimensions;
+    if columns == 0 || rows == 0 || slices == 0 {
+        return None;
+    }
+    let axis_x = normalize3(geometry.axis_x)?;
+    let axis_y = normalize3(geometry.axis_y)?;
+    let normal = normalize3(geometry.axis_z)?;
+    let mut frames = Vec::with_capacity(slices);
+    for index in 0..slices {
+        let position = geometry
+            .source_positions
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| geometry.voxel_to_patient([0.0, 0.0, index as f64]));
+        let delta = sub(position, geometry.origin);
+        let depth_mm = dot(delta, normal);
+        let lateral_mm = [dot(delta, axis_x), dot(delta, axis_y)];
+        if !depth_mm.is_finite() || !lateral_mm[0].is_finite() || !lateral_mm[1].is_finite() {
+            return None;
+        }
+        frames.push(SlicePlane {
+            position,
+            orientation: geometry.source_orientation,
+            column_dir: axis_x,
+            row_dir: axis_y,
+            normal,
+            pixel_spacing: [geometry.spacing_mm[1], geometry.spacing_mm[0]],
+            columns,
+            rows,
+            depth_mm,
+            lateral_mm,
+            bounds_mm: [
+                [-0.5 * geometry.spacing_mm[0], -0.5 * geometry.spacing_mm[1]],
+                [
+                    (columns as f64 - 0.5) * geometry.spacing_mm[0],
+                    (rows as f64 - 0.5) * geometry.spacing_mm[1],
+                ],
+            ],
+        });
+    }
+    Some(SliceStack {
+        class: SliceStackClass::OrthogonalGrid,
+        origin: geometry.origin,
+        axis_column: axis_x,
+        axis_row: axis_y,
+        normal,
+        frames,
+        mean_step_mm: geometry.spacing_mm[2],
+        lateral_shift_per_depth: [0.0, 0.0],
+        uniform_depth: true,
+    })
+}
+
+fn normalize3(vector: [f64; 3]) -> Option<[f64; 3]> {
+    if !finite3(vector) {
+        return None;
+    }
+    let length = dot(vector, vector).sqrt();
+    if !length.is_finite() || !(length > 0.0) {
+        return None;
+    }
+    Some([vector[0] / length, vector[1] / length, vector[2] / length])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SampledPlaneLayout {
     /// Reference axis selecting the plane: 0 = column/lateral u, 1 = row/lateral v.
@@ -1243,6 +1314,44 @@ impl MprVolume {
             Some(sampled) => sampled.plane_geometry(kind, index),
             None => self.geometry.plane_geometry(kind, index),
         }
+    }
+
+    /// Nearest plane index of an orthogonal section for a patient point.
+    /// Axial uses the actual source-frame depth; reconstructed sections round
+    /// their fixed reference coordinate.
+    pub fn plane_index_for_patient(&self, kind: PlaneKind, patient: [f64; 3]) -> Option<usize> {
+        if !finite3(patient) {
+            return None;
+        }
+        if let Some(sampled) = &self.sampled {
+            return sampled.plane_index_for_patient(kind, patient);
+        }
+        if kind == PlaneKind::Axial {
+            return self.geometry.nearest_source_frame_index(patient);
+        }
+        let voxel = self.geometry.nearest_voxel_index(patient)?;
+        self.geometry.plane_index_for_voxel(kind, voxel)
+    }
+
+    /// Sample an arbitrary physical plane specification directly from source
+    /// HU through N11h. Regular N10 volumes build their frame model on demand;
+    /// shifted/variable stacks use their stored `SliceStack`. No second volume
+    /// or previous reconstruction is used.
+    pub fn sample_plane_spec(
+        &self,
+        spec: &PlaneSampleSpec,
+        cancel: &CancelFlag,
+    ) -> Result<SampledPlane, SampleError> {
+        if cancel.is_cancelled() {
+            return Err(SampleError::Cancelled);
+        }
+        if let Some(sampled) = &self.sampled {
+            let sampler = StackSampler::new(&sampled.stack, &self.hu)?;
+            return sampler.sample_plane(spec, cancel);
+        }
+        let stack = sampling_stack_for_geometry(&self.geometry).ok_or(SampleError::Geometry)?;
+        let sampler = StackSampler::new(&stack, &self.hu)?;
+        sampler.sample_plane(spec, cancel)
     }
 
     /// Sample a plane of a shifted/variable stack through N11h patient-LPS
