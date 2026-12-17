@@ -73,7 +73,8 @@ fn multi_study_catalog() -> Catalog {
 
 fn load_catalog(ctx: &egui::Context, catalog: Catalog) -> KddvApp {
     let mut app = directory_app(1);
-    app.decode_worker = DecodeWorker::spawn(ctx.clone());
+    let wake_ctx = ctx.clone();
+    app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
     app.apply_loaded_target(ctx, LoadedTarget::Directory(Ok(catalog)));
     app
 }
@@ -587,7 +588,8 @@ fn n13f_keyboard_and_mouse_two_date_flow_keeps_isolation_and_cancels() {
         let list_id = app.picker.request(dir.path().clone());
         assert!(app.picker.apply_result(list_id, Ok(entries)));
         app.open_pool = OpenPool::spawn(|| {});
-        app.decode_worker = DecodeWorker::spawn(ctx.clone());
+        let wake_ctx = ctx.clone();
+        app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
         app.mpr_loader = Some(two_date_mpr_loader());
         let base = route_index as u64 * 100;
         let at = |step: u64| ms(base + step);

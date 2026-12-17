@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::decode::RequestAddress;
 use crate::dicom::LoadError;
 use crate::frame::Image;
 use crate::series::Catalog;
@@ -18,10 +19,15 @@ pub struct Position {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeRequest {
     pub generation: u64,
+    pub assignment_revision: u64,
     pub id: u64,
     pub position: Position,
     pub source: FrameSource,
     pub sop_instance_uid: String,
+    /// Declared frame dimensions from the catalog header; zero when unknown
+    /// (synthetic test catalogs). Used to validate/reserve before decoding.
+    pub columns: usize,
+    pub rows: usize,
 }
 
 /// One decode response produced by the worker thread.
@@ -63,6 +69,7 @@ pub fn fits_texture(columns: usize, rows: usize, max_side: usize) -> bool {
 struct Outstanding {
     id: u64,
     position: Position,
+    assignment_revision: u64,
 }
 
 /// Navigation and in-flight request state for one active place/single view.
@@ -424,13 +431,17 @@ impl Session {
         self.outstanding = Some(Outstanding {
             id,
             position: requested,
+            assignment_revision: self.assignment_revision,
         });
         Some(DecodeRequest {
             generation: self.generation,
+            assignment_revision: self.assignment_revision,
             id,
             position: requested,
             source: frame.source.clone(),
             sop_instance_uid: frame.sop_instance_uid.clone(),
+            columns: frame.columns,
+            rows: frame.rows,
         })
     }
 
@@ -458,6 +469,53 @@ impl Session {
         max_texture_side: usize,
     ) -> ResponseOutcome {
         self.apply_response(response, max_texture_side, false)
+    }
+
+    /// Apply an addressed response. Generation, assignment revision, request
+    /// id and position must all match the currently outstanding request.
+    /// Place identity is checked by the owning `Place` before this call.
+    pub fn handle_address_response(
+        &mut self,
+        address: &RequestAddress,
+        result: Result<Image, LoadError>,
+        max_texture_side: usize,
+        intermediate: bool,
+    ) -> ResponseOutcome {
+        if address.generation != self.generation
+            || address.assignment_revision != self.assignment_revision
+        {
+            return ResponseOutcome::Stale;
+        }
+        let Some(requested) = self.requested else {
+            return ResponseOutcome::Stale;
+        };
+        let Some(outstanding) = self.outstanding else {
+            return ResponseOutcome::Stale;
+        };
+        if outstanding.id != address.request_id
+            || outstanding.assignment_revision != address.assignment_revision
+            || outstanding.position != address.position
+            || (!intermediate && outstanding.position != requested)
+        {
+            return ResponseOutcome::Stale;
+        }
+        self.outstanding = None;
+        self.finish_response(outstanding.position, result, max_texture_side)
+    }
+
+    /// Note that submitting the current request was refused by the shared
+    /// budget. The shown frame, camera and caption stay untouched; only the
+    /// pending indicator is cleared and a local message is kept.
+    pub fn note_budget_refusal(&mut self, message: &'static str) -> bool {
+        let Some(requested) = self.requested else {
+            return false;
+        };
+        if self.outstanding.is_none() {
+            return false;
+        }
+        self.outstanding = None;
+        self.error = Some((message, requested));
+        true
     }
 
     /// Only during a held drag, present a successful intermediate frame under
@@ -490,11 +548,22 @@ impl Session {
         let Some(outstanding) = self.outstanding else {
             return ResponseOutcome::Stale;
         };
-        if outstanding.id != response.id || (!intermediate && outstanding.position != requested) {
+        if outstanding.assignment_revision != self.assignment_revision
+            || outstanding.id != response.id
+            || (!intermediate && outstanding.position != requested)
+        {
             return ResponseOutcome::Stale;
         }
         self.outstanding = None;
-        let position = outstanding.position;
+        self.finish_response(outstanding.position, response.result, max_texture_side)
+    }
+
+    fn finish_response(
+        &mut self,
+        position: Position,
+        result: Result<Image, LoadError>,
+        max_texture_side: usize,
+    ) -> ResponseOutcome {
         let Some(frame) = self
             .catalog
             .series
@@ -505,7 +574,7 @@ impl Session {
         };
         let sop_instance_uid = frame.sop_instance_uid.clone();
 
-        match response.result {
+        match result {
             Ok(image) if fits_texture(image.columns(), image.rows(), max_texture_side) => {
                 self.error = None;
                 self.shown = Some(ShownFrame {

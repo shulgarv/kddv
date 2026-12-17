@@ -404,6 +404,32 @@ impl CoverageMask {
     }
 }
 
+/// Controlled CPU bytes for an image with `pixels` slots: f64 HU storage
+/// plus the worst-case one-bit coverage mask. Used to validate and reserve
+/// memory before decoding allocates a frame.
+pub fn image_bytes_for_pixels(pixels: usize) -> Option<usize> {
+    pixels
+        .checked_mul(std::mem::size_of::<f64>())?
+        .checked_add(CoverageMask::bytes_for(pixels)?)
+}
+
+/// Controlled CPU bytes for the 8-bit display copy of a `FrameState`.
+pub fn display_gray_bytes_for_pixels(pixels: usize) -> Option<usize> {
+    Some(pixels)
+}
+
+/// CPU staging estimate for egui's 32-bit `ColorImage` copy while uploading a
+/// grayscale frame. This is a temporary allocation, not a second stored frame.
+pub fn display_staging_bytes_for_pixels(pixels: usize) -> Option<usize> {
+    pixels.checked_mul(std::mem::size_of::<u32>())
+}
+
+/// Estimate for one uploaded RGBA8 texture. This is a GPU estimate kept apart
+/// from exact controlled CPU byte accounting.
+pub fn texture_estimate_bytes_for_pixels(pixels: usize) -> Option<usize> {
+    pixels.checked_mul(4)
+}
+
 /// Decoded image in row-major order: one value per pixel, already in HU.
 /// Pixel spacing is `[row_spacing, column_spacing]` as in DICOM PixelSpacing.
 /// An optional coverage mask marks samples without data; the raw `hu` slot at an

@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use kddv_native::camera::{self, Camera, CameraKey};
+use kddv_native::decode::{
+    checked_frame_pixels, DecodeDispatcher as DecodeWorker, DecodeFailure, SubmitOutcome,
+    WorkerResponse,
+};
 use kddv_native::dicom::{self, LoadError};
 use kddv_native::frame::{
     self, FrameState, WindowChoice, WindowLevel, WindowLevels, WindowSlot, WindowValues,
@@ -25,7 +28,7 @@ use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel};
-use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
+use kddv_native::session::{fits_texture, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
 use kddv_native::workspace::{PlaceId, Workspace};
@@ -72,6 +75,7 @@ const MIDDLE_CLICK_MAX_DIST: f32 = 6.0;
 /// Two physical G presses within this monotonic interval jump to the first
 /// slice; later presses start a new pair. No timer or repaint is scheduled.
 const GG_PAIR_WINDOW_MS: u64 = 700;
+const DECODE_BUDGET_MESSAGE: &str = "Недостаточно памяти для кадра";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Startup {
@@ -152,132 +156,6 @@ where
         startup,
         trace,
         scroll_trace,
-    }
-}
-
-/// Single-slot request/response mailbox shared with the persistent decode worker.
-struct MailboxState {
-    pending: Option<DecodeRequest>,
-    result: Option<DecodeResponse>,
-    stop: bool,
-    generation: u64,
-}
-
-struct DecodeMailbox {
-    state: Mutex<MailboxState>,
-    condvar: Condvar,
-}
-
-impl DecodeMailbox {
-    fn submit(&self, request: DecodeRequest) {
-        let mut state = self.state.lock().expect("decode mailbox lock");
-        if request.generation != state.generation {
-            return;
-        }
-        // Only the latest waiting request is kept.
-        state.pending = Some(request);
-        self.condvar.notify_one();
-    }
-
-    fn reset(&self, generation: u64) {
-        let mut state = self.state.lock().expect("decode mailbox lock");
-        state.generation = generation;
-        state.pending = None;
-        state.result = None;
-    }
-
-    fn take_result(&self) -> Option<DecodeResponse> {
-        self.state
-            .lock()
-            .expect("decode mailbox lock")
-            .result
-            .take()
-    }
-}
-
-/// One persistent worker thread; never one thread per study or key press.
-struct DecodeWorker {
-    mailbox: Arc<DecodeMailbox>,
-}
-
-impl DecodeWorker {
-    fn spawn(ctx: egui::Context) -> Option<Self> {
-        let mailbox = Arc::new(DecodeMailbox {
-            state: Mutex::new(MailboxState {
-                pending: None,
-                result: None,
-                stop: false,
-                generation: 0,
-            }),
-            condvar: Condvar::new(),
-        });
-        let worker_mailbox = Arc::clone(&mailbox);
-        let spawned = std::thread::Builder::new()
-            .name("kddv-decode".to_string())
-            .spawn(move || loop {
-                let request = {
-                    let mut state = worker_mailbox.state.lock().expect("decode mailbox lock");
-                    loop {
-                        if state.stop {
-                            break None;
-                        }
-                        if let Some(request) = state.pending.take() {
-                            if request.generation == state.generation {
-                                break Some(request);
-                            }
-                            continue;
-                        }
-                        state = worker_mailbox
-                            .condvar
-                            .wait(state)
-                            .expect("decode mailbox wait");
-                    }
-                };
-                let Some(request) = request else {
-                    break;
-                };
-
-                let result = dicom::load_source(&request.source);
-                {
-                    let mut state = worker_mailbox.state.lock().expect("decode mailbox lock");
-                    if state.stop {
-                        break;
-                    }
-                    if request.generation == state.generation {
-                        // Bounded response slot: the newest result replaces an
-                        // older one instead of growing a queue.
-                        state.result = Some(DecodeResponse {
-                            generation: request.generation,
-                            id: request.id,
-                            result,
-                        });
-                        drop(state);
-                        ctx.request_repaint();
-                    }
-                }
-            });
-        spawned.ok().map(|_| Self { mailbox })
-    }
-
-    fn submit(&self, request: DecodeRequest) {
-        self.mailbox.submit(request);
-    }
-
-    fn reset(&self, generation: u64) {
-        self.mailbox.reset(generation);
-    }
-
-    fn take_result(&self) -> Option<DecodeResponse> {
-        self.mailbox.take_result()
-    }
-}
-
-impl Drop for DecodeWorker {
-    fn drop(&mut self) {
-        let mut state = self.mailbox.state.lock().expect("decode mailbox lock");
-        state.stop = true;
-        state.pending = None;
-        self.mailbox.condvar.notify_all();
     }
 }
 
@@ -697,7 +575,8 @@ impl KddvApp {
         };
         let list_pool = ListPool::spawn(list_wake);
         let open_pool = OpenPool::spawn(open_wake);
-        let decode_worker = DecodeWorker::spawn(cc.egui_ctx.clone());
+        let decode_ctx = cc.egui_ctx.clone();
+        let decode_worker = DecodeWorker::spawn(move || decode_ctx.request_repaint());
         let mpr_wake = {
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
@@ -2216,9 +2095,29 @@ impl KddvApp {
         }
         if let Some(request) = request {
             let id = request.id;
-            self.scroll_trace.request_issued(owner, id, now);
-            if let Some(worker) = &self.decode_worker {
-                worker.submit(request);
+            let outcome = self
+                .decode_worker
+                .as_ref()
+                .map(|worker| worker.submit(PlaceId::ONE, request));
+            match outcome {
+                None | Some(SubmitOutcome::Queued(_)) => {
+                    self.scroll_trace.request_issued(owner, id, now);
+                }
+                Some(SubmitOutcome::BudgetExceeded { .. }) => {
+                    if let ViewState::Directory(directory) = &mut self.state {
+                        directory
+                            .session_mut()
+                            .note_budget_refusal(DECODE_BUDGET_MESSAGE);
+                    }
+                }
+                Some(SubmitOutcome::Stopped) => {
+                    if let ViewState::Directory(directory) = &mut self.state {
+                        directory
+                            .session_mut()
+                            .note_budget_refusal(LoadError::Io.message());
+                    }
+                }
+                Some(SubmitOutcome::StaleGeneration) => {}
             }
         }
     }
@@ -3188,14 +3087,98 @@ impl KddvApp {
     }
 
     fn poll_decode(&mut self, ctx: &egui::Context, now: Duration) {
-        let response = self
-            .decode_worker
-            .as_ref()
-            .and_then(|worker| worker.take_result());
-        let Some(response) = response else {
+        loop {
+            let response = self
+                .decode_worker
+                .as_ref()
+                .and_then(|worker| worker.take_result());
+            let Some(response) = response else {
+                break;
+            };
+            self.finish_worker_response(ctx, now, response);
+        }
+    }
+
+    fn finish_worker_response(
+        &mut self,
+        ctx: &egui::Context,
+        now: Duration,
+        response: WorkerResponse,
+    ) {
+        let WorkerResponse { address, result } = response;
+        if address.generation != self.generation {
             return;
+        }
+        let place = address.place;
+        let response_id = address.request_id;
+        let max_side = ctx.input(|input| input.max_texture_side);
+        let (slot, values, deferred, dragging) = match &self.state {
+            ViewState::Directory(directory) => {
+                let target = directory.workspace.place(place);
+                let choice = target.window_choice();
+                (
+                    choice.preset(),
+                    choice.values(&self.window_levels),
+                    target.session().pending_on_drag_path(),
+                    matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. })),
+                )
+            }
+            _ => return,
         };
-        self.finish_decode(ctx, now, response);
+        let outcome =
+            match result {
+                Ok(image) => {
+                    if let Some(pixels) = checked_frame_pixels(image.columns(), image.rows()) {
+                        if fits_texture(image.columns(), image.rows(), max_side) {
+                            let fits = self
+                                .decode_worker
+                                .as_ref()
+                                .is_none_or(|worker| worker.can_replace_displayed(place, pixels));
+                            if !fits {
+                                if let ViewState::Directory(directory) = &mut self.state {
+                                    directory
+                                        .workspace
+                                        .place_mut(place)
+                                        .session_mut()
+                                        .note_budget_refusal(DECODE_BUDGET_MESSAGE);
+                                }
+                                self.scroll_trace.response(response_id, false, now);
+                                return;
+                            }
+                        }
+                    }
+                    let intermediate = deferred && dragging;
+                    match &mut self.state {
+                        ViewState::Directory(directory) => directory
+                            .workspace
+                            .handle_address_response(&address, Ok(image), max_side, intermediate),
+                        _ => return,
+                    }
+                }
+                Err(DecodeFailure::Load(error)) => {
+                    match &mut self.state {
+                        ViewState::Directory(directory) => directory
+                            .workspace
+                            .handle_address_response(&address, Err(error), max_side, false),
+                        _ => return,
+                    }
+                }
+                Err(DecodeFailure::Budget { .. }) => {
+                    if let ViewState::Directory(directory) = &mut self.state {
+                        directory
+                            .workspace
+                            .place_mut(place)
+                            .session_mut()
+                            .note_budget_refusal(DECODE_BUDGET_MESSAGE);
+                    }
+                    self.scroll_trace.response(response_id, false, now);
+                    return;
+                }
+            };
+        self.apply_decode_outcome(ctx, place, response_id, outcome, slot, values, now);
+        if deferred {
+            self.sync_directory_now(now, None);
+        }
     }
 
     fn finish_decode(&mut self, ctx: &egui::Context, now: Duration, response: DecodeResponse) {
@@ -3219,7 +3202,7 @@ impl KddvApp {
             } else {
                 directory.session_mut().handle_response(response, max_side)
             };
-        self.apply_decode_outcome(ctx, response_id, outcome, slot, values, now);
+        self.apply_decode_outcome(ctx, PlaceId::ONE, response_id, outcome, slot, values, now);
         if deferred {
             // Also advance past a failed intermediate frame or lost capture.
             self.sync_directory_now(now, None);
@@ -3229,6 +3212,7 @@ impl KddvApp {
     fn apply_decode_outcome(
         &mut self,
         ctx: &egui::Context,
+        place: PlaceId,
         response_id: u64,
         outcome: ResponseOutcome,
         slot: WindowSlot,
@@ -3278,25 +3262,31 @@ impl KddvApp {
             ResponseOutcome::Shown {
                 image, position, ..
             } => {
+                let pixels = image.columns().saturating_mul(image.rows());
+                if let Some(worker) = &self.decode_worker {
+                    let _ = worker.replace_displayed(place, pixels);
+                }
                 let key = CameraKey::Series {
                     generation: self.generation,
                     series: position.series,
                 };
-                if self.mpr.is_none() {
+                if place == PlaceId::ONE && self.mpr.is_none() {
                     self.begin_camera_for_frame(key, image.display_width(), image.display_height());
                 }
                 let frame = FrameState::from_image_with_window(image, slot, values);
                 let colors = gray_image(&frame);
-                if let ViewState::Directory(directory) = &mut self.state {
-                    match &mut directory.shown {
-                        Some(view) => {
-                            view.frame = frame;
-                            view.texture.set(colors, egui::TextureOptions::LINEAR);
-                        }
-                        None => {
-                            let texture =
-                                ctx.load_texture("frame", colors, egui::TextureOptions::LINEAR);
-                            directory.shown = Some(LoadedView { frame, texture });
+                if place == PlaceId::ONE {
+                    if let ViewState::Directory(directory) = &mut self.state {
+                        match &mut directory.shown {
+                            Some(view) => {
+                                view.frame = frame;
+                                view.texture.set(colors, egui::TextureOptions::LINEAR);
+                            }
+                            None => {
+                                let texture =
+                                    ctx.load_texture("frame", colors, egui::TextureOptions::LINEAR);
+                                directory.shown = Some(LoadedView { frame, texture });
+                            }
                         }
                     }
                 }
@@ -3308,8 +3298,13 @@ impl KddvApp {
                 self.pointer_gesture = None;
                 self.last_middle_click = None;
                 self.reset_w_gesture();
-                if let ViewState::Directory(directory) = &mut self.state {
-                    directory.shown = None;
+                if let Some(worker) = &self.decode_worker {
+                    let _ = worker.clear_displayed(place);
+                }
+                if place == PlaceId::ONE {
+                    if let ViewState::Directory(directory) = &mut self.state {
+                        directory.shown = None;
+                    }
                 }
             }
         }

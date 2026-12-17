@@ -725,7 +725,8 @@ fn batch_catalog_partial_failure_notice_and_multi_series_navigation() {
 
     let ctx = egui::Context::default();
     let mut app = directory_app(1);
-    app.decode_worker = DecodeWorker::spawn(ctx.clone());
+    let wake_ctx = ctx.clone();
+    app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
     let catalog = Catalog {
         series: vec![
             Series {

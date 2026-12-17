@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod cancel;
+pub mod decode;
 pub mod dicom;
 pub mod frame;
 pub mod gesture;

@@ -8,9 +8,11 @@
 use std::sync::Arc;
 
 use crate::camera::{Camera, CameraKey};
-use crate::frame::{WindowChoice, WindowLevels, WindowSlot, WindowValues};
+use crate::decode::RequestAddress;
+use crate::dicom::LoadError;
+use crate::frame::{Image, WindowChoice, WindowLevels, WindowSlot, WindowValues};
 use crate::series::Catalog;
-use crate::session::Session;
+use crate::session::{ResponseOutcome, Session};
 
 /// Stable identity of one viewing place, independent from series numbers,
 /// layout slots and focus.
@@ -164,6 +166,23 @@ impl Place {
         self.window.clear_manual()
     }
 
+    /// Route one addressed response to this place. A response for another
+    /// place is stale even if series, slice, generation and local request id
+    /// are identical; focus and visibility are never consulted.
+    pub fn handle_address_response(
+        &mut self,
+        address: &RequestAddress,
+        result: Result<Image, LoadError>,
+        max_texture_side: usize,
+        intermediate: bool,
+    ) -> ResponseOutcome {
+        if address.place != self.id {
+            return ResponseOutcome::Stale;
+        }
+        self.session
+            .handle_address_response(address, result, max_texture_side, intermediate)
+    }
+
     fn reset_for_generation(&mut self, catalog: Arc<Catalog>, generation: u64) {
         self.session = Session::unassigned(catalog, generation);
         self.camera = Camera::default();
@@ -263,6 +282,23 @@ impl Workspace {
     pub fn active_place_mut(&mut self) -> &mut Place {
         let active = self.active;
         self.place_mut(active)
+    }
+
+    /// Apply an addressed response to the place named in its address.
+    pub fn handle_address_response(
+        &mut self,
+        address: &RequestAddress,
+        result: Result<Image, LoadError>,
+        max_texture_side: usize,
+        intermediate: bool,
+    ) -> ResponseOutcome {
+        let place = address.place;
+        self.place_mut(place).handle_address_response(
+            address,
+            result,
+            max_texture_side,
+            intermediate,
+        )
     }
 
     pub fn active_session(&self) -> &Session {

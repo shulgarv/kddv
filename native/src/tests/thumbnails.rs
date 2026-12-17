@@ -422,7 +422,8 @@ fn f5_cancels_old_generation_and_same_row_number_gets_new_thumbnail() {
     assert_eq!(app.thumbnails.cache_len(), 0);
     assert!(app.thumbnail_textures.is_empty());
 
-    app.decode_worker = DecodeWorker::spawn(ctx.clone());
+    let wake_ctx = ctx.clone();
+    app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
     app.apply_loaded_target(&ctx, LoadedTarget::Directory(Ok(two_series_catalog())));
     app.open_series_list(ms(1));
     render_list(&mut app, &ctx, egui::vec2(360.0, 300.0));
