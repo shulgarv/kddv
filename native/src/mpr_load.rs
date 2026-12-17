@@ -8,7 +8,10 @@
 //! selected per slice with bitwise roundtrip; no full `f64` volume first, no
 //! per-frame `Image` collection, no 3D texture). Results, errors and progress
 //! carry the study generation, series and request id so late work cannot
-//! replace a newer state.
+//! replace a newer state. The byte budget is computed by the testable policy
+//! in `memory.rs` once per explicit request, including compact storage,
+//! metadata, read/decode/ZIP workspace, visible planes and one replacement
+//! plane; process RSS and GPU textures are outside that controlled estimate.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,24 +22,16 @@ use crate::frame::Image;
 use crate::hu_store::{
     classify_frame, metadata_bytes as hu_metadata_bytes, HuFormat, HuStoreBuilder, HuStoreError,
 };
+use crate::memory::{default_memory_source, policy_budget_bytes, MemorySource};
 use crate::mpr::{MprError, MprVolume, PlaneKind, VolumeGeometry};
 use crate::pool::{JobFn, LatestPool};
 use crate::series::{FrameRef, Series};
 
-/// Hard memory budget for one MPR preparation, including the exact compact
-/// HU storage (`i16`/`f32`/`f64` per source slice), its per-slice metadata and
-/// temporary per-frame decoder buffers (the largest allowed DICOM source
-/// buffer plus one decoded `f64` frame buffer). Planning checks a lower bound
-/// (2 bytes per voxel plus metadata); build refines it before every read and
-/// allocation. It is an estimate of peak allocation, not a measured RSS.
-///
-/// Example 512x512x341: 89,391,104 voxels -> at least 178,782,208 bytes for
-/// HU data plus 341 metadata entries, and 69,206,016 temporary bytes, which
-/// fits in the 1 GiB limit.
-pub const MPR_MEMORY_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 /// Upper bound for pixels in any resulting 2D MPR plane. The planes are
 /// displayed one at a time and must remain practical 2D textures/buffers.
 pub const MPR_MAX_PLANE_PIXELS: usize = 16_000_000;
+
+const MIB_BYTES: usize = 1024 * 1024;
 
 /// Identity of the requested series in the active study generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,9 +41,23 @@ pub struct MprSeriesKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetStage {
+    /// Lower-bound check before any frame is read.
+    Planning,
+    /// Check before reading the next frame buffer.
+    BeforeRead { slice: usize, slices: usize },
+    /// Check before allocating compact storage for the next frame.
+    Allocation { slice: usize, slices: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MprLoadError {
     Geometry(MprError),
-    BudgetExceeded,
+    BudgetExceeded {
+        stage: BudgetStage,
+        required_bytes: usize,
+        budget_bytes: usize,
+    },
     Overflow,
     PlaneTooLarge,
     AllocationFailed,
@@ -56,16 +65,43 @@ pub enum MprLoadError {
     FrameGeometry,
 }
 
+fn mib_ceil(bytes: usize) -> usize {
+    bytes / MIB_BYTES + usize::from(bytes % MIB_BYTES != 0)
+}
+
+fn mib_floor(bytes: usize) -> usize {
+    bytes / MIB_BYTES
+}
+
 impl MprLoadError {
-    pub fn message(self) -> &'static str {
+    pub fn message(self) -> String {
         match self {
-            Self::Geometry(error) => error.message(),
-            Self::BudgetExceeded => "Превышен лимит памяти MPR.",
-            Self::Overflow => "Слишком большой объём MPR.",
-            Self::PlaneTooLarge => "Слишком большой размер плоскости MPR.",
-            Self::AllocationFailed => "Не удалось выделить память для MPR.",
-            Self::Frame(error) => error.message(),
-            Self::FrameGeometry => "Кадр не совпадает с геометрией серии.",
+            Self::Geometry(error) => error.message().to_string(),
+            Self::BudgetExceeded {
+                stage,
+                required_bytes,
+                budget_bytes,
+            } => {
+                let stage = match stage {
+                    BudgetStage::Planning => "планирование, нижняя оценка".to_string(),
+                    BudgetStage::BeforeRead { slice, slices } => {
+                        format!("чтение среза {slice} из {slices}")
+                    }
+                    BudgetStage::Allocation { slice, slices } => {
+                        format!("выделение под срез {slice} из {slices}")
+                    }
+                };
+                format!(
+                    "Бюджет MPR ({stage}): нужно не менее {} МиБ, бюджет {} МиБ.",
+                    mib_ceil(required_bytes),
+                    mib_floor(budget_bytes)
+                )
+            }
+            Self::Overflow => "Слишком большой объём MPR.".to_string(),
+            Self::PlaneTooLarge => "Слишком большой размер плоскости MPR.".to_string(),
+            Self::AllocationFailed => "Не удалось выделить память для MPR.".to_string(),
+            Self::Frame(error) => error.message().to_string(),
+            Self::FrameGeometry => "Кадр не совпадает с геометрией серии.".to_string(),
         }
     }
 }
@@ -85,17 +121,26 @@ pub struct VolumePlan {
     pub min_volume_bytes: usize,
     /// Per-slice metadata reserved up front for the whole volume.
     pub metadata_bytes: usize,
+    /// Sum of all three visible plane HU buffers (`f64`, triptych worst case).
+    pub plane_bytes: usize,
+    /// One extra replacement plane while a panel is synchronized.
+    pub replacement_bytes: usize,
+    /// `plane_bytes + replacement_bytes` (masks will add to this stage).
+    pub plane_peak_bytes: usize,
+    /// Temporary source/decoded frame workspace for one frame.
     pub temporary_bytes: usize,
-    /// Lower bound for peak allocation before reading any frame.
+    /// Lower bound for controlled peak allocation before reading any frame.
     pub min_peak_bytes: usize,
     /// Pixels in axial, sagittal and coronal planes.
     pub plane_pixels: [usize; 3],
 }
 
 /// Validate dimensions, plane sizes, checked arithmetic and the named budget.
-/// `dicom::MAX_FILE_BYTES` bounds the temporary source buffer of one frame;
-/// `frame_bytes` bounds the decoded slice. The volume estimate is a lower
-/// bound: actual compact storage is checked per frame during build.
+/// `dicom::MAX_FILE_BYTES` bounds the temporary source/ZIP buffer of one frame;
+/// `frame_bytes` bounds the decoded slice. Visible planes and one replacement
+/// plane are included as controlled CPU allocations; process RSS and GPU
+/// textures are not. The estimate is a lower bound: actual compact storage is
+/// checked per frame during build.
 /// Nothing is allocated here.
 pub fn plan_volume(
     geometry: &VolumeGeometry,
@@ -124,12 +169,6 @@ pub fn plan_volume(
     let temporary_bytes = frame_bytes
         .checked_add(source_buffer)
         .ok_or(MprLoadError::Overflow)?;
-    let min_peak_bytes = min_volume_bytes
-        .checked_add(temporary_bytes)
-        .ok_or(MprLoadError::Overflow)?;
-    if min_peak_bytes > budget_bytes {
-        return Err(MprLoadError::BudgetExceeded);
-    }
     let mut plane_pixels = [0usize; 3];
     for (slot, kind) in [PlaneKind::Axial, PlaneKind::Sagittal, PlaneKind::Coronal]
         .into_iter()
@@ -148,11 +187,39 @@ pub fn plan_volume(
         plane_sizes(&plane); // checked 2D sizes stay valid
         plane_pixels[slot] = pixels;
     }
+    let plane_pixels_sum = plane_pixels
+        .iter()
+        .try_fold(0usize, |sum, &pixels| sum.checked_add(pixels))
+        .ok_or(MprLoadError::Overflow)?;
+    let max_plane_pixels = plane_pixels.iter().copied().max().unwrap_or(0);
+    let plane_bytes = plane_pixels_sum
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(MprLoadError::Overflow)?;
+    let replacement_bytes = max_plane_pixels
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(MprLoadError::Overflow)?;
+    let plane_peak_bytes = plane_bytes
+        .checked_add(replacement_bytes)
+        .ok_or(MprLoadError::Overflow)?;
+    let peak_working_bytes = temporary_bytes.max(plane_peak_bytes);
+    let min_peak_bytes = min_volume_bytes
+        .checked_add(peak_working_bytes)
+        .ok_or(MprLoadError::Overflow)?;
+    if min_peak_bytes > budget_bytes {
+        return Err(MprLoadError::BudgetExceeded {
+            stage: BudgetStage::Planning,
+            required_bytes: min_peak_bytes,
+            budget_bytes,
+        });
+    }
     Ok(VolumePlan {
         voxels,
         frame_pixels,
         min_volume_bytes,
         metadata_bytes,
+        plane_bytes,
+        replacement_bytes,
+        plane_peak_bytes,
         temporary_bytes,
         min_peak_bytes,
         plane_pixels,
@@ -300,18 +367,31 @@ pub struct MprLoader {
     pool: LatestPool<MprRequest, MprBuildResult>,
     progress: Arc<MprProgress>,
     cache: Arc<Mutex<Option<CachedVolume>>>,
+    memory: MemorySource,
     next_id: AtomicU64,
 }
 
 impl MprLoader {
     pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
-        Self::spawn_with_reader("kddv-mpr", wake, default_reader())
+        Self::spawn_with_resources("kddv-mpr", wake, default_reader(), default_memory_source())
     }
 
     pub fn spawn_with_reader(
         prefix: &str,
         wake: impl Fn() + Send + Sync + 'static,
         reader: FrameReader,
+    ) -> Option<Self> {
+        Self::spawn_with_resources(prefix, wake, reader, default_memory_source())
+    }
+
+    /// Spawn with injectable frame decoding and memory resource estimates.
+    /// The memory source is queried only on an explicit `submit`, never on
+    /// motion or progress polling.
+    pub fn spawn_with_resources(
+        prefix: &str,
+        wake: impl Fn() + Send + Sync + 'static,
+        reader: FrameReader,
+        memory: MemorySource,
     ) -> Option<Self> {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let progress = Arc::new(MprProgress::new());
@@ -384,15 +464,19 @@ impl MprLoader {
             pool,
             progress,
             cache,
+            memory,
             next_id: AtomicU64::new(0),
         })
     }
 
     /// Request preparation for an explicit series in the active generation.
+    /// The resource snapshot and policy budget are evaluated once here.
     /// A cached volume is kept only for the same key; a changed series or study
     /// drops the previous volume before the new request is queued.
     pub fn submit(&self, key: MprSeriesKey, series: Series) -> u64 {
-        self.submit_with_budget(key, series, MPR_MEMORY_BUDGET_BYTES)
+        let snapshot = self.memory.as_ref()();
+        let budget_bytes = policy_budget_bytes(snapshot);
+        self.submit_with_budget(key, series, budget_bytes)
     }
 
     pub fn submit_with_budget(
@@ -458,6 +542,16 @@ impl MprLoader {
             .as_ref()
             .is_some_and(|cached| cached.key == key)
     }
+
+    #[cfg(test)]
+    fn cached_volume_for_test(&self, key: MprSeriesKey) -> Option<Arc<MprVolume>> {
+        self.cache
+            .lock()
+            .expect("mpr cache lock")
+            .as_ref()
+            .filter(|cached| cached.key == key)
+            .map(|cached| Arc::clone(&cached.volume))
+    }
 }
 
 /// Build one dense volume without publishing anything. `None` means
@@ -490,6 +584,7 @@ fn build_volume(
     }
     let [columns, rows, slices] = geometry.dimensions;
     let temporary_bytes = plan.temporary_bytes;
+    let peak_working_bytes = temporary_bytes.max(plan.plane_peak_bytes);
     for (index, frame) in request.series.frames.iter().enumerate() {
         if cancel.is_cancelled() {
             return None;
@@ -499,7 +594,14 @@ fn build_volume(
             None => return Some(Err(MprLoadError::Overflow)),
         };
         if pre_read > request.budget_bytes {
-            return Some(Err(MprLoadError::BudgetExceeded));
+            return Some(Err(MprLoadError::BudgetExceeded {
+                stage: BudgetStage::BeforeRead {
+                    slice: index + 1,
+                    slices,
+                },
+                required_bytes: pre_read,
+                budget_bytes: request.budget_bytes,
+            }));
         }
         let image = match reader(frame, cancel) {
             Ok(image) => image,
@@ -524,13 +626,20 @@ fn build_volume(
         let allocation_peak = match store
             .bytes_used()
             .checked_add(frame_storage_bytes)
-            .and_then(|bytes| bytes.checked_add(temporary_bytes))
+            .and_then(|bytes| bytes.checked_add(peak_working_bytes))
         {
             Some(bytes) => bytes,
             None => return Some(Err(MprLoadError::Overflow)),
         };
         if allocation_peak > request.budget_bytes {
-            return Some(Err(MprLoadError::BudgetExceeded));
+            return Some(Err(MprLoadError::BudgetExceeded {
+                stage: BudgetStage::Allocation {
+                    slice: index + 1,
+                    slices,
+                },
+                required_bytes: allocation_peak,
+                budget_bytes: request.budget_bytes,
+            }));
         }
         match store.push_frame(image.hu()) {
             Ok(pushed) => debug_assert_eq!(pushed, format),
@@ -560,11 +669,16 @@ fn build_volume(
 mod tests {
     use super::*;
     use crate::frame::Image;
+    use crate::memory::{MemorySnapshot, MemorySource, FALLBACK_BUDGET_BYTES};
     use crate::source::FrameSource;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Condvar;
     use std::time::{Duration, Instant};
+
+    fn fallback_budget() -> usize {
+        usize::try_from(FALLBACK_BUDGET_BYTES).unwrap_or(usize::MAX)
+    }
 
     fn wait_for<F: FnMut() -> bool>(mut condition: F) {
         for _ in 0..1000 {
@@ -645,6 +759,34 @@ mod tests {
         }
     }
 
+    fn fixed_memory_snapshot(bytes: u64, calls: Arc<AtomicUsize>) -> MemorySource {
+        Arc::new(move || {
+            calls.fetch_add(1, AtomicOrdering::SeqCst);
+            MemorySnapshot {
+                available_bytes: Some(bytes),
+                cgroup_headroom_bytes: None,
+                process_headroom_bytes: None,
+            }
+        })
+    }
+
+    fn volume_fingerprint(volume: &MprVolume) -> (Vec<Option<HuFormat>>, usize, Vec<u64>) {
+        let [columns, rows, slices] = volume.geometry.dimensions;
+        let mut bits = Vec::with_capacity(columns * rows * slices);
+        for z in 0..slices {
+            for y in 0..rows {
+                for x in 0..columns {
+                    bits.push(volume.hu_at_index([x, y, z]).unwrap().to_bits());
+                }
+            }
+        }
+        (
+            (0..slices).map(|z| volume.frame_format(z)).collect(),
+            volume.bytes_used(),
+            bits,
+        )
+    }
+
     #[test]
     fn no_build_without_request_and_success_progress_cache_reuse() {
         let reads = Arc::new(AtomicUsize::new(0));
@@ -723,7 +865,26 @@ mod tests {
         // Tiny budget rejects before reading a frame.
         loader.submit_with_budget(key, test_series("b", [4, 3, 2]), 1024);
         let outcome = outcome_timeout(&loader);
-        assert_eq!(outcome.result.unwrap_err(), MprLoadError::BudgetExceeded);
+        match outcome.result.unwrap_err() {
+            MprLoadError::BudgetExceeded {
+                stage,
+                required_bytes,
+                budget_bytes,
+            } => {
+                assert_eq!(stage, BudgetStage::Planning);
+                assert_eq!(budget_bytes, 1024);
+                assert!(required_bytes > budget_bytes);
+                let message = MprLoadError::BudgetExceeded {
+                    stage,
+                    required_bytes,
+                    budget_bytes,
+                }
+                .message();
+                assert!(message.contains("нужно не менее"));
+                assert!(message.contains("бюджет 0 МиБ"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
         assert_eq!(reads.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(loader.progress().phase, MprLoadPhase::Failed);
 
@@ -791,7 +952,7 @@ mod tests {
             oblique: false,
             tilt_deg: 0.0,
         };
-        let plan = plan_volume(&example, MPR_MEMORY_BUDGET_BYTES).unwrap();
+        let plan = plan_volume(&example, fallback_budget()).unwrap();
         assert_eq!(plan.voxels, 89_391_104);
         let metadata = crate::hu_store::metadata_bytes(341).unwrap();
         assert_eq!(plan.metadata_bytes, metadata);
@@ -800,16 +961,49 @@ mod tests {
             plan.temporary_bytes,
             512 * 512 * 8 + usize::try_from(dicom::MAX_FILE_BYTES).unwrap()
         );
+        assert_eq!(plan.plane_pixels, [262_144, 174_592, 174_592]);
+        let plane_sum: usize = plan.plane_pixels.iter().sum();
+        let max_plane = *plan.plane_pixels.iter().max().unwrap();
+        assert_eq!(plan.plane_bytes, plane_sum * 8);
+        assert_eq!(plan.replacement_bytes, max_plane * 8);
+        assert_eq!(
+            plan.plane_peak_bytes,
+            plan.plane_bytes + plan.replacement_bytes
+        );
+        assert_eq!(
+            plan.min_peak_bytes,
+            plan.min_volume_bytes + plan.temporary_bytes.max(plan.plane_peak_bytes)
+        );
         assert_eq!(
             plan.min_peak_bytes,
             plan.min_volume_bytes + plan.temporary_bytes
         );
         assert!(plan.min_volume_bytes < 89_391_104 * 8);
-        assert_eq!(plan.plane_pixels, [262_144, 174_592, 174_592]);
-        assert!(plan.min_peak_bytes <= MPR_MEMORY_BUDGET_BYTES);
+        assert!(plan.min_peak_bytes <= fallback_budget());
+        match plan_volume(&example, plan.min_peak_bytes - 1).unwrap_err() {
+            MprLoadError::BudgetExceeded {
+                stage,
+                required_bytes,
+                budget_bytes,
+            } => {
+                assert_eq!(stage, BudgetStage::Planning);
+                assert_eq!(required_bytes, plan.min_peak_bytes);
+                assert_eq!(budget_bytes, plan.min_peak_bytes - 1);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // A large axial plane makes the display/replacement stage dominate
+        // the per-frame workspace; planning must use the larger value.
+        let large_plane = VolumeGeometry {
+            dimensions: [3906, 3906, 1],
+            ..example
+        };
+        let large_plan = plan_volume(&large_plane, usize::MAX).unwrap();
+        assert!(large_plan.plane_peak_bytes > large_plan.temporary_bytes);
         assert_eq!(
-            plan_volume(&example, plan.min_peak_bytes - 1).unwrap_err(),
-            MprLoadError::BudgetExceeded
+            large_plan.min_peak_bytes,
+            large_plan.min_volume_bytes + large_plan.plane_peak_bytes
         );
     }
 
@@ -841,16 +1035,34 @@ mod tests {
         };
         let series = test_series("mix", [2, 2, 3]);
         let geometry = VolumeGeometry::from_series(&series).unwrap();
-        let plan = plan_volume(&geometry, MPR_MEMORY_BUDGET_BYTES).unwrap();
+        let plan = plan_volume(&geometry, fallback_budget()).unwrap();
         let metadata = crate::hu_store::metadata_bytes(3).unwrap();
         assert_eq!(plan.metadata_bytes, metadata);
         let before_last = metadata + 4 * 2 + 4 * 4;
-        let required_peak = before_last + 4 * 8 + plan.temporary_bytes;
+        let peak_working = plan.temporary_bytes.max(plan.plane_peak_bytes);
+        let required_peak = before_last + 4 * 8 + peak_working;
         assert!(required_peak > plan.min_peak_bytes);
 
         loader.submit_with_budget(key, series.clone(), required_peak - 1);
         let outcome = outcome_timeout(&loader);
-        assert_eq!(outcome.result.unwrap_err(), MprLoadError::BudgetExceeded);
+        match outcome.result.unwrap_err() {
+            MprLoadError::BudgetExceeded {
+                stage,
+                required_bytes,
+                budget_bytes,
+            } => {
+                assert_eq!(
+                    stage,
+                    BudgetStage::Allocation {
+                        slice: 3,
+                        slices: 3
+                    }
+                );
+                assert_eq!(required_bytes, required_peak);
+                assert_eq!(budget_bytes, required_peak - 1);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
         assert_eq!(reads.load(AtomicOrdering::SeqCst), 3);
         assert!(!loader.has_cached_volume(key));
         assert_eq!(loader.progress().phase, MprLoadPhase::Failed);
@@ -875,6 +1087,165 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn n11f_budget_and_allocation_messages_differ_and_name_stage() {
+        let planning = MprLoadError::BudgetExceeded {
+            stage: BudgetStage::Planning,
+            required_bytes: 2 * 1024 * 1024,
+            budget_bytes: 1024 * 1024,
+        };
+        assert_eq!(
+            planning.message(),
+            "Бюджет MPR (планирование, нижняя оценка): нужно не менее 2 МиБ, бюджет 1 МиБ."
+        );
+        let before = MprLoadError::BudgetExceeded {
+            stage: BudgetStage::BeforeRead {
+                slice: 2,
+                slices: 4,
+            },
+            required_bytes: 1,
+            budget_bytes: 0,
+        }
+        .message();
+        assert!(before.contains("чтение среза 2 из 4"));
+        assert!(before.contains("нужно не менее 1 МиБ, бюджет 0 МиБ"));
+        let allocation = MprLoadError::AllocationFailed.message();
+        assert!(allocation.contains("выделить"));
+        assert_ne!(allocation, planning.message());
+    }
+
+    #[test]
+    fn n11f_policy_sequence_a_b_a_releases_old_and_reopens_after_b_error() {
+        let fail_b = Arc::new(AtomicBool::new(true));
+        let reader_fail_b = Arc::clone(&fail_b);
+        let reader: FrameReader = Arc::new(move |frame, _cancel| {
+            let name = frame
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let z = name
+                .rsplit('-')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            if name.starts_with('B') && z == 1 && reader_fail_b.load(AtomicOrdering::SeqCst) {
+                return Err(LoadError::Corrupt);
+            }
+            Ok(synthetic_image([4, 3, 2], z))
+        });
+        let memory_calls = Arc::new(AtomicUsize::new(0));
+        let memory = fixed_memory_snapshot(2 * 1024 * 1024 * 1024, Arc::clone(&memory_calls));
+        let loader =
+            MprLoader::spawn_with_resources("kddv-test-n11f-policy", || {}, reader, memory)
+                .unwrap();
+
+        let key_a1 = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        loader.submit(key_a1, test_series("A", [4, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        let volume_a = outcome.result.expect("A volume");
+        let weak_a = Arc::downgrade(&volume_a);
+        let fingerprint_a = volume_fingerprint(&volume_a);
+        drop(volume_a);
+        assert!(
+            weak_a.upgrade().is_some(),
+            "cache must own A until replaced"
+        );
+        assert_eq!(memory_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // B fails mid-way; A's cached volume must be released before B starts.
+        let key_b = MprSeriesKey {
+            generation: 2,
+            series: 0,
+        };
+        loader.submit(key_b, test_series("B", [4, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(
+            outcome.result.unwrap_err(),
+            MprLoadError::Frame(LoadError::Corrupt)
+        );
+        assert!(!loader.has_cached_volume(key_b));
+        assert!(weak_a.upgrade().is_none());
+
+        // Error B does not prevent reopening A with the same available budget.
+        let key_a2 = MprSeriesKey {
+            generation: 3,
+            series: 0,
+        };
+        loader.submit(key_a2, test_series("A", [4, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        let volume_a2 = outcome.result.expect("A reopened");
+        let weak_a2 = Arc::downgrade(&volume_a2);
+        assert_eq!(volume_fingerprint(&volume_a2), fingerprint_a);
+        drop(volume_a2);
+        assert_eq!(memory_calls.load(AtomicOrdering::SeqCst), 3);
+
+        // Successful A -> B -> A keeps the same result and releases each old
+        // cached volume when the key changes.
+        fail_b.store(false, AtomicOrdering::SeqCst);
+        let key_b2 = MprSeriesKey {
+            generation: 4,
+            series: 0,
+        };
+        loader.submit(key_b2, test_series("B", [4, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        let volume_b = outcome.result.expect("B volume");
+        let weak_b = Arc::downgrade(&volume_b);
+        drop(volume_b);
+        assert!(weak_a2.upgrade().is_none());
+        let key_a3 = MprSeriesKey {
+            generation: 5,
+            series: 0,
+        };
+        loader.submit(key_a3, test_series("A", [4, 3, 2]));
+        let outcome = outcome_timeout(&loader);
+        let volume_a3 = outcome.result.expect("A again");
+        assert_eq!(volume_fingerprint(&volume_a3), fingerprint_a);
+        assert!(weak_b.upgrade().is_none());
+        assert_eq!(memory_calls.load(AtomicOrdering::SeqCst), 5);
+    }
+
+    #[test]
+    fn n11f_unread_result_is_dropped_on_new_series_without_poll() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let loader = MprLoader::spawn_with_resources(
+            "kddv-test-n11f-unread",
+            || {},
+            counting_reader([3, 2, 2], Arc::clone(&reads), usize::MAX),
+            Arc::new(|| MemorySnapshot::default()),
+        )
+        .unwrap();
+        let key_a = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        loader.submit(key_a, test_series("A", [3, 2, 2]));
+        wait_for(|| loader.has_cached_volume(key_a));
+        let volume = loader
+            .cached_volume_for_test(key_a)
+            .expect("cached A volume");
+        let weak_a = Arc::downgrade(&volume);
+        drop(volume);
+        assert!(weak_a.upgrade().is_some());
+
+        // Do not take_result: B must clear both the cache and the unread
+        // result slot holding A's Arc.
+        let key_b = MprSeriesKey {
+            generation: 2,
+            series: 0,
+        };
+        loader.submit(key_b, test_series("B", [3, 2, 2]));
+        wait_for(|| weak_a.upgrade().is_none());
+        let outcome = outcome_timeout(&loader);
+        assert_eq!(outcome.key, key_b);
+        assert!(outcome.result.is_ok());
+        assert!(!loader.has_cached_volume(key_a));
+        assert!(loader.has_cached_volume(key_b));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use super::common::*;
 use crate::*;
 use kddv_native::cancel::CancelFlag;
+use kddv_native::memory::{MemorySnapshot, MemorySource};
 use kddv_native::mpr::{MprVolume, PlaneKind, VolumeGeometry};
 use kddv_native::mpr_load::{FrameReader, MprLoader};
 use kddv_native::mpr_view::MprProjection;
@@ -2999,4 +3000,68 @@ fn n11d_space_fits_only_active_triptych_camera_and_keeps_it_after_focus_change()
     assert!(app.auto_scroll_step(ms(200)).is_none());
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     assert_eq!(app.current_info_prefix().unwrap(), info);
+}
+
+#[test]
+fn n11f_budget_failure_message_and_f5_release_panel_volume() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([5, 4, 4], [0.6, 0.8, 1.25]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read_counter = Arc::clone(&reads);
+    let base = synthetic.reader();
+    let reader: FrameReader = Arc::new(move |frame, cancel| {
+        read_counter.fetch_add(1, Ordering::SeqCst);
+        base(frame, cancel)
+    });
+    let tiny: MemorySource = Arc::new(|| MemorySnapshot {
+        available_bytes: Some(kddv_native::memory::MIN_OS_UI_RESERVE_BYTES),
+        ..Default::default()
+    });
+    let loader =
+        MprLoader::spawn_with_resources("kddv-test-n11f-ui-budget", || {}, reader, tiny).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 1, loader);
+    press_tab(&mut app, &ctx, 1);
+    assert!(!wait_for_mpr(&mut app, &ctx));
+    assert!(app.mpr.is_none());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+    let notice = app.mpr_notice.as_deref().expect("budget notice");
+    assert!(notice.contains("MPR недоступна"));
+    assert!(notice.contains("планирование"));
+    assert!(notice.contains("нужно не менее"));
+    assert!(notice.contains("бюджет 0 МиБ"));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    let memory_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&memory_calls);
+    let enough: MemorySource = Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        MemorySnapshot {
+            available_bytes: Some(2 * kddv_native::memory::FALLBACK_BUDGET_BYTES),
+            ..Default::default()
+        }
+    });
+    let loader = MprLoader::spawn_with_resources(
+        "kddv-test-n11f-ui-ready",
+        || {},
+        synthetic.reader(),
+        enough,
+    )
+    .unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 1, loader);
+    enter_mpr(&mut app, &ctx);
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 1);
+    let weak = Arc::downgrade(&app.mpr.as_ref().unwrap().view.volume);
+    assert!(weak.upgrade().is_some());
+    // Projection/layout/movement paths never resample the memory source.
+    press_tab(&mut app, &ctx, 21);
+    assert!(app.mpr.is_some());
+    assert!(app.mpr_pending.is_none());
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 1);
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(20), &ctx);
+    assert!(app.mpr.is_none());
+    assert!(matches!(app.state, ViewState::Picker));
+    assert!(
+        weak.upgrade().is_none(),
+        "F5 must drop panel and cache Arcs"
+    );
 }
