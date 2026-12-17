@@ -151,7 +151,7 @@ fn n14c_grid_renders_independent_places_without_foreign_pixels() {
         PlaceDisplay::Loading
     );
 
-    let image_one = image(64, 32, [2.0, 1.0], -500.0, 11);
+    let image_one = image(64, 32, [1.0, 2.0], -500.0, 11);
     let image_two = image(40, 80, [1.0, 1.0], 700.0, 22);
     show_place(&mut app, &ctx, PlaceId::ONE, image_one, ms(1));
     show_place(&mut app, &ctx, PlaceId::TWO, image_two, ms(2));
@@ -192,7 +192,7 @@ fn n14c_grid_renders_independent_places_without_foreign_pixels() {
     assert_eq!(one.area.min.y, two.area.min.y);
     assert_eq!(one.area.max.y, two.area.max.y);
     assert!((two.area.max.x - 1000.0).abs() < 1.0);
-    assert!((two.area.max.y - 700.0).abs() < 1.0);
+    assert!((two.area.max.y - 350.0).abs() < 1.0);
 
     // Each place fits its own physical proportions into its own rectangle;
     // the two different aspect ratios are not shared between neighbors.
@@ -228,7 +228,7 @@ fn n14c_grid_renders_independent_places_without_foreign_pixels() {
     }
 
     // Updating place one does not recreate or repaint place two's texture.
-    let image_one_next = image(32, 16, [2.0, 1.0], 900.0, 12);
+    let image_one_next = image(32, 16, [1.0, 2.0], 900.0, 12);
     {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
@@ -340,6 +340,9 @@ fn n14c_grid_renders_independent_places_without_foreign_pixels() {
 fn n14c_expanded_and_narrow_grid_keep_active_and_clipping_bounds() {
     let ctx = egui::Context::default();
     let mut app = grid_app(&[1, 1]);
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.assign_series(PlaceId::TWO, 1));
+    }
     show_place(
         &mut app,
         &ctx,
@@ -387,7 +390,7 @@ fn n14c_single_path_keeps_geometry_and_stale_layout_geometry_is_rejected() {
         &mut app,
         &ctx,
         PlaceId::ONE,
-        image(64, 32, [2.0, 1.0], 0.0, 5),
+        image(64, 32, [1.0, 2.0], 0.0, 5),
         ms(1),
     );
     let single = render_places(&ctx, &mut app, egui::vec2(900.0, 720.0), false);
@@ -434,6 +437,9 @@ fn n14c_single_path_keeps_geometry_and_stale_layout_geometry_is_rejected() {
 fn n14c_grid_draws_compact_labels_clips_each_image_and_marks_active_place() {
     let ctx = egui::Context::default();
     let mut app = grid_app(&[1, 1]);
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.assign_series(PlaceId::TWO, 1));
+    }
     show_place(
         &mut app,
         &ctx,
