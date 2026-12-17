@@ -29,7 +29,7 @@ use crate::series::{FrameRef, Series};
 
 /// Upper bound for pixels in any resulting 2D MPR plane. The planes are
 /// displayed one at a time and must remain practical 2D textures/buffers.
-pub const MPR_MAX_PLANE_PIXELS: usize = 16_000_000;
+pub use crate::mpr::MPR_MAX_PLANE_PIXELS;
 
 const MIB_BYTES: usize = 1024 * 1024;
 
