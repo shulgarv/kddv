@@ -40,7 +40,7 @@ use std::thread::JoinHandle;
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, LoadError};
 use crate::frame::{
-    self, display_gray_bytes_for_pixels, display_staging_bytes_for_pixels, image_bytes_for_pixels,
+    display_gray_bytes_for_pixels, display_staging_bytes_for_pixels, image_bytes_for_pixels,
     texture_estimate_bytes_for_pixels, Image,
 };
 use crate::memory::{policy_budget_bytes, system_memory_snapshot, MemorySnapshot};
@@ -544,6 +544,7 @@ impl DecodeDispatcher {
     }
 
     pub fn can_replace_displayed(&self, place: PlaceId, pixels: usize) -> bool {
+        let _ = place;
         let Some(new_frame) = displayed_frame_cpu_bytes(pixels) else {
             return false;
         };
@@ -658,6 +659,7 @@ fn worker_loop(
         };
         let mut state = shared.state.lock().expect("decode dispatcher lock");
         let active_bytes = state.active_bytes;
+        let budget_bytes = state.limits.total_bytes;
         state.active = None;
         if state.stop {
             return;
@@ -696,7 +698,7 @@ fn worker_loop(
                                 task.address,
                                 Err(DecodeFailure::Budget {
                                     required_bytes: usize::MAX,
-                                    budget_bytes: state.limits.total_bytes,
+                                    budget_bytes,
                                 }),
                                 0,
                             );
@@ -707,7 +709,7 @@ fn worker_loop(
                                 .and_then(|used| used.checked_sub(active_bytes));
                             let required =
                                 used_without_active.and_then(|used| used.checked_add(needed));
-                            if required.is_some_and(|used| used <= state.limits.total_bytes) {
+                            if required.is_some_and(|used| used <= budget_bytes) {
                                 state.active_bytes = 0;
                                 published =
                                     publish_result(&mut state, task.address, Ok(image), needed);
@@ -718,7 +720,7 @@ fn worker_loop(
                                     task.address,
                                     Err(DecodeFailure::Budget {
                                         required_bytes: required.unwrap_or(usize::MAX),
-                                        budget_bytes: state.limits.total_bytes,
+                                        budget_bytes,
                                     }),
                                     0,
                                 );
@@ -1296,7 +1298,7 @@ mod tests {
 
         // One byte below the exact peak refuses the new frame without
         // touching the pending slot; cancellation releases the reservation.
-        let (decoder2, started2, _release2) = controlled_decoder();
+        let (decoder2, _started2, _release2) = controlled_decoder();
         let short = DecodeLimits::with_reserves(
             exact - 1,
             THUMBNAIL_RESERVE_CPU_BYTES,
@@ -1471,7 +1473,7 @@ mod tests {
         // Fill all four result slots plus pending and active work, then stop
         // the UI dispatcher with a full queue: Drop must not wait for joining.
         let (decoder, started, release) = controlled_decoder();
-        let mut dispatcher =
+        let dispatcher =
             DecodeDispatcher::spawn_with(|| {}, decoder, generous_limits()).expect("spawn");
         for place in PlaceId::ALL {
             assert!(matches!(
