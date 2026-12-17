@@ -142,18 +142,13 @@ impl MprUi {
                 .view
                 .plane_geometry(projection)
                 .ok_or_else(|| "Плоскость MPR вне объёма".to_string())?;
-            let pixels = self
+            let cancel = kddv_native::cancel::CancelFlag::new();
+            let image = self
                 .view
                 .volume
-                .plane_pixels(projection.kind(), index)
+                .plane_image(projection.kind(), index, &cancel)
+                .map_err(|error| format!("Плоскость MPR: {}", error.message()))?
                 .ok_or_else(|| "Не удалось получить плоскость MPR".to_string())?;
-            let image = frame::Image::new(
-                geometry.columns,
-                geometry.rows,
-                [geometry.row_spacing_mm, geometry.column_spacing_mm],
-                pixels,
-            )
-            .ok_or_else(|| "Неверные размеры плоскости MPR".to_string())?;
             let previous_texture = self.panes[projection.index()].as_ref().and_then(|old| {
                 if old.projection == projection
                     && old.frame.image().columns() == geometry.columns
@@ -345,19 +340,15 @@ impl KddvApp {
                         .get(shown.series)
                         .and_then(|series| series.frames.get(shown.slice))
                         .map(|frame| frame.instance_number);
-                    let geometry = &mpr.view.volume.geometry;
                     let image = instance_number.and_then(|instance_number| {
                         let pixels = mpr
                             .view
                             .volume
                             .plane_pixels(PlaneKind::Axial, shown.slice)?;
-                        let image = frame::Image::new(
-                            geometry.columns(),
-                            geometry.rows(),
-                            [geometry.spacing_mm[1], geometry.spacing_mm[0]],
-                            pixels,
-                        )?
-                        .with_instance_number(instance_number);
+                        let (columns, rows, spacing) =
+                            mpr.view.volume.source_frame_layout(shown.slice)?;
+                        let image = frame::Image::new(columns, rows, spacing, pixels)?
+                            .with_instance_number(instance_number);
                         Some(image)
                     });
                     image.and_then(|image| {

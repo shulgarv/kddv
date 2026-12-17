@@ -8,6 +8,14 @@ use crate::mpr::{MprVolume, PlaneGeometry, PlaneKind};
 use crate::mpr_load::MprSeriesKey;
 use crate::series::FrameRef;
 
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MprProjection {
     Axial,
@@ -130,11 +138,20 @@ impl MprView {
             let limit = volume.geometry.dimensions[axis].saturating_sub(1);
             clamped[axis] = voxel[axis].min(limit);
         }
-        let point_patient = volume.geometry.voxel_to_patient([
-            clamped[0] as f64,
-            clamped[1] as f64,
-            clamped[2] as f64,
-        ]);
+        let point_patient = if let Some(sampled) = volume.sampled_geometry() {
+            sampled
+                .stack()
+                .frames
+                .get(clamped[2])
+                .and_then(|frame| frame.pixel_to_patient(clamped[0] as f64, clamped[1] as f64))
+                .unwrap_or(sampled.stack().origin)
+        } else {
+            volume.geometry.voxel_to_patient([
+                clamped[0] as f64,
+                clamped[1] as f64,
+                clamped[2] as f64,
+            ])
+        };
         Self {
             key,
             volume,
@@ -185,10 +202,40 @@ impl MprView {
     }
 
     pub fn point_voxel_continuous(&self) -> [f64; 3] {
+        if let Some(sampled) = self.volume.sampled_geometry() {
+            let slice = sampled
+                .stack()
+                .nearest_frame_index_for_patient(self.point_patient)
+                .unwrap_or(0);
+            let pixel = sampled
+                .stack()
+                .frames
+                .get(slice)
+                .and_then(|frame| frame.patient_to_pixel(self.point_patient))
+                .unwrap_or([0.0, 0.0]);
+            return [pixel[0], pixel[1], slice as f64];
+        }
         self.volume.geometry.patient_to_voxel(self.point_patient)
     }
 
     pub fn nearest_voxel(&self) -> [usize; 3] {
+        if let Some(sampled) = self.volume.sampled_geometry() {
+            let continuous = self.point_voxel_continuous();
+            let frame = sampled.stack().frames.get(continuous[2] as usize);
+            let columns = frame.map(|frame| frame.columns).unwrap_or(1);
+            let rows = frame.map(|frame| frame.rows).unwrap_or(1);
+            let column = if continuous[0].is_finite() {
+                continuous[0].round().clamp(0.0, (columns - 1) as f64) as usize
+            } else {
+                0
+            };
+            let row = if continuous[1].is_finite() {
+                continuous[1].round().clamp(0.0, (rows - 1) as f64) as usize
+            } else {
+                0
+            };
+            return [column, row, continuous[2] as usize];
+        }
         self.volume
             .geometry
             .nearest_voxel_index(self.point_patient)
@@ -196,6 +243,11 @@ impl MprView {
     }
 
     pub fn plane_index(&self, projection: MprProjection) -> usize {
+        if let Some(sampled) = self.volume.sampled_geometry() {
+            return sampled
+                .plane_index_for_patient(projection.kind(), self.point_patient)
+                .unwrap_or(0);
+        }
         let voxel = self.nearest_voxel();
         self.volume
             .geometry
@@ -208,12 +260,11 @@ impl MprView {
     }
 
     pub fn plane_dimension(&self, projection: MprProjection) -> usize {
-        self.volume.geometry.plane_dimension(projection.kind())
+        self.volume.plane_dimension(projection.kind())
     }
 
     pub fn plane_geometry(&self, projection: MprProjection) -> Option<PlaneGeometry> {
         self.volume
-            .geometry
             .plane_geometry(projection.kind(), self.plane_index(projection))
     }
 
@@ -221,12 +272,54 @@ impl MprView {
         self.plane_geometry(self.active)
     }
 
+    /// Move the common point to a sampled reconstruction/source plane along
+    /// its fixed reference coordinate while keeping the other two physical
+    /// coordinates unchanged. No roundtrip through reconstruction row indices.
+    fn move_sampled_to_plane(&mut self, target: usize) -> bool {
+        let Some(sampled) = self.volume.sampled_geometry() else {
+            return false;
+        };
+        let kind = self.active.kind();
+        let Some(fixed_axis) = sampled.fixed_reference_axis(kind) else {
+            return false;
+        };
+        let Some(coordinate) = sampled.plane_fixed_coordinate(kind, target) else {
+            return false;
+        };
+        let Some(mut reference) = sampled.patient_to_reference(self.point_patient) else {
+            return false;
+        };
+        reference[fixed_axis] = coordinate;
+        let Some(point) = sampled.reference_to_patient(reference) else {
+            return false;
+        };
+        if point == self.point_patient {
+            return false;
+        }
+        self.point_patient = point;
+        true
+    }
+
     /// Move the common point along the normal of the active plane by whole
-    /// voxels, keeping the other two voxel coordinates. Returns true only if
-    /// the point (and therefore the shown plane) changed.
+    /// voxels (regular N10 grid) or whole physical planes (sampled stacks),
+    /// keeping the other coordinates. Returns true only if the shown plane and
+    /// point changed.
     pub fn scroll_active(&mut self, delta: i32, steps: u32) -> bool {
         if delta == 0 || steps == 0 {
             return false;
+        }
+        if self.volume.is_sampled() {
+            let current = self.plane_index(self.active);
+            let dimension = self.plane_dimension(self.active);
+            if dimension == 0 {
+                return false;
+            }
+            let requested = current as i64 + i64::from(delta) * i64::from(steps);
+            let clamped = requested.clamp(0, (dimension - 1) as i64) as usize;
+            if clamped == current {
+                return false;
+            }
+            return self.move_sampled_to_plane(clamped);
         }
         let axis = self.volume.geometry.plane_fixed_axis(self.active.kind());
         let mut voxel = self.nearest_voxel();
@@ -246,8 +339,20 @@ impl MprView {
     }
 
     /// Jump to the first/last plane of the active projection along its normal,
-    /// preserving the other two voxel coordinates.
+    /// preserving the other physical/voxel coordinates.
     pub fn jump_active_boundary(&mut self, last: bool) -> bool {
+        if self.volume.is_sampled() {
+            let current = self.plane_index(self.active);
+            let dimension = self.plane_dimension(self.active);
+            if dimension == 0 {
+                return false;
+            }
+            let target = if last { dimension - 1 } else { 0 };
+            if current == target {
+                return false;
+            }
+            return self.move_sampled_to_plane(target);
+        }
         let axis = self.volume.geometry.plane_fixed_axis(self.active.kind());
         let mut voxel = self.nearest_voxel();
         let target = if last {
@@ -274,13 +379,42 @@ impl MprView {
         Some(plane.patient_to_pixel(self.point_patient))
     }
 
-    /// Move the common point by whole voxels in the active image plane:
+    /// Move the common point by whole pixels in the active image plane:
     /// `column_delta` right/left, `row_delta` down/up in screen/image pixels.
-    /// Bounds clamp on each voxel axis without wrapping; both other axes keep
-    /// their coordinates.
+    /// Bounds clamp on each image axis without wrapping; the active plane and
+    /// the normal offset of the point are preserved.
     pub fn move_in_plane_pixels(&mut self, column_delta: i32, row_delta: i32) -> bool {
         if column_delta == 0 && row_delta == 0 {
             return false;
+        }
+        if self.volume.is_sampled() {
+            let Some(geometry) = self.plane_geometry(self.active) else {
+                return false;
+            };
+            let pixel = geometry.patient_to_pixel(self.point_patient);
+            if !pixel[0].is_finite() || !pixel[1].is_finite() {
+                return false;
+            }
+            let max_column = geometry.columns.max(1).saturating_sub(1) as f64;
+            let max_row = geometry.rows.max(1).saturating_sub(1) as f64;
+            let target_column = (pixel[0] + f64::from(column_delta)).clamp(0.0, max_column);
+            let target_row = (pixel[1] + f64::from(row_delta)).clamp(0.0, max_row);
+            if target_column == pixel[0] && target_row == pixel[1] {
+                return false;
+            }
+            let old = self.point_patient;
+            let base = geometry.pixel_patient_position(target_column, target_row);
+            let offset = dot3(sub3(old, geometry.position), geometry.normal);
+            let point = [
+                base[0] + geometry.normal[0] * offset,
+                base[1] + geometry.normal[1] * offset,
+                base[2] + geometry.normal[2] * offset,
+            ];
+            if !point.iter().all(|value| value.is_finite()) || point == old {
+                return false;
+            }
+            self.point_patient = point;
+            return true;
         }
         let (_, col_axis, col_sign, row_axis, row_sign) =
             self.volume.geometry.plane_voxel_axes(self.active.kind());
@@ -308,11 +442,35 @@ impl MprView {
         changed
     }
 
-    /// Move the common point by one voxel along a volume axis (used for
-    /// in-plane crosshair movement; bounds clamp without wrapping).
+    /// Move the common point by one voxel/step along a volume/reference axis
+    /// (used for in-plane crosshair movement; bounds clamp without wrapping).
     pub fn move_voxel_axis(&mut self, axis: usize, delta: i32) -> bool {
         if axis >= 3 || delta == 0 {
             return false;
+        }
+        if let Some(sampled) = self.volume.sampled_geometry() {
+            let Some((minimum, maximum)) = sampled.reference_axis_limits(axis) else {
+                return false;
+            };
+            let Some(step) = sampled.reference_axis_step(axis) else {
+                return false;
+            };
+            let Some(mut reference) = sampled.patient_to_reference(self.point_patient) else {
+                return false;
+            };
+            let target = (reference[axis] + f64::from(delta) * step).clamp(minimum, maximum);
+            if target == reference[axis] {
+                return false;
+            }
+            reference[axis] = target;
+            let Some(point) = sampled.reference_to_patient(reference) else {
+                return false;
+            };
+            if point == self.point_patient {
+                return false;
+            }
+            self.point_patient = point;
+            return true;
         }
         let mut voxel = self.nearest_voxel();
         let limit = self.volume.geometry.dimensions[axis].saturating_sub(1) as i64;
@@ -333,10 +491,7 @@ impl MprView {
     /// Source frame whose actual IPP projection along the series normal is
     /// closest to the common point; ties choose the smaller index.
     pub fn source_frame_index(&self, frames: &[FrameRef]) -> Option<usize> {
-        let index = self
-            .volume
-            .geometry
-            .nearest_source_frame_index(self.point_patient)?;
+        let index = self.volume.nearest_source_frame_index(self.point_patient)?;
         (index < frames.len()).then_some(index)
     }
 
@@ -355,12 +510,22 @@ impl MprView {
     }
 
     pub fn projection_label(&self, projection: MprProjection) -> String {
-        format!(
+        let index = self.plane_index(projection);
+        let interpolated = self
+            .volume
+            .plane_geometry(projection.kind(), index)
+            .is_some_and(|geometry| geometry.interpolated);
+        let base = format!(
             "{} {}/{}",
             projection.name(),
-            self.plane_index(projection) + 1,
+            index + 1,
             self.plane_dimension(projection)
-        )
+        );
+        if interpolated {
+            format!("{base} · интерп.")
+        } else {
+            base
+        }
     }
 
     pub fn active_projection_label(&self) -> String {
@@ -726,5 +891,145 @@ mod tests {
         assert_eq!(after[0], before[0]);
         assert_eq!(after[1], before[1]);
         assert_eq!(after[2], 0);
+    }
+
+    fn sampled_view_fixture() -> (Arc<MprVolume>, Vec<FrameRef>) {
+        use crate::hu_store::HuStoreBuilder;
+        use crate::mpr::SampledGeometry;
+        use crate::series::Series;
+        use crate::slice_geometry::SliceStack;
+        let depths = [0.0_f64, 1.0, 3.0, 5.0];
+        let instances = [41_i64, 32, 23, 14];
+        let frames: Vec<FrameRef> = depths
+            .iter()
+            .enumerate()
+            .map(|(index, &depth)| FrameRef {
+                path: PathBuf::from(format!("s{index}.dcm")),
+                source: FrameSource::File(PathBuf::from(format!("s{index}.dcm"))),
+                sop_instance_uid: format!("sop.s{index}"),
+                instance_number: Some(instances[index]),
+                projection_mm: depth,
+                position: [0.0, 0.0, depth],
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                pixel_spacing: [1.0, 1.0],
+                rows: 3,
+                columns: 4,
+            })
+            .collect();
+        let series = Series {
+            study_instance_uid: "study".into(),
+            series_instance_uid: "series".into(),
+            series_number: Some(1),
+            frames: frames.clone(),
+        };
+        let stack = SliceStack::from_series(&series).expect("sampled stack");
+        let sampled = SampledGeometry::from_stack(stack).expect("sampled geometry");
+        let mut builder = HuStoreBuilder::new([4, 3, 4]).expect("store");
+        for frame_index in 0..4 {
+            let mut values = Vec::with_capacity(12);
+            for row in 0..3 {
+                for column in 0..4 {
+                    values.push(frame_index as f64 * 100.0 + row as f64 * 10.0 + column as f64);
+                }
+            }
+            builder.push_frame(&values).expect("frame");
+        }
+        let volume = MprVolume::from_sampled_store(sampled, builder.finish()).expect("volume");
+        (Arc::new(volume), frames)
+    }
+
+    #[test]
+    fn n11i_sampled_navigation_preserves_patient_point_and_uses_actual_depth() {
+        let (volume, frames) = sampled_view_fixture();
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let mut view = MprView::from_source_pixel(Arc::clone(&volume), key, 1, [1.4, 0.6]);
+        let start = view.point_patient();
+        assert!((start[0] - 1.0).abs() < 1e-12);
+        assert!((start[1] - 1.0).abs() < 1e-12);
+        assert!((start[2] - 1.0).abs() < 1e-12);
+        assert_eq!(view.source_frame_index(&frames), Some(1));
+        assert_eq!(view.source_slice_label(&frames), "Исх. срез 2/4 · Im 32");
+        assert_eq!(view.projection_label(MprProjection::Axial), "Аксиал 2/4");
+
+        // Cycling projections and returning never changes or rounds the point.
+        for projection in [
+            MprProjection::Sagittal,
+            MprProjection::Coronal,
+            MprProjection::Axial,
+            MprProjection::Coronal,
+            MprProjection::Axial,
+        ] {
+            view.cycle_projection();
+            assert_eq!(view.active_projection(), projection);
+            assert_eq!(view.point_patient(), start);
+        }
+        assert!(!view
+            .projection_label(MprProjection::Axial)
+            .contains("интерп"));
+        for projection in [MprProjection::Sagittal, MprProjection::Coronal] {
+            view.set_active_projection(projection);
+            assert!(view.projection_label(projection).contains("· интерп."));
+            assert!(view
+                .info_prefix(&frames)
+                .contains(&format!("{}", view.projection_label(projection))));
+            assert_eq!(view.source_frame_index(&frames), Some(1));
+        }
+
+        // Axial scrolling selects adjacent real source frames by actual depth,
+        // not by the mean reconstruction row index.
+        view.set_active_projection(MprProjection::Axial);
+        assert!(view.scroll_active(1, 1));
+        assert_eq!(view.active_plane_index(), 2);
+        let at_third = view.point_patient();
+        assert!((at_third[0] - 1.0).abs() < 1e-12);
+        assert!((at_third[1] - 1.0).abs() < 1e-12);
+        assert!((at_third[2] - 3.0).abs() < 1e-12);
+        assert_eq!(view.source_slice_label(&frames), "Исх. срез 3/4 · Im 23");
+        assert!(view.scroll_active(-1, 2));
+        assert_eq!(view.active_plane_index(), 0);
+        assert!((view.point_patient()[2] - 0.0).abs() < 1e-12);
+        assert_eq!(view.source_slice_label(&frames), "Исх. срез 1/4 · Im 41");
+        assert!(view.jump_active_boundary(true));
+        assert_eq!(view.active_plane_index(), 3);
+        assert_eq!(view.source_slice_label(&frames), "Исх. срез 4/4 · Im 14");
+        assert!(!view.jump_active_boundary(true));
+        assert!(view.jump_active_boundary(false));
+        assert_eq!(view.active_plane_index(), 0);
+
+        // Sagittal/coronal planes move by physical reconstruction steps and
+        // keep the other physical coordinates exactly.
+        view.set_active_projection(MprProjection::Sagittal);
+        let before = view.point_patient();
+        let sagittal_index = view.active_plane_index();
+        assert!(view.scroll_active(1, 1));
+        assert_eq!(view.active_plane_index(), sagittal_index + 1);
+        let after = view.point_patient();
+        assert!((after[0] - before[0] - 1.0).abs() < 1e-12);
+        assert_eq!(after[1], before[1]);
+        assert_eq!(after[2], before[2]);
+
+        view.set_active_projection(MprProjection::Coronal);
+        let before = view.point_patient();
+        let coronal_index = view.active_plane_index();
+        assert!(view.scroll_active(1, 1));
+        assert_eq!(view.active_plane_index(), coronal_index + 1);
+        let after = view.point_patient();
+        assert_eq!(after[0], before[0]);
+        assert!((after[1] - before[1] - 1.0).abs() < 1e-12);
+        assert_eq!(after[2], before[2]);
+
+        // In-plane pixel movement changes one image step and clamps at edge.
+        view.set_active_projection(MprProjection::Axial);
+        let before = view.point_patient();
+        assert!(view.move_in_plane_pixels(1, 0));
+        let after = view.point_patient();
+        assert!((after[0] - before[0] - 1.0).abs() < 1e-12);
+        assert_eq!(after[1], before[1]);
+        assert_eq!(after[2], before[2]);
+        assert!(view.move_voxel_axis(0, -1));
+        assert!(!view.move_voxel_axis(3, 1));
     }
 }

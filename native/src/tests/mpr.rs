@@ -3171,3 +3171,234 @@ fn n11i0_masked_mpr_pane_texture_uses_background_and_window_cache() {
     check_background(&pane_image2);
     assert_eq!(mpr_texture_ids(&app), ids);
 }
+
+fn n11i_sampled_image(z: usize, instance: Option<i64>) -> frame::Image {
+    let mut hu = Vec::with_capacity(12);
+    for row in 0..3 {
+        for column in 0..4 {
+            hu.push(1000.0 + z as f64 * 100.0 + row as f64 * 10.0 + column as f64);
+        }
+    }
+    frame::Image::new(4, 3, [1.0, 1.0], hu)
+        .expect("image")
+        .with_instance_number(instance)
+}
+
+#[test]
+fn n11i_ui_sampled_shifted_variable_series_tab_m_mask_im_and_restore() {
+    let ctx = egui::Context::default();
+    let depths = [0.0_f64, 1.0, 3.0, 5.0];
+    let shifts_x = [0.0_f64, 0.15, 0.3, 0.45];
+    let shifts_y = [0.0_f64, -0.15, -0.3, -0.45];
+    let instances = [40_i64, 30, 20, 10];
+    let frames: Vec<FrameRef> = (0..4)
+        .map(|z| FrameRef {
+            path: PathBuf::from(format!("s{z}.dcm")),
+            source: FrameSource::File(PathBuf::from(format!("s{z}.dcm"))),
+            sop_instance_uid: format!("sop.{z}"),
+            instance_number: Some(instances[z]),
+            projection_mm: depths[z],
+            position: [10.0 + shifts_x[z], 20.0 + shifts_y[z], 30.0 + depths[z]],
+            orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            pixel_spacing: [1.0, 1.0],
+            rows: 3,
+            columns: 4,
+        })
+        .collect();
+    let series = Series {
+        study_instance_uid: "study".into(),
+        series_instance_uid: "series".into(),
+        series_number: Some(1),
+        frames: frames.clone(),
+    };
+    let reader: FrameReader = Arc::new(move |frame: &FrameRef, _cancel: &CancelFlag| {
+        let z = frame
+            .sop_instance_uid
+            .trim_start_matches("sop.")
+            .parse::<usize>()
+            .expect("frame index");
+        Ok(n11i_sampled_image(z, frame.instance_number))
+    });
+    let loader = MprLoader::spawn_with_reader("kddv-test-n11i-ui", || {}, reader).expect("loader");
+    let mut app = directory_app_with_series(&[0]);
+    app.mpr_loader = Some(loader);
+    let catalog = Catalog {
+        series: vec![series],
+        skipped: 0,
+    };
+    let mut session = kddv_native::session::Session::new(catalog);
+    let req = session.sync().expect("initial request");
+    assert!(matches!(
+        session.handle_response(
+            DecodeResponse {
+                generation: 0,
+                id: req.id,
+                result: Ok(n11i_sampled_image(0, Some(instances[0]))),
+            },
+            8192,
+        ),
+        ResponseOutcome::Shown { .. }
+    ));
+    assert!(session.navigate_slice(1));
+    let req = session.sync().expect("next request");
+    let shown_image = n11i_sampled_image(1, Some(instances[1]));
+    assert!(matches!(
+        session.handle_response(
+            DecodeResponse {
+                generation: 0,
+                id: req.id,
+                result: Ok(shown_image.clone()),
+            },
+            8192,
+        ),
+        ResponseOutcome::Shown { .. }
+    ));
+    let frame = FrameState::from_image_with_window(
+        shown_image,
+        WindowSlot::default(),
+        default_window_values(WindowSlot::default()),
+    );
+    let width = frame.image().display_width();
+    let height = frame.image().display_height();
+    let texture = ctx.load_texture(
+        "n11i-shown",
+        gray_image(&frame),
+        egui::TextureOptions::LINEAR,
+    );
+    app.state = ViewState::Directory(DirectoryView {
+        session,
+        shown: Some(LoadedView { frame, texture }),
+        skipped: 0,
+    });
+    app.view_geometry = Some(ViewGeometry {
+        area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),
+        image_width: width,
+        image_height: height,
+    });
+    app.camera.reset_fit(width, height);
+    app.camera_key = Some(CameraKey::Series {
+        generation: 0,
+        series: 0,
+    });
+
+    enter_mpr(&mut app, &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    let point = app.mpr.as_ref().unwrap().view.point_patient();
+    let info = app.current_info_prefix().unwrap();
+    assert!(info.contains("интерп."), "{info}");
+    assert!(info.contains("Исх. срез 2/4 · Im 30"), "{info}");
+    let (sagittal_image, sagittal_spacing, sagittal_point) = {
+        let pane = app.mpr.as_ref().unwrap().active_pane().unwrap();
+        (
+            pane.frame.image().clone(),
+            pane.frame.image().pixel_spacing(),
+            app.mpr.as_ref().unwrap().view.point_patient(),
+        )
+    };
+    let _ = sagittal_spacing;
+    assert!(sagittal_image.coverage().is_some());
+    assert_eq!(sagittal_point, point);
+    let mut saw_uncovered = false;
+    for row in 0..sagittal_image.rows() {
+        for column in 0..sagittal_image.columns() {
+            if !sagittal_image.is_pixel_covered(column, row) {
+                saw_uncovered = true;
+                assert!(sagittal_image.hu_at(column, row).is_none());
+            }
+        }
+    }
+    assert!(saw_uncovered);
+
+    // Tab cycles through interpolated sections and the exact source frame,
+    // keeping the patient point and the Im of the nearest actual source frame.
+    for expected in [
+        MprProjection::Coronal,
+        MprProjection::Axial,
+        MprProjection::Sagittal,
+    ] {
+        press_tab(&mut app, &ctx, 1);
+        assert_eq!(app.mpr.as_ref().unwrap().view.active_projection(), expected);
+        assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+        let info = app.current_info_prefix().unwrap();
+        assert!(info.contains("Исх. срез 2/4 · Im 30"), "{info}");
+        if expected == MprProjection::Axial {
+            assert!(!info.contains("интерп."), "{info}");
+        } else {
+            assert!(info.contains("интерп."), "{info}");
+        }
+    }
+
+    // M opens all three panels; the unshifted source frame has no mask while
+    // reconstructed panels carry one.
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(5), &ctx);
+    assert!(app.mpr.as_ref().unwrap().layout.is_triptych());
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    for projection in MprProjection::ALL {
+        let pane = app
+            .mpr
+            .as_ref()
+            .unwrap()
+            .pane_for(projection)
+            .unwrap_or_else(|| panic!("missing {projection:?} pane"));
+        assert_eq!(
+            pane.frame.image().pixel_spacing(),
+            [1.0, 1.0],
+            "{projection:?}"
+        );
+        if projection == MprProjection::Axial {
+            assert!(pane.frame.image().coverage().is_none());
+        } else {
+            assert!(pane.frame.image().coverage().is_some(), "{projection:?}");
+        }
+    }
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(6), &ctx);
+    assert!(!app.mpr.as_ref().unwrap().layout.is_triptych());
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+
+    // Crosshair visibility and measurement remain available on sampled panes.
+    app.process_early_input(&[press(egui::Key::C, Some(egui::Key::C))], ms(7), &ctx);
+    assert!(app.mpr.as_ref().unwrap().crosshair_visible);
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(8), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(9), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(10), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(11),
+        &ctx,
+    );
+    let key = app.current_frame_key().unwrap();
+    assert!(matches!(key, FrameKey::Mpr { .. }));
+    assert_eq!(app.measurements.get(key).len(), 1);
+
+    // Restoring 2D after MPR uses the exact current source frame from the
+    // compact store with its original spacing and pixels.
+    app.mpr_scroll(1, 1);
+    app.flush_mpr_target();
+    assert!(app.restore_2d_from_mpr());
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.source_frame_index(&frames),
+        Some(1)
+    );
+    let restored = shown_frame(&app).image();
+    assert_eq!(restored.pixel_spacing(), [1.0, 1.0]);
+    let expected = n11i_sampled_image(1, Some(instances[1]));
+    assert_eq!(restored.columns(), expected.columns());
+    assert_eq!(restored.rows(), expected.rows());
+    for row in 0..restored.rows() {
+        for column in 0..restored.columns() {
+            assert_eq!(
+                restored.hu_at(column, row).unwrap().to_bits(),
+                expected.hu_at(column, row).unwrap().to_bits()
+            );
+        }
+    }
+}

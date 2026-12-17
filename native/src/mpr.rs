@@ -491,6 +491,7 @@ impl VolumeGeometry {
             normal,
             oblique: self.oblique,
             tilt_deg: self.tilt_deg,
+            interpolated: false,
         })
     }
 
@@ -555,6 +556,10 @@ pub struct PlaneGeometry {
     /// anatomical).
     pub oblique: bool,
     pub tilt_deg: f64,
+    /// True for a reconstructed section whose values are interpolated in
+    /// patient coordinates (N11i). Source frames and the exact regular N10
+    /// grid are false. Coverage is carried by the image mask.
+    pub interpolated: bool,
 }
 
 impl PlaneGeometry {
@@ -607,14 +612,485 @@ fn valid_volume_geometry(geometry: &VolumeGeometry) -> bool {
             .all(|spacing| spacing.is_finite() && *spacing > 0.0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SampledPlaneLayout {
+    /// Reference axis selecting the plane: 0 = column/lateral u, 1 = row/lateral v.
+    fixed_ref: usize,
+    /// Reference axis of increasing image column within the plane.
+    col_ref: usize,
+    col_sign: i8,
+    row_sign: i8,
+    columns: usize,
+    rows: usize,
+    fixed_origin_center: f64,
+    fixed_step: f64,
+    fixed_count: usize,
+    col_start: f64,
+    col_step: f64,
+    row_start: f64,
+    row_step: f64,
+}
+
+fn grid_from_border_bounds(
+    min_border: f64,
+    max_border: f64,
+    spacing: f64,
+) -> Result<(f64, usize), MprError> {
+    if !min_border.is_finite()
+        || !max_border.is_finite()
+        || !spacing.is_finite()
+        || !(spacing > 0.0)
+    {
+        return Err(MprError::NonFinite);
+    }
+    let width = max_border - min_border;
+    if !width.is_finite() || width < 0.0 {
+        return Err(MprError::NonFinite);
+    }
+    let ratio = width / spacing;
+    if !ratio.is_finite() {
+        return Err(MprError::IncompatibleGeometry);
+    }
+    let count_f = (ratio - 1e-9).ceil().max(1.0);
+    if !count_f.is_finite() || count_f > (usize::MAX as f64) {
+        return Err(MprError::IncompatibleGeometry);
+    }
+    let count = count_f as usize;
+    if count == 0 {
+        return Err(MprError::IncompatibleGeometry);
+    }
+    Ok((min_border + spacing * 0.5, count))
+}
+
+fn scale3(axis: [f64; 3], factor: f64) -> [f64; 3] {
+    [axis[0] * factor, axis[1] * factor, axis[2] * factor]
+}
+
+fn sampled_anatomical_axes(axes: &[[f64; 3]; 3]) -> ((usize, usize), (usize, usize)) {
+    let px = dominant_patient_axis(axes[0]);
+    let py = dominant_patient_axis(axes[1]);
+    let pz = dominant_patient_axis(axes[2]);
+    if pz == Some(2) {
+        match (px, py) {
+            (Some(0), Some(1)) => ((0, 1), (1, 0)),
+            (Some(1), Some(0)) => ((1, 0), (0, 1)),
+            _ => ((0, 1), (1, 0)),
+        }
+    } else {
+        ((0, 1), (1, 0))
+    }
+}
+
+fn make_sampled_layout(
+    axes: &[[f64; 3]; 3],
+    fixed_ref: usize,
+    col_ref: usize,
+    col_target: [f64; 3],
+    fixed: (f64, f64, usize),
+    col: (f64, f64, usize),
+    depth: (f64, f64, usize),
+) -> SampledPlaneLayout {
+    let col_sign = sign_toward(axes[col_ref], col_target);
+    let row_sign = sign_toward(axes[2], [0.0, 0.0, -1.0]);
+    let col_start = if col_sign > 0 {
+        col.0
+    } else {
+        col.0 + (col.2.saturating_sub(1)) as f64 * col.1
+    };
+    let row_start = if row_sign > 0 {
+        depth.0
+    } else {
+        depth.0 + (depth.2.saturating_sub(1)) as f64 * depth.1
+    };
+    SampledPlaneLayout {
+        fixed_ref,
+        col_ref,
+        col_sign,
+        row_sign,
+        columns: col.2,
+        rows: depth.2,
+        fixed_origin_center: fixed.0,
+        fixed_step: fixed.1,
+        fixed_count: fixed.2,
+        col_start,
+        col_step: col.1,
+        row_start,
+        row_step: depth.1,
+    }
+}
+
+/// Reconstruction description for supported shifted and/or variable-step
+/// parallel stacks (N11i). Source frames stay exact, unmodified images; the
+/// two orthogonal sections are sampled in patient LPS on grids covering the
+/// physical projection bounds of all source frames. Their steps come from the
+/// source pixel spacing and mean depth step, never from a lowered resolution.
+/// Every reconstructed section is marked as interpolated and carries the
+/// coverage mask from N11h.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampledGeometry {
+    stack: SliceStack,
+    oblique: bool,
+    tilt_deg: f64,
+    u_origin_center: f64,
+    u_step: f64,
+    u_count: usize,
+    v_origin_center: f64,
+    v_step: f64,
+    v_count: usize,
+    depth_origin_center: f64,
+    depth_step: f64,
+    depth_count: usize,
+    sagittal: SampledPlaneLayout,
+    coronal: SampledPlaneLayout,
+}
+
+impl SampledGeometry {
+    pub fn from_stack(stack: SliceStack) -> Result<Self, MprError> {
+        if stack.frames.len() < 2 {
+            return Err(MprError::TooFewFrames);
+        }
+        let first = stack.frames.first().ok_or(MprError::IncompatibleGeometry)?;
+        let last = stack.frames.last().ok_or(MprError::IncompatibleGeometry)?;
+        let axes = [stack.axis_column, stack.axis_row, stack.normal];
+        if !axes.iter().all(|axis| finite3(*axis)) || !finite3(stack.origin) {
+            return Err(MprError::NonFinite);
+        }
+        let u_step = first.column_spacing_mm();
+        let v_step = first.row_spacing_mm();
+        let depth_step = stack.mean_step_mm;
+        if !u_step.is_finite()
+            || !v_step.is_finite()
+            || !depth_step.is_finite()
+            || !(u_step > 0.0)
+            || !(v_step > 0.0)
+            || !(depth_step > 0.0)
+        {
+            return Err(MprError::IncompatibleGeometry);
+        }
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for plane in &stack.frames {
+            let bounds = plane.bounds_mm;
+            if !bounds
+                .iter()
+                .all(|pair| pair[0].is_finite() && pair[1].is_finite())
+            {
+                return Err(MprError::NonFinite);
+            }
+            u_min = u_min.min(bounds[0][0]);
+            u_max = u_max.max(bounds[1][0]);
+            v_min = v_min.min(bounds[0][1]);
+            v_max = v_max.max(bounds[1][1]);
+        }
+        let (u_origin_center, u_count) = grid_from_border_bounds(u_min, u_max, u_step)?;
+        let (v_origin_center, v_count) = grid_from_border_bounds(v_min, v_max, v_step)?;
+        let depth_min = first.depth_mm;
+        let depth_max = last.depth_mm;
+        if !depth_min.is_finite() || !depth_max.is_finite() {
+            return Err(MprError::NonFinite);
+        }
+        let span = depth_max - depth_min;
+        if !span.is_finite() || !(span > 0.0) {
+            return Err(MprError::IncompatibleGeometry);
+        }
+        let depth_ratio = span / depth_step;
+        if !depth_ratio.is_finite() {
+            return Err(MprError::IncompatibleGeometry);
+        }
+        let depth_count_f = (depth_ratio - 1e-9).ceil().max(0.0) + 1.0;
+        if !depth_count_f.is_finite() || depth_count_f > (usize::MAX as f64) {
+            return Err(MprError::IncompatibleGeometry);
+        }
+        let depth_count = depth_count_f as usize;
+        if depth_count == 0 || depth_count < stack.frames.len() {
+            return Err(MprError::IncompatibleGeometry);
+        }
+        let depth_origin_center = depth_min;
+        let tilt_deg = axes.into_iter().map(axis_tilt_deg).fold(0.0_f64, f64::max);
+        let px = dominant_patient_axis(axes[0]);
+        let py = dominant_patient_axis(axes[1]);
+        let pz = dominant_patient_axis(axes[2]);
+        let anatomical_axial =
+            pz == Some(2) && matches!((px, py), (Some(0), Some(1)) | (Some(1), Some(0)));
+        let oblique = tilt_deg > GRID_ALIGNMENT_TOLERANCE_DEG || !anatomical_axial;
+        let ((sag_fixed, sag_col), (cor_fixed, cor_col)) = sampled_anatomical_axes(&axes);
+        let u_grid = (u_origin_center, u_step, u_count);
+        let v_grid = (v_origin_center, v_step, v_count);
+        let depth_grid = (depth_origin_center, depth_step, depth_count);
+        let axis_grid = |index: usize| match index {
+            0 => u_grid,
+            1 => v_grid,
+            _ => depth_grid,
+        };
+        let sagittal = make_sampled_layout(
+            &axes,
+            sag_fixed,
+            sag_col,
+            [0.0, 1.0, 0.0],
+            axis_grid(sag_fixed),
+            axis_grid(sag_col),
+            depth_grid,
+        );
+        let coronal = make_sampled_layout(
+            &axes,
+            cor_fixed,
+            cor_col,
+            [1.0, 0.0, 0.0],
+            axis_grid(cor_fixed),
+            axis_grid(cor_col),
+            depth_grid,
+        );
+        Ok(Self {
+            stack,
+            oblique,
+            tilt_deg,
+            u_origin_center,
+            u_step,
+            u_count,
+            v_origin_center,
+            v_step,
+            v_count,
+            depth_origin_center,
+            depth_step,
+            depth_count,
+            sagittal,
+            coronal,
+        })
+    }
+
+    pub fn stack(&self) -> &SliceStack {
+        &self.stack
+    }
+
+    pub fn source_dimensions(&self) -> [usize; 3] {
+        let first = &self.stack.frames[0];
+        [first.columns, first.rows, self.stack.frames.len()]
+    }
+
+    pub fn oblique(&self) -> bool {
+        self.oblique
+    }
+
+    pub fn tilt_deg(&self) -> f64 {
+        self.tilt_deg
+    }
+
+    fn layout(&self, kind: PlaneKind) -> Option<&SampledPlaneLayout> {
+        match kind {
+            PlaneKind::Axial => None,
+            PlaneKind::Sagittal => Some(&self.sagittal),
+            PlaneKind::Coronal => Some(&self.coronal),
+        }
+    }
+
+    fn reference_axis(&self, axis: usize) -> Option<[f64; 3]> {
+        match axis {
+            0 => Some(self.stack.axis_column),
+            1 => Some(self.stack.axis_row),
+            2 => Some(self.stack.normal),
+            _ => None,
+        }
+    }
+
+    pub fn patient_to_reference(&self, patient: [f64; 3]) -> Option<[f64; 3]> {
+        if !finite3(patient) {
+            return None;
+        }
+        let delta = sub(patient, self.stack.origin);
+        let reference = [
+            dot(delta, self.stack.axis_column),
+            dot(delta, self.stack.axis_row),
+            dot(delta, self.stack.normal),
+        ];
+        finite3(reference).then_some(reference)
+    }
+
+    pub fn reference_to_patient(&self, reference: [f64; 3]) -> Option<[f64; 3]> {
+        if !finite3(reference) {
+            return None;
+        }
+        let mut point = self.stack.origin;
+        for axis in 0..3 {
+            point[axis] += self.stack.axis_column[axis] * reference[0]
+                + self.stack.axis_row[axis] * reference[1]
+                + self.stack.normal[axis] * reference[2];
+        }
+        finite3(point).then_some(point)
+    }
+
+    pub fn plane_dimension(&self, kind: PlaneKind) -> usize {
+        match kind {
+            PlaneKind::Axial => self.stack.frames.len(),
+            _ => self
+                .layout(kind)
+                .map(|layout| layout.fixed_count)
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn plane_geometry(&self, kind: PlaneKind, index: usize) -> Option<PlaneGeometry> {
+        if kind == PlaneKind::Axial {
+            let frame = self.stack.frames.get(index)?;
+            return Some(PlaneGeometry {
+                kind,
+                index,
+                columns: frame.columns,
+                rows: frame.rows,
+                column_spacing_mm: frame.column_spacing_mm(),
+                row_spacing_mm: frame.row_spacing_mm(),
+                position: frame.position,
+                orientation: frame.orientation,
+                normal: frame.normal,
+                oblique: self.oblique,
+                tilt_deg: self.tilt_deg,
+                interpolated: false,
+            });
+        }
+        let layout = self.layout(kind)?;
+        if index >= layout.fixed_count {
+            return None;
+        }
+        let fixed_coord = layout.fixed_origin_center + index as f64 * layout.fixed_step;
+        let mut reference = [0.0; 3];
+        reference[layout.fixed_ref] = fixed_coord;
+        reference[layout.col_ref] = layout.col_start;
+        reference[2] = layout.row_start;
+        let position = self.reference_to_patient(reference)?;
+        let col_axis = self.reference_axis(layout.col_ref)?;
+        let column_dir = scale3(col_axis, f64::from(layout.col_sign));
+        let row_dir = scale3(self.stack.normal, f64::from(layout.row_sign));
+        let orientation = [
+            column_dir[0],
+            column_dir[1],
+            column_dir[2],
+            row_dir[0],
+            row_dir[1],
+            row_dir[2],
+        ];
+        let normal = cross(column_dir, row_dir);
+        Some(PlaneGeometry {
+            kind,
+            index,
+            columns: layout.columns,
+            rows: layout.rows,
+            column_spacing_mm: layout.col_step,
+            row_spacing_mm: layout.row_step,
+            position,
+            orientation,
+            normal,
+            oblique: self.oblique,
+            tilt_deg: self.tilt_deg,
+            interpolated: true,
+        })
+    }
+
+    pub fn plane_index_for_patient(&self, kind: PlaneKind, patient: [f64; 3]) -> Option<usize> {
+        if kind == PlaneKind::Axial {
+            return self.stack.nearest_frame_index_for_patient(patient);
+        }
+        let layout = self.layout(kind)?;
+        let reference = self.patient_to_reference(patient)?;
+        let coordinate = reference[layout.fixed_ref];
+        if !coordinate.is_finite() || !(layout.fixed_step > 0.0) || layout.fixed_count == 0 {
+            return None;
+        }
+        let raw = ((coordinate - layout.fixed_origin_center) / layout.fixed_step).round();
+        if !raw.is_finite() {
+            return None;
+        }
+        Some(raw.clamp(0.0, (layout.fixed_count - 1) as f64) as usize)
+    }
+
+    /// Reference axis selecting the plane: 0/1 are lateral axes, 2 is depth.
+    pub fn fixed_reference_axis(&self, kind: PlaneKind) -> Option<usize> {
+        match kind {
+            PlaneKind::Axial => Some(2),
+            _ => self.layout(kind).map(|layout| layout.fixed_ref),
+        }
+    }
+
+    /// Coordinate of a plane centre along its fixed reference axis.
+    pub fn plane_fixed_coordinate(&self, kind: PlaneKind, index: usize) -> Option<f64> {
+        match kind {
+            PlaneKind::Axial => self.stack.frames.get(index).map(|frame| frame.depth_mm),
+            _ => {
+                let layout = self.layout(kind)?;
+                if index >= layout.fixed_count {
+                    return None;
+                }
+                Some(layout.fixed_origin_center + index as f64 * layout.fixed_step)
+            }
+        }
+    }
+
+    pub fn reference_axis_limits(&self, axis: usize) -> Option<(f64, f64)> {
+        match axis {
+            0 => Some((
+                self.u_origin_center,
+                self.u_origin_center + (self.u_count - 1) as f64 * self.u_step,
+            )),
+            1 => Some((
+                self.v_origin_center,
+                self.v_origin_center + (self.v_count - 1) as f64 * self.v_step,
+            )),
+            2 => Some((
+                self.depth_origin_center,
+                self.depth_origin_center + (self.depth_count - 1) as f64 * self.depth_step,
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn reference_axis_step(&self, axis: usize) -> Option<f64> {
+        match axis {
+            0 => Some(self.u_step),
+            1 => Some(self.v_step),
+            2 => Some(self.depth_step),
+            _ => None,
+        }
+    }
+
+    fn base_volume_geometry(&self) -> Option<VolumeGeometry> {
+        let first = self.stack.frames.first()?;
+        let geometry = VolumeGeometry {
+            origin: self.stack.origin,
+            axis_x: self.stack.axis_column,
+            axis_y: self.stack.axis_row,
+            axis_z: self.stack.normal,
+            spacing_mm: [
+                first.column_spacing_mm(),
+                first.row_spacing_mm(),
+                self.stack.mean_step_mm,
+            ],
+            dimensions: self.source_dimensions(),
+            source_orientation: first.orientation,
+            source_positions: self
+                .stack
+                .frames
+                .iter()
+                .map(|frame| frame.position)
+                .collect(),
+            oblique: self.oblique,
+            tilt_deg: self.tilt_deg,
+        };
+        valid_volume_geometry(&geometry).then_some(geometry)
+    }
+}
+
 /// One source volume plus its validated geometry. Source slices are stored
 /// independently in the smallest exact `i16`/`f32`/`f64` representation;
-/// access restores the original `f64` bits and all plane samples are exact
-/// integer voxels.
+/// access restores the original `f64` bits. The regular N10 grid keeps exact
+/// integer voxel plane sampling; shifted/variable stacks carry a
+/// `SampledGeometry` and reconstruct orthogonal sections through N11h
+/// patient-LPS sampling with a coverage mask. Source frames stay exact in both
+/// paths.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MprVolume {
     pub geometry: VolumeGeometry,
     hu: HuStore,
+    sampled: Option<SampledGeometry>,
 }
 
 impl MprVolume {
@@ -647,7 +1123,68 @@ impl MprVolume {
         {
             return None;
         }
-        Some(Self { geometry, hu })
+        Some(Self {
+            geometry,
+            hu,
+            sampled: None,
+        })
+    }
+
+    /// Wrap a compact store built from N11g frames classified as a shifted or
+    /// variable-step parallel stack. The source frames are not resampled or
+    /// copied; sample transforms are validated once and new sections use N11h.
+    pub fn from_sampled_store(sampled: SampledGeometry, hu: HuStore) -> Option<Self> {
+        let dimensions = sampled.source_dimensions();
+        let [columns, rows, slices] = dimensions;
+        let expected = columns.checked_mul(rows)?.checked_mul(slices)?;
+        if expected == 0
+            || hu.dimensions() != dimensions
+            || hu.frame_count() != slices
+            || hu.voxel_count()? != expected
+        {
+            return None;
+        }
+        let geometry = sampled.base_volume_geometry()?;
+        StackSampler::new(&sampled.stack, &hu).ok()?;
+        Some(Self {
+            geometry,
+            hu,
+            sampled: Some(sampled),
+        })
+    }
+
+    pub fn is_sampled(&self) -> bool {
+        self.sampled.is_some()
+    }
+
+    pub fn sampled_geometry(&self) -> Option<&SampledGeometry> {
+        self.sampled.as_ref()
+    }
+
+    pub fn nearest_source_frame_index(&self, patient: [f64; 3]) -> Option<usize> {
+        if let Some(sampled) = &self.sampled {
+            sampled.stack.nearest_frame_index_for_patient(patient)
+        } else {
+            self.geometry.nearest_source_frame_index(patient)
+        }
+    }
+
+    /// Dimensions and image spacing of one exact source frame (N04 order).
+    pub fn source_frame_layout(&self, index: usize) -> Option<(usize, usize, [f64; 2])> {
+        if let Some(sampled) = &self.sampled {
+            let frame = sampled.stack.frames.get(index)?;
+            Some((frame.columns, frame.rows, frame.pixel_spacing))
+        } else {
+            let [columns, rows, slices] = self.geometry.dimensions;
+            if index >= slices {
+                return None;
+            }
+            Some((
+                columns,
+                rows,
+                [self.geometry.spacing_mm[1], self.geometry.spacing_mm[0]],
+            ))
+        }
     }
 
     pub fn frame_format(&self, slice: usize) -> Option<HuFormat> {
@@ -695,11 +1232,76 @@ impl MprVolume {
     }
 
     pub fn plane_dimension(&self, kind: PlaneKind) -> usize {
-        self.geometry.plane_dimension(kind)
+        match &self.sampled {
+            Some(sampled) => sampled.plane_dimension(kind),
+            None => self.geometry.plane_dimension(kind),
+        }
     }
 
     pub fn plane_geometry(&self, kind: PlaneKind, index: usize) -> Option<PlaneGeometry> {
-        self.geometry.plane_geometry(kind, index)
+        match &self.sampled {
+            Some(sampled) => sampled.plane_geometry(kind, index),
+            None => self.geometry.plane_geometry(kind, index),
+        }
+    }
+
+    /// Sample a plane of a shifted/variable stack through N11h patient-LPS
+    /// sampling. Returns the explicit coverage mask; unavailable slots are not
+    /// HU. Regular N10 volumes do not have a sampled path and return an error.
+    pub fn sample_plane(
+        &self,
+        kind: PlaneKind,
+        index: usize,
+        cancel: &CancelFlag,
+    ) -> Result<SampledPlane, SampleError> {
+        let sampled = self.sampled.as_ref().ok_or(SampleError::Geometry)?;
+        let geometry = sampled
+            .plane_geometry(kind, index)
+            .ok_or(SampleError::Geometry)?;
+        let spec = PlaneSampleSpec {
+            origin: geometry.position,
+            column_dir: geometry.column_dir(),
+            row_dir: geometry.row_dir(),
+            column_step_mm: geometry.column_spacing_mm,
+            row_step_mm: geometry.row_spacing_mm,
+            columns: geometry.columns,
+            rows: geometry.rows,
+        };
+        let sampler = StackSampler::new(&sampled.stack, &self.hu)?;
+        sampler.sample_plane(&spec, cancel)
+    }
+
+    /// Build the display/measurement image for one plane. Source frames and
+    /// the exact regular grid keep the direct path without a mask; new
+    /// reconstructed sections carry coverage and cancellation from N11h.
+    pub fn plane_image(
+        &self,
+        kind: PlaneKind,
+        index: usize,
+        cancel: &CancelFlag,
+    ) -> Result<Option<Image>, SampleError> {
+        if cancel.is_cancelled() {
+            return Err(SampleError::Cancelled);
+        }
+        let Some(geometry) = self.plane_geometry(kind, index) else {
+            return Ok(None);
+        };
+        if self.sampled.is_some() && kind != PlaneKind::Axial {
+            let plane = self.sample_plane(kind, index, cancel)?;
+            let image = plane.into_image().ok_or(SampleError::Geometry)?;
+            return Ok(Some(image));
+        }
+        let pixels = self
+            .plane_pixels(kind, index)
+            .ok_or(SampleError::Geometry)?;
+        let image = Image::new(
+            geometry.columns,
+            geometry.rows,
+            [geometry.row_spacing_mm, geometry.column_spacing_mm],
+            pixels,
+        )
+        .ok_or(SampleError::Geometry)?;
+        Ok(Some(image))
     }
 
     pub fn plane_pixel_voxel(
@@ -709,6 +1311,13 @@ impl MprVolume {
         column: usize,
         row: usize,
     ) -> Option<[usize; 3]> {
+        if let Some(sampled) = &self.sampled {
+            if kind != PlaneKind::Axial {
+                return None;
+            }
+            let frame = sampled.stack.frames.get(index)?;
+            return (column < frame.columns && row < frame.rows).then_some([column, row, index]);
+        }
         let (origin, col_step, row_step, columns, rows) =
             self.geometry.voxel_mapping(kind, index)?;
         if column >= columns || row >= rows {
@@ -742,6 +1351,20 @@ impl MprVolume {
     /// the contiguous slice in original row-major order; the orthogonal planes
     /// are gathered without interpolation or rescale.
     pub fn plane_pixels(&self, kind: PlaneKind, index: usize) -> Option<Vec<f64>> {
+        if let Some(sampled) = &self.sampled {
+            if kind != PlaneKind::Axial {
+                // Reconstructed sections require the coverage mask from
+                // sample_plane/plane_image; returning bare values would lose it.
+                return None;
+            }
+            let frame = sampled.stack.frames.get(index)?;
+            let slice_size = frame.columns.checked_mul(frame.rows)?;
+            let mut pixels = Vec::with_capacity(slice_size);
+            if !self.hu.copy_frame_into(index, &mut pixels) {
+                return None;
+            }
+            return Some(pixels);
+        }
         let geometry = self.geometry.plane_geometry(kind, index)?;
         if kind == PlaneKind::Axial {
             let slice_size = geometry.columns.checked_mul(geometry.rows)?;
@@ -3362,5 +3985,117 @@ mod tests {
             mask: PlaneMask::empty(4).expect("mask"),
         };
         assert!(zero_spacing.into_image().is_none());
+    }
+
+    #[test]
+    fn n11i_sampled_volume_keeps_source_frames_and_masks_interpolated_sections() {
+        let coeff = [0.75_f64, -0.5, 0.125];
+        let base = 17.25_f64;
+        let frames = variable_shifted_frames([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let (stack, store) = stack_with_linear_store(frames, coeff, base);
+        let expected_mean = stack.mean_step_mm;
+        let expected_depths: Vec<f64> = stack.frames.iter().map(|frame| frame.depth_mm).collect();
+        let sampled = SampledGeometry::from_stack(stack.clone()).expect("sampled geometry");
+        assert_eq!(sampled.source_dimensions(), [4, 3, 4]);
+        let volume = MprVolume::from_sampled_store(sampled, store).expect("sampled volume");
+        assert!(volume.is_sampled());
+        assert_eq!(volume.plane_dimension(PlaneKind::Axial), 4);
+
+        let cancel = CancelFlag::new();
+        for z in 0..4 {
+            let plane = volume.plane_geometry(PlaneKind::Axial, z).unwrap();
+            assert_eq!(plane.position, stack.frames[z].position);
+            assert_eq!(plane.orientation, stack.frames[z].orientation);
+            assert_eq!(plane.column_spacing_mm, stack.frames[z].column_spacing_mm());
+            assert_eq!(plane.row_spacing_mm, stack.frames[z].row_spacing_mm());
+            assert!(!plane.interpolated);
+            assert_eq!(plane.index, z);
+            let image = volume
+                .plane_image(PlaneKind::Axial, z, &cancel)
+                .expect("source image")
+                .expect("source plane");
+            assert!(image.coverage().is_none());
+            for row in 0..plane.rows {
+                for column in 0..plane.columns {
+                    let expected = volume.hu_at_index([column, row, z]).unwrap();
+                    assert_eq!(
+                        image.hu_at(column, row).expect("source pixel").to_bits(),
+                        expected.to_bits(),
+                        "source frame {z} pixel {column}/{row}"
+                    );
+                }
+            }
+        }
+
+        for kind in [PlaneKind::Sagittal, PlaneKind::Coronal] {
+            let dimension = volume.plane_dimension(kind);
+            assert!(dimension > 0);
+            for index in [0, dimension / 2] {
+                let plane = volume.plane_geometry(kind, index).unwrap();
+                assert!(plane.interpolated, "{kind:?} must be marked interpolated");
+                assert_eq!(plane.rows, 4);
+                assert!((plane.row_spacing_mm - expected_mean).abs() < 1e-12);
+                let image = volume
+                    .plane_image(kind, index, &cancel)
+                    .expect("sampled image")
+                    .expect("sampled plane");
+                assert_eq!(image.columns(), plane.columns);
+                assert_eq!(image.rows(), plane.rows);
+                assert_eq!(
+                    image.pixel_spacing(),
+                    [plane.row_spacing_mm, plane.column_spacing_mm]
+                );
+                let mut covered = 0usize;
+                let mut uncovered = 0usize;
+                for row in 0..plane.rows {
+                    for column in 0..plane.columns {
+                        let patient = plane.pixel_patient_position(column as f64, row as f64);
+                        let expected = affine_hu(patient, coeff, base);
+                        match image.hu_at(column, row) {
+                            Some(actual) => {
+                                covered += 1;
+                                assert!(
+                                    (actual - expected).abs() <= 1e-7,
+                                    "{kind:?} {index} {column}/{row}: {actual} vs {expected}"
+                                );
+                            }
+                            None => uncovered += 1,
+                        }
+                    }
+                }
+                assert!(covered > 0, "{kind:?} {index} has no covered pixels");
+                if kind == PlaneKind::Sagittal && index == 0 {
+                    assert!(
+                        uncovered > 0,
+                        "shifted edge must be masked instead of zero-filled"
+                    );
+                }
+            }
+            // Row positions follow the physical depth bounds with the mean
+            // step, not a stretched frame index.
+            let edge = volume.plane_geometry(kind, 0).unwrap();
+            let top = edge.pixel_patient_position(0.0, 0.0);
+            let bottom = edge.pixel_patient_position(0.0, (edge.rows - 1) as f64);
+            let top_depth = dot(sub(top, stack.origin), stack.normal);
+            let bottom_depth = dot(sub(bottom, stack.origin), stack.normal);
+            let first = expected_depths[0];
+            let last = expected_depths[expected_depths.len() - 1];
+            assert!((top_depth.min(bottom_depth) - first).abs() < 1e-9);
+            assert!((top_depth.max(bottom_depth) - last).abs() < 1e-9);
+        }
+        // Sampled planes expose their explicit coverage mask.
+        let first = volume
+            .sample_plane(PlaneKind::Sagittal, 0, &cancel)
+            .expect("sampled mask");
+        assert_eq!(
+            first.len(),
+            volume
+                .plane_geometry(PlaneKind::Sagittal, 0)
+                .unwrap()
+                .columns
+                * volume.plane_geometry(PlaneKind::Sagittal, 0).unwrap().rows
+        );
+        assert!(first.mask.invalid_count() > 0);
+        assert!(volume.plane_pixels(PlaneKind::Sagittal, 0).is_none());
     }
 }
