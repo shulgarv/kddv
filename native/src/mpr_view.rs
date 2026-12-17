@@ -959,6 +959,7 @@ mod tests {
             MprProjection::Sagittal,
             MprProjection::Coronal,
             MprProjection::Axial,
+            MprProjection::Sagittal,
             MprProjection::Coronal,
             MprProjection::Axial,
         ] {

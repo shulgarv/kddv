@@ -162,9 +162,6 @@ pub fn plan_volume(
             .columns
             .checked_mul(plane.rows)
             .ok_or(MprLoadError::Overflow)?;
-        if pixels == 0 || pixels > MPR_MAX_PLANE_PIXELS {
-            return Err(MprLoadError::PlaneTooLarge);
-        }
         plane_pixels[slot] = pixels;
     }
     plan_with_plane_pixels(dimensions, plane_pixels, budget_bytes)
@@ -190,9 +187,6 @@ pub fn plan_sampled_volume(
             .columns
             .checked_mul(plane.rows)
             .ok_or(MprLoadError::Overflow)?;
-        if pixels == 0 || pixels > MPR_MAX_PLANE_PIXELS {
-            return Err(MprLoadError::PlaneTooLarge);
-        }
         plane_pixels[slot] = pixels;
     }
     plan_with_plane_pixels(dimensions, plane_pixels, budget_bytes)
@@ -226,6 +220,12 @@ fn plan_with_plane_pixels(
     let temporary_bytes = frame_bytes
         .checked_add(source_buffer)
         .ok_or(MprLoadError::Overflow)?;
+    if plane_pixels
+        .iter()
+        .any(|&pixels| pixels == 0 || pixels > MPR_MAX_PLANE_PIXELS)
+    {
+        return Err(MprLoadError::PlaneTooLarge);
+    }
     let max_plane_pixels = plane_pixels.iter().copied().max().unwrap_or(0);
     let plane_bytes = plane_pixels.iter().try_fold(0usize, |sum, &pixels| {
         plane_storage_bytes(pixels)
@@ -2125,7 +2125,18 @@ mod tests {
                 let zip_plane = zip_volume
                     .sample_plane(kind, dimension / 2, &cancel)
                     .expect("zip sampled plane");
-                assert_eq!(folder_plane, zip_plane, "{name} {kind:?}");
+                assert_eq!(folder_plane.spec, zip_plane.spec, "{name} {kind:?}");
+                assert_eq!(folder_plane.mask, zip_plane.mask, "{name} {kind:?}");
+                assert_eq!(folder_plane.len(), zip_plane.len(), "{name} {kind:?}");
+                for row in 0..plane.rows {
+                    for column in 0..plane.columns {
+                        assert_eq!(
+                            folder_plane.hu_at(column, row).map(f64::to_bits),
+                            zip_plane.hu_at(column, row).map(f64::to_bits),
+                            "{name} {kind:?} {column}/{row}"
+                        );
+                    }
+                }
                 assert!(folder_plane.mask.valid_count() > 0, "{name} {kind:?}");
                 let image = folder_volume
                     .plane_image(kind, dimension / 2, &cancel)
