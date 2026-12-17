@@ -285,18 +285,17 @@ impl Workspace {
         study_instance_uid: &str,
         series_instance_uid: &str,
     ) -> bool {
-        let index = self.catalog.series.iter().position(|series| {
-            series.study_instance_uid == study_instance_uid
-                && series.series_instance_uid == series_instance_uid
-        });
-        match index {
-            Some(index) => self.assign_series(place, index),
-            None => false,
-        }
+        self.place_mut(place)
+            .session_mut()
+            .select_series_key(study_instance_uid, series_instance_uid)
     }
 
     pub fn clear_place(&mut self, place: PlaceId) -> bool {
-        self.place_mut(place).session_mut().clear_assignment()
+        let cleared = self.place_mut(place).session_mut().clear_assignment();
+        if cleared && place == self.active {
+            self.collapse();
+        }
+        cleared
     }
 
     /// Change the visible layout without touching assignments, navigation,
@@ -687,6 +686,31 @@ mod tests {
         assert!(workspace.expanded());
         assert!(workspace.toggle_expanded());
         assert!(!workspace.expanded());
+    }
+
+    #[test]
+    fn clearing_only_the_expanded_target_returns_to_the_grid() {
+        let mut workspace = workspace();
+        assert!(workspace.set_layout(Layout::Pair));
+        assert!(!workspace.assign_series_key(PlaceId::TWO, "other", "series.1"));
+        assert!(!workspace.place(PlaceId::TWO).is_filled());
+        assert!(workspace.assign_series_key(PlaceId::TWO, "study.1", "series.1"));
+        assert_eq!(
+            workspace.place(PlaceId::TWO).session().assigned_series(),
+            Some(0)
+        );
+        assert!(!workspace.active_place().is_filled());
+        assert!(workspace.assign_series(PlaceId::ONE, 1));
+        assert!(workspace.focus_place(PlaceId::TWO));
+        assert!(workspace.expand());
+        assert!(workspace.clear_place(PlaceId::ONE));
+        assert!(workspace.expanded());
+        assert!(workspace.clear_place(PlaceId::TWO));
+        assert!(!workspace.expanded());
+        assert_eq!(workspace.layout(), Layout::Pair);
+        assert_eq!(workspace.active(), PlaceId::TWO);
+        assert!(!workspace.expand());
+        assert!(!workspace.active_place().is_filled());
     }
 
     #[test]

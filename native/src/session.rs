@@ -170,7 +170,7 @@ impl Session {
     }
 
     /// Remove the assignment and any shown/requested identity of this place.
-    pub fn clear_assignment(&mut self) -> bool {
+    pub(crate) fn clear_assignment(&mut self) -> bool {
         if self.requested.is_none() {
             return false;
         }
@@ -214,6 +214,9 @@ impl Session {
         if self.requested != Some(position) {
             if self.requested.map(|current| current.series) != Some(position.series) {
                 self.assignment_revision += 1;
+                // A → B → A may happen before sync. Never reuse the first
+                // request across assignments, even at the same position.
+                self.outstanding = None;
             }
             self.requested = Some(position);
             self.error = None;
@@ -1145,6 +1148,35 @@ mod tests {
         // The shared catalog is still readable and not copied per session.
         assert_eq!(session.catalog().series.len(), 2);
         assert!(Arc::ptr_eq(&session.shared_catalog(), &shared));
+        assert!(session.select_series_key("study.1", "series.1"));
+        assert_eq!(session.assigned_series(), Some(0));
+        assert_eq!(session.assignment_revision(), 1);
+        assert!(session.shown().is_none());
+        assert_eq!(session.sync().unwrap().position, Position::default());
+    }
+
+    #[test]
+    fn returning_to_a_series_before_sync_invalidates_the_first_request() {
+        for late in [Ok(image(2.0)), Err(LoadError::Corrupt)] {
+            let mut session = Session::new(catalog());
+            let first = session.sync().unwrap();
+            let revision = session.assignment_revision();
+            assert!(session.assign_series_index(1));
+            assert!(session.assign_series_index(0));
+            assert_eq!(session.assignment_revision(), revision + 2);
+            assert!(!session.is_loading());
+            assert!(matches!(
+                session.handle_response(response(first.id, late), 8192),
+                ResponseOutcome::Stale
+            ));
+            assert!(session.shown().is_none());
+            assert!(session.error_message().is_none());
+
+            let fresh = session.sync().unwrap();
+            assert_eq!(fresh.position, first.position);
+            assert_ne!(fresh.id, first.id);
+            apply_shown(&mut session, fresh.id);
+        }
     }
 
     #[test]

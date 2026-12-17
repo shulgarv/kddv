@@ -1326,9 +1326,9 @@ impl KddvApp {
             return;
         }
         let model = match &self.state {
-            ViewState::Directory(directory) => SeriesListModel::new(
+            ViewState::Directory(directory) => SeriesListModel::for_assignment(
                 directory.session().catalog(),
-                directory.session().requested_position().series,
+                directory.session().assigned_series(),
             ),
             _ => return,
         };
@@ -1982,10 +1982,12 @@ impl KddvApp {
 
     fn navigate_slice_requested(&mut self, delta: i32) -> i32 {
         if let ViewState::Directory(directory) = &mut self.state {
-            let before = directory.session().requested_position().slice as i64;
-            directory.session_mut().navigate_slice(delta);
-            let after = directory.session().requested_position().slice as i64;
-            (after - before) as i32
+            let session = directory.session_mut();
+            let before = session.requested();
+            session.navigate_slice(delta);
+            before
+                .zip(session.requested())
+                .map_or(0, |(a, b)| (b.slice as i64 - a.slice as i64) as i32)
         } else {
             0
         }
@@ -2006,7 +2008,7 @@ impl KddvApp {
             return None;
         };
         directory.shown.as_ref()?;
-        let requested = directory.session().requested_position();
+        let requested = directory.session().requested()?;
         if let Some(shown) = directory.session().shown() {
             if shown.position.series != requested.series {
                 return None;
@@ -2023,8 +2025,10 @@ impl KddvApp {
         let ViewState::Directory(directory) = &self.state else {
             return false;
         };
-        let slice = directory.session().requested_position().slice;
-        slice == 0 || slice + 1 >= slice_count
+        directory
+            .session()
+            .requested()
+            .is_some_and(|position| position.slice == 0 || position.slice + 1 >= slice_count)
     }
 
     fn apply_slice_drag_move(

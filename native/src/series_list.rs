@@ -116,6 +116,11 @@ impl SeriesListModel {
     /// Build the list for a catalog. Focus starts on `current_series` (the
     /// session's requested series) and falls back to the first row.
     pub fn new(catalog: &Catalog, current_series: usize) -> Self {
+        Self::for_assignment(catalog, Some(current_series))
+    }
+
+    /// Empty places focus the first displayed row, not catalog index zero.
+    pub fn for_assignment(catalog: &Catalog, current_series: Option<usize>) -> Self {
         let mut by_study: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, series) in catalog.series.iter().enumerate() {
             by_study
@@ -182,7 +187,7 @@ impl SeriesListModel {
 
         let focus = rows
             .iter()
-            .position(|row| row.series_index == current_series)
+            .position(|row| Some(row.series_index) == current_series)
             .unwrap_or(0);
         Self {
             groups,

@@ -588,7 +588,7 @@ impl KddvApp {
         };
         if let ViewState::Directory(directory) = &mut self.state {
             if directory.session().generation() == key.generation
-                && directory.session().requested_position().series == key.series
+                && directory.session().assigned_series() == Some(key.series)
                 && directory.session().shown().is_some()
             {
                 directory

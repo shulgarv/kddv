@@ -499,6 +499,23 @@ fn dated_two_study_catalog() -> Catalog {
     ])
 }
 
+#[test]
+fn empty_place_has_no_slice_and_focuses_first_displayed_row() {
+    let mut app = directory_app(1);
+    let ViewState::Directory(directory) = &mut app.state else {
+        panic!("expected directory");
+    };
+    directory.workspace = Workspace::new(app.generation, dated_two_study_catalog());
+    assert_eq!(app.navigate_slice_requested(1), 0);
+    assert!(!app.requested_slice_at_boundary(4));
+    assert_eq!(app.slice_drag_context(), None);
+    assert_eq!(app.current_shown_series_key(), None);
+    app.open_series_list(Duration::ZERO);
+    let dialog = app.series_list_modal.as_ref().unwrap();
+    assert_eq!(dialog.model.focused_key(), Some(key("study.2", "new")));
+    assert_eq!(app.current_shown_series_key(), None);
+}
+
 fn four_by_four_image(value: f64, instance: i64) -> kddv_native::frame::Image {
     kddv_native::frame::Image::new(4, 4, [0.8, 0.6], vec![value; 16])
         .expect("synthetic volume frame")
