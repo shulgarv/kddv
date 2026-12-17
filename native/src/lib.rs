@@ -20,6 +20,7 @@ pub mod picker;
 pub mod pool;
 pub mod scroll;
 pub mod series;
+pub mod series_list;
 pub mod session;
 pub mod settings;
 pub mod slice_geometry;

@@ -443,3 +443,99 @@ fn n11f_budget_failure_message_and_f5_release_panel_volume() {
         "F5 must drop panel and cache Arcs"
     );
 }
+
+#[test]
+fn n13d_series_list_from_mpr_cancels_without_leaving_mpr_and_commits_via_switch_rules() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([5, 4, 4]);
+    let first = synthetic.series(false);
+    let mut second = synthetic.series(false);
+    second.series_instance_uid = "series.2".into();
+    second.series_number = Some(2);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n13d-list", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_series(&ctx, &synthetic, vec![first, second], 0, loader);
+    enter_mpr(&mut app, &ctx);
+    press_tab(&mut app, &ctx, 10);
+    press_tab(&mut app, &ctx, 11);
+    let info_before = app.current_info_prefix();
+    let requested_before = requested_position(&app);
+    let camera_before = app.camera;
+
+    app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], ms(20), &ctx);
+    assert!(app.mpr.is_some());
+    assert!(app.series_list_modal.is_some());
+    let dialog = app.series_list_modal.as_ref().expect("series list");
+    assert_eq!(
+        dialog.model.focused_key(),
+        Some(kddv_native::series_list::SeriesKey {
+            study_instance_uid: "study".into(),
+            series_instance_uid: "series".into(),
+        })
+    );
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(21),
+        &ctx,
+    );
+    assert!(app.series_list_modal.is_none());
+    assert!(app.mpr.is_some());
+    assert_eq!(requested_position(&app), requested_before);
+    assert_eq!(app.current_info_prefix(), info_before);
+    assert_eq!(app.camera, camera_before);
+
+    app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], ms(22), &ctx);
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(23), &ctx);
+    assert!(app.mpr.is_some());
+    assert_eq!(requested_position(&app), requested_before);
+    let target = app
+        .series_list_modal
+        .as_ref()
+        .and_then(|dialog| dialog.model.focused_key())
+        .expect("focused target");
+    assert_eq!(target.study_instance_uid, "study");
+    assert_eq!(target.series_instance_uid, "series.2");
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(24),
+        &ctx,
+    );
+    assert!(app.series_list_modal.is_none());
+    assert!(app.mpr.is_none());
+    assert_eq!(requested_position(&app).series, 1);
+    assert_eq!(requested_position(&app).slice, 0);
+    // Until the new series decodes, the restored old-series frame and label
+    // remain paired; no stale label is replaced ahead of pixels.
+    assert!(app
+        .current_info_prefix()
+        .as_deref()
+        .is_some_and(|info| info.starts_with("Серия 1/2")));
+    let outstanding = current_outstanding(&app).expect("series 2 request");
+    let stale_id = outstanding.saturating_sub(1).max(1);
+    app.finish_decode(
+        &ctx,
+        ms(25),
+        DecodeResponse {
+            generation: app.generation,
+            id: stale_id,
+            result: Ok(synthetic.image(0, 4)),
+        },
+    );
+    assert!(app
+        .current_info_prefix()
+        .as_deref()
+        .is_some_and(|info| info.starts_with("Серия 1/2")));
+    app.finish_decode(
+        &ctx,
+        ms(26),
+        DecodeResponse {
+            generation: app.generation,
+            id: outstanding,
+            result: Ok(synthetic.image_with_instance(0, Some(1))),
+        },
+    );
+    assert!(app
+        .current_info_prefix()
+        .as_deref()
+        .is_some_and(|info| info.starts_with("Серия 2/2")));
+}

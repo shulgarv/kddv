@@ -115,6 +115,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         viewer_settings: ViewerSettings::default(),
         cursor_auto_hide: CursorAutoHide::default(),
         help_modal: None,
+        series_list_modal: None,
         settings_modal: None,
         settings_path: None,
         windows_modal: None,

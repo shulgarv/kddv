@@ -232,14 +232,11 @@ impl Session {
         self.error = None;
     }
 
-    /// Switch to the next/previous series starting at its first slice.
-    pub fn navigate_series(&mut self, delta: i32) -> bool {
-        if delta == 0 || self.catalog.series.is_empty() {
+    fn select_series_index(&mut self, next: usize) -> bool {
+        if self.catalog.series.is_empty() || next >= self.catalog.series.len() {
             return false;
         }
-        let count = self.catalog.series.len();
         let current = self.requested.series;
-        let next = (current as i64 + i64::from(delta)).clamp(0, (count - 1) as i64) as usize;
         if next == current {
             return false;
         }
@@ -252,6 +249,34 @@ impl Session {
         }
         self.set_requested(position);
         true
+    }
+
+    /// Switch to the next/previous series starting at its first slice.
+    pub fn navigate_series(&mut self, delta: i32) -> bool {
+        if delta == 0 || self.catalog.series.is_empty() {
+            return false;
+        }
+        let count = self.catalog.series.len();
+        let current = self.requested.series;
+        let next = (current as i64 + i64::from(delta)).clamp(0, (count - 1) as i64) as usize;
+        self.select_series_index(next)
+    }
+
+    /// Switch to a series identified by stable study/series UIDs, as used by
+    /// the temporary series list. Unknown keys do not move the session.
+    pub fn select_series_key(
+        &mut self,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> bool {
+        let index = self.catalog.series.iter().position(|series| {
+            series.study_instance_uid == study_instance_uid
+                && series.series_instance_uid == series_instance_uid
+        });
+        match index {
+            Some(index) => self.select_series_index(index),
+            None => false,
+        }
     }
 
     /// Return a decode request if the requested target is neither shown nor
@@ -569,6 +594,45 @@ mod tests {
         // Series boundaries do not move.
         assert!(!session.navigate_series(-1));
         assert!(session.sync().is_none());
+    }
+
+    #[test]
+    fn stable_series_key_selects_first_slice_and_unknown_key_does_not_move() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+        assert!(session.navigate_slice(1));
+        let second = session.sync().unwrap();
+        apply_shown(&mut session, second.id);
+
+        assert!(!session.select_series_key("study.1", "missing"));
+        assert!(!session.select_series_key("study.2", "series.2"));
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 0,
+                slice: 1,
+            }
+        );
+
+        assert!(session.select_series_key("study.1", "series.2"));
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 1,
+                slice: 0,
+            }
+        );
+        // Selecting the already requested series keeps its current slice.
+        assert!(session.navigate_slice(1));
+        assert!(!session.select_series_key("study.1", "series.2"));
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 1,
+                slice: 1,
+            }
+        );
     }
 
     #[test]

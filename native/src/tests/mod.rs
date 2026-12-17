@@ -10,4 +10,5 @@ mod input;
 mod loading;
 mod measurements;
 mod mpr;
+mod series_list;
 mod windows;

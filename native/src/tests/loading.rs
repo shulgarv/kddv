@@ -754,11 +754,20 @@ fn batch_catalog_partial_failure_notice_and_multi_series_navigation() {
         _ => panic!("batch catalog must keep usable series in directory view"),
     }
     assert!(app.mpr.is_none(), "batch open must not start MPR");
+    assert!(
+        app.series_list_modal.is_some(),
+        "multiple studies offer the temporary series list right after indexing"
+    );
     assert_eq!(
         source_failure_notice(1, 4).as_deref(),
         Some("Не удалось открыть источников: 1 из 4")
     );
     assert_eq!(source_failure_notice(0, 4), None);
+    // Cancel the automatic choice before exercising the normal viewer keys.
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+    let early = app.process_early_input(&esc, ms(0), &ctx);
+    assert!(early.blocking);
+    assert!(app.series_list_modal.is_none());
 
     let shift_period = [key_event(
         egui::Key::Period,

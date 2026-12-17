@@ -135,6 +135,30 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
+        action: "Открыть временный список серий",
+        keys: "S / кнопка «Серии»",
+        keywords: "серия серии список список серий временный каталог выбрать переключить s кнопка серии мышь",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Список серий: переместить фокус без смены кадров",
+        keys: "J / Вниз, K / Вверх",
+        keywords: "серия серии список список серий фокус выбор j k стрелки вниз вверх прокрутка",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Список серий: открыть серию с фокусом",
+        keys: "Enter / клик",
+        keywords: "серия серии список список серий открыть выбрать enter клик мышь",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Список серий: закрыть без изменений",
+        keys: "Esc / Отмена",
+        keywords: "серия серии список список серий отмена закрыть esc кнопка",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
         action: "Проекция MPR: исходная, сагиттальная, корональная (Tab)",
         keys: "Tab",
         keywords: "mpr кт объём проекция аксиальная сагиттальная корональная срез tab переключить вид",
@@ -619,6 +643,22 @@ mod tests {
         assert!(actions("F5")
             .iter()
             .any(|action| action.contains("Вернуться к выбору")));
+        for query in ["список серий", "временный список", "S", "Серии"]
+        {
+            assert!(!filter(query).is_empty(), "{query:?}");
+        }
+        assert!(actions("список серий")
+            .iter()
+            .any(|action| action.contains("Открыть временный список серий")));
+        assert!(actions("временный список")
+            .iter()
+            .any(|action| action.contains("переместить фокус без смены кадров")));
+        assert!(actions("Список серий")
+            .iter()
+            .any(|action| action.contains("открыть серию с фокусом")));
+        assert!(actions("Esc")
+            .iter()
+            .any(|action| action.contains("закрыть без изменений")));
         for query in ["Shift+D", "линейка", "отрезок", "мм"] {
             assert!(
                 actions(query)

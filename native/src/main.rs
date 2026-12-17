@@ -22,6 +22,7 @@ use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
+use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel};
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 
@@ -30,6 +31,9 @@ use measure_ui::*;
 
 mod mpr_ui;
 use mpr_ui::*;
+
+mod series_list_ui;
+use series_list_ui::*;
 
 mod settings_ui;
 use settings_ui::*;
@@ -411,6 +415,7 @@ enum UiAction {
     PickerActivate(usize),
     PickerToggleMark(usize),
     PickerBack,
+    OpenSeriesList,
 }
 
 fn parse_window_width(text: &str) -> Option<u32> {
@@ -652,6 +657,7 @@ struct KddvApp {
     viewer_settings: ViewerSettings,
     cursor_auto_hide: CursorAutoHide,
     help_modal: Option<HelpDialog>,
+    series_list_modal: Option<SeriesListDialog>,
     settings_modal: Option<ScrollSettingsDialog>,
     settings_path: Option<PathBuf>,
     windows_modal: Option<WindowsDialog>,
@@ -733,6 +739,7 @@ impl KddvApp {
             viewer_settings,
             cursor_auto_hide: CursorAutoHide::default(),
             help_modal: None,
+            series_list_modal: None,
             settings_modal: None,
             settings_path,
             windows_modal: None,
@@ -1268,6 +1275,102 @@ impl KddvApp {
         }
     }
 
+    fn can_open_series_list(&self) -> bool {
+        matches!(self.state, ViewState::Directory(_))
+    }
+
+    /// Stop held/pointer input for the list without dropping an open
+    /// measurement tool; cancelling the list restores the previous view.
+    fn stop_gestures_for_series_list(&mut self, now: Duration) {
+        let was_slice = self.gestures.is_slice_active();
+        let active_tool = self.active_tool.take();
+        let tool_kind = active_tool.as_ref().map(|tool| tool.kind);
+        self.reset_gestures();
+        if let Some(kind) = tool_kind {
+            self.gestures.set_tool_mode(true);
+            self.gestures
+                .set_tool_slice_keys(kind == ToolKind::CrossRuler);
+        }
+        self.active_tool = active_tool;
+        if was_slice {
+            self.scroll_trace.end_hold(now, true);
+        }
+    }
+
+    fn open_series_list(&mut self, now: Duration) {
+        if self.help_modal.is_some()
+            || self.settings_modal.is_some()
+            || self.windows_modal.is_some()
+            || self.series_list_modal.is_some()
+        {
+            return;
+        }
+        let model = match &self.state {
+            ViewState::Directory(directory) => SeriesListModel::new(
+                directory.session.catalog(),
+                directory.session.requested_position().series,
+            ),
+            _ => return,
+        };
+        if model.is_empty() {
+            return;
+        }
+        self.stop_gestures_for_series_list(now);
+        self.series_list_modal = Some(SeriesListDialog::new(model));
+    }
+
+    fn current_shown_series_key(&self) -> Option<SeriesKey> {
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        let series_index = if let Some(mpr) = &self.mpr {
+            mpr.view.key.series
+        } else {
+            directory.session.shown()?.position.series
+        };
+        let series = directory.session.catalog().series.get(series_index)?;
+        Some(SeriesKey::new(series))
+    }
+
+    /// Leave MPR through the existing series-switch rules after the requested
+    /// series actually changed.
+    fn apply_series_switch(&mut self, now: Duration) {
+        if self.mpr.is_some() {
+            let _ = self.restore_2d_from_mpr();
+        }
+        self.reset_mpr();
+        let was_slice = self.gestures.is_slice_active();
+        self.reset_gestures();
+        if was_slice {
+            self.scroll_trace.end_hold(now, false);
+        }
+    }
+
+    fn commit_series_list(&mut self, key: &SeriesKey, now: Duration) {
+        self.series_list_modal = None;
+        let changed = match &mut self.state {
+            ViewState::Directory(directory) => directory
+                .session
+                .select_series_key(&key.study_instance_uid, &key.series_instance_uid),
+            _ => false,
+        };
+        if !changed {
+            return;
+        }
+        self.apply_series_switch(now);
+        if matches!(self.state, ViewState::Directory(_)) {
+            self.sync_directory_now(now, None);
+        }
+    }
+
+    fn apply_series_list_action(&mut self, action: SeriesListModalAction, now: Duration) {
+        match action {
+            SeriesListModalAction::None => {}
+            SeriesListModalAction::Cancel => self.series_list_modal = None,
+            SeriesListModalAction::Commit(key) => self.commit_series_list(&key, now),
+        }
+    }
+
     fn try_apply_scroll_settings(&mut self, now: Duration) -> bool {
         let parsed = match self.settings_modal.as_mut() {
             Some(dialog) => dialog.parsed(),
@@ -1360,6 +1463,45 @@ impl KddvApp {
         let enter = key_pressed_once(events, egui::Key::Enter);
         if let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) {
             self.last_pointer_pos = Some([f64::from(pos.x), f64::from(pos.y)]);
+        }
+
+        if self.series_list_modal.is_some() {
+            if escape {
+                self.series_list_modal = None;
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
+            for input in series_list_inputs_from_events(events) {
+                if self.series_list_modal.is_none() {
+                    break;
+                }
+                match input {
+                    SeriesListInput::Move(delta) => {
+                        if let Some(dialog) = self.series_list_modal.as_mut() {
+                            dialog.move_focus(delta);
+                        }
+                    }
+                    SeriesListInput::Commit => {
+                        let key = self
+                            .series_list_modal
+                            .as_ref()
+                            .and_then(SeriesListDialog::focused_key);
+                        if let Some(key) = key {
+                            self.commit_series_list(&key, now);
+                        }
+                    }
+                }
+            }
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
         }
 
         if self.help_modal.is_some() {
@@ -1485,6 +1627,16 @@ impl KddvApp {
             if f5 {
                 self.return_to_picker(ctx);
             } else {
+                if unmodified_key_pressed_once(events, egui::Key::S) && self.can_open_series_list()
+                {
+                    self.open_series_list(now);
+                    return EarlyInput {
+                        blocking: true,
+                        close_window: false,
+                        apply_settings: false,
+                        apply_windows: false,
+                    };
+                }
                 if let Some(slot) = window_slot_from_events(events) {
                     // W/C slot changes re-render shown frames, so finish any
                     // deferred MPR target first.
@@ -1543,6 +1695,7 @@ impl KddvApp {
 
     fn return_to_picker(&mut self, ctx: &egui::Context) {
         let now = self.animation_clock.elapsed();
+        self.series_list_modal = None;
         self.reset_mpr();
         self.reset_scroll_abort(now);
         self.measurements.clear();
@@ -1566,6 +1719,7 @@ impl KddvApp {
 
     fn begin_study_open(&mut self) -> u64 {
         let now = self.animation_clock.elapsed();
+        self.series_list_modal = None;
         self.reset_mpr();
         self.reset_scroll_abort(now);
         self.measurements.clear();
@@ -1719,6 +1873,10 @@ impl KddvApp {
                         self.request_picker_directory(path);
                     }
                 }
+            }
+            UiAction::OpenSeriesList => {
+                let now = self.animation_clock.elapsed();
+                self.open_series_list(now);
             }
         }
     }
@@ -2171,15 +2329,7 @@ impl KddvApp {
                     if self.navigate_series_requested(delta) {
                         changed = true;
                         owner = None;
-                        if self.mpr.is_some() {
-                            let _ = self.restore_2d_from_mpr();
-                        }
-                        self.reset_mpr();
-                        let was_slice = self.gestures.is_slice_active();
-                        self.reset_gestures();
-                        if was_slice {
-                            self.scroll_trace.end_hold(now, false);
-                        }
+                        self.apply_series_switch(now);
                     }
                 }
                 ViewerEvent::WheelSlice(delta) => {
@@ -2838,6 +2988,7 @@ impl KddvApp {
         let max_side = ctx.input(|input| input.max_texture_side);
         // A new study starts with the active slot's preset, never with a
         // manual window left from the previous study.
+        self.series_list_modal = None;
         self.reset_mpr();
         self.measurements.clear();
         self.active_tool = None;
@@ -2886,6 +3037,7 @@ impl KddvApp {
                 let skipped = catalog.skipped;
                 let sources_total = catalog.sources_total;
                 let sources_failed = catalog.sources_failed;
+                let multiple_studies = study_count(&catalog) > 1;
                 if catalog.is_empty() {
                     self.state = ViewState::Error {
                         message: NO_SERIES_MESSAGE,
@@ -2906,6 +3058,9 @@ impl KddvApp {
                         });
                         let now = self.animation_clock.elapsed();
                         self.sync_directory_now(now, None);
+                        if multiple_studies {
+                            self.open_series_list(now);
+                        }
                     } else {
                         self.state = ViewState::Error {
                             message: LoadError::Io.message(),
@@ -4587,11 +4742,17 @@ impl eframe::App for KddvApp {
                     }
                 }
                 ViewState::Directory(directory) => {
-                    if let Some(notice) =
-                        source_failure_notice(directory.sources_failed, directory.sources_total)
-                    {
-                        ui.label(egui::RichText::new(notice).color(SETTINGS_ERROR_COLOR));
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Серии (S)").clicked() {
+                            ui_actions.push(UiAction::OpenSeriesList);
+                        }
+                        if let Some(notice) =
+                            source_failure_notice(directory.sources_failed, directory.sources_total)
+                        {
+                            ui.label(egui::RichText::new(notice).color(SETTINGS_ERROR_COLOR));
+                        }
+                    });
+                    ui.add_space(4.0);
                     if let Some(mpr) = mpr_ref {
                         if mpr.layout.is_triptych() {
                             if self.show_info {
@@ -4707,6 +4868,13 @@ impl eframe::App for KddvApp {
                 self.apply_ui_action(action, &ctx);
             }
         }
+        let series_list_shown_key = self.current_shown_series_key();
+        let mut series_list_action = SeriesListModalAction::None;
+        if let Some(dialog) = self.series_list_modal.as_mut() {
+            series_list_action =
+                draw_series_list_modal(&ctx, dialog, series_list_shown_key.as_ref());
+        }
+        self.apply_series_list_action(series_list_action, now);
         let mut apply_after_draw = early.apply_settings;
         if let Some(dialog) = self.settings_modal.as_mut() {
             match draw_scroll_settings_modal(&ctx, dialog) {
