@@ -3336,6 +3336,7 @@ fn n11i_ui_sampled_shifted_variable_series_tab_m_mask_im_and_restore() {
     app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(5), &ctx);
     assert!(app.mpr.as_ref().unwrap().layout.is_triptych());
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    let expected_depth_step = (depths[3] - depths[0]) / (depths.len() - 1) as f64;
     for projection in MprProjection::ALL {
         let pane = app
             .mpr
@@ -3343,14 +3344,16 @@ fn n11i_ui_sampled_shifted_variable_series_tab_m_mask_im_and_restore() {
             .unwrap()
             .pane_for(projection)
             .unwrap_or_else(|| panic!("missing {projection:?} pane"));
-        assert_eq!(
-            pane.frame.image().pixel_spacing(),
-            [1.0, 1.0],
-            "{projection:?}"
-        );
+        let spacing = pane.frame.image().pixel_spacing();
         if projection == MprProjection::Axial {
+            assert_eq!(spacing, [1.0, 1.0], "{projection:?}");
             assert!(pane.frame.image().coverage().is_none());
         } else {
+            assert!(
+                (spacing[0] - expected_depth_step).abs() < 1e-12,
+                "{projection:?}: {spacing:?}"
+            );
+            assert_eq!(spacing[1], 1.0, "{projection:?}");
             assert!(pane.frame.image().coverage().is_some(), "{projection:?}");
         }
     }
