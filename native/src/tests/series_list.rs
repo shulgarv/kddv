@@ -2,8 +2,10 @@
 
 use super::common::*;
 use crate::*;
+use kddv_native::mpr_load::MprLoader;
 use kddv_native::series::{Catalog, FrameRef, Series, SliceThickness, StudyDate};
 use kddv_native::series_list::SeriesKey;
+use std::sync::Arc;
 
 fn frame_ref(study: &str, uid: &str, index: usize) -> FrameRef {
     FrameRef::file(
@@ -451,4 +453,435 @@ fn series_list_input_parser_only_accepts_unmodified_navigation_keys() {
         series_list_inputs_from_events(&[press(egui::Key::K, Some(egui::Key::J))]),
         vec![SeriesListInput::Move(1)]
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcceptanceRoute {
+    Keyboard,
+    Mouse,
+}
+
+fn two_date_series(study: &str, uid: &str, date: &str, description: &str) -> Series {
+    let frames = (0..4)
+        .map(|z| {
+            let name = format!("{study}-{uid}-{z}.dcm");
+            FrameRef {
+                path: PathBuf::from(&name),
+                source: kddv_native::source::FrameSource::File(PathBuf::from(&name)),
+                sop_instance_uid: format!("sop.{study}.{uid}.{z}"),
+                instance_number: Some(z as i64 + 1),
+                projection_mm: z as f64 * 1.25,
+                position: [0.0, 0.0, z as f64 * 1.25],
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                pixel_spacing: [0.8, 0.6],
+                rows: 4,
+                columns: 4,
+            }
+        })
+        .collect();
+    let mut series = Series {
+        study_instance_uid: study.to_string(),
+        series_instance_uid: uid.to_string(),
+        series_number: Some(1),
+        frames,
+        ..Series::default()
+    };
+    series.study_date = StudyDate::Date(date.to_string());
+    series.series_description = Some(description.to_string());
+    series.slice_thickness = SliceThickness::Uniform(1.25);
+    series
+}
+
+fn dated_two_study_catalog() -> Catalog {
+    catalog(vec![
+        two_date_series("study.1", "old", "20240115", "Older date"),
+        two_date_series("study.2", "new", "20240220", "Newer date"),
+    ])
+}
+
+fn four_by_four_image(value: f64, instance: i64) -> kddv_native::frame::Image {
+    kddv_native::frame::Image::new(4, 4, [0.8, 0.6], vec![value; 16])
+        .expect("synthetic volume frame")
+        .with_instance_number(Some(instance))
+}
+
+fn two_date_mpr_loader() -> MprLoader {
+    let reader: kddv_native::mpr_load::FrameReader = Arc::new(|frame, _cancel| {
+        let base = if frame.sop_instance_uid.contains("study.1") {
+            100.0
+        } else {
+            1000.0
+        };
+        let z = frame.projection_mm / 1.25;
+        kddv_native::frame::Image::new(
+            4,
+            4,
+            [0.8, 0.6],
+            (0..16)
+                .map(|index| base + z * 100.0 + index as f64 * 0.01)
+                .collect(),
+        )
+        .map(|image| image.with_instance_number(frame.instance_number))
+        .ok_or(LoadError::Corrupt)
+    });
+    MprLoader::spawn_with_reader("kddv-test-n13f-mpr", || {}, reader).expect("spawn mpr loader")
+}
+
+fn wait_for_n13f_mpr(app: &mut KddvApp, ctx: &egui::Context) -> bool {
+    for step in 0..600 {
+        app.poll_mpr(ctx, ms(1000 + step));
+        if app.mpr.is_some() || app.mpr_pending.is_none() {
+            return app.mpr.is_some();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    false
+}
+
+#[test]
+fn n13f_keyboard_and_mouse_two_date_flow_keeps_isolation_and_cancels() {
+    for (route_index, route) in [AcceptanceRoute::Keyboard, AcceptanceRoute::Mouse]
+        .into_iter()
+        .enumerate()
+    {
+        let ctx = egui::Context::default();
+        let dir = TestDir::new(if route == AcceptanceRoute::Keyboard {
+            "n13f-keyboard"
+        } else {
+            "n13f-mouse"
+        });
+        let first = dir.path().join("first");
+        let second = dir.path().join("second.zip");
+        let entries = vec![
+            kddv_native::picker::Entry {
+                name: "first".into(),
+                path: first.clone(),
+                kind: kddv_native::picker::EntryKind::Directory,
+            },
+            kddv_native::picker::Entry {
+                name: "second.zip".into(),
+                path: second.clone(),
+                kind: kddv_native::picker::EntryKind::File,
+            },
+        ];
+        let mut app = directory_app(1);
+        app.state = ViewState::Picker;
+        app.picker = PickerModel::new(dir.path().clone());
+        let list_id = app.picker.request(dir.path().clone());
+        assert!(app.picker.apply_result(list_id, Ok(entries)));
+        app.open_pool = OpenPool::spawn(|| {});
+        app.decode_worker = DecodeWorker::spawn(ctx.clone());
+        app.mpr_loader = Some(two_date_mpr_loader());
+        let base = route_index as u64 * 100;
+        let at = |step: u64| ms(base + step);
+
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(
+                    &[press(egui::Key::Space, Some(egui::Key::Space))],
+                    at(0),
+                    &ctx,
+                );
+                app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], at(1), &ctx);
+                app.process_early_input(
+                    &[press(egui::Key::Space, Some(egui::Key::Space))],
+                    at(2),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
+                app.apply_ui_action(UiAction::PickerToggleMark(1), &ctx);
+            }
+        }
+        assert_eq!(
+            app.picker.marked_paths(),
+            vec![first.clone(), second.clone()]
+        );
+        let generation_before = app.generation;
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(
+                    &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+                    at(3),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::PickerInput(PickerInput::Activate), &ctx);
+            }
+        }
+        assert!(matches!(app.state, ViewState::Loading));
+        assert_eq!(app.generation, generation_before + 1);
+        assert!(!app.picker.has_marks());
+
+        // F5 during loading cancels the marked set and leaves no hidden marks.
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], at(4), &ctx);
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::ResetToPicker, &ctx);
+            }
+        }
+        assert!(matches!(app.state, ViewState::Picker));
+        assert_eq!(app.generation, generation_before + 2);
+        assert!(!app.picker.has_marks());
+
+        // Open a different marked set after cancellation.
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], at(5), &ctx);
+                app.process_early_input(
+                    &[press(egui::Key::Space, Some(egui::Key::Space))],
+                    at(6),
+                    &ctx,
+                );
+                assert_eq!(app.picker.marked_paths(), vec![first.clone()]);
+                app.process_early_input(
+                    &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+                    at(7),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
+                assert_eq!(app.picker.marked_paths(), vec![first.clone()]);
+                app.apply_ui_action(UiAction::PickerInput(PickerInput::Activate), &ctx);
+            }
+        }
+        assert!(matches!(app.state, ViewState::Loading));
+        assert_eq!(app.generation, generation_before + 3);
+        assert!(!app.picker.has_marks());
+
+        app.apply_loaded_target(&ctx, LoadedTarget::Directory(Ok(dated_two_study_catalog())));
+        assert!(app.series_list_modal.is_some(), "two studies open the list");
+        let groups = app
+            .series_list_modal
+            .as_ref()
+            .unwrap()
+            .model
+            .groups()
+            .iter()
+            .map(|group| group.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(groups, vec!["2024-02-20", "2024-01-15"]);
+        assert_eq!(
+            app.series_list_modal.as_ref().unwrap().model.focused_key(),
+            Some(key("study.1", "old"))
+        );
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(
+                    &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+                    at(8),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_series_list_action(SeriesListModalAction::Cancel, at(8));
+            }
+        }
+        assert!(app.series_list_modal.is_none());
+        complete_pending_directory_frame_with(&mut app, &ctx, at(9), four_by_four_image(100.0, 1));
+        let a_key = app.current_frame_key().expect("older date frame");
+        let line_a = LineMeasurement::new([0.0, 0.0], [1.0, 0.0]).expect("line A");
+        assert!(app.measurements.push(a_key, Measurement::Line(line_a)));
+
+        // Find the series of the second (newer) date in the list.
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], at(10), &ctx);
+                assert!(app.series_list_modal.is_some());
+                app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], at(11), &ctx);
+                assert_eq!(
+                    app.series_list_modal.as_ref().unwrap().model.focused_key(),
+                    Some(key("study.2", "new"))
+                );
+                app.process_early_input(
+                    &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+                    at(12),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::OpenSeriesList, &ctx);
+                assert!(app.series_list_modal.is_some());
+                app.apply_series_list_action(
+                    SeriesListModalAction::Commit(key("study.2", "new")),
+                    at(11),
+                );
+            }
+        }
+        assert!(app.series_list_modal.is_none());
+        assert_eq!(requested_position(&app).series, 1);
+        assert_eq!(requested_position(&app).slice, 0);
+        complete_pending_directory_frame_with(
+            &mut app,
+            &ctx,
+            at(13),
+            four_by_four_image(1000.0, 1),
+        );
+        let b_key = app.current_frame_key().expect("newer date frame");
+        assert_ne!(a_key, b_key);
+        assert_eq!(app.measurements.get(a_key).len(), 1);
+        assert!(app.measurements.get(b_key).is_empty());
+        let overlay = app.prepare_tool_overlay();
+        assert!(
+            overlay.fixed.is_empty(),
+            "older measurement must not appear on newer frame"
+        );
+        let line_b = LineMeasurement::new([0.0, 0.0], [3.0, 0.0]).expect("line B");
+        assert!(app.measurements.push(b_key, Measurement::Line(line_b)));
+
+        // Return to the first date.
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], at(14), &ctx);
+                app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], at(15), &ctx);
+                assert_eq!(
+                    app.series_list_modal.as_ref().unwrap().model.focused_key(),
+                    Some(key("study.1", "old"))
+                );
+                app.process_early_input(
+                    &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+                    at(16),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::OpenSeriesList, &ctx);
+                app.apply_series_list_action(
+                    SeriesListModalAction::Commit(key("study.1", "old")),
+                    at(15),
+                );
+            }
+        }
+        assert_eq!(requested_position(&app).series, 0);
+        complete_pending_directory_frame_with(&mut app, &ctx, at(17), four_by_four_image(100.0, 1));
+        assert_eq!(app.current_frame_key(), Some(a_key));
+        let overlay_a = app.prepare_tool_overlay();
+        assert_eq!(overlay_a.fixed.len(), 1);
+        match &overlay_a.fixed[0].measurement {
+            Measurement::Line(line) => assert_eq!(line.b[0], 1.0),
+            _ => panic!("older frame must show its own line"),
+        }
+
+        // Cancelling a focused change restores the exact previous view.
+        let camera_before = app.camera;
+        let info_before = app.current_info_prefix();
+        let position_before = requested_position(&app);
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], at(18), &ctx);
+                app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], at(19), &ctx);
+                assert_eq!(
+                    app.series_list_modal.as_ref().unwrap().model.focused_key(),
+                    Some(key("study.2", "new"))
+                );
+                app.process_early_input(
+                    &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+                    at(20),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::OpenSeriesList, &ctx);
+                if let Some(dialog) = app.series_list_modal.as_mut() {
+                    assert!(dialog.model.focus_key(&key("study.2", "new")));
+                }
+                app.apply_series_list_action(SeriesListModalAction::Cancel, at(20));
+            }
+        }
+        assert!(app.series_list_modal.is_none());
+        assert_eq!(requested_position(&app), position_before);
+        assert_eq!(app.current_info_prefix(), info_before);
+        assert_eq!(app.camera, camera_before);
+        assert!(app.mpr.is_none());
+
+        if route == AcceptanceRoute::Keyboard {
+            app.process_early_input(&[press(egui::Key::F1, Some(egui::Key::F1))], at(21), &ctx);
+            assert!(app.help_modal.is_some());
+            app.process_early_input(
+                &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+                at(22),
+                &ctx,
+            );
+            assert!(app.help_modal.is_none());
+            assert_eq!(requested_position(&app), position_before);
+        }
+
+        // Open MPR and switch series through the same list rules.
+        app.process_early_input(&[press(egui::Key::Tab, Some(egui::Key::Tab))], at(23), &ctx);
+        assert!(wait_for_n13f_mpr(&mut app, &ctx), "MPR should become ready");
+        assert!(app.mpr.is_some());
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], at(24), &ctx);
+                assert!(app.series_list_modal.is_some());
+                app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], at(25), &ctx);
+                app.process_early_input(
+                    &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+                    at(26),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::OpenSeriesList, &ctx);
+                assert!(app.series_list_modal.is_some());
+                app.apply_series_list_action(
+                    SeriesListModalAction::Commit(key("study.2", "new")),
+                    at(25),
+                );
+            }
+        }
+        assert!(app.series_list_modal.is_none());
+        assert!(
+            app.mpr.is_none(),
+            "series switch leaves MPR by existing rules"
+        );
+        assert_eq!(requested_position(&app).series, 1);
+        complete_pending_directory_frame_with(
+            &mut app,
+            &ctx,
+            at(27),
+            four_by_four_image(1000.0, 1),
+        );
+        assert_eq!(app.current_frame_key(), Some(b_key));
+        let overlay_b = app.prepare_tool_overlay();
+        assert_eq!(overlay_b.fixed.len(), 1);
+        match &overlay_b.fixed[0].measurement {
+            Measurement::Line(line) => assert_eq!(line.b[0], 3.0),
+            _ => panic!("newer frame must keep its own line"),
+        }
+
+        // Single open without marks and F5 keep the ordinary path intact.
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], at(28), &ctx);
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::ResetToPicker, &ctx);
+            }
+        }
+        assert!(matches!(app.state, ViewState::Picker));
+        assert!(!app.picker.has_marks());
+        assert!(app.mpr.is_none());
+        let generation_single = app.generation;
+        match route {
+            AcceptanceRoute::Keyboard => {
+                app.process_early_input(
+                    &[press(egui::Key::Num2, Some(egui::Key::Num2))],
+                    at(29),
+                    &ctx,
+                );
+            }
+            AcceptanceRoute::Mouse => {
+                app.apply_ui_action(UiAction::PickerInput(PickerInput::OpenFolder), &ctx);
+            }
+        }
+        assert!(matches!(app.state, ViewState::Loading));
+        assert_eq!(app.generation, generation_single + 1);
+        assert!(!app.picker.has_marks());
+    }
 }

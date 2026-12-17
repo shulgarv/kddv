@@ -1998,6 +1998,114 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "needs synthetic fixtures: set KDDV_N07_FIXTURES to the fixture root"]
+    fn external_synthetic_two_dates_match_folder_zip_and_source_set() {
+        use crate::series_list::SeriesKey;
+        use crate::thumbnail::{
+            decode_thumbnail_job, middle_frame_index, thumbnail_window, ThumbnailJob,
+        };
+        use std::collections::BTreeSet;
+
+        let root = std::env::var_os("KDDV_N07_FIXTURES").expect("KDDV_N07_FIXTURES is not set");
+        let root = PathBuf::from(root);
+        let folder_path = root.join("two-dates");
+        let zip_path = root.join("two-dates.zip");
+        let folder = series::index_directory(&folder_path).unwrap();
+        let archive = index_archive(&zip_path).unwrap();
+        let cancel = CancelFlag::new();
+        let set_paths = [folder_path, zip_path];
+        let set = match open_sources(&set_paths, &cancel) {
+            OpenResult::Ready(LoadedTarget::Directory(Ok(catalog))) => catalog,
+            other => panic!("unexpected two-source result: {other:?}"),
+        };
+        assert_eq!(set.sources_total, 2);
+        assert_eq!(set.sources_failed, 0);
+        let expected: [(&str, usize, &str, &[f64]); 2] = [
+            ("20240115", 2, "Synthetic older study", &[186.0, 196.0]),
+            (
+                "20240220",
+                3,
+                "Synthetic newer study",
+                &[1186.0, 1196.0, 1206.0],
+            ),
+        ];
+        assert_eq!(folder.series.len(), expected.len());
+        assert_eq!(archive.series.len(), expected.len());
+        assert_eq!(set.series.len(), expected.len());
+        assert_eq!(archive.skipped, 0);
+        assert_eq!(folder.skipped, 0);
+        assert_eq!(
+            set.skipped,
+            folder.frame_count(),
+            "overlap must be deduplicated"
+        );
+        for catalog in [&folder, &archive, &set] {
+            assert_eq!(catalog.frame_count(), 5);
+            for (series, (date, count, description, hus)) in
+                catalog.series.iter().zip(expected.iter())
+            {
+                assert_eq!(series.study_date, series::StudyDate::Date((*date).into()));
+                assert_eq!(series.series_number, Some(1));
+                assert_eq!(series.series_description.as_deref(), Some(*description));
+                assert_eq!(series.image_count(), *count);
+                for (frame, hu) in series.frames.iter().zip(hus.iter()) {
+                    let image = dicom::load_source(&frame.source).unwrap();
+                    assert_eq!(image.hu()[0], *hu);
+                }
+            }
+            let sops: BTreeSet<&str> = catalog
+                .series
+                .iter()
+                .flat_map(|series| series.frames.iter())
+                .map(|frame| frame.sop_instance_uid.as_str())
+                .collect();
+            assert_eq!(sops.len(), catalog.frame_count());
+        }
+        assert!(folder
+            .series
+            .iter()
+            .flat_map(|series| series.frames.iter())
+            .all(|frame| matches!(frame.source, FrameSource::File(_))));
+        assert!(archive
+            .series
+            .iter()
+            .flat_map(|series| series.frames.iter())
+            .all(|frame| matches!(frame.source, FrameSource::Zip(_))));
+        assert!(set
+            .series
+            .iter()
+            .flat_map(|series| series.frames.iter())
+            .all(|frame| matches!(frame.source, FrameSource::File(_))));
+
+        let thumbnail = |catalog: &Catalog, series_index: usize| {
+            let series = &catalog.series[series_index];
+            let frame_index = middle_frame_index(series.frames.len()).unwrap();
+            let job = ThumbnailJob {
+                generation: 7,
+                key: SeriesKey::new(series),
+                frame_index,
+                source: series.frames[frame_index].source.clone(),
+            };
+            decode_thumbnail_job(&job, &CancelFlag::new())
+                .expect("thumbnail outcome")
+                .result
+                .expect("thumbnail")
+        };
+        for series_index in 0..expected.len() {
+            let expected_gray =
+                thumbnail_window().gray(if series_index == 0 { 186.0 } else { 1196.0 });
+            let old_thumb = thumbnail(&folder, series_index);
+            assert_eq!(thumbnail(&archive, series_index), old_thumb);
+            assert_eq!(thumbnail(&set, series_index), old_thumb);
+            assert!(old_thumb
+                .pixels()
+                .iter()
+                .all(|&pixel| pixel == expected_gray));
+        }
+        assert_ne!(thumbnail(&folder, 0), thumbnail(&folder, 1));
+    }
+
     fn spec(sop: &str, z: f64, first_pixel: u16) -> DicomSpec {
         let mut value = DicomSpec::new(sop, z);
         value.first_pixel = first_pixel;

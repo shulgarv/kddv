@@ -147,4 +147,4 @@ MPR строит ортогональные сечения регулярной 
 [окно и загрузка](docs/history/N01-N05.md),
 [навигация и настройки](docs/history/N06.md),
 [ZIP](docs/history/N07.md), [измерения](docs/history/N09.md),
-[геометрия и MPR](docs/history/N10.md), [косые плоскости](docs/history/N11.md), [плавность MPR](docs/history/N12.md).
+[геометрия и MPR](docs/history/N10.md), [косые плоскости](docs/history/N11.md), [плавность MPR](docs/history/N12.md), [каталог серий](docs/history/N13.md).

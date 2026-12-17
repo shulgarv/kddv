@@ -15,7 +15,7 @@ fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 target = Path(sys.argv[1])
 for name in ('directory', 'charset', 'mixed', 'invalid', 'directory-only', 'mpr', 'mpr-slab',
-            'mpr-superior', 'mpr-inferior', 'two-series', 'service-series'):
+            'mpr-superior', 'mpr-inferior', 'two-series', 'two-dates', 'service-series'):
     (target / name).mkdir(parents=True, exist_ok=True)
 for instance in range(1, 4):
     (target / 'directory' / f'ct-{instance}.dcm').write_bytes(fixtures.image_bytes(instance=instance))
@@ -51,6 +51,29 @@ for instance in range(1, 65):
     second.SeriesNumber = 2
     second.SeriesDescription = 'Synthetic second series'
     second.save_as(target / 'two-series' / f'second-{instance:03d}.dcm')
+# Two studies with different dates and known HU values for the multi-source
+# catalog acceptance: older 2 frames, newer 3 frames, both numbered series 1.
+for name, suffix, date, description, thickness, base, count in (
+        ('older', '.10', '20240115', 'Synthetic older study', 2.0, 1200, 2),
+        ('newer', '.11', '20240220', 'Synthetic newer study', 3.0, 2200, 3)):
+    study_uid = f'1.2.826.0.1.3680043.10.543.9{suffix}'
+    series_uid = study_uid + '.1'
+    for instance in range(1, count + 1):
+        study = pydicom.dcmread(io.BytesIO(fixtures.image_bytes(instance=instance)))
+        study.StudyInstanceUID = study_uid
+        study.SeriesInstanceUID = series_uid
+        study.FrameOfReferenceUID = study_uid + '.2'
+        study.StudyDate = date
+        study.SeriesNumber = 1
+        study.SeriesDescription = description
+        study.SliceThickness = thickness
+        study.InstanceNumber = instance
+        sop = f'{series_uid}.{instance}'
+        study.SOPInstanceUID = sop
+        study.file_meta.MediaStorageSOPInstanceUID = sop
+        value = base + 10 * instance
+        study.PixelData = struct.pack('<4096H', *([value] * 4096))
+        study.save_as(target / 'two-dates' / f'{name}-{instance:02d}.dcm')
 (target / 'directory' / 'DICOMDIR').write_bytes(fixtures.directory_bytes())
 (target / 'directory-only' / 'DICOMDIR').write_bytes(fixtures.directory_bytes())
 (target / 'invalid' / 'invalid.dcm').write_bytes(b'not DICOM')

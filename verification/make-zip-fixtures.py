@@ -8,7 +8,8 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 root = Path(sys.argv[1])
 for name, method, folder in [('deflate.ZIP', ZIP_DEFLATED, 'directory'),
                              ('stored.zip', ZIP_STORED, 'directory'),
-                             ('charset.zip', ZIP_DEFLATED, 'charset')]:
+                             ('charset.zip', ZIP_DEFLATED, 'charset'),
+                             ('two-dates.zip', ZIP_DEFLATED, 'two-dates')]:
     with ZipFile(root / name, 'w', compression=method) as archive:
         for index, file in enumerate(sorted((root / folder).iterdir())):
             # Nested paths must work, and identical basenames must not collide.
