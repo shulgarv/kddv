@@ -158,6 +158,10 @@ impl GestureController {
         }
     }
 
+    pub fn mpr_plane_mode(&self) -> bool {
+        self.mpr_plane_mode
+    }
+
     pub fn z_held(&self) -> bool {
         self.z_held
     }

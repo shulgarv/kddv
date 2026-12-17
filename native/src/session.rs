@@ -223,6 +223,15 @@ impl Session {
         changed
     }
 
+    /// Forget the logical shown frame without moving the requested target.
+    /// Used when a cached 2D frame cannot be replaced from an MPR volume:
+    /// stale pixels are dropped and the next `sync` decodes the same target.
+    pub fn invalidate_shown_frame(&mut self) {
+        self.shown = None;
+        self.outstanding = None;
+        self.error = None;
+    }
+
     /// Switch to the next/previous series starting at its first slice.
     pub fn navigate_series(&mut self, delta: i32) -> bool {
         if delta == 0 || self.catalog.series.is_empty() {
@@ -591,6 +600,39 @@ mod tests {
                 slice: 0
             }
         );
+    }
+
+    #[test]
+    fn invalidating_logically_aligned_frame_requests_the_same_slice_again() {
+        let mut session = Session::new(catalog());
+        let first = session.sync().unwrap();
+        apply_shown(&mut session, first.id);
+
+        // MPR alignment changes the logical shown slice without decoding.
+        assert!(session.align_shown_source_slice(2));
+        assert_eq!(session.shown().unwrap().position.slice, 2);
+        assert_eq!(session.shown().unwrap().sop_instance_uid, "s0f2");
+        assert!(session.sync().is_none());
+
+        // If no exact cached frame can be restored, drop the stale identity
+        // and decode the same target again instead of retrying an old frame.
+        session.invalidate_shown_frame();
+        assert!(session.shown().is_none());
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 0,
+                slice: 2
+            }
+        );
+        let request = session.sync().expect("re-decode after invalidation");
+        assert_eq!(request.position.slice, 2);
+        assert_eq!(request.sop_instance_uid, "s0f2");
+
+        let late = session.handle_response(response(first.id, Ok(image(9.0))), 8192);
+        assert!(matches!(late, ResponseOutcome::Stale));
+        apply_shown(&mut session, request.id);
+        assert_eq!(session.shown().unwrap().position.slice, 2);
     }
 
     #[test]

@@ -1985,6 +1985,9 @@ impl KddvApp {
                     if self.navigate_series_requested(delta) {
                         changed = true;
                         owner = None;
+                        if self.mpr.is_some() {
+                            let _ = self.restore_2d_from_mpr();
+                        }
                         self.reset_mpr();
                         let was_slice = self.gestures.is_slice_active();
                         self.reset_gestures();

@@ -3,6 +3,7 @@
 //! Pure geometry, loading and navigation live in the library modules.
 
 use super::*;
+use kddv_native::mpr::PlaneKind;
 use kddv_native::mpr_view::{adjacent_projection, MprLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +278,95 @@ impl KddvApp {
         Some(mpr.view.info_prefix(frames))
     }
 
+    fn clear_2d_after_mpr_fallback(&mut self) {
+        if let ViewState::Directory(directory) = &mut self.state {
+            directory.shown = None;
+            directory.session.invalidate_shown_frame();
+        }
+    }
+
+    /// Atomically replace the cached 2D frame with the exact source slice of
+    /// the MPR volume for the session's logical shown position. Returns false
+    /// after dropping any stale 2D frame when that slice cannot be restored.
+    pub(super) fn restore_2d_from_mpr(&mut self) -> bool {
+        let Some(mpr) = self.mpr.as_ref() else {
+            return false;
+        };
+        let key = mpr.view.key;
+        let slot = self.window_slot;
+        let values = self.current_window_values();
+        let restored = if let ViewState::Directory(directory) = &mut self.state {
+            if directory.session.generation() != key.generation {
+                None
+            } else if let Some(shown) = directory.session.shown().map(|shown| shown.position) {
+                if shown.series != key.series {
+                    None
+                } else {
+                    let instance_number = directory
+                        .session
+                        .catalog()
+                        .series
+                        .get(shown.series)
+                        .and_then(|series| series.frames.get(shown.slice))
+                        .map(|frame| frame.instance_number);
+                    let geometry = &mpr.view.volume.geometry;
+                    let image = instance_number.and_then(|instance_number| {
+                        let pixels = mpr
+                            .view
+                            .volume
+                            .plane_pixels(PlaneKind::Axial, shown.slice)?;
+                        let image = frame::Image::new(
+                            geometry.columns(),
+                            geometry.rows(),
+                            [geometry.spacing_mm[1], geometry.spacing_mm[0]],
+                            pixels,
+                        )?
+                        .with_instance_number(instance_number);
+                        Some(image)
+                    });
+                    image.and_then(|image| {
+                        let frame = FrameState::from_image_with_window(image, slot, values);
+                        let colors = gray_image(&frame);
+                        let view = directory.shown.as_mut()?;
+                        view.frame = frame;
+                        view.texture.set(colors, egui::TextureOptions::LINEAR);
+                        let image = view.frame.image();
+                        Some((image.display_width(), image.display_height()))
+                    })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some((width, height)) = restored else {
+            self.clear_2d_after_mpr_fallback();
+            return false;
+        };
+        self.camera.reset_fit(width, height);
+        self.camera_key = Some(CameraKey::Series {
+            generation: key.generation,
+            series: key.series,
+        });
+        true
+    }
+
+    /// Leave MPR after a plane or texture failure: restore a consistent 2D
+    /// frame (or drop stale pixels and request decoding), cancel captures and
+    /// MPR input mode, and keep the failure notice.
+    pub(super) fn fail_mpr_to_2d(&mut self, message: String) {
+        self.mpr_notice = Some(message);
+        let restored = self.restore_2d_from_mpr();
+        self.mpr = None;
+        self.view_geometry = None;
+        self.reset_gestures();
+        if !restored {
+            let now = self.animation_clock.elapsed();
+            self.sync_directory_now(now, None);
+        }
+    }
+
     pub(super) fn sync_mpr_frames(&mut self) {
         let slot = self.window_slot;
         let values = self.current_window_values();
@@ -287,8 +377,7 @@ impl KddvApp {
             result = Some(mpr.sync_frames(slot, values));
         }
         if let Some(Err(message)) = result {
-            self.mpr_notice = Some(message);
-            self.mpr = None;
+            self.fail_mpr_to_2d(message);
         }
     }
 
@@ -299,8 +388,7 @@ impl KddvApp {
             .as_mut()
             .map(|mpr| mpr.ensure_textures(ctx, max_side));
         if let Some(Err(message)) = result {
-            self.mpr_notice = Some(message.to_string());
-            self.mpr = None;
+            self.fail_mpr_to_2d(message.to_string());
         }
     }
 

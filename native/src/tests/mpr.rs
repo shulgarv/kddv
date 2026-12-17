@@ -100,6 +100,10 @@ impl Synthetic {
     }
 
     fn image(&self, z: usize, instance: i64) -> frame::Image {
+        self.image_with_instance(z, Some(instance))
+    }
+
+    fn image_with_instance(&self, z: usize, instance: Option<i64>) -> frame::Image {
         frame::Image::new(
             self.columns(),
             self.rows(),
@@ -107,7 +111,7 @@ impl Synthetic {
             self.slice_hu(z),
         )
         .expect("valid image")
-        .with_instance_number(Some(instance))
+        .with_instance_number(instance)
     }
 
     fn reader(&self) -> FrameReader {
@@ -120,8 +124,7 @@ impl Synthetic {
                 .and_then(|stem| stem.strip_prefix('f'))
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(0);
-            let instance = frame.instance_number.unwrap_or(z as i64 + 1);
-            Ok(synthetic.image(z, instance))
+            Ok(synthetic.image_with_instance(z, frame.instance_number))
         })
     }
 
@@ -143,23 +146,37 @@ fn app_with_mpr_loader(
     shown_slice: usize,
     loader: MprLoader,
 ) -> KddvApp {
-    let series = synthetic.series(reverse_instance);
+    app_with_mpr_series(
+        ctx,
+        synthetic,
+        vec![synthetic.series(reverse_instance)],
+        shown_slice,
+        loader,
+    )
+}
+
+fn synthetic_series_image(catalog: &Catalog, synthetic: &Synthetic, slice: usize) -> frame::Image {
+    let instance = catalog.series[0].frames[slice].instance_number;
+    synthetic.image_with_instance(slice, instance)
+}
+
+fn app_with_mpr_series(
+    ctx: &egui::Context,
+    synthetic: &Synthetic,
+    series_list: Vec<Series>,
+    shown_slice: usize,
+    loader: MprLoader,
+) -> KddvApp {
     let mut app = directory_app_with_series(&[0]);
     app.mpr_loader = Some(loader);
     let catalog = Catalog {
-        series: vec![series],
+        series: series_list,
         skipped: 0,
     };
+    let img0 = synthetic_series_image(&catalog, synthetic, 0);
+    let shown_image = synthetic_series_image(&catalog, synthetic, shown_slice);
     let mut session = kddv_native::session::Session::new(catalog);
     let req = session.sync().expect("initial request");
-    let img0 = synthetic.image(
-        0,
-        if reverse_instance {
-            synthetic.slices() as i64
-        } else {
-            1
-        },
-    );
     assert!(matches!(
         session.handle_response(
             DecodeResponse {
@@ -174,30 +191,20 @@ fn app_with_mpr_loader(
     if shown_slice != 0 {
         assert!(session.navigate_slice(shown_slice as i32));
         let req = session.sync().expect("next request");
-        let instance = if reverse_instance {
-            (synthetic.slices() - shown_slice) as i64
-        } else {
-            shown_slice as i64 + 1
-        };
         assert!(matches!(
             session.handle_response(
                 DecodeResponse {
                     generation: 0,
                     id: req.id,
-                    result: Ok(synthetic.image(shown_slice, instance)),
+                    result: Ok(shown_image.clone()),
                 },
                 8192,
             ),
             ResponseOutcome::Shown { .. }
         ));
     }
-    let shown_instance = if reverse_instance {
-        (synthetic.slices() - shown_slice) as i64
-    } else {
-        shown_slice as i64 + 1
-    };
     let frame = FrameState::from_image_with_window(
-        synthetic.image(shown_slice, shown_instance),
+        shown_image,
         WindowSlot::default(),
         default_window_values(WindowSlot::default()),
     );
@@ -2380,6 +2387,386 @@ fn n11b_texture_reuse_dirty_updates_and_invisible_pane_headless() {
         assert!(!pane.texture_dirty);
     }
     assert_eq!(mpr_texture_ids(&app), ids);
+}
+
+#[test]
+fn n11c_mpr_texture_failure_restores_exact_source_and_next_step() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([5, 4, 4], [0.6, 0.8, 1.25]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n11c-failure", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, true, 0, loader);
+
+    // 2D on A: slice 0, Im 4, with a fixed measurement bound to A's key.
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(0), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(3),
+        &ctx,
+    );
+    let a_key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    assert_eq!(app.current_frame_key(), Some(a_key));
+    assert_eq!(app.measurements.get(a_key).len(), 1);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 1/4 · Im 4")
+    );
+    assert_eq!(
+        app.current_image_ref().unwrap().hu(),
+        synthetic.slice_hu(0).as_slice()
+    );
+
+    enter_mpr(&mut app, &ctx);
+    press_tab(&mut app, &ctx, 10);
+    press_tab(&mut app, &ctx, 11);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    // Move the MPR common point to B (slice 1, reverse Im 3) without decoding.
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(20), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(21), &ctx);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 3")
+    );
+    if let ViewState::Directory(directory) = &app.state {
+        assert_eq!(directory.session.requested_position().slice, 1);
+        assert_eq!(directory.session.shown().unwrap().position.slice, 1);
+        // The cached 2D frame is still A while MPR is active: the exact bug setup.
+        assert_eq!(
+            directory.shown.as_ref().unwrap().frame.image().hu(),
+            synthetic.slice_hu(0).as_slice()
+        );
+    }
+    app.pointer_gesture = Some(PointerGesture::Scroll {
+        last_y: 0.0,
+        remainder: 1.0,
+    });
+    assert!(app.gestures.mpr_plane_mode());
+
+    // Force a GPU texture-limit failure after the session logically moved to B.
+    ctx.input_mut(|input| input.max_texture_side = 2);
+    app.ensure_mpr_textures(&ctx);
+    ctx.input_mut(|input| input.max_texture_side = 8192);
+    assert!(app.mpr.is_none());
+    assert!(app
+        .mpr_notice
+        .as_deref()
+        .is_some_and(|message| message.contains("лимит GPU")));
+    assert!(app.pointer_gesture.is_none());
+    assert!(!app.gestures.mpr_plane_mode());
+    assert!(app.active_tool.is_none());
+
+    let expected_b = synthetic.slice_hu(1);
+    let restored = app.current_image_ref().expect("restored B frame");
+    assert_eq!(restored.hu(), expected_b.as_slice());
+    assert_eq!(restored.instance_number(), Some(3));
+    assert_eq!(restored.pixel_spacing(), [0.8, 0.6]);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 2/4 · Im 3")
+    );
+    assert_eq!(
+        app.current_frame_key(),
+        Some(FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 1,
+        })
+    );
+    if let ViewState::Directory(directory) = &app.state {
+        let view = directory.shown.as_ref().expect("restored view");
+        assert_eq!(view.frame.image().hu(), expected_b.as_slice());
+        assert_eq!(view.frame.image().instance_number(), Some(3));
+        assert_eq!(view.texture.resolution(), [5, 4]);
+    }
+    // A's measurement does not appear on B; camera fits the restored frame.
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+    assert_eq!(
+        app.camera,
+        Camera::fit(restored.display_width(), restored.display_height())
+    );
+
+    // Next K starts from B -> C (slice 2), not from the stale A position.
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(30), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(31), &ctx);
+    assert_eq!(requested_position(&app).slice, 2);
+    let outstanding = current_outstanding(&app).expect("decode C requested");
+    // While C is pending the restored B frame and its own header stay consistent.
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 2/4 · Im 3")
+    );
+    app.finish_decode(
+        &ctx,
+        ms(32),
+        DecodeResponse {
+            generation: 0,
+            id: outstanding,
+            result: Ok(synthetic.image(2, 2)),
+        },
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 3/4 · Im 2")
+    );
+    assert_eq!(
+        app.current_image_ref().unwrap().hu(),
+        synthetic.slice_hu(2).as_slice()
+    );
+
+    // A decode failure on the next slice clears pixels and shows the error;
+    // the following J continues from the failed target's position.
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(40), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(41), &ctx);
+    let failing = current_outstanding(&app).expect("decode D requested");
+    app.finish_decode(
+        &ctx,
+        ms(42),
+        DecodeResponse {
+            generation: 0,
+            id: failing,
+            result: Err(LoadError::Corrupt),
+        },
+    );
+    assert_eq!(app.current_info_prefix(), None);
+    assert_eq!(app.current_image_ref(), None);
+    if let ViewState::Directory(directory) = &app.state {
+        assert!(directory.shown.is_none());
+        assert!(directory.session.shown().is_none());
+        assert_eq!(
+            directory.session.error_message(),
+            Some(LoadError::Corrupt.message())
+        );
+    }
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(50), &ctx);
+    app.process_early_input(&[release_key(egui::Key::J)], ms(51), &ctx);
+    assert_eq!(requested_position(&app).slice, 2);
+    let recovered = current_outstanding(&app).expect("decode after failure");
+    app.finish_decode(
+        &ctx,
+        ms(52),
+        DecodeResponse {
+            generation: 0,
+            id: recovered,
+            result: Ok(synthetic.image(2, 2)),
+        },
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 3/4 · Im 2")
+    );
+}
+
+#[test]
+fn n11c_mpr_failure_after_a_b_a_restores_a_and_measurement_keys() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([5, 4, 4], [0.6, 0.8, 1.25]);
+    let mut frames = synthetic.frames(false);
+    frames[0].instance_number = None;
+    frames[1].instance_number = Some(7);
+    frames[2].instance_number = Some(7);
+    frames[3].instance_number = Some(3);
+    let mut series = synthetic.series(false);
+    series.frames = frames;
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n11c-aba", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_series(&ctx, &synthetic, vec![series], 0, loader);
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(0), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(3),
+        &ctx,
+    );
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    // A has no Im value; the label stays explicit and never invents one.
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 1/4 · Im —")
+    );
+
+    enter_mpr(&mut app, &ctx);
+    press_tab(&mut app, &ctx, 10);
+    press_tab(&mut app, &ctx, 11);
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(20), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(21), &ctx);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 7")
+    );
+    // Return the common point from B to A, then fail preparation.
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(22), &ctx);
+    app.process_early_input(&[release_key(egui::Key::J)], ms(23), &ctx);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 1/4 · Исх. срез 1/4 · Im —")
+    );
+    ctx.input_mut(|input| input.max_texture_side = 2);
+    app.ensure_mpr_textures(&ctx);
+    ctx.input_mut(|input| input.max_texture_side = 8192);
+    assert!(app.mpr.is_none());
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 1/4 · Im —")
+    );
+    assert_eq!(
+        app.current_image_ref().unwrap().hu(),
+        synthetic.slice_hu(0).as_slice()
+    );
+    assert_eq!(app.current_image_ref().unwrap().instance_number(), None);
+    let a_key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    assert_eq!(app.current_frame_key(), Some(a_key));
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    assert_eq!(
+        app.camera,
+        Camera::fit(
+            app.current_image_ref().unwrap().display_width(),
+            app.current_image_ref().unwrap().display_height()
+        )
+    );
+    // Repeated Im values stay tied to their own frames after decoding too.
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(24), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(25), &ctx);
+    let outstanding = current_outstanding(&app).expect("B after fallback");
+    app.finish_decode(
+        &ctx,
+        ms(26),
+        DecodeResponse {
+            generation: 0,
+            id: outstanding,
+            result: Ok(synthetic.image_with_instance(1, Some(7))),
+        },
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 2/4 · Im 7")
+    );
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(27), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(28), &ctx);
+    let outstanding = current_outstanding(&app).expect("C repeated Im");
+    app.finish_decode(
+        &ctx,
+        ms(29),
+        DecodeResponse {
+            generation: 0,
+            id: outstanding,
+            result: Ok(synthetic.image_with_instance(2, Some(7))),
+        },
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/1 · Срез 3/4 · Im 7")
+    );
+    // F5 still returns to the picker with MPR and measurements cleared.
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(40), &ctx);
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(app.measurements.is_empty());
+    assert!(matches!(app.state, ViewState::Picker));
+}
+
+#[test]
+fn n11c_series_switch_from_mpr_restores_consistent_frame_and_ignores_late_response() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([5, 4, 4], [0.6, 0.8, 1.25]);
+    let first = synthetic.series(true);
+    let mut second = synthetic.series(false);
+    second.series_instance_uid = "series.2".into();
+    second.series_number = Some(2);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n11c-series", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_series(&ctx, &synthetic, vec![first, second], 0, loader);
+    enter_mpr(&mut app, &ctx);
+    press_tab(&mut app, &ctx, 10);
+    press_tab(&mut app, &ctx, 11);
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(20), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(21), &ctx);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 3")
+    );
+    let shift_period = key_event(
+        egui::Key::Period,
+        Some(egui::Key::Period),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_period], ms(30), &ctx);
+    assert!(app.mpr.is_none());
+    let requested = requested_position(&app);
+    assert_eq!(requested.series, 1);
+    assert_eq!(requested.slice, 0);
+    // Until the new series decodes, the restored old-series B frame and its
+    // own header remain paired; no stale A pixels under B's identity.
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/2 · Срез 2/4 · Im 3")
+    );
+    assert_eq!(
+        app.current_image_ref().unwrap().hu(),
+        synthetic.slice_hu(1).as_slice()
+    );
+    let outstanding = current_outstanding(&app).expect("series 2 request");
+    let stale_id = outstanding.saturating_sub(1).max(1);
+    app.finish_decode(
+        &ctx,
+        ms(31),
+        DecodeResponse {
+            generation: 0,
+            id: stale_id,
+            result: Ok(synthetic.image(0, 4)),
+        },
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 1/2 · Срез 2/4 · Im 3")
+    );
+    assert_eq!(
+        app.current_image_ref().unwrap().hu(),
+        synthetic.slice_hu(1).as_slice()
+    );
+    app.finish_decode(
+        &ctx,
+        ms(32),
+        DecodeResponse {
+            generation: 0,
+            id: outstanding,
+            result: Ok(synthetic.image_with_instance(0, Some(1))),
+        },
+    );
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Серия 2/2 · Срез 1/4 · Im 1")
+    );
+    assert_eq!(
+        app.current_image_ref().unwrap().hu(),
+        synthetic.slice_hu(0).as_slice()
+    );
 }
 
 #[test]
