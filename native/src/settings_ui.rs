@@ -45,6 +45,7 @@ pub(super) struct ScrollSettingsDialog {
     pub(super) interval_text: String,
     pub(super) zoom_text: String,
     pub(super) invert_pan: bool,
+    pub(super) hide_cursor: bool,
     pub(super) density_mean: bool,
     pub(super) density_min: bool,
     pub(super) density_max: bool,
@@ -72,6 +73,7 @@ impl ScrollSettingsDialog {
             interval_text: settings.timing.interval_ms.to_string(),
             zoom_text: settings.zoom_step_percent.to_string(),
             invert_pan: settings.invert_pan,
+            hide_cursor: settings.hide_cursor,
             density_mean: settings.density.mean,
             density_min: settings.density.min,
             density_max: settings.density.max,
@@ -99,6 +101,7 @@ impl ScrollSettingsDialog {
         self.interval_text = defaults.timing.interval_ms.to_string();
         self.zoom_text = defaults.zoom_step_percent.to_string();
         self.invert_pan = defaults.invert_pan;
+        self.hide_cursor = defaults.hide_cursor;
         self.density_mean = defaults.density.mean;
         self.density_min = defaults.density.min;
         self.density_max = defaults.density.max;
@@ -194,6 +197,7 @@ impl ScrollSettingsDialog {
                 resize_mm,
                 scale_percent,
             },
+            hide_cursor: self.hide_cursor,
         })
     }
 }
@@ -533,6 +537,25 @@ pub(super) fn draw_scroll_settings_modal(
                     ui.label(
                         egui::RichText::new(
                             "H двигает изображение вправо вместо влево; средняя кнопка мыши и зум не меняются.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Интерфейс").strong());
+                    if ui
+                        .checkbox(
+                            &mut dialog.hide_cursor,
+                            "Скрывать курсор после 1 с бездействия",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Только над областью просмотра и без зажатой кнопки или ручного жеста; клавиатура отсчёт не сбрасывает.",
                         )
                         .small()
                         .weak(),

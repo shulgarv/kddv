@@ -206,6 +206,7 @@ fn settings_apply_reset_cancel_and_write_error() {
         density: DensityMetrics::default(),
         colors: settings::MeasurementColors::default(),
         ellipse_speed: settings::EllipseSpeed::default(),
+        hide_cursor: true,
     };
     assert_eq!(app.viewer_settings, saved);
     assert_eq!(app.gestures.timing(), saved.timing);
@@ -243,6 +244,7 @@ fn settings_apply_reset_cancel_and_write_error() {
                 density: DensityMetrics::default(),
                 colors: settings::MeasurementColors::default(),
                 ellipse_speed: settings::EllipseSpeed::default(),
+                hide_cursor: true,
             })
         );
         dialog.reset_defaults();
@@ -1233,4 +1235,66 @@ fn help_modal_renders_in_small_window_and_high_dpi() {
     });
     output.textures_delta.clear();
     assert!(!dialog.query.is_empty());
+}
+
+#[test]
+fn n11d_cursor_setting_applies_cancels_resets_and_survives_restart() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("cursor-setting");
+    let settings_file = dir.path().join("scroll.conf");
+    let mut app = directory_app(2);
+    app.state = ViewState::Picker;
+    app.settings_path = Some(settings_file.clone());
+    assert!(app.viewer_settings.hide_cursor);
+
+    let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
+    let esc = [press(egui::Key::Escape, Some(egui::Key::Escape))];
+    let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
+
+    // Cancelling a draft keeps the enabled default and writes nothing.
+    app.process_early_input(&f12, ms(0), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("dialog opens");
+        assert!(dialog.hide_cursor);
+        dialog.hide_cursor = false;
+    }
+    app.process_early_input(&esc, ms(1), &ctx);
+    assert!(app.settings_modal.is_none());
+    assert!(app.viewer_settings.hide_cursor);
+    assert!(!settings_file.exists());
+
+    // Reset returns the checkbox to the default (enabled) without applying.
+    app.process_early_input(&f12, ms(2), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("dialog reopens");
+        dialog.hide_cursor = false;
+        dialog.reset_defaults();
+        assert!(dialog.hide_cursor);
+        assert_eq!(
+            dialog.parsed().map(|settings| settings.hide_cursor),
+            Ok(true)
+        );
+    }
+    app.process_early_input(&esc, ms(3), &ctx);
+    assert!(app.viewer_settings.hide_cursor);
+
+    // Apply disables it, saves to disk and a restarted dialog reads it back.
+    app.process_early_input(&f12, ms(4), &ctx);
+    {
+        let dialog = app.settings_modal.as_mut().expect("dialog reopens");
+        dialog.hide_cursor = false;
+    }
+    let early = app.process_early_input(&enter, ms(5), &ctx);
+    assert!(early.apply_settings);
+    assert!(app.try_apply_scroll_settings(ms(5)));
+    assert!(app.settings_modal.is_none());
+    assert!(!app.viewer_settings.hide_cursor);
+    let loaded = settings::load_from(&settings_file);
+    assert!(!loaded.hide_cursor);
+    let reopened = ScrollSettingsDialog::new(loaded);
+    assert!(!reopened.hide_cursor);
+    assert_eq!(
+        reopened.parsed().map(|settings| settings.hide_cursor),
+        Ok(false)
+    );
 }

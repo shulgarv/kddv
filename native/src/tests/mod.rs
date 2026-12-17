@@ -2,6 +2,7 @@
 
 mod cli;
 mod common;
+mod cursor_idle;
 mod dialogs;
 mod gestures;
 mod info;

@@ -1477,3 +1477,140 @@ fn a_resets_on_focus_loss_modals_series_and_study_change_but_release_always_clea
     app.return_to_picker(&ctx);
     assert!(!app.gestures.accelerated());
 }
+
+#[test]
+fn n11d_space_fits_2d_after_zoom_pan_and_repeat_keeps_state() {
+    let ctx = egui::Context::default();
+    let mut app = directory_app(8);
+    install_viewer_geometry(&mut app, 300.0, 400.0);
+    let fit = Camera::fit(300.0, 400.0);
+    let slice_before = requested_position(&app).slice;
+    let slot_before = app.window_slot;
+    assert!(app.zoom_camera(1, 4));
+    assert!(app.pan_camera(1, -1, 3));
+    assert_ne!(app.camera, fit);
+
+    // A system key-repeat of Space is ignored by the input parser.
+    let repeat = [repeat_key_event(egui::Key::Space, Some(egui::Key::Space))];
+    app.process_early_input(&repeat, ms(0), &ctx);
+    assert_ne!(app.camera, fit);
+
+    let space = [press(egui::Key::Space, Some(egui::Key::Space))];
+    let early = app.process_early_input(&space, ms(1), &ctx);
+    assert!(!early.blocking);
+    assert_eq!(app.camera, fit);
+    assert_eq!(requested_position(&app).slice, slice_before);
+    assert_eq!(app.window_slot, slot_before);
+    let outstanding = current_outstanding(&app);
+
+    // A second identical Space is a no-op: same fit, no new request/gesture.
+    let early = app.process_early_input(&space, ms(2), &ctx);
+    assert!(!early.blocking);
+    assert_eq!(app.camera, fit);
+    assert_eq!(requested_position(&app).slice, slice_before);
+    assert_eq!(app.window_slot, slot_before);
+    assert_eq!(current_outstanding(&app), outstanding);
+    assert!(!app.gestures.is_active());
+}
+
+#[test]
+fn n11d_space_cancels_old_camera_hold_and_pointer_drag() {
+    let ctx = egui::Context::default();
+    let mut app = directory_app(8);
+    install_viewer_geometry(&mut app, 300.0, 400.0);
+    let fit = Camera::fit(300.0, 400.0);
+    let ctrl_l = key_event(
+        egui::Key::L,
+        Some(egui::Key::L),
+        true,
+        egui::Modifiers::CTRL,
+    );
+    app.process_early_input(&[ctrl_l], ms(0), &ctx);
+    assert!(app.gestures.is_active());
+    assert_ne!(app.camera, fit);
+
+    let space = [press(egui::Key::Space, Some(egui::Key::Space))];
+    app.process_early_input(&space, ms(1), &ctx);
+    assert_eq!(app.camera, fit);
+    assert!(!app.gestures.is_active());
+    assert!(app.auto_scroll_step(ms(100)).is_none());
+    // Releasing the old held key cannot restore or resume its movement.
+    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    assert_eq!(app.camera, fit);
+    assert!(!app.gestures.is_active());
+
+    // An in-progress right-button zoom is cancelled before the reset too.
+    let centre = app.view_geometry.unwrap().area.center();
+    app.process_pointer_events(
+        &[pointer_button(centre, egui::PointerButton::Secondary, true)],
+        ms(3),
+    );
+    app.process_pointer_events(
+        &[pointer_moved(egui::pos2(centre.x, centre.y - 100.0))],
+        ms(4),
+    );
+    assert_ne!(app.camera, fit);
+    assert!(app.pointer_gesture.is_some());
+    app.process_early_input(&space, ms(5), &ctx);
+    assert_eq!(app.camera, fit);
+    assert!(app.pointer_gesture.is_none());
+    app.process_pointer_events(
+        &[pointer_moved(egui::pos2(centre.x, centre.y - 200.0))],
+        ms(6),
+    );
+    assert_eq!(app.camera, fit);
+    app.process_pointer_events(
+        &[pointer_button(
+            centre,
+            egui::PointerButton::Secondary,
+            false,
+        )],
+        ms(7),
+    );
+    assert_eq!(app.camera, fit);
+}
+
+#[test]
+fn n11d_space_is_blocked_in_modals_and_picker() {
+    let ctx = egui::Context::default();
+    let mut app = directory_app(4);
+    install_viewer_geometry(&mut app, 300.0, 400.0);
+    let fit = Camera::fit(300.0, 400.0);
+    assert!(app.zoom_camera(1, 3));
+    assert!(app.pan_camera(1, 0, 2));
+    let moved = app.camera;
+    assert_ne!(moved, fit);
+    let space = [press(egui::Key::Space, Some(egui::Key::Space))];
+
+    // F12 modal: Space is swallowed and never fits the viewer below.
+    app.open_scroll_settings(ms(0));
+    assert!(app.settings_modal.is_some());
+    let early = app.process_early_input(&space, ms(1), &ctx);
+    assert!(early.blocking);
+    assert_eq!(app.camera, moved);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(2),
+        &ctx,
+    );
+    assert!(app.settings_modal.is_none());
+
+    // F1 help also owns Space.
+    app.process_early_input(&[press(egui::Key::F1, Some(egui::Key::F1))], ms(3), &ctx);
+    assert!(app.help_modal.is_some());
+    let early = app.process_early_input(&space, ms(4), &ctx);
+    assert!(early.blocking);
+    assert_eq!(app.camera, moved);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(5),
+        &ctx,
+    );
+    assert!(app.help_modal.is_none());
+
+    // Picker navigation owns its own keys; Space does not reach the viewer.
+    app.state = ViewState::Picker;
+    let early = app.process_early_input(&space, ms(6), &ctx);
+    assert!(!early.blocking);
+    assert_eq!(app.camera, moved);
+}

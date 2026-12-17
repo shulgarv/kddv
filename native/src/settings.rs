@@ -37,7 +37,8 @@ const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
 const VERSION_V3: u32 = 3;
 const VERSION_V4: u32 = 4;
-const VERSION: u32 = 5;
+const VERSION_V5: u32 = 5;
+const VERSION: u32 = 6;
 const APP_DIR: &str = "kddv-native";
 const FILE_NAME: &str = "scroll.conf";
 const WINDOWS_FILE_NAME: &str = "windows.conf";
@@ -258,6 +259,8 @@ pub struct ViewerSettings {
     pub density: DensityMetrics,
     pub colors: MeasurementColors,
     pub ellipse_speed: EllipseSpeed,
+    /// N11d: hide the pointer after one idle second over the viewer.
+    pub hide_cursor: bool,
 }
 
 impl Default for ViewerSettings {
@@ -269,6 +272,7 @@ impl Default for ViewerSettings {
             density: DensityMetrics::default(),
             colors: MeasurementColors::default(),
             ellipse_speed: EllipseSpeed::default(),
+            hide_cursor: true,
         }
     }
 }
@@ -347,6 +351,7 @@ fn parse_v2<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
         density: DensityMetrics::default(),
         colors: MeasurementColors::default(),
         ellipse_speed: EllipseSpeed::default(),
+        hide_cursor: true,
     };
     valid(settings).then_some(settings)
 }
@@ -373,6 +378,7 @@ fn parse_density_and_base<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Opti
         density,
         colors: MeasurementColors::default(),
         ellipse_speed: EllipseSpeed::default(),
+        hide_cursor: true,
     })
 }
 
@@ -430,6 +436,27 @@ fn parse_v5<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
         resize_mm,
         scale_percent,
     };
+    // Version 5 predates the cursor auto-hide setting; it starts enabled.
+    settings.hide_cursor = true;
+    valid(settings).then_some(settings)
+}
+
+fn parse_v6<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettings> {
+    let mut settings = parse_density_and_base(&mut lines)?;
+    settings.colors = parse_colors(&mut lines)?;
+    let move_px = parse_speed_line(lines.next()?, "ellipse_move_px=")?;
+    let resize_mm = parse_speed_line(lines.next()?, "ellipse_resize_mm=")?;
+    let scale_percent = parse_speed_line(lines.next()?, "ellipse_scale_percent=")?;
+    let hide_cursor = parse_bool(lines.next()?, "hide_cursor=")?;
+    if lines.next().is_some() {
+        return None;
+    }
+    settings.ellipse_speed = EllipseSpeed {
+        move_px,
+        resize_mm,
+        scale_percent,
+    };
+    settings.hide_cursor = hide_cursor;
     valid(settings).then_some(settings)
 }
 
@@ -443,7 +470,8 @@ fn parse_checked(text: &str) -> Option<ViewerSettings> {
         VERSION_V2 => parse_v2(lines),
         VERSION_V3 => parse_v3(lines),
         VERSION_V4 => parse_v4(lines),
-        VERSION => parse_v5(lines),
+        VERSION_V5 => parse_v5(lines),
+        VERSION => parse_v6(lines),
         _ => None,
     }
 }
@@ -456,7 +484,7 @@ pub fn parse(text: &str) -> ViewerSettings {
 /// Serialize all parameters in the small versioned format.
 pub fn format(settings: ViewerSettings) -> String {
     format!(
-        "version={VERSION}\nstart_ms={}\ninterval_ms={}\nzoom_step_percent={}\ninvert_pan={}\ndensity_mean={}\ndensity_min={}\ndensity_max={}\ndensity_sd={}\ndensity_area={}\nline_color={}\nruler_color={}\nellipse_color={}\nellipse_move_px={}\nellipse_resize_mm={}\nellipse_scale_percent={}\n",
+        "version={VERSION}\nstart_ms={}\ninterval_ms={}\nzoom_step_percent={}\ninvert_pan={}\ndensity_mean={}\ndensity_min={}\ndensity_max={}\ndensity_sd={}\ndensity_area={}\nline_color={}\nruler_color={}\nellipse_color={}\nellipse_move_px={}\nellipse_resize_mm={}\nellipse_scale_percent={}\nhide_cursor={}\n",
         settings.timing.start_ms,
         settings.timing.interval_ms,
         settings.zoom_step_percent,
@@ -471,7 +499,8 @@ pub fn format(settings: ViewerSettings) -> String {
         settings.colors.ellipse_color().to_hex(),
         format_decimal_value(settings.ellipse_speed.move_px),
         format_decimal_value(settings.ellipse_speed.resize_mm),
-        format_decimal_value(settings.ellipse_speed.scale_percent)
+        format_decimal_value(settings.ellipse_speed.scale_percent),
+        u8::from(settings.hide_cursor)
     )
 }
 
@@ -748,6 +777,7 @@ mod tests {
                 resize_mm: 2.5,
                 scale_percent: 25.0,
             },
+            hide_cursor: false,
         }
     }
 
@@ -758,6 +788,7 @@ mod tests {
         assert_eq!(settings.timing.interval_ms, 15);
         assert_eq!(settings.zoom_step_percent, 2);
         assert!(!settings.invert_pan);
+        assert!(settings.hide_cursor);
         assert_eq!(settings.density, DensityMetrics::default());
         assert!(settings.density.mean);
         assert!(
@@ -775,7 +806,7 @@ mod tests {
         let text = format(settings);
         assert_eq!(
             text,
-            "version=5\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\n"
+            "version=6\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\nhide_cursor=0\n"
         );
         assert_eq!(parse(&text), settings);
         assert_eq!(
@@ -800,6 +831,7 @@ mod tests {
                 density: DensityMetrics::default(),
                 colors: MeasurementColors::default(),
                 ellipse_speed: EllipseSpeed::default(),
+                hide_cursor: true,
             }
         );
         assert_eq!(parse(&format(loaded)), loaded);
@@ -826,7 +858,7 @@ mod tests {
         save_to(&path, updated).expect("write v3");
         assert_eq!(
             fs::read_to_string(&path).expect("read v3"),
-            "version=5\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\nellipse_move_px=1\nellipse_resize_mm=1\nellipse_scale_percent=10\n"
+            "version=6\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\nellipse_move_px=1\nellipse_resize_mm=1\nellipse_scale_percent=10\nhide_cursor=1\n"
         );
         assert_eq!(load_from(&path), updated);
     }
@@ -939,6 +971,7 @@ mod tests {
                 density: DensityMetrics::default(),
                 colors: MeasurementColors::default(),
                 ellipse_speed: EllipseSpeed::default(),
+                hide_cursor: true,
             }
         );
         // A version-2 profile keeps every old value and gets the new default
@@ -957,6 +990,7 @@ mod tests {
                 density: DensityMetrics::default(),
                 colors: MeasurementColors::default(),
                 ellipse_speed: EllipseSpeed::default(),
+                hide_cursor: true,
             }
         );
         // A missing file and non-UTF-8 bytes also use safe defaults.
@@ -1002,7 +1036,7 @@ mod tests {
         assert_eq!(load_from(&path), settings);
         assert_eq!(
             fs::read_to_string(&path).expect("read saved file"),
-            "version=5\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\n"
+            "version=6\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\nhide_cursor=0\n"
         );
         let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -1244,7 +1278,7 @@ mod tests {
             ..ViewerSettings::default()
         };
         let text = format(custom);
-        assert!(text.starts_with("version=5\n"));
+        assert!(text.starts_with("version=6\n"));
         assert!(text.contains("line_color=#010203\n"));
         assert!(text.contains("ruler_color=#040506\n"));
         assert!(text.contains("ellipse_color=#FAFBFC\n"));
@@ -1269,6 +1303,51 @@ mod tests {
             assert_eq!(parse(bad), ViewerSettings::default(), "{bad:?}");
         }
     }
+    #[test]
+    fn hide_cursor_roundtrips_and_old_profiles_default_enabled() {
+        let defaults = ViewerSettings::default();
+        assert!(defaults.hide_cursor);
+        let v5 = "version=5\nstart_ms=90\ninterval_ms=42\nzoom_step_percent=6\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#010203\nruler_color=#7FD7AB\nellipse_color=#FAFBFC\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\n";
+        let loaded = parse(v5);
+        assert!(loaded.hide_cursor);
+        assert_eq!(loaded.timing.start_ms, 90);
+        assert_eq!(loaded.colors.line, Some(RgbColor::new(1, 2, 3)));
+        assert_eq!(loaded.ellipse_speed.move_px, 0.3);
+        let migrated = format(loaded);
+        assert!(migrated.starts_with("version=6\n"));
+        assert!(migrated.ends_with("hide_cursor=1\n"));
+        assert_eq!(parse(&migrated), loaded);
+
+        let disabled = ViewerSettings {
+            hide_cursor: false,
+            ..defaults
+        };
+        let text = format(disabled);
+        assert!(text.ends_with("hide_cursor=0\n"));
+        assert!(!parse(&text).hide_cursor);
+        assert_eq!(parse(&text), disabled);
+
+        // Malformed or missing hide_cursor in version 6 falls back to defaults.
+        let base = format(ViewerSettings {
+            zoom_step_percent: 7,
+            ..defaults
+        });
+        let without_hide = base
+            .lines()
+            .filter(|line| !line.starts_with("hide_cursor="))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert_eq!(parse(&without_hide), defaults);
+        for bad in [
+            text.replace("hide_cursor=0", "hide_cursor=2"),
+            text.replace("hide_cursor=0", "hide_cursor=true"),
+            text.clone() + "extra=1\n",
+        ] {
+            assert_eq!(parse(&bad), defaults, "{bad:?}");
+        }
+    }
+
     #[test]
     fn ellipse_speed_parsing_ranges_decimal_separator_and_old_profiles() {
         for (text, expected) in [

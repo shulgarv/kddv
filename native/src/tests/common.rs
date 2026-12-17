@@ -108,6 +108,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         gg_prefix: None,
         scroll_trace: ScrollTrace::new(true),
         viewer_settings: ViewerSettings::default(),
+        cursor_auto_hide: CursorAutoHide::default(),
         help_modal: None,
         settings_modal: None,
         settings_path: None,

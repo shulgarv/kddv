@@ -2376,3 +2376,50 @@ fn n10r3_ten_fractional_steps_hold_with_a_limits_and_restart_values() {
     );
     assert!(smallest.radii_mm[0] > 0.0 && smallest.radii_mm[1] > 0.0);
 }
+
+#[test]
+fn n11d_space_keeps_shift_d_priority_in_waiting_and_started_ruler() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [1.0, 1.0]);
+    let fit = Camera::fit(64.0, 64.0);
+    assert!(app.zoom_camera(1, 3));
+    assert!(app.pan_camera(1, 1, 2));
+    let moved = app.camera;
+    assert_ne!(moved, fit);
+
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(0), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("armed").draft,
+        ToolDraft::RulerPending
+    ));
+    let space = [press(egui::Key::Space, Some(egui::Key::Space))];
+    app.process_early_input(&space, ms(1), &ctx);
+    assert!(
+        matches!(
+            app.active_tool.expect("still armed").draft,
+            ToolDraft::RulerPending
+        ),
+        "Space while waiting for the first point must not create a line"
+    );
+    assert_eq!(app.camera, moved);
+    assert!(app.measurements.is_empty());
+
+    // Once the line exists Space switches its active end, not the camera.
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(2), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(3), &ctx);
+    let draft_before = active_ruler(&app);
+    assert_eq!(draft_before.active_end, 1);
+    assert_eq!(app.camera, moved);
+    app.process_early_input(&space, ms(4), &ctx);
+    let draft_after = active_ruler(&app);
+    assert_eq!(draft_after.active_end, 0);
+    assert_eq!(draft_after.line, draft_before.line);
+    assert_eq!(app.camera, moved);
+    assert!(app.measurements.is_empty());
+}

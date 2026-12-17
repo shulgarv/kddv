@@ -34,6 +34,9 @@ use mpr_ui::*;
 mod settings_ui;
 use settings_ui::*;
 
+mod cursor;
+use cursor::*;
+
 const WINDOW_TITLE: &str = "KDDV Native";
 const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(20, 20, 22);
 const PICKER_BUTTON_BG: egui::Color32 = egui::Color32::from_rgb(46, 52, 64);
@@ -639,6 +642,7 @@ struct KddvApp {
     gg_prefix: Option<Duration>,
     scroll_trace: ScrollTrace,
     viewer_settings: ViewerSettings,
+    cursor_auto_hide: CursorAutoHide,
     help_modal: Option<HelpDialog>,
     settings_modal: Option<ScrollSettingsDialog>,
     settings_path: Option<PathBuf>,
@@ -719,6 +723,7 @@ impl KddvApp {
             gg_prefix: None,
             scroll_trace: ScrollTrace::new(scroll_trace_enabled),
             viewer_settings,
+            cursor_auto_hide: CursorAutoHide::default(),
             help_modal: None,
             settings_modal: None,
             settings_path,
@@ -1051,9 +1056,40 @@ impl KddvApp {
         let Some(geometry) = self.view_geometry else {
             return false;
         };
+        let before = self.camera;
         self.camera
             .reset_fit(geometry.image_width, geometry.image_height);
-        true
+        self.mpr_store_active_camera();
+        self.camera != before
+    }
+
+    /// Space fits only the active camera; an old keyboard/mouse camera
+    /// motion must not overwrite the reset on the next repeat or pointer move.
+    fn fit_current_slice_camera(&mut self) -> bool {
+        if matches!(
+            self.gestures.active_action(),
+            Some(GestureAction::Zoom(_)) | Some(GestureAction::Pan(..))
+        ) {
+            self.gestures.cancel_holds();
+        }
+        if matches!(
+            self.pointer_gesture,
+            Some(PointerGesture::Zoom { .. }) | Some(PointerGesture::Pan { .. })
+        ) {
+            self.pointer_gesture = None;
+        }
+        self.last_middle_click = None;
+        self.reset_camera_to_fit()
+    }
+
+    /// Ruler keeps the previous Space meaning (switch the active end; while
+    /// waiting for the first point it creates no line and does not change the
+    /// camera). Otherwise Space fits the current slice.
+    fn space_keeps_ruler_priority(&self) -> bool {
+        self.active_tool_on_shown_frame()
+            && self
+                .active_tool
+                .is_some_and(|tool| tool.kind == ToolKind::Ruler)
     }
 
     fn flush_scroll_trace(&mut self) {
@@ -2026,7 +2062,11 @@ impl KddvApp {
                 ViewerEvent::ToolSpace => {
                     self.gg_prefix = None;
                     self.flush_mpr_target();
-                    self.switch_tool_end();
+                    if self.space_keeps_ruler_priority() {
+                        self.switch_tool_end();
+                    } else {
+                        self.fit_current_slice_camera();
+                    }
                 }
                 ViewerEvent::CommitTool => {
                     self.gg_prefix = None;
@@ -4393,6 +4433,9 @@ impl eframe::App for KddvApp {
                 HelpModalAction::Close => self.close_help(&ctx),
             }
         }
+        let focused = ctx.input(|input| input.focused);
+        let pointer_down = ctx.input(|input| input.pointer.any_down());
+        self.update_cursor_idle(&ctx, now, &events, focused, pointer_down);
         if loader_animating && self.loader_visual.is_some() {
             ctx.request_repaint_after(LOADER_REPAINT);
         }

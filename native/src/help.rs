@@ -220,6 +220,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_ZOOM,
+        action: "Вписать текущий срез в область просмотра и отцентрировать",
+        keys: "Space",
+        keywords: "вписать вписывание текущий срез fit центр сброс камеры space пробел",
+    },
+    HelpEntry {
+        section: SECTION_ZOOM,
         action: "Шаг клавиатурного зума (1-10%, обычно 2%)",
         keys: "F12",
         keywords: "шаг зума настройки f12 zoom step процент масштаб",
@@ -348,9 +354,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
-        action: "Переключить активный конец отрезка",
+        action: "Переключить активный конец отрезка Shift+D",
         keys: "Space",
-        keywords: "измерение линейка отрезок конец переключить space пробел",
+        keywords: "измерение линейка отрезок конец переключить space пробел shift+d",
     },
     HelpEntry {
         section: SECTION_MEASURE,
@@ -391,15 +397,21 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_GENERAL,
+        action: "Скрывать курсор после 1 с бездействия над областью просмотра",
+        keys: "F12: Интерфейс",
+        keywords: "курсор указатель скрывать бездействие таймер интерфейс f12 cursor hide idle",
+    },
+    HelpEntry {
+        section: SECTION_GENERAL,
         action: "Открыть эту справку по управлению",
         keys: "F1",
         keywords: "справка помощь help f1 поиск управление",
     },
     HelpEntry {
         section: SECTION_GENERAL,
-        action: "Открыть настройки управления (прокрутка, зум, инверсия, показатели эллипса, цвета измерений)",
+        action: "Открыть настройки управления (прокрутка, зум, инверсия, показатели эллипса, цвета измерений, скрытие курсора)",
         keys: "F12",
-        keywords: "настройки управление f12 прокрутка шаг зума инверсия показатели плотности эллипса settings",
+        keywords: "настройки управление f12 прокрутка шаг зума инверсия показатели плотности эллипса скрытие курсора settings",
     },
     HelpEntry {
         section: SECTION_GENERAL,
@@ -668,6 +680,23 @@ mod tests {
         assert!(actions("Space")
             .iter()
             .any(|action| action.contains("активный конец")));
+        for query in ["вписать", "вписывание", "Space", "пробел"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Вписать текущий срез")),
+                "{query:?}"
+            );
+        }
+        for query in ["курсор", "скрыть курсор", "бездействие", "Интерфейс"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Скрывать курсор")),
+                "{query:?}"
+            );
+        }
         for query in ["zip", "архив", "ZIP"] {
             assert!(
                 actions(query)

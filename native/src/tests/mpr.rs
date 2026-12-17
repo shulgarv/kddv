@@ -2819,3 +2819,181 @@ fn n11a_large_synthetic_batch_builds_and_timing() {
     sorted.sort_unstable();
     println!("N11A_LARGE samples_us={times:?} sorted_us={sorted:?}");
 }
+
+#[test]
+fn n11d_space_fits_single_mpr_camera_and_preserves_point_info_and_other_cameras() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([6, 5, 4], [0.5, 0.7, 1.25]);
+    let mut app = n11a_app(&ctx, "kddv-test-n11d-single", &synthetic, 2, false);
+    {
+        let pane = app.mpr.as_ref().unwrap().active_pane().expect("pane");
+        let width = pane.frame.image().display_width();
+        let height = pane.frame.image().display_height();
+        let area = app.view_geometry.unwrap().area;
+        app.view_geometry = Some(ViewGeometry {
+            area,
+            image_width: width,
+            image_height: height,
+        });
+    }
+    let pane_image = app.current_image_ref().unwrap().clone();
+    let fit = Camera::fit(pane_image.display_width(), pane_image.display_height());
+    let point = app.mpr.as_ref().unwrap().view.point_patient();
+    let voxel = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    let info = app.current_info_prefix().unwrap();
+    let slot = app.window_slot;
+    let session_slice = match &app.state {
+        ViewState::Directory(directory) => directory.session.shown().unwrap().position.slice,
+        _ => panic!("directory"),
+    };
+    let cameras_before = app.mpr.as_ref().unwrap().cameras;
+    assert!(app.zoom_camera(1, 4));
+    assert!(app.pan_camera(1, 1, 2));
+    assert_ne!(app.camera, fit);
+
+    let space = [press(egui::Key::Space, Some(egui::Key::Space))];
+    app.process_early_input(&space, ms(10), &ctx);
+    assert_eq!(app.camera, fit);
+    {
+        let mpr = app.mpr.as_ref().unwrap();
+        let active = mpr.active_projection();
+        assert_eq!(mpr.cameras[active.index()], fit);
+        for projection in MprProjection::ALL {
+            if projection != active {
+                assert_eq!(
+                    mpr.cameras[projection.index()],
+                    cameras_before[projection.index()],
+                    "{projection:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(app.mpr.as_ref().unwrap().view.nearest_voxel(), voxel);
+    assert_eq!(app.current_info_prefix().unwrap(), info);
+    assert_eq!(app.window_slot, slot);
+    if let ViewState::Directory(directory) = &app.state {
+        assert_eq!(
+            directory.session.shown().unwrap().position.slice,
+            session_slice
+        );
+    }
+    assert_eq!(
+        app.current_image_ref().unwrap().hu(),
+        pane_image.hu(),
+        "Space must not reread or rebuild the shown plane"
+    );
+
+    // The fitted active camera survives projection cycling in a single pane.
+    press_tab(&mut app, &ctx, 11);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    press_tab(&mut app, &ctx, 12);
+    press_tab(&mut app, &ctx, 13);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert_eq!(app.camera, fit);
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(app.current_info_prefix().unwrap(), info);
+}
+
+#[test]
+fn n11d_space_fits_only_active_triptych_camera_and_keeps_it_after_focus_change() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([6, 5, 4], [0.5, 0.7, 1.25]);
+    let mut app = n11a_app(&ctx, "kddv-test-n11d-triptych", &synthetic, 2, true);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    let panel_image_wh = |app: &KddvApp, projection: MprProjection| {
+        let mpr = app.mpr.as_ref().unwrap();
+        let pane = mpr.pane_for(projection).expect("pane");
+        (
+            pane.frame.image().display_width(),
+            pane.frame.image().display_height(),
+        )
+    };
+    let (sag_w, sag_h) = panel_image_wh(&app, MprProjection::Sagittal);
+    let (axial_w, axial_h) = panel_image_wh(&app, MprProjection::Axial);
+    let (cor_w, cor_h) = panel_image_wh(&app, MprProjection::Coronal);
+    let sag_fit = Camera::fit(sag_w, sag_h);
+    let axial_fit = Camera::fit(axial_w, axial_h);
+    let cor_fit = Camera::fit(cor_w, cor_h);
+
+    // Move the sagittal camera, then focus the axial panel and move it too.
+    assert!(app.zoom_camera(1, 4));
+    assert!(app.pan_camera(1, -1, 2));
+    let sag_moved = app.camera;
+    assert_ne!(sag_moved, sag_fit);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    assert_eq!(app.camera, axial_fit);
+    assert!(app.zoom_camera(1, 3));
+    assert!(app.pan_camera(0, 1, 2));
+    assert_ne!(app.camera, axial_fit);
+    let cor_camera = app.mpr.as_ref().unwrap().cameras[MprProjection::Coronal.index()];
+    assert_eq!(cor_camera, cor_fit);
+
+    let point = app.mpr.as_ref().unwrap().view.point_patient();
+    let voxel = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    let info = app.current_info_prefix().unwrap();
+    let space = [press(egui::Key::Space, Some(egui::Key::Space))];
+    app.process_early_input(&space, ms(10), &ctx);
+    assert_eq!(app.camera, axial_fit);
+    {
+        let mpr = app.mpr.as_ref().unwrap();
+        assert_eq!(mpr.cameras[MprProjection::Axial.index()], axial_fit);
+        assert_eq!(mpr.cameras[MprProjection::Sagittal.index()], sag_moved);
+        assert_eq!(mpr.cameras[MprProjection::Coronal.index()], cor_fit);
+    }
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(app.mpr.as_ref().unwrap().view.nearest_voxel(), voxel);
+    assert_eq!(app.current_info_prefix().unwrap(), info);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().layout,
+        kddv_native::mpr_view::MprLayout::Triptych
+    );
+
+    // Switching focus restores each panel's own camera, including the fit.
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(11), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(12), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    assert_eq!(app.camera, sag_moved);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(13), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(14), &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    assert_eq!(
+        app.camera, axial_fit,
+        "fitted active camera must survive panel focus change"
+    );
+
+    // Repeating Space on an already fitted panel changes nothing and leaves
+    // no old camera gesture scheduled.
+    app.process_early_input(&space, ms(15), &ctx);
+    assert_eq!(app.camera, axial_fit);
+    {
+        let mpr = app.mpr.as_ref().unwrap();
+        assert_eq!(mpr.cameras[MprProjection::Axial.index()], axial_fit);
+        assert_eq!(mpr.cameras[MprProjection::Sagittal.index()], sag_moved);
+        assert_eq!(mpr.cameras[MprProjection::Coronal.index()], cor_fit);
+    }
+    assert!(!app.gestures.is_active());
+    assert!(app.auto_scroll_step(ms(200)).is_none());
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(app.current_info_prefix().unwrap(), info);
+}

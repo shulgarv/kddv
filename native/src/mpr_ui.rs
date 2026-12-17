@@ -230,6 +230,16 @@ fn plain_key_pressed_once(events: &[egui::Event], wanted: egui::Key) -> bool {
 }
 
 impl KddvApp {
+    /// Persist the active panel camera after a direct camera change (Space
+    /// fit) so switching focus restores the fitted camera, while the other
+    /// panels keep their own cameras untouched.
+    pub(super) fn mpr_store_active_camera(&mut self) {
+        if let Some(mpr) = self.mpr.as_mut() {
+            let index = mpr.active_projection().index();
+            mpr.cameras[index] = self.camera;
+        }
+    }
+
     pub(super) fn reset_mpr(&mut self) {
         if let Some(loader) = &self.mpr_loader {
             loader.cancel();
