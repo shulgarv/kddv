@@ -2039,7 +2039,7 @@ mod tests {
                 generation,
                 series: 0,
             };
-            loader.submit(folder_key, folder_series);
+            loader.submit(folder_key, folder_series.clone());
             let folder_outcome = outcome_timeout(&loader);
             generation += 1;
             let zip_key = MprSeriesKey {
