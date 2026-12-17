@@ -4632,3 +4632,5 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timing;

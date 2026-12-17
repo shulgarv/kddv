@@ -2816,7 +2816,7 @@ fn n11a_large_synthetic_batch_builds_and_timing() {
     let geometry = app.view_geometry.expect("geometry");
     let start = geometry.area.center();
     let mut times = Vec::new();
-    for sample in 0..5 {
+    for sample in 0..crate::timing::RUNS as u64 {
         let direction = if sample % 2 == 0 { 1.0 } else { -1.0 };
         let mut events = vec![
             pointer_moved(start),
@@ -2837,19 +2837,17 @@ fn n11a_large_synthetic_batch_builds_and_timing() {
         times.push(elapsed.as_micros());
         assert_eq!(mpr.plane_builds, [0, 1, 0], "sample {sample}");
         assert_eq!(mpr.texture_loads, [0, 1, 0], "sample {sample}");
-        println!(
-            "N11A_LARGE sample={sample} events={} builds={:?} loads={:?} voxel={:?} info={} elapsed_us={}",
-            events.len(),
-            mpr.plane_builds,
-            mpr.texture_loads,
-            mpr.view.nearest_voxel(),
-            app.current_info_prefix().unwrap(),
-            elapsed.as_micros()
+        let end = egui::pos2(start.x, y);
+        app.process_early_input(
+            &[pointer_button(end, egui::PointerButton::Primary, false)],
+            ms(2 + sample),
+            &ctx,
         );
     }
-    let mut sorted = times.clone();
-    sorted.sort_unstable();
-    println!("N11A_LARGE samples_us={times:?} sorted_us={sorted:?}");
+    println!(
+        "N11A_LARGE moves=20 builds_per_batch=1 loads_per_batch=1 {}",
+        crate::timing::summary(&times)
+    );
 }
 
 #[test]
@@ -4675,7 +4673,8 @@ fn n11k_large_rotation_hold_timing() {
     app.flush_mpr_target();
     app.ensure_mpr_textures(&ctx);
     let mut samples = Vec::new();
-    for sample in 1..=16u64 {
+    let mut builds = [0u64; 3];
+    for sample in 1..=crate::timing::RUNS as u64 {
         n11a_reset_counts(&mut app);
         let now = ms(15 * sample);
         let started = std::time::Instant::now();
@@ -4694,18 +4693,18 @@ fn n11k_large_rotation_hold_timing() {
             .iter()
             .any(|projection| *projection != active && mpr.plane_builds[projection.index()] > 0));
         assert_eq!(mpr_texture_ids(&app)[active.index()], active_texture);
+        for (total, count) in builds.iter_mut().zip(mpr.plane_builds) {
+            *total += count;
+        }
     }
     app.process_early_input(
         &[release_key(egui::Key::L), release_key(egui::Key::R)],
-        ms(400),
+        ms(15 * (crate::timing::RUNS as u64 + 1)),
         &ctx,
     );
-    let mut sorted = samples.clone();
-    sorted.sort_unstable();
-    let median = sorted[sorted.len() / 2];
-    let p95 = sorted[(sorted.len() - 1) * 95 / 100];
     println!(
-        "N11K_LARGE samples_us={samples:?} sorted_us={sorted:?} median_us={median} p95_us={p95} active={active:?}"
+        "N11K_LARGE active={active:?} builds_including_warmup={builds:?} {}",
+        crate::timing::summary(&samples)
     );
 }
 

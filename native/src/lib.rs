@@ -24,6 +24,8 @@ pub mod session;
 pub mod settings;
 pub mod slice_geometry;
 pub mod source;
+#[cfg(test)]
+mod timing;
 pub mod zip;
 
 /// DICOM PS3.3 C.11.2.1.2 LINEAR window for MONOCHROME2, 8-bit output.

@@ -3152,19 +3152,16 @@ mod tests {
         ] {
             let plane = volume.plane_geometry(kind, index).unwrap();
             let mut times = Vec::new();
-            for _ in 0..5 {
+            for _ in 0..crate::timing::RUNS {
                 let started = std::time::Instant::now();
                 let pixels = volume.plane_pixels(kind, index).unwrap();
                 times.push(started.elapsed().as_micros());
                 assert_eq!(pixels.len(), plane.columns * plane.rows);
             }
-            let mut sorted = times.clone();
-            sorted.sort_unstable();
-            let median = sorted[sorted.len() / 2];
-            let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
             println!(
-                "N11B_LARGE kind={kind:?} index={index} pixels={} samples_us={times:?} median_us={median} p95_us={p95}",
-                plane.columns * plane.rows
+                "N11B_LARGE kind={kind:?} index={index} pixels={} {}",
+                plane.columns * plane.rows,
+                crate::timing::summary(&times)
             );
         }
     }
@@ -3205,19 +3202,16 @@ mod tests {
         ] {
             let plane = volume.plane_geometry(kind, index).unwrap();
             let mut times = Vec::new();
-            for _ in 0..5 {
+            for _ in 0..crate::timing::RUNS {
                 let started = std::time::Instant::now();
                 let pixels = volume.plane_pixels(kind, index).unwrap();
                 times.push(started.elapsed().as_micros());
                 assert_eq!(pixels.len(), plane.columns * plane.rows);
             }
-            let mut sorted = times.clone();
-            sorted.sort_unstable();
-            let median = sorted[sorted.len() / 2];
-            let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
             println!(
-                "N11E_LARGE kind={kind:?} index={index} pixels={} samples_us={times:?} median_us={median} p95_us={p95}",
-                plane.columns * plane.rows
+                "N11E_LARGE kind={kind:?} index={index} pixels={} {}",
+                plane.columns * plane.rows,
+                crate::timing::summary(&times)
             );
         }
     }

@@ -136,10 +136,17 @@ nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
 nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
   n11b_large_plane_sampling_timing -- --ignored --nocapture
 nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
+  n11e_large_storage_and_plane_sampling_timing -- --ignored --nocapture
+nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
   n11k_large_rotation_hold_timing -- --ignored --nocapture
 ```
 
-Последняя проба измеряет несколько кадров удержания `R`+`L` в release и
+Для каждой серии — 5 прогревочных и 100 зачётных измерений в мкс.
+Медиана — среднее двух центральных, p95 — 95-е значение по возрастанию.
+N11e дополнительно выводит байты хранилища HU. Сравнивайте ревизии
+с одинаковой методикой; старые пробы с 5 и 16 выборками неравноценны.
+
+Последняя проба измеряет кадры удержания `R`+`L` в release и
 печатает медиану и p95 времени обновления вместе со сборками панелей; она не
 подменяет интерактивный замер временем одной выборки.
 
