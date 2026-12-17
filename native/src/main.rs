@@ -1439,6 +1439,9 @@ impl KddvApp {
                 self.return_to_picker(ctx);
             } else {
                 if let Some(slot) = window_slot_from_events(events) {
+                    // W/C slot changes re-render shown frames, so finish any
+                    // deferred MPR target first.
+                    self.flush_mpr_target();
                     self.set_window_slot(slot);
                 }
                 if matches!(
@@ -1477,11 +1480,13 @@ impl KddvApp {
                         parsed_viewer_events(events)
                     };
                     let (changed, owner) = self.process_viewer_events(&viewer_events, now);
+                    // Apply the final MPR target of this update once, before
+                    // the aligned source slice is checked or anything is drawn.
+                    if self.mpr.is_some() {
+                        self.flush_mpr_target();
+                    }
                     if changed && matches!(self.state, ViewState::Directory(_)) {
                         self.sync_directory_now(now, owner);
-                    }
-                    if self.mpr.is_some() {
-                        self.sync_mpr_frames();
                     }
                 }
             }
@@ -1919,6 +1924,8 @@ impl KddvApp {
                                 }
                             }
                             GestureAction::Tool(key, shift) => {
+                                // Tool changes need the shown frame pixels.
+                                self.flush_mpr_target();
                                 if !self.apply_tool_action(key, shift, step.steps) {
                                     self.gestures.clear_active();
                                 }
@@ -1958,6 +1965,8 @@ impl KddvApp {
                     }
                 }
                 ViewerEvent::FocusLost => {
+                    // Commit the final requested target before clearing inputs.
+                    self.flush_mpr_target();
                     let was_slice = self.gestures.is_slice_active();
                     self.gestures.handle(GestureInput::FocusLost, now);
                     self.gestures.set_tool_mode(false);
@@ -2001,30 +2010,29 @@ impl KddvApp {
                         changed = true;
                     }
                 }
-                ViewerEvent::ToolCommand(command) => match command {
-                    ToolCommand::Ruler => {
-                        self.gg_prefix = None;
-                        self.toggle_tool(ToolKind::Ruler, now);
-                    }
-                    ToolCommand::Ellipse => {
-                        self.gg_prefix = None;
-                        self.toggle_tool(ToolKind::Ellipse, now);
-                    }
-                    ToolCommand::CrossRuler => {
-                        self.gg_prefix = None;
-                        self.toggle_tool(ToolKind::CrossRuler, now);
-                    }
-                },
+                ViewerEvent::ToolCommand(command) => {
+                    self.gg_prefix = None;
+                    // Switching the instrument is a command boundary.
+                    self.flush_mpr_target();
+                    match command {
+                        ToolCommand::Ruler => self.toggle_tool(ToolKind::Ruler, now),
+                        ToolCommand::Ellipse => self.toggle_tool(ToolKind::Ellipse, now),
+                        ToolCommand::CrossRuler => self.toggle_tool(ToolKind::CrossRuler, now),
+                    };
+                }
                 ViewerEvent::ToolSpace => {
                     self.gg_prefix = None;
+                    self.flush_mpr_target();
                     self.switch_tool_end();
                 }
                 ViewerEvent::CommitTool => {
                     self.gg_prefix = None;
+                    self.flush_mpr_target();
                     self.commit_active_tool();
                 }
                 ViewerEvent::DeleteLast => {
                     self.gg_prefix = None;
+                    self.flush_mpr_target();
                     self.delete_last_measurement();
                 }
                 ViewerEvent::BreakGg => {
@@ -2132,6 +2140,7 @@ impl KddvApp {
                         continue;
                     }
                     if *pressed {
+                        self.flush_mpr_target();
                         if !has_image {
                             self.reset_w_gesture();
                             continue;
@@ -2165,6 +2174,10 @@ impl KddvApp {
                     ..
                 } => {
                     self.last_pointer_pos = Some([f64::from(pos.x), f64::from(pos.y)]);
+                    // Button press/release is a command boundary: commit the
+                    // final dragged target (including the last step on release)
+                    // before tool/panel actions read shown pixels.
+                    self.flush_mpr_target();
                     if self.w_held {
                         self.pointer_gesture = None;
                         self.last_middle_click = None;
@@ -2430,6 +2443,9 @@ impl KddvApp {
                     }
                 }
                 egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    // Keep the final target requested before focus/capture loss,
+                    // then cancel the capture so later moves do nothing.
+                    self.flush_mpr_target();
                     self.pointer_gesture = None;
                     self.tool_drag = None;
                     self.last_middle_click = None;
@@ -2452,7 +2468,9 @@ impl KddvApp {
         let dragging = matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. }));
         let on_path =
             matches!(&self.state, ViewState::Directory(d) if d.session.pending_on_drag_path());
-        if (on_path && !dragging) || (slice_changed && !on_path) {
+        // MPR never decodes during a drag; its deferred target is flushed once
+        // at the end of the update, so only the 2D path syncs here.
+        if self.mpr.is_none() && ((on_path && !dragging) || (slice_changed && !on_path)) {
             self.sync_directory_now(now, None);
         }
     }
@@ -4138,8 +4156,7 @@ impl eframe::App for KddvApp {
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
         self.poll_mpr(&ctx, now);
-        self.sync_mpr_frames();
-        self.ensure_mpr_textures(&ctx);
+        self.flush_mpr_target();
         let scroll_repaint = if self.settings_modal.is_some()
             || self.help_modal.is_some()
             || self.windows_modal.is_some()
@@ -4150,7 +4167,9 @@ impl eframe::App for KddvApp {
         };
 
         if self.mpr.is_some() {
-            self.sync_mpr_frames();
+            // Repeat steps may have changed the target after early input;
+            // prepare the final plane once and load only its texture.
+            self.flush_mpr_target();
             self.ensure_mpr_textures(&ctx);
         }
         let mpr_triptych = self

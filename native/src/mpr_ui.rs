@@ -30,6 +30,10 @@ pub(super) struct MprUi {
     pub(super) panel_geometries: [Option<ViewGeometry>; 3],
     pub(super) pointer_panel: Option<MprProjection>,
     pub(super) crosshair_visible: bool,
+    #[cfg(test)]
+    pub(super) plane_builds: [u64; 3],
+    #[cfg(test)]
+    pub(super) texture_loads: [u64; 3],
 }
 
 fn plane_display_size(geometry: &kddv_native::mpr::PlaneGeometry) -> (f64, f64) {
@@ -65,6 +69,10 @@ impl MprUi {
             panel_geometries: [None, None, None],
             pointer_panel: None,
             crosshair_visible: false,
+            #[cfg(test)]
+            plane_builds: [0; 3],
+            #[cfg(test)]
+            texture_loads: [0; 3],
         }
     }
 
@@ -120,6 +128,10 @@ impl MprUi {
             )
             .ok_or_else(|| "Неверные размеры плоскости MPR".to_string())?;
             let frame = FrameState::from_image_with_window(image, slot, values);
+            #[cfg(test)]
+            {
+                self.plane_builds[projection.index()] += 1;
+            }
             self.panes[projection.index()] = Some(MprPane {
                 projection,
                 index,
@@ -150,6 +162,10 @@ impl MprUi {
                     return Err("Размер плоскости MPR превышает лимит GPU");
                 }
                 let name = format!("mpr-{}-{}", projection.index(), index);
+                #[cfg(test)]
+                {
+                    self.texture_loads[projection.index()] += 1;
+                }
                 pane.texture = Some(ctx.load_texture(
                     name,
                     gray_image(&pane.frame),
@@ -197,6 +213,8 @@ impl KddvApp {
             loader.clear_cache();
         }
         self.mpr_pending = None;
+        // A deferred target lives only in `mpr.view`; dropping the MPR state
+        // cancels it together with the series/generation it belongs to.
         self.mpr = None;
         self.mpr_notice = None;
         self.gestures.set_mpr_plane_mode(false);
@@ -289,6 +307,18 @@ impl KddvApp {
                 directory.session.align_shown_source_slice(source_index);
             }
         }
+    }
+
+    /// Finish deferred MPR target changes: rebuild only the panes whose
+    /// plane index differs from the shown one and align the 2D session once.
+    /// Movement handlers update `MprView` only; commands that need shown
+    /// pixels and the draw path call this explicitly.
+    pub(super) fn flush_mpr_target(&mut self) {
+        if self.mpr.is_none() {
+            return;
+        }
+        self.sync_mpr_frames();
+        self.sync_mpr_session();
     }
 
     pub(super) fn mpr_progress_label(&self) -> Option<String> {
@@ -406,6 +436,11 @@ impl KddvApp {
     }
 
     pub(super) fn toggle_mpr_layout(&mut self) {
+        if self.mpr.is_none() {
+            return;
+        }
+        // Finish a deferred point change before the visible panel set changes.
+        self.flush_mpr_target();
         let Some(mpr) = self.mpr.as_mut() else {
             return;
         };
@@ -415,8 +450,8 @@ impl KddvApp {
             self.view_geometry = Some(geometry);
         }
         self.reset_gestures();
-        self.sync_mpr_frames();
-        self.sync_mpr_session();
+        // Expanding to three columns prepares the newly visible planes once.
+        self.flush_mpr_target();
     }
 
     pub(super) fn mpr_select_neighbor(&mut self, delta: i32) -> bool {
@@ -441,6 +476,12 @@ impl KddvApp {
         if !mpr.layout.is_triptych() || mpr.view.active_projection() == projection {
             return;
         }
+        // A panel change is a command boundary: finish the pending point and
+        // prepare all three panes at that point before switching focus.
+        self.flush_mpr_target();
+        let Some(mpr) = self.mpr.as_ref() else {
+            return;
+        };
         let old = mpr.view.active_projection();
         let new_camera = mpr.cameras[projection.index()];
         let new_geometry = mpr.panel_geometries[projection.index()];
@@ -454,8 +495,6 @@ impl KddvApp {
             self.view_geometry = new_geometry;
         }
         self.reset_gestures();
-        self.sync_mpr_frames();
-        self.sync_mpr_session();
     }
 
     pub(super) fn mpr_common_info_prefix(&self) -> Option<String> {
@@ -556,6 +595,12 @@ impl KddvApp {
         if !mpr.layout.is_triptych() || mpr.view.active_projection() == projection {
             return;
         }
+        // Keep the gesture on its original panel: finish what was already
+        // requested there, then switch focus without touching the drag state.
+        self.flush_mpr_target();
+        let Some(mpr) = self.mpr.as_ref() else {
+            return;
+        };
         let old = mpr.view.active_projection();
         let new_camera = mpr.cameras[projection.index()];
         let new_geometry = mpr.panel_geometries[projection.index()];
@@ -567,8 +612,6 @@ impl KddvApp {
         if new_geometry.is_some() {
             self.view_geometry = new_geometry;
         }
-        self.sync_mpr_frames();
-        self.sync_mpr_session();
     }
 
     pub(super) fn mpr_clear_pointer_panel(&mut self) {
@@ -637,6 +680,12 @@ impl KddvApp {
     }
 
     pub(super) fn cycle_mpr_projection(&mut self) {
+        if self.mpr.is_none() {
+            return;
+        }
+        // Finish a deferred point change for the old projection before Tab
+        // switches which plane is shown; the new projection is prepared below.
+        self.flush_mpr_target();
         let Some(mpr) = self.mpr.as_ref() else {
             return;
         };
@@ -656,8 +705,7 @@ impl KddvApp {
         }
         self.reset_gestures();
         self.mpr_notice = None;
-        self.sync_mpr_frames();
-        self.sync_mpr_session();
+        self.flush_mpr_target();
     }
 
     pub(super) fn mpr_move_plane(&mut self, column_delta: i32, row_delta: i32, steps: u32) -> bool {
@@ -670,8 +718,6 @@ impl KddvApp {
         if !mpr.view.move_in_plane_pixels(dc, dr) {
             return false;
         }
-        self.sync_mpr_frames();
-        self.sync_mpr_session();
         true
     }
 
@@ -682,8 +728,6 @@ impl KddvApp {
         if !mpr.view.scroll_active(delta, steps) {
             return false;
         }
-        self.sync_mpr_frames();
-        self.sync_mpr_session();
         if self.active_tool.is_some() {
             self.reset_gestures();
         }
@@ -697,8 +741,6 @@ impl KddvApp {
         if !mpr.view.jump_active_boundary(last) {
             return false;
         }
-        self.sync_mpr_frames();
-        self.sync_mpr_session();
         if self.active_tool.is_some() {
             self.reset_gestures();
         }
@@ -773,8 +815,7 @@ impl KddvApp {
         self.mpr = Some(mpr);
         self.reset_gestures();
         self.mpr_notice = None;
-        self.sync_mpr_frames();
-        self.sync_mpr_session();
+        self.flush_mpr_target();
         ctx.request_repaint();
     }
 
