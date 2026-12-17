@@ -1296,7 +1296,7 @@ fn n12c_series_change_during_hold_stops_motion_and_restores_exact_2d_source() {
             panic!("not a directory view");
         };
         let shown_position = directory
-            .session
+            .session()
             .shown()
             .expect("restored 2D shown position")
             .position;

@@ -720,7 +720,7 @@ impl KddvApp {
             ToolDraft::CrossRuler(ruler) => ruler.center,
         };
         let physical = measure::pixel_to_physical(point, spacing);
-        self.camera.viewport_point_of(
+        self.camera().viewport_point_of(
             physical,
             geometry.viewport_width(),
             geometry.viewport_height(),
@@ -1020,7 +1020,7 @@ impl KddvApp {
             f64::from(pos.x - geometry.area.min.x),
             f64::from(pos.y - geometry.area.min.y),
         ];
-        let physical = self.camera.image_point_at(
+        let physical = self.camera().image_point_at(
             local,
             geometry.viewport_width(),
             geometry.viewport_height(),

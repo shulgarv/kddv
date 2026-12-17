@@ -164,7 +164,7 @@ fn slice_drag_path_splitting_and_reversal_use_one_request_per_frame() {
     assert!(app.pointer_gesture.is_none());
     let first_id = match &app.state {
         ViewState::Directory(directory) => directory
-            .session
+            .session()
             .outstanding_id()
             .expect("one final request submitted"),
         _ => panic!("not in directory"),
@@ -361,9 +361,9 @@ fn fast_drag_shows_progress_without_chasing_every_pointer_event() {
             unreachable!()
         };
         (
-            d.session.shown().unwrap().position.slice,
-            d.session.outstanding_id(),
-            d.session.requested_position().slice,
+            d.session().shown().unwrap().position.slice,
+            d.session().outstanding_id(),
+            d.session().requested_position().slice,
         )
     };
     app.sync_directory_now(ms(0), None);
@@ -459,7 +459,7 @@ fn slice_drag_starts_from_requested_frame_and_replaces_pending_request() {
     assert_eq!(requested_position(&app).slice, 10);
     let second_id = match &mut app.state {
         ViewState::Directory(directory) => directory
-            .session
+            .session()
             .outstanding_id()
             .expect("replacement request"),
         _ => panic!("not in directory"),
@@ -468,9 +468,10 @@ fn slice_drag_starts_from_requested_frame_and_replaces_pending_request() {
     // The displaced response is stale and cannot move the shown frame.
     let image = kddv_native::frame::Image::new(1, 1, [1.0, 1.0], vec![0.0]).unwrap();
     if let ViewState::Directory(directory) = &mut app.state {
+        let generation = directory.session().generation();
         let outcome = directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session().generation(),
+                generation,
                 id: first_id,
                 result: Ok(image),
             },

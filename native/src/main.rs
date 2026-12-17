@@ -1371,7 +1371,7 @@ impl KddvApp {
         self.cancel_thumbnail_work();
         let changed = match &mut self.state {
             ViewState::Directory(directory) => directory
-                .session
+                .session_mut()
                 .select_series_key(&key.study_instance_uid, &key.series_instance_uid),
             _ => false,
         };
@@ -2909,7 +2909,7 @@ impl KddvApp {
         // Reversal or release can supersede that frame immediately.
         let dragging = matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. }));
         let on_path =
-            matches!(&self.state, ViewState::Directory(d) if d.session.pending_on_drag_path());
+            matches!(&self.state, ViewState::Directory(d) if d.session().pending_on_drag_path());
         // MPR never decodes during a drag; its deferred target is flushed once
         // at the end of the update, so only the 2D path syncs here.
         if self.mpr.is_none() && ((on_path && !dragging) || (slice_changed && !on_path)) {
@@ -4637,6 +4637,7 @@ impl eframe::App for KddvApp {
         let info_prefix = self.current_info_prefix();
         let mpr_progress_label = self.mpr_progress_label();
         let mpr_notice = self.mpr_notice.clone();
+        let camera = self.camera();
         let mpr_ref = self.mpr.as_ref();
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
@@ -4657,7 +4658,6 @@ impl eframe::App for KddvApp {
         let mut ui_actions: Vec<UiAction> = Vec::new();
         let rendered_picker = matches!(self.state, ViewState::Picker);
         let scroll_to_selection = self.scroll_to_selection;
-        let camera = self.camera();
         let show_zoom_frame = self.gestures.z_held();
         let mut drawn_geometry: Option<ViewGeometry> = None;
         let mut mpr_panel_geometries_out: [Option<ViewGeometry>; 3] = [None, None, None];

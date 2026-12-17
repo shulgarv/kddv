@@ -445,7 +445,7 @@ impl KddvApp {
             return None;
         };
         let frames = &directory
-            .session
+            .session()
             .catalog()
             .series
             .get(mpr.view.key.series)?
@@ -478,7 +478,7 @@ impl KddvApp {
                     None
                 } else {
                     let instance_number = directory
-                        .session
+                        .session()
                         .catalog()
                         .series
                         .get(shown.series)
@@ -576,7 +576,7 @@ impl KddvApp {
         let key = mpr.view.key;
         let source_index = match &self.state {
             ViewState::Directory(directory) => directory
-                .session
+                .session()
                 .catalog()
                 .series
                 .get(key.series)
@@ -673,7 +673,7 @@ impl KddvApp {
                 }
                 let position = shown.position;
                 let Some(series) = directory
-                    .session
+                    .session()
                     .catalog()
                     .series
                     .get(position.series)
@@ -802,7 +802,7 @@ impl KddvApp {
             return None;
         };
         let frames = &directory
-            .session
+            .session()
             .catalog()
             .series
             .get(mpr.view.key.series)?

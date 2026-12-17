@@ -921,7 +921,7 @@ fn run_n12d_2d_route(
         match &app.state {
             ViewState::Directory(directory) => assert_eq!(
                 directory
-                    .session
+                    .session()
                     .shown()
                     .expect("shown 2D frame")
                     .position
@@ -985,7 +985,7 @@ fn run_n12d_2d_route(
     match &app.state {
         ViewState::Directory(directory) => assert_eq!(
             directory
-                .session
+                .session()
                 .shown()
                 .expect("final shown")
                 .position

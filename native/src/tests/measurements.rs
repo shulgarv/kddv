@@ -264,9 +264,10 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
     // Show series 0, slice 0.
     let request = directory.session_mut().sync().expect("initial request");
     let image = kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap();
+    let generation = directory.session().generation();
     let outcome = directory.session_mut().handle_response(
         DecodeResponse {
-            generation: directory.session().generation(),
+            generation,
             id: request.id,
             result: Ok(image.clone()),
         },
@@ -326,9 +327,10 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
     if let ViewState::Directory(directory) = &mut app.state {
         assert!(directory.session_mut().navigate_slice(1));
         let request = directory.session_mut().sync().expect("next request");
+        let generation = directory.session().generation();
         let outcome = directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session().generation(),
+                generation,
                 id: request.id,
                 result: Ok(
                     kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap(),
@@ -363,9 +365,10 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
     if let ViewState::Directory(directory) = &mut app.state {
         assert!(directory.session_mut().navigate_slice(-1));
         let request = directory.session_mut().sync().expect("return request");
+        let generation = directory.session().generation();
         let outcome = directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session().generation(),
+                generation,
                 id: request.id,
                 result: Ok(
                     kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap(),

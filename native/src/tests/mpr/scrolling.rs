@@ -477,7 +477,7 @@ fn n12d_scroll_deliver_2d(
     let (id, slice) = match &app.state {
         ViewState::Directory(directory) => {
             let id = directory
-                .session
+                .session()
                 .outstanding_id()
                 .expect("N12d 2D decode request");
             (id, directory.session().requested_position().slice)
@@ -497,7 +497,7 @@ fn n12d_scroll_deliver_2d(
     match &app.state {
         ViewState::Directory(directory) => assert_eq!(
             directory
-                .session
+                .session()
                 .shown()
                 .expect("shown frame")
                 .position
@@ -592,7 +592,7 @@ fn n12d_2d_drag_and_keys_scroll_same_route_and_final_frame() {
         let shown = match &app.state {
             ViewState::Directory(directory) => {
                 directory
-                    .session
+                    .session()
                     .shown()
                     .expect("final shown")
                     .position

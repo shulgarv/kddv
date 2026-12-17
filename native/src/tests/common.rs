@@ -234,13 +234,14 @@ pub(super) fn complete_directory_decode(app: &mut KddvApp) {
         panic!("not a directory view");
     };
     let id = directory
-        .session
+        .session()
         .outstanding_id()
         .expect("an outstanding request");
     let image = kddv_native::frame::Image::new(2, 2, [1.0, 1.0], vec![0.0; 4]).unwrap();
+    let generation = directory.session().generation();
     let outcome = directory.session_mut().handle_response(
         DecodeResponse {
-            generation: directory.session().generation(),
+            generation,
             id,
             result: Ok(image),
         },
@@ -322,9 +323,10 @@ pub(super) fn measurement_app(columns: usize, rows: usize, spacing: [f64; 2]) ->
         panic!("not a directory");
     };
     let request = directory.session_mut().sync().expect("initial request");
+    let generation = directory.session().generation();
     let outcome = directory.session_mut().handle_response(
         DecodeResponse {
-            generation: directory.session().generation(),
+            generation,
             id: request.id,
             result: Ok(image),
         },
@@ -390,9 +392,10 @@ pub(super) fn measurement_app_series(
         panic!("not a directory");
     };
     let request = directory.session_mut().sync().expect("initial request");
+    let generation = directory.session().generation();
     let outcome = directory.session_mut().handle_response(
         DecodeResponse {
-            generation: directory.session().generation(),
+            generation,
             id: request.id,
             result: Ok(image),
         },
@@ -432,7 +435,7 @@ pub(super) fn complete_pending_directory_frame_with(
     let (id, generation) = match &app.state {
         ViewState::Directory(directory) => (
             directory
-                .session
+                .session()
                 .outstanding_id()
                 .expect("pending directory request"),
             directory.session().generation(),

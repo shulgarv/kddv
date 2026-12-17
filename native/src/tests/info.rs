@@ -55,9 +55,10 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
             panic!("not directory");
         };
         let request = directory.session_mut().sync().expect("initial request");
+        let generation = directory.session().generation();
         let outcome = directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session().generation(),
+                generation,
                 id: request.id,
                 result: Ok(image0.clone()),
             },
@@ -106,10 +107,11 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
+        let generation = directory.session().generation();
         assert!(matches!(
             directory.session_mut().handle_response(
                 DecodeResponse {
-                    generation: directory.session().generation(),
+                    generation,
                     id: id0,
                     result: Ok(frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 1024])
                         .unwrap()
@@ -130,9 +132,10 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
+        let generation = directory.session().generation();
         directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session().generation(),
+                generation,
                 id: id1,
                 result: Ok(image1),
             },
@@ -164,9 +167,10 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
+        let generation = directory.session().generation();
         directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session().generation(),
+                generation,
                 id: id2,
                 result: Err(LoadError::Corrupt),
             },
