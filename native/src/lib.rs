@@ -28,6 +28,7 @@ pub mod source;
 pub mod thumbnail;
 #[cfg(test)]
 mod timing;
+pub mod workspace;
 pub mod zip;
 
 /// DICOM PS3.3 C.11.2.1.2 LINEAR window for MONOCHROME2, 8-bit output.

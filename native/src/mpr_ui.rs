@@ -404,9 +404,10 @@ impl KddvApp {
     /// fit) so switching focus restores the fitted camera, while the other
     /// panels keep their own cameras untouched.
     pub(super) fn mpr_store_active_camera(&mut self) {
+        let camera = self.camera();
         if let Some(mpr) = self.mpr.as_mut() {
             let index = mpr.active_projection().index();
-            mpr.cameras[index] = self.camera;
+            mpr.cameras[index] = camera;
         }
     }
 
@@ -455,7 +456,7 @@ impl KddvApp {
     fn clear_2d_after_mpr_fallback(&mut self) {
         if let ViewState::Directory(directory) = &mut self.state {
             directory.shown = None;
-            directory.session.invalidate_shown_frame();
+            directory.session_mut().invalidate_shown_frame();
         }
     }
 
@@ -467,12 +468,12 @@ impl KddvApp {
             return false;
         };
         let key = mpr.view.key;
-        let slot = self.window_slot;
+        let slot = self.window_slot();
         let values = self.current_window_values();
         let restored = if let ViewState::Directory(directory) = &mut self.state {
-            if directory.session.generation() != key.generation {
+            if directory.session().generation() != key.generation {
                 None
-            } else if let Some(shown) = directory.session.shown().map(|shown| shown.position) {
+            } else if let Some(shown) = directory.session().shown().map(|shown| shown.position) {
                 if shown.series != key.series {
                     None
                 } else {
@@ -514,11 +515,11 @@ impl KddvApp {
             self.clear_2d_after_mpr_fallback();
             return false;
         };
-        self.camera.reset_fit(width, height);
-        self.camera_key = Some(CameraKey::Series {
+        self.camera_mut().reset_fit(width, height);
+        self.set_camera_key(Some(CameraKey::Series {
             generation: key.generation,
             series: key.series,
-        });
+        }));
         true
     }
 
@@ -538,12 +539,13 @@ impl KddvApp {
     }
 
     pub(super) fn sync_mpr_frames(&mut self) {
-        let slot = self.window_slot;
+        let slot = self.window_slot();
         let values = self.current_window_values();
+        let camera = self.camera();
         let mut result = None;
         if let Some(mpr) = self.mpr.as_mut() {
             let active = mpr.active_projection();
-            mpr.cameras[active.index()] = self.camera;
+            mpr.cameras[active.index()] = camera;
             result = Some(mpr.sync_frames(slot, values));
         }
         if let Some(Err(failure)) = result {
@@ -585,11 +587,13 @@ impl KddvApp {
             return;
         };
         if let ViewState::Directory(directory) = &mut self.state {
-            if directory.session.generation() == key.generation
-                && directory.session.requested_position().series == key.series
-                && directory.session.shown().is_some()
+            if directory.session().generation() == key.generation
+                && directory.session().requested_position().series == key.series
+                && directory.session().shown().is_some()
             {
-                directory.session.align_shown_source_slice(source_index);
+                directory
+                    .session_mut()
+                    .align_shown_source_slice(source_index);
             }
         }
     }
@@ -659,7 +663,7 @@ impl KddvApp {
                 );
             }
             ViewState::Directory(directory) => {
-                let Some(shown) = directory.session.shown() else {
+                let Some(shown) = directory.session().shown() else {
                     self.mpr_notice = Some("MPR недоступна: серия ещё не показана.".to_string());
                     return;
                 };
@@ -779,12 +783,13 @@ impl KddvApp {
         let old = mpr.view.active_projection();
         let new_camera = mpr.cameras[projection.index()];
         let new_geometry = mpr.panel_geometries[projection.index()];
+        let old_camera = self.camera();
         if let Some(mpr) = self.mpr.as_mut() {
-            mpr.cameras[old.index()] = self.camera;
+            mpr.cameras[old.index()] = old_camera;
             mpr.view.set_active_projection(projection);
             mpr.pointer_panel = Some(projection);
         }
-        self.camera = new_camera;
+        self.set_camera(new_camera);
         if new_geometry.is_some() {
             self.view_geometry = new_geometry;
         }
@@ -898,11 +903,12 @@ impl KddvApp {
         let old = mpr.view.active_projection();
         let new_camera = mpr.cameras[projection.index()];
         let new_geometry = mpr.panel_geometries[projection.index()];
+        let old_camera = self.camera();
         if let Some(mpr) = self.mpr.as_mut() {
-            mpr.cameras[old.index()] = self.camera;
+            mpr.cameras[old.index()] = old_camera;
             mpr.view.set_active_projection(projection);
         }
-        self.camera = new_camera;
+        self.set_camera(new_camera);
         if new_geometry.is_some() {
             self.view_geometry = new_geometry;
         }
@@ -981,16 +987,17 @@ impl KddvApp {
             return;
         };
         let old = mpr.view.active_projection();
-        let mut new_camera = self.camera;
+        let mut new_camera = self.camera();
+        let old_camera = new_camera;
         let mut new_geometry = None;
         if let Some(mpr) = self.mpr.as_mut() {
-            mpr.cameras[old.index()] = self.camera;
+            mpr.cameras[old.index()] = old_camera;
             mpr.view.cycle_projection();
             let new = mpr.view.active_projection();
             new_camera = mpr.cameras[new.index()];
             new_geometry = mpr.panel_geometries[new.index()];
         }
-        self.camera = new_camera;
+        self.set_camera(new_camera);
         if new_geometry.is_some() {
             self.view_geometry = new_geometry;
         }
@@ -1086,9 +1093,9 @@ impl KddvApp {
         let prepared = match &self.state {
             ViewState::Directory(directory)
                 if self.generation == outcome.key.generation
-                    && directory.session.generation() == outcome.key.generation =>
+                    && directory.session().generation() == outcome.key.generation =>
             {
-                let shown = directory.session.shown().cloned();
+                let shown = directory.session().shown().cloned();
                 let frame = directory.shown.as_ref().map(|view| view.frame.image());
                 match (shown, frame) {
                     (Some(shown), Some(image)) if shown.position.series == outcome.key.series => {
@@ -1120,13 +1127,14 @@ impl KddvApp {
             pending.initial_layout,
             outcome.budget_bytes,
         );
-        let slot = self.window_slot;
+        let slot = self.window_slot();
         let values = self.current_window_values();
         if let Err(failure) = mpr.sync_frames(slot, values) {
             self.mpr_notice = Some(failure.message);
             return;
         }
-        self.camera = mpr.cameras[mpr.active_projection().index()];
+        let camera = mpr.cameras[mpr.active_projection().index()];
+        self.set_camera(camera);
         self.mpr = Some(mpr);
         self.reset_gestures();
         self.mpr_notice = None;

@@ -491,8 +491,8 @@ fn picker_marks_keyboard_mouse_change_folder_double_click_and_reopen() {
     let expected = vec![file.clone(), sub.clone()];
 
     let mut keyboard = setup(&entries);
-    keyboard.camera.reset_fit(120.0, 80.0);
-    let camera_before = keyboard.camera;
+    keyboard.camera_mut().reset_fit(120.0, 80.0);
+    let camera_before = keyboard.camera();
     let early = keyboard.process_early_input(
         &[press(egui::Key::Space, Some(egui::Key::Space))],
         ms(0),
@@ -500,7 +500,8 @@ fn picker_marks_keyboard_mouse_change_folder_double_click_and_reopen() {
     );
     assert!(!early.blocking);
     assert_eq!(
-        keyboard.camera, camera_before,
+        keyboard.camera(),
+        camera_before,
         "picker Space must not reset camera"
     );
     assert_eq!(keyboard.picker.selected(), Some(0));

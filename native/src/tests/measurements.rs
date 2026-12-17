@@ -262,11 +262,11 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
         panic!("not directory");
     };
     // Show series 0, slice 0.
-    let request = directory.session.sync().expect("initial request");
+    let request = directory.session_mut().sync().expect("initial request");
     let image = kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap();
-    let outcome = directory.session.handle_response(
+    let outcome = directory.session_mut().handle_response(
         DecodeResponse {
-            generation: directory.session.generation(),
+            generation: directory.session().generation(),
             id: request.id,
             result: Ok(image.clone()),
         },
@@ -286,11 +286,11 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
         image_width: 32.0,
         image_height: 32.0,
     });
-    app.camera.reset_fit(32.0, 32.0);
-    app.camera_key = Some(CameraKey::Series {
+    app.camera_mut().reset_fit(32.0, 32.0);
+    app.set_camera_key(Some(CameraKey::Series {
         generation: 0,
         series: 0,
-    });
+    }));
     let key0 = FrameKey::Series {
         generation: 0,
         series: 0,
@@ -324,11 +324,11 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
     app.process_early_input(&[shift_d], ms(2), &ctx);
     assert!(app.active_tool.is_some());
     if let ViewState::Directory(directory) = &mut app.state {
-        assert!(directory.session.navigate_slice(1));
-        let request = directory.session.sync().expect("next request");
-        let outcome = directory.session.handle_response(
+        assert!(directory.session_mut().navigate_slice(1));
+        let request = directory.session_mut().sync().expect("next request");
+        let outcome = directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session.generation(),
+                generation: directory.session().generation(),
                 id: request.id,
                 result: Ok(
                     kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap(),
@@ -361,11 +361,11 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
 
     // Return to slice 0: the fixed measurement is visible again.
     if let ViewState::Directory(directory) = &mut app.state {
-        assert!(directory.session.navigate_slice(-1));
-        let request = directory.session.sync().expect("return request");
-        let outcome = directory.session.handle_response(
+        assert!(directory.session_mut().navigate_slice(-1));
+        let request = directory.session_mut().sync().expect("return request");
+        let outcome = directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session.generation(),
+                generation: directory.session().generation(),
                 id: request.id,
                 result: Ok(
                     kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 32 * 32]).unwrap(),
@@ -419,7 +419,7 @@ fn n09a_measurements_stay_with_their_frame_and_draft_cancels_on_change() {
     // F5 clears fixed measurements from the previous study.
     app.settings_modal = None;
     if let ViewState::Directory(directory) = &mut app.state {
-        let _ = directory.session.navigate_slice(-1);
+        let _ = directory.session_mut().navigate_slice(-1);
     }
     app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(4), &ctx);
     assert!(app.measurements.is_empty());
@@ -473,7 +473,7 @@ fn n09a_zoom_and_pan_keep_tool_anchor_and_inverse_mapping() {
         f64::from(moved_screen.y - geometry.area.min.y),
     ];
     let physical = app
-        .camera
+        .camera()
         .image_point_at(
             local,
             geometry.viewport_width(),
@@ -565,7 +565,7 @@ fn n09b_ellipse_starts_keyboard_moves_resizes_scales_and_commits() {
     assert_eq!(shorter.radii_mm[0], taller.radii_mm[0]);
 
     // Plain +/- scale the ellipse, not the camera; Z+J zooms around its center.
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     app.process_early_input(
         &[press(egui::Key::Equals, Some(egui::Key::Equals))],
         ms(11),
@@ -578,7 +578,7 @@ fn n09b_ellipse_starts_keyboard_moves_resizes_scales_and_commits() {
             < 1e-9
     );
     assert!(plus.radii_mm[0] > shorter.radii_mm[0]);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
 
     app.process_early_input(
         &[press(egui::Key::Minus, Some(egui::Key::Minus))],
@@ -588,7 +588,7 @@ fn n09b_ellipse_starts_keyboard_moves_resizes_scales_and_commits() {
     app.process_early_input(&[release_key(egui::Key::Minus)], ms(14), &ctx);
     let minus = active_ellipse(&app);
     assert!(minus.radii_mm[0] < plus.radii_mm[0]);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
 
     let geometry = app.view_geometry.unwrap();
     let center_screen = app.pixel_screen_pos(minus.center, geometry).unwrap();
@@ -600,7 +600,7 @@ fn n09b_ellipse_starts_keyboard_moves_resizes_scales_and_commits() {
         ms(15),
         &ctx,
     );
-    assert!(app.camera.zoom() > camera_before.zoom());
+    assert!(app.camera().zoom() > camera_before.zoom());
     let after_zoom_screen = app
         .pixel_screen_pos(active_ellipse(&app).center, app.view_geometry.unwrap())
         .unwrap();
@@ -628,15 +628,15 @@ fn n09b_ellipse_starts_keyboard_moves_resizes_scales_and_commits() {
     let fixed = app.measurements.get(key);
     assert_eq!(fixed.len(), 1);
     assert_eq!(fixed[0], Measurement::Ellipse(minus));
-    let zoom_after_commit = app.camera.zoom();
+    let zoom_after_commit = app.camera().zoom();
     app.process_early_input(
         &[press(egui::Key::Equals, Some(egui::Key::Equals))],
         ms(18),
         &ctx,
     );
-    assert!(app.camera.zoom() > zoom_after_commit);
+    assert!(app.camera().zoom() > zoom_after_commit);
     assert!(close(
-        f64::from(app.camera.zoom()),
+        f64::from(app.camera().zoom()),
         zoom_after_commit / 0.98
     ));
 }
@@ -1268,7 +1268,7 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
     let center_before = app
         .pixel_screen_pos(active_cross(&app).center, geometry)
         .unwrap();
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     app.process_early_input(
         &[
             press(egui::Key::Z, Some(egui::Key::Z)),
@@ -1277,7 +1277,7 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
         ms(10),
         &ctx,
     );
-    assert!(app.camera.zoom() > camera_before.zoom());
+    assert!(app.camera().zoom() > camera_before.zoom());
     let center_after = app
         .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
         .unwrap();
@@ -1290,7 +1290,7 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
     );
 
     // Plain +/- also zoom about the cross center.
-    let zoom_before = app.camera.zoom();
+    let zoom_before = app.camera().zoom();
     let center_before = app
         .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
         .unwrap();
@@ -1300,7 +1300,7 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
         &ctx,
     );
     app.process_early_input(&[release_key(egui::Key::Equals)], ms(13), &ctx);
-    assert!(app.camera.zoom() > zoom_before);
+    assert!(app.camera().zoom() > zoom_before);
     let center_after = app
         .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
         .unwrap();
@@ -1313,7 +1313,7 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
         .pixel_screen_pos(active_cross(&app).center, geometry)
         .unwrap();
     let pointer = geometry.area.min + egui::vec2(120.0, 140.0);
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     app.process_pointer_events(
         &[
             pointer_button(pointer, egui::PointerButton::Secondary, true),
@@ -1326,7 +1326,7 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
         ],
         ms(14),
     );
-    assert!(app.camera.zoom() > camera_before.zoom());
+    assert!(app.camera().zoom() > camera_before.zoom());
     let center_after = app
         .pixel_screen_pos(active_cross(&app).center, app.view_geometry.unwrap())
         .unwrap();
@@ -2392,7 +2392,7 @@ fn n11d_space_keeps_shift_d_priority_in_waiting_and_started_ruler() {
     let fit = Camera::fit(64.0, 64.0);
     assert!(app.zoom_camera(1, 3));
     assert!(app.pan_camera(1, 1, 2));
-    let moved = app.camera;
+    let moved = app.camera();
     assert_ne!(moved, fit);
 
     let shift_d = key_event(
@@ -2415,7 +2415,7 @@ fn n11d_space_keeps_shift_d_priority_in_waiting_and_started_ruler() {
         ),
         "Space while waiting for the first point must not create a line"
     );
-    assert_eq!(app.camera, moved);
+    assert_eq!(app.camera(), moved);
     assert!(app.measurements.is_empty());
 
     // Once the line exists Space switches its active end, not the camera.
@@ -2423,12 +2423,12 @@ fn n11d_space_keeps_shift_d_priority_in_waiting_and_started_ruler() {
     app.process_early_input(&[release_key(egui::Key::H)], ms(3), &ctx);
     let draft_before = active_ruler(&app);
     assert_eq!(draft_before.active_end, 1);
-    assert_eq!(app.camera, moved);
+    assert_eq!(app.camera(), moved);
     app.process_early_input(&space, ms(4), &ctx);
     let draft_after = active_ruler(&app);
     assert_eq!(draft_after.active_end, 0);
     assert_eq!(draft_after.line, draft_before.line);
-    assert_eq!(app.camera, moved);
+    assert_eq!(app.camera(), moved);
     assert!(app.measurements.is_empty());
 }
 

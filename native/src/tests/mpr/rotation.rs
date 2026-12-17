@@ -5,7 +5,7 @@ fn rotation_budget_counts_both_replacements_before_committing() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([8, 6, 6]);
     let mut app = mpr_app(&ctx, "kddv-test-rotation-budget", &synthetic, 2, true);
-    let slot = app.window_slot;
+    let slot = app.window_slot();
     let values = app.current_window_values();
     let mpr = app.mpr.as_mut().unwrap();
     let before = mpr.plane_keys;
@@ -59,7 +59,7 @@ fn n11k_rotation_keys_repeat_reverse_accel_modal_focus_and_reset() {
         .identity();
     let ids = mpr_texture_ids(&app);
     let cameras = app.mpr.as_ref().unwrap().cameras;
-    let active_camera = app.camera;
+    let active_camera = app.camera();
     let info_before = app.current_info_prefix().unwrap();
     let source_before = source_info(&info_before);
 
@@ -86,7 +86,7 @@ fn n11k_rotation_keys_repeat_reverse_accel_modal_focus_and_reset() {
         active_key
     );
     assert_eq!(app.mpr.as_ref().unwrap().cameras, cameras);
-    assert_eq!(app.camera, active_camera);
+    assert_eq!(app.camera(), active_camera);
     assert_eq!(app.mpr.as_ref().unwrap().plane_builds, [1, 0, 1]);
     app.ensure_mpr_textures(&ctx);
     assert_eq!(mpr_texture_ids(&app)[active.index()], ids[active.index()]);
@@ -230,7 +230,7 @@ fn n11k_triptych_and_single_share_rotated_hu_lines_labels_and_local_moves() {
         .unwrap()
         .identity();
     let cameras_before = trip.mpr.as_ref().unwrap().cameras;
-    let single_camera_before = single.camera;
+    let single_camera_before = single.camera();
 
     reset_mpr_counts(&mut trip);
     reset_mpr_counts(&mut single);
@@ -242,7 +242,7 @@ fn n11k_triptych_and_single_share_rotated_hu_lines_labels_and_local_moves() {
     assert_eq!(trip.mpr.as_ref().unwrap().plane_builds, [1, 0, 1]);
     assert_eq!(single.mpr.as_ref().unwrap().plane_builds, [0, 0, 0]);
     assert_eq!(trip.mpr.as_ref().unwrap().cameras, cameras_before);
-    assert_eq!(single.camera, single_camera_before);
+    assert_eq!(single.camera(), single_camera_before);
     assert_eq!(trip.mpr.as_ref().unwrap().view.point_patient(), point);
     assert_eq!(single.mpr.as_ref().unwrap().view.point_patient(), point);
     assert_eq!(
@@ -445,7 +445,7 @@ fn n11k_triptych_and_single_share_rotated_hu_lines_labels_and_local_moves() {
         ms(40),
         &ctx,
     );
-    assert_eq!(trip.camera, fit);
+    assert_eq!(trip.camera(), fit);
     let local = trip
         .mpr
         .as_ref()
@@ -650,7 +650,7 @@ fn n12c_hold_rotation_models_fast_slow_frames_accel_reverse_focus_and_panel_chan
         .clone();
     let active_texture = mpr_texture_ids(&app)[active.index()];
     let cameras = app.mpr.as_ref().unwrap().cameras;
-    let active_camera = app.camera;
+    let active_camera = app.camera();
     let point = app.mpr.as_ref().unwrap().view.point_patient();
     let source_before = source_info(&app.current_info_prefix().unwrap());
 
@@ -665,7 +665,7 @@ fn n12c_hold_rotation_models_fast_slow_frames_accel_reverse_focus_and_panel_chan
             assert_image_bits_equal(pane.frame.image(), &active_image);
             assert_eq!(mpr_texture_ids(app)[active.index()], active_texture);
             assert_eq!(mpr.cameras, cameras);
-            assert_eq!(app.camera, active_camera);
+            assert_eq!(app.camera(), active_camera);
             assert_eq!(mpr.view.point_patient(), point);
         }
         assert_mpr_visible_consistent(app, Some([0, 0, 0]), Some(&source_before));
@@ -868,7 +868,7 @@ fn n12c_hold_rotation_models_fast_slow_frames_accel_reverse_focus_and_panel_chan
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Axial
     );
-    assert_eq!(app.camera, cameras[MprProjection::Axial.index()]);
+    assert_eq!(app.camera(), cameras[MprProjection::Axial.index()]);
     assert_eq!(app.mpr.as_ref().unwrap().cameras, cameras);
     assert!(!app.gestures.is_active());
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);

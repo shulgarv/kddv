@@ -621,6 +621,62 @@ pub fn render_frame(window: LinearWindow) -> Vec<u8> {
     synthetic_image().render(window)
 }
 
+/// Per-place window selection: a shared preset slot plus an optional manual
+/// W/C override. Preset definitions stay in the shared `WindowLevels`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowChoice {
+    preset: WindowSlot,
+    manual: Option<WindowValues>,
+}
+
+impl WindowChoice {
+    pub fn new(preset: WindowSlot) -> Self {
+        Self {
+            preset,
+            manual: None,
+        }
+    }
+
+    pub const fn preset(self) -> WindowSlot {
+        self.preset
+    }
+
+    pub const fn manual(self) -> Option<WindowValues> {
+        self.manual
+    }
+
+    /// Select a preset slot and drop any manual override for this place.
+    /// Returns true only when the selection actually changed.
+    pub fn set_preset(&mut self, preset: WindowSlot) -> bool {
+        if self.preset == preset && self.manual.is_none() {
+            return false;
+        }
+        self.preset = preset;
+        self.manual = None;
+        true
+    }
+
+    /// Set an explicit manual W/C override for this place.
+    pub fn set_manual(&mut self, values: WindowValues) -> bool {
+        if self.manual == Some(values) {
+            return false;
+        }
+        self.manual = Some(values);
+        true
+    }
+
+    /// Return to the shared preset without changing the selected slot.
+    pub fn clear_manual(&mut self) -> bool {
+        self.manual.take().is_some()
+    }
+
+    /// Effective values for rendering this place with the shared presets.
+    pub fn values(self, levels: &WindowLevels) -> WindowValues {
+        self.manual
+            .unwrap_or_else(|| levels.level(self.preset).values())
+    }
+}
+
 /// Active slot, its current window values and cached grayscale pixels for one image.
 #[derive(Clone, Debug)]
 pub struct FrameState {
@@ -722,6 +778,36 @@ mod tests {
             assert_eq!(level.center(), center);
             assert_eq!(level.label(), format!("{width}/{center}"));
         }
+    }
+
+    #[test]
+    fn window_choice_keeps_preset_and_manual_separate_and_uses_shared_levels() {
+        let levels = WindowLevels::default();
+        let mut choice = WindowChoice::default();
+        assert_eq!(choice.preset(), WindowSlot::One);
+        assert_eq!(choice.manual(), None);
+        assert_eq!(choice.values(&levels), default_values(WindowSlot::One));
+
+        assert!(choice.set_preset(WindowSlot::Three));
+        assert!(!choice.set_preset(WindowSlot::Three));
+        assert_eq!(choice.values(&levels), default_values(WindowSlot::Three));
+
+        let manual = WindowValues::new(777, -123).expect("valid manual window");
+        assert!(choice.set_manual(manual));
+        assert!(!choice.set_manual(manual));
+        assert_eq!(choice.preset(), WindowSlot::Three);
+        assert_eq!(choice.manual(), Some(manual));
+        assert_eq!(choice.values(&levels), manual);
+
+        // Selecting a preset of the same slot also drops manual W/C.
+        assert!(choice.set_preset(WindowSlot::Three));
+        assert_eq!(choice.manual(), None);
+        assert_eq!(choice.values(&levels), default_values(WindowSlot::Three));
+
+        assert!(choice.set_manual(manual));
+        assert!(choice.clear_manual());
+        assert!(!choice.clear_manual());
+        assert_eq!(choice.values(&levels), default_values(WindowSlot::Three));
     }
 
     #[test]

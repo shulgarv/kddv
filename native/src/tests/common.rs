@@ -75,7 +75,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
     };
     KddvApp {
         state: ViewState::Directory(DirectoryView {
-            session: Session::new(catalog),
+            workspace: Workspace::from_session(Session::new(catalog)),
             shown: None,
             skipped: 0,
             sources_total: 1,
@@ -87,9 +87,8 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         list_pool: None,
         decode_worker: None,
         generation: 0,
-        window_slot: WindowSlot::default(),
+        single_window: WindowChoice::default(),
         window_levels: WindowLevels::default(),
-        manual_window: None,
         w_held: false,
         w_anchor: None,
         last_pointer_pos: None,
@@ -100,8 +99,8 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         animation_clock: Instant::now(),
         loader_visual: None,
         gestures: GestureController::default(),
-        camera: Camera::default(),
-        camera_key: None,
+        single_camera: Camera::default(),
+        single_camera_key: None,
         view_geometry: None,
         measurements: MeasurementStore::default(),
         active_tool: None,
@@ -139,7 +138,7 @@ pub(super) fn default_window_values(slot: WindowSlot) -> WindowValues {
 
 pub(super) fn requested_position(app: &KddvApp) -> kddv_native::session::Position {
     match &app.state {
-        ViewState::Directory(directory) => directory.session.requested_position(),
+        ViewState::Directory(directory) => directory.session().requested_position(),
         _ => panic!("not in a directory view"),
     }
 }
@@ -160,11 +159,11 @@ pub(super) fn install_viewer_geometry(app: &mut KddvApp, image_width: f64, image
         image_width,
         image_height,
     });
-    app.camera.reset_fit(image_width, image_height);
-    app.camera_key = Some(CameraKey::Series {
+    app.camera_mut().reset_fit(image_width, image_height);
+    app.set_camera_key(Some(CameraKey::Series {
         generation: app.generation,
         series: 0,
-    });
+    }));
 }
 
 pub(super) fn pointer_button(
@@ -239,9 +238,9 @@ pub(super) fn complete_directory_decode(app: &mut KddvApp) {
         .outstanding_id()
         .expect("an outstanding request");
     let image = kddv_native::frame::Image::new(2, 2, [1.0, 1.0], vec![0.0; 4]).unwrap();
-    let outcome = directory.session.handle_response(
+    let outcome = directory.session_mut().handle_response(
         DecodeResponse {
-            generation: directory.session.generation(),
+            generation: directory.session().generation(),
             id,
             result: Ok(image),
         },
@@ -252,7 +251,7 @@ pub(super) fn complete_directory_decode(app: &mut KddvApp) {
 
 pub(super) fn outstanding_id(app: &KddvApp) -> Option<u64> {
     match &app.state {
-        ViewState::Directory(directory) => directory.session.outstanding_id(),
+        ViewState::Directory(directory) => directory.session().outstanding_id(),
         _ => None,
     }
 }
@@ -298,7 +297,7 @@ pub(super) fn shown_pixels(app: &KddvApp) -> Vec<u8> {
 
 pub(super) fn current_outstanding(app: &KddvApp) -> Option<u64> {
     match &app.state {
-        ViewState::Directory(directory) => directory.session.outstanding_id(),
+        ViewState::Directory(directory) => directory.session().outstanding_id(),
         _ => None,
     }
 }
@@ -322,10 +321,10 @@ pub(super) fn measurement_app(columns: usize, rows: usize, spacing: [f64; 2]) ->
     let ViewState::Directory(directory) = &mut app.state else {
         panic!("not a directory");
     };
-    let request = directory.session.sync().expect("initial request");
-    let outcome = directory.session.handle_response(
+    let request = directory.session_mut().sync().expect("initial request");
+    let outcome = directory.session_mut().handle_response(
         DecodeResponse {
-            generation: directory.session.generation(),
+            generation: directory.session().generation(),
             id: request.id,
             result: Ok(image),
         },
@@ -338,11 +337,11 @@ pub(super) fn measurement_app(columns: usize, rows: usize, spacing: [f64; 2]) ->
         image_width: width,
         image_height: height,
     });
-    app.camera.reset_fit(width, height);
-    app.camera_key = Some(CameraKey::Series {
+    app.camera_mut().reset_fit(width, height);
+    app.set_camera_key(Some(CameraKey::Series {
         generation: app.generation,
         series: 0,
-    });
+    }));
     app
 }
 
@@ -390,10 +389,10 @@ pub(super) fn measurement_app_series(
     let ViewState::Directory(directory) = &mut app.state else {
         panic!("not a directory");
     };
-    let request = directory.session.sync().expect("initial request");
-    let outcome = directory.session.handle_response(
+    let request = directory.session_mut().sync().expect("initial request");
+    let outcome = directory.session_mut().handle_response(
         DecodeResponse {
-            generation: directory.session.generation(),
+            generation: directory.session().generation(),
             id: request.id,
             result: Ok(image),
         },
@@ -406,11 +405,11 @@ pub(super) fn measurement_app_series(
         image_width: width,
         image_height: height,
     });
-    app.camera.reset_fit(width, height);
-    app.camera_key = Some(CameraKey::Series {
+    app.camera_mut().reset_fit(width, height);
+    app.set_camera_key(Some(CameraKey::Series {
         generation: app.generation,
         series: 0,
-    });
+    }));
     app
 }
 
@@ -436,7 +435,7 @@ pub(super) fn complete_pending_directory_frame_with(
                 .session
                 .outstanding_id()
                 .expect("pending directory request"),
-            directory.session.generation(),
+            directory.session().generation(),
         ),
         _ => panic!("not a directory"),
     };
@@ -444,7 +443,7 @@ pub(super) fn complete_pending_directory_frame_with(
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not a directory");
         };
-        directory.session.handle_response(
+        directory.session_mut().handle_response(
             DecodeResponse {
                 generation,
                 id,

@@ -104,7 +104,7 @@ fn app_with_mpr_series(
         egui::TextureOptions::LINEAR,
     );
     app.state = ViewState::Directory(DirectoryView {
-        session,
+        workspace: Workspace::from_session(session),
         shown: Some(LoadedView { frame, texture }),
         skipped: 0,
         sources_total: 1,
@@ -115,11 +115,11 @@ fn app_with_mpr_series(
         image_width: width,
         image_height: height,
     });
-    app.camera.reset_fit(width, height);
-    app.camera_key = Some(CameraKey::Series {
+    app.camera_mut().reset_fit(width, height);
+    app.set_camera_key(Some(CameraKey::Series {
         generation: 0,
         series: 0,
-    });
+    }));
     app
 }
 

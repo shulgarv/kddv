@@ -143,7 +143,7 @@ fn f2_opens_in_allowed_states_ignores_repeat_and_not_loading() {
         frame: frame.clone(),
         texture: ctx.load_texture("f2-syn", gray_image(&frame), egui::TextureOptions::LINEAR),
     });
-    app.camera.reset_fit(width, height);
+    app.camera_mut().reset_fit(width, height);
     assert!(app.can_open_windows());
     app.process_early_input(&f2, ms(6), &ctx);
     assert!(app.windows_modal.is_some());
@@ -211,9 +211,9 @@ fn windows_modal_blocks_viewer_and_picker_input_and_never_stacks() {
     assert!(app.pointer_gesture.is_none());
     assert!(app.scroll_trace.flush().is_empty());
 
-    let slot_before = app.window_slot;
+    let slot_before = app.window_slot();
     let slice_before = requested_position(&app).slice;
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     let blocked = [
         press(egui::Key::J, Some(egui::Key::J)),
         press(egui::Key::K, Some(egui::Key::K)),
@@ -233,8 +233,8 @@ fn windows_modal_blocks_viewer_and_picker_input_and_never_stacks() {
     assert!(early.blocking);
     assert!(!early.close_window);
     assert_eq!(requested_position(&app).slice, slice_before);
-    assert_eq!(app.window_slot, slot_before);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.window_slot(), slot_before);
+    assert_eq!(app.camera(), camera_before);
     assert!(app.pointer_gesture.is_none());
     assert!(!app.gestures.is_active());
     assert!(app.windows_modal.is_some());
@@ -406,21 +406,21 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
         });
     }
     let request = match &mut app.state {
-        ViewState::Directory(directory) => directory.session.sync().expect("initial request"),
+        ViewState::Directory(directory) => directory.session_mut().sync().expect("initial request"),
         _ => panic!("not directory"),
     };
     let outstanding = match &app.state {
-        ViewState::Directory(directory) => directory.session.outstanding_id(),
+        ViewState::Directory(directory) => directory.session().outstanding_id(),
         _ => None,
     };
     assert!(outstanding.is_some());
     if let ViewState::Directory(directory) = &mut app.state {
         // Keep the session from being touched by window edits.
-        assert!(directory.session.is_loading());
+        assert!(directory.session().is_loading());
     }
 
     // Camera is not fit; applying W/C must not reset it.
-    app.camera.reset_fit(4.0, 1.0);
+    app.camera_mut().reset_fit(4.0, 1.0);
     app.view_geometry = Some(ViewGeometry {
         area: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0)),
         image_width: 4.0,
@@ -428,7 +428,7 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
     });
     assert!(app.zoom_camera(1, 2));
     assert!(app.pan_camera(1, 0, 1));
-    let camera = app.camera;
+    let camera = app.camera();
     assert_eq!(app.current_window_display(), "Мягкие ткани 400/40");
 
     // Active slot edit on Enter: post-draw last edit is applied and all
@@ -449,7 +449,7 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
     }
     assert!(app.try_apply_windows());
     assert!(app.windows_modal.is_none());
-    assert_eq!(app.window_slot, WindowSlot::One);
+    assert_eq!(app.window_slot(), WindowSlot::One);
     assert_eq!(
         app.window_levels.level(WindowSlot::One).name(),
         "Моё окно W=1,C<0"
@@ -461,7 +461,7 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
         app.window_levels
     );
     assert!(!scroll_file.exists(), "F2 must not touch scroll.conf");
-    assert_eq!(app.camera, camera);
+    assert_eq!(app.camera(), camera);
     assert_eq!(app.current_window_display(), "Моё окно W=1,C<0 1/-2");
     let expected_pixels = image.render(WindowValues::new(1, -2).unwrap().window());
     if let ViewState::Directory(directory) = &app.state {
@@ -470,12 +470,12 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
         assert_eq!(shown.frame.values(), WindowValues::new(1, -2).unwrap());
         assert_eq!(shown.frame.pixels(), expected_pixels.as_slice());
         assert_ne!(shown.frame.pixels(), pixels_one.as_slice());
-        assert_eq!(directory.session.outstanding_id(), outstanding);
-        assert_eq!(directory.session.requested_position().slice, 0);
+        assert_eq!(directory.session().outstanding_id(), outstanding);
+        assert_eq!(directory.session().requested_position().slice, 0);
     }
     assert_eq!(
         match &app.state {
-            ViewState::Directory(directory) => directory.session.generation(),
+            ViewState::Directory(directory) => directory.session().generation(),
             _ => 0,
         },
         request.generation
@@ -522,13 +522,13 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
     // A pending late frame arrives with the currently active slot/numbers,
     // and selecting another slot recomputes from cached HU without decode.
     app.set_window_slot(WindowSlot::Three);
-    assert_eq!(app.window_slot, WindowSlot::Three);
-    assert_eq!(app.camera, camera);
+    assert_eq!(app.window_slot(), WindowSlot::Three);
+    assert_eq!(app.camera(), camera);
     if let ViewState::Directory(directory) = &app.state {
         let shown = directory.shown.as_ref().unwrap();
         assert_eq!(shown.frame.slot(), WindowSlot::Three);
         assert_eq!(shown.frame.values(), WindowValues::new(2600, 400).unwrap());
-        assert_eq!(directory.session.outstanding_id(), outstanding);
+        assert_eq!(directory.session().outstanding_id(), outstanding);
     }
     let response = DecodeResponse {
         generation: request.generation,
@@ -546,7 +546,7 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
             image.render(three_values.window()).as_slice()
         );
     }
-    assert_eq!(app.camera, camera);
+    assert_eq!(app.camera(), camera);
 
     // A series switch keeps the slot and numbers; camera resets only for
     // the new shown series as before.
@@ -559,7 +559,7 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
     let (changed, _) = app.process_viewer_events(&next, ms(7));
     assert!(changed);
     assert_eq!(requested_position(&app).series, 1);
-    assert_eq!(app.window_slot, WindowSlot::Three);
+    assert_eq!(app.window_slot(), WindowSlot::Three);
     app.set_window_slot(WindowSlot::Three);
     if let ViewState::Directory(directory) = &app.state {
         assert_eq!(
@@ -602,7 +602,7 @@ fn windows_apply_edit_rules_preserve_camera_and_late_frames() {
         settings::load_windows_from(&windows_file),
         WindowLevels::default()
     );
-    assert_eq!(app.window_slot, WindowSlot::Three);
+    assert_eq!(app.window_slot(), WindowSlot::Three);
     assert_eq!(
         app.current_window_values(),
         default_window_values(WindowSlot::Three)
@@ -639,7 +639,7 @@ fn w_held_drag_changes_window_from_anchor_and_repeat_or_release_stops_it() {
     let mut app = directory_app(4);
     install_viewer_geometry(&mut app, 300.0, 400.0);
     let request = match &mut app.state {
-        ViewState::Directory(directory) => directory.session.sync().expect("initial request"),
+        ViewState::Directory(directory) => directory.session_mut().sync().expect("initial request"),
         _ => panic!("not directory"),
     };
     let outstanding = current_outstanding(&app);
@@ -648,7 +648,7 @@ fn w_held_drag_changes_window_from_anchor_and_repeat_or_release_stops_it() {
     let start = egui::pos2(area.min.x + 100.0, area.min.y + 100.0);
     let right = egui::pos2(start.x + 10.0, start.y);
     let diagonal = egui::pos2(start.x + 10.0, start.y + 5.0);
-    let camera = app.camera;
+    let camera = app.camera();
     let slice_before = requested_position(&app).slice;
     let pixels_before = shown_pixels(&app);
     let generation_before = app.generation;
@@ -669,7 +669,7 @@ fn w_held_drag_changes_window_from_anchor_and_repeat_or_release_stops_it() {
         app.current_window_values(),
         default_window_values(WindowSlot::One)
     );
-    assert_eq!(app.manual_window, None);
+    assert_eq!(app.manual_window(), None);
     assert_eq!(shown_pixels(&app), pixels_before);
     assert_eq!(app.current_window_display(), "Мягкие ткани 400/40");
 
@@ -677,7 +677,7 @@ fn w_held_drag_changes_window_from_anchor_and_repeat_or_release_stops_it() {
     app.process_pointer_events(&[pointer_moved(right)], ms(2));
     let widened = WindowValues::new(440, 40).unwrap();
     assert_eq!(app.current_window_values(), widened);
-    assert_eq!(app.manual_window, Some(widened));
+    assert_eq!(app.manual_window(), Some(widened));
     assert_eq!(app.current_window_display(), "Мягкие ткани 440/40");
     assert_eq!(shown_frame(&app).slot(), WindowSlot::One);
     assert_eq!(shown_frame(&app).values(), widened);
@@ -686,7 +686,7 @@ fn w_held_drag_changes_window_from_anchor_and_repeat_or_release_stops_it() {
     assert_ne!(shown_pixels(&app), pixels_before);
     assert!(!app.gestures.is_active());
     assert!(app.gestures.next_due().is_none());
-    assert_eq!(app.camera, camera);
+    assert_eq!(app.camera(), camera);
     assert_eq!(requested_position(&app).slice, slice_before);
     assert_eq!(current_outstanding(&app), outstanding);
     assert_eq!(app.generation, generation_before);
@@ -712,7 +712,7 @@ fn w_held_drag_changes_window_from_anchor_and_repeat_or_release_stops_it() {
         ms(4),
     );
     assert_eq!(app.current_window_values(), diagonal_values);
-    assert_eq!(app.manual_window, Some(diagonal_values));
+    assert_eq!(app.manual_window(), Some(diagonal_values));
     assert_eq!(shown_pixels(&app), pixels_440_60);
     assert_eq!(app.window_levels, WindowLevels::default());
 
@@ -732,7 +732,7 @@ fn w_held_drag_changes_window_from_anchor_and_repeat_or_release_stops_it() {
     app.process_pointer_events(&[pointer_moved(right)], ms(9));
     let from_manual = WindowValues::new(480, 60).unwrap();
     assert_eq!(app.current_window_values(), from_manual);
-    assert_eq!(app.manual_window, Some(from_manual));
+    assert_eq!(app.manual_window(), Some(from_manual));
     assert_eq!(app.current_window_display(), "Мягкие ткани 480/60");
 
     // System repeat W never starts or re-anchors the gesture.
@@ -770,17 +770,17 @@ fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
     app.process_pointer_events(&[w_press_on_physical_key()], ms(2));
     assert!(app.w_held);
     assert!(app.pointer_gesture.is_none());
-    let camera_initial = app.camera;
+    let camera_initial = app.camera();
     app.process_pointer_events(&[pointer_moved(egui::pos2(start.x + 10.0, start.y))], ms(3));
     assert_eq!(
         app.current_window_values(),
         WindowValues::new(440, 40).unwrap()
     );
-    assert_eq!(app.camera, camera_initial, "W drag must not zoom");
+    assert_eq!(app.camera(), camera_initial, "W drag must not zoom");
 
     // Left and right buttons, middle drag/double click and wheel do not
     // slice, zoom, pan or reset the camera while W is held.
-    let camera_before_buttons = app.camera;
+    let camera_before_buttons = app.camera();
     let slice_before = requested_position(&app).slice;
     app.process_pointer_events(
         &[
@@ -809,7 +809,7 @@ fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
         ms(4),
     );
     assert_eq!(requested_position(&app).slice, slice_before);
-    assert_eq!(app.camera, camera_before_buttons);
+    assert_eq!(app.camera(), camera_before_buttons);
     assert!(app.pointer_gesture.is_none());
     assert!(app.last_middle_click.is_none());
     // Moves still update W/C from the original anchor; buttons never
@@ -823,7 +823,7 @@ fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
     let early = app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(5), &ctx);
     assert!(!early.blocking);
     assert_eq!(requested_position(&app).slice, slice_with_w);
-    assert_eq!(app.camera, camera_before_buttons);
+    assert_eq!(app.camera(), camera_before_buttons);
 
     // After W is released ordinary wheel, right-button zoom and left drag
     // continue to work; none changes W/C.
@@ -834,7 +834,7 @@ fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
     assert_eq!(requested_position(&app).slice, slice_with_w + 1);
     assert_eq!(app.current_window_values(), values_after_w);
 
-    let camera_before_zoom = app.camera;
+    let camera_before_zoom = app.camera();
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Secondary, true),
@@ -847,7 +847,7 @@ fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
         ],
         ms(8),
     );
-    assert_ne!(app.camera, camera_before_zoom, "right zoom works after W");
+    assert_ne!(app.camera(), camera_before_zoom, "right zoom works after W");
     assert_eq!(app.current_window_values(), values_after_w);
 
     let slice_before_drag = requested_position(&app).slice;
@@ -976,11 +976,11 @@ fn without_w_mouse_gestures_and_shift_lmb_leave_window_unchanged() {
         ms(0),
     );
     assert_eq!(app.current_window_values(), values);
-    assert!(app.manual_window.is_none());
+    assert!(app.manual_window().is_none());
     assert_eq!(requested_position(&app).slice, 0);
 
     // Plain right zoom and middle pan still work and never touch W/C.
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Secondary, true),
@@ -993,8 +993,8 @@ fn without_w_mouse_gestures_and_shift_lmb_leave_window_unchanged() {
         ],
         ms(1),
     );
-    assert_ne!(app.camera, camera_before);
-    let camera_after_zoom = app.camera;
+    assert_ne!(app.camera(), camera_before);
+    let camera_after_zoom = app.camera();
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Middle, true),
@@ -1007,7 +1007,7 @@ fn without_w_mouse_gestures_and_shift_lmb_leave_window_unchanged() {
         ],
         ms(2),
     );
-    assert_ne!(app.camera, camera_after_zoom);
+    assert_ne!(app.camera(), camera_after_zoom);
     assert_eq!(app.current_window_values(), values);
     assert_eq!(shown_pixels(&app), pixels);
 
@@ -1028,7 +1028,7 @@ fn without_w_mouse_gestures_and_shift_lmb_leave_window_unchanged() {
     app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(4), &ctx);
     assert_eq!(requested_position(&app).slice, 2);
     assert_eq!(app.current_window_values(), values);
-    assert!(app.manual_window.is_none());
+    assert!(app.manual_window().is_none());
     assert_eq!(app.window_levels, WindowLevels::default());
 }
 
@@ -1094,7 +1094,7 @@ fn w_gesture_is_unavailable_without_frame_and_resets_on_focus_f5_series_and_moda
             ms(at + 3),
         );
         let slice_before = requested_position(&app).slice;
-        let camera_before = app.camera;
+        let camera_before = app.camera();
         let early = app.process_early_input(&[press(opener, Some(opener))], ms(at + 4), &ctx);
         assert!(early.blocking);
         assert!(!app.w_held);
@@ -1112,7 +1112,7 @@ fn w_gesture_is_unavailable_without_frame_and_resets_on_focus_f5_series_and_moda
         assert!(early.blocking);
         assert_eq!(app.current_window_values(), before_modal);
         assert_eq!(requested_position(&app).slice, slice_before);
-        assert_eq!(app.camera, camera_before);
+        assert_eq!(app.camera(), camera_before);
         assert!(app.pointer_gesture.is_none());
         assert!(app.w_anchor.is_none());
         let close = if opener == egui::Key::F2 {
@@ -1166,7 +1166,7 @@ fn w_gesture_is_unavailable_without_frame_and_resets_on_focus_f5_series_and_moda
     let f5 = [press(egui::Key::F5, Some(egui::Key::F5))];
     app.process_early_input(&f5, ms(46), &ctx);
     assert!(matches!(app.state, ViewState::Picker));
-    assert!(app.manual_window.is_none());
+    assert!(app.manual_window().is_none());
     assert_eq!(
         app.current_window_values(),
         default_window_values(WindowSlot::One)
@@ -1189,7 +1189,7 @@ fn w_drag_works_on_synthetic_and_single_file_and_not_in_picker_loading_or_error(
             egui::TextureOptions::LINEAR,
         ),
     });
-    app.camera.reset_fit(width, height);
+    app.camera_mut().reset_fit(width, height);
     let area = egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0));
     app.view_geometry = Some(ViewGeometry {
         area,
@@ -1206,14 +1206,14 @@ fn w_drag_works_on_synthetic_and_single_file_and_not_in_picker_loading_or_error(
     let manual = WindowValues::new(440, 60).unwrap();
     assert_eq!(app.current_window_values(), manual);
     assert_eq!(shown_frame(&app).values(), manual);
-    assert_eq!(app.manual_window, Some(manual));
+    assert_eq!(app.manual_window(), Some(manual));
     app.process_pointer_events(&[w_release_on_physical_key()], ms(3));
 
     // Single CT file also supports held-W correction.
     let image = kddv_native::frame::Image::new(2, 1, [1.0, 1.0], vec![0.0, 100.0]).unwrap();
     app.apply_loaded_target(&ctx, LoadedTarget::File(Ok(image)));
     assert!(matches!(app.state, ViewState::Image(_)));
-    assert_eq!(app.manual_window, None);
+    assert_eq!(app.manual_window(), None);
     let width = shown_frame(&app).image().display_width();
     let height = shown_frame(&app).image().display_height();
     app.view_geometry = Some(ViewGeometry {
@@ -1280,7 +1280,7 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     let image = kddv_native::frame::Image::new(4, 1, [1.0, 1.0], vec![-1000.0, 40.0, 200.0, 500.0])
         .unwrap();
     let request = match &mut app.state {
-        ViewState::Directory(directory) => directory.session.sync().expect("initial request"),
+        ViewState::Directory(directory) => directory.session_mut().sync().expect("initial request"),
         _ => panic!("not directory"),
     };
     let area = app.view_geometry.unwrap().area;
@@ -1294,14 +1294,14 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     app.process_pointer_events(&[w_release_on_physical_key()], ms(3));
     let manual = WindowValues::new(440, 60).unwrap();
     assert_eq!(app.current_window_values(), manual);
-    assert_eq!(app.manual_window, Some(manual));
+    assert_eq!(app.manual_window(), Some(manual));
     assert_eq!(app.current_window_display(), "Мягкие ткани 440/60");
     assert_eq!(app.window_levels, WindowLevels::default());
     assert!(!windows_file.exists(), "W drag must not write windows.conf");
     assert!(!scroll_file.exists(), "W drag must not write scroll.conf");
 
     // Camera and resize do not drop the manual window.
-    app.camera.reset_fit(4.0, 1.0);
+    app.camera_mut().reset_fit(4.0, 1.0);
     app.view_geometry = Some(ViewGeometry {
         area: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(700.0, 500.0)),
         image_width: 4.0,
@@ -1309,10 +1309,10 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     });
     assert!(app.zoom_camera(1, 2));
     assert!(app.pan_camera(1, 0, 1));
-    let camera = app.camera;
+    let camera = app.camera();
     set_view_area_height(&mut app, 420.0);
     assert_eq!(app.current_window_values(), manual);
-    assert_eq!(app.manual_window, Some(manual));
+    assert_eq!(app.manual_window(), Some(manual));
 
     // The already requested late frame renders with the manual values.
     app.finish_decode(
@@ -1342,8 +1342,8 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     sync_current_request(&mut app, ms(7));
     let (generation, id) = match &app.state {
         ViewState::Directory(directory) => (
-            directory.session.generation(),
-            directory.session.outstanding_id().expect("slice request"),
+            directory.session().generation(),
+            directory.session().outstanding_id().expect("slice request"),
         ),
         _ => panic!("not directory"),
     };
@@ -1357,7 +1357,7 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
         },
     );
     assert_eq!(shown_frame(&app).values(), manual);
-    assert_eq!(app.camera, camera);
+    assert_eq!(app.camera(), camera);
 
     // A decode error keeps the manual window and presets.
     let press_k = [press(egui::Key::K, Some(egui::Key::K))];
@@ -1372,8 +1372,8 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     sync_current_request(&mut app, ms(11));
     let (generation, id) = match &app.state {
         ViewState::Directory(directory) => (
-            directory.session.generation(),
-            directory.session.outstanding_id().expect("slice request"),
+            directory.session().generation(),
+            directory.session().outstanding_id().expect("slice request"),
         ),
         _ => panic!("not directory"),
     };
@@ -1391,7 +1391,7 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
         _ => false,
     });
     assert_eq!(app.current_window_values(), manual);
-    assert_eq!(app.manual_window, Some(manual));
+    assert_eq!(app.manual_window(), Some(manual));
     assert_eq!(app.window_levels, WindowLevels::default());
 
     // Series change keeps the manual window and renders the new series
@@ -1409,8 +1409,11 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     sync_current_request(&mut app, ms(14));
     let (generation, id) = match &app.state {
         ViewState::Directory(directory) => (
-            directory.session.generation(),
-            directory.session.outstanding_id().expect("series request"),
+            directory.session().generation(),
+            directory
+                .session()
+                .outstanding_id()
+                .expect("series request"),
         ),
         _ => panic!("not directory"),
     };
@@ -1432,8 +1435,8 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     // press on the active slot restores the saved preset.
     let press2 = [press(egui::Key::Num2, Some(egui::Key::Num2))];
     app.process_early_input(&press2, ms(16), &ctx);
-    assert_eq!(app.window_slot, WindowSlot::Two);
-    assert_eq!(app.manual_window, None);
+    assert_eq!(app.window_slot(), WindowSlot::Two);
+    assert_eq!(app.manual_window(), None);
     assert_eq!(
         app.current_window_values(),
         default_window_values(WindowSlot::Two)
@@ -1445,11 +1448,11 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     );
     app.apply_manual_window(WindowValues::new(1600, -550).unwrap());
     assert_eq!(
-        app.manual_window,
+        app.manual_window(),
         Some(WindowValues::new(1600, -550).unwrap())
     );
     app.process_early_input(&press2, ms(17), &ctx);
-    assert_eq!(app.manual_window, None);
+    assert_eq!(app.manual_window(), None);
     assert_eq!(
         app.current_window_values(),
         default_window_values(WindowSlot::Two)
@@ -1463,7 +1466,7 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
         ms(18),
         &ctx,
     );
-    assert_eq!(app.window_slot, WindowSlot::One);
+    assert_eq!(app.window_slot(), WindowSlot::One);
     assert_eq!(
         app.current_window_values(),
         default_window_values(WindowSlot::One)
@@ -1484,16 +1487,16 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
         ms(20),
         &ctx,
     );
-    assert_eq!(app.manual_window, Some(manual));
+    assert_eq!(app.manual_window(), Some(manual));
     assert_eq!(app.current_window_values(), manual);
     app.process_early_input(&f2, ms(21), &ctx);
     app.process_early_input(&f2, ms(22), &ctx);
     assert!(app.windows_modal.is_none());
-    assert_eq!(app.manual_window, Some(manual));
+    assert_eq!(app.manual_window(), Some(manual));
     assert_eq!(app.current_window_values(), manual);
     app.process_early_input(&f2, ms(23), &ctx);
     app.close_windows_dialog(&ctx);
-    assert_eq!(app.manual_window, Some(manual));
+    assert_eq!(app.manual_window(), Some(manual));
 
     app.process_early_input(&f2, ms(24), &ctx);
     {
@@ -1505,7 +1508,7 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     assert!(early.apply_windows);
     assert!(app.try_apply_windows());
     assert!(app.windows_modal.is_none());
-    assert_eq!(app.manual_window, None);
+    assert_eq!(app.manual_window(), None);
     assert_eq!(
         app.current_window_values(),
         default_window_values(WindowSlot::One)
@@ -1526,7 +1529,7 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
     // New study resets manual as well; F5 already covers picker return.
     app.apply_manual_window(manual);
     app.open_study(PathBuf::from("/tmp/new-study"));
-    assert_eq!(app.manual_window, None);
+    assert_eq!(app.manual_window(), None);
     assert_eq!(
         app.current_window_values(),
         default_window_values(WindowSlot::One)

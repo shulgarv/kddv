@@ -458,7 +458,7 @@ fn n11l_oblique_measurements_physical_geometry_stats_and_mask() {
     let ruler = active_cross(&app);
     let geometry = app.view_geometry.expect("geometry");
     let scale = app
-        .camera
+        .camera()
         .scale(
             f64::from(geometry.area.width()),
             f64::from(geometry.area.height()),
@@ -467,7 +467,7 @@ fn n11l_oblique_measurements_physical_geometry_stats_and_mask() {
         )
         .expect("plane scale");
     let screen0 = app
-        .camera
+        .camera()
         .viewport_point_of(
             measure::pixel_to_physical(ruler.center, image.pixel_spacing()),
             f64::from(geometry.area.width()),
@@ -477,7 +477,7 @@ fn n11l_oblique_measurements_physical_geometry_stats_and_mask() {
         )
         .expect("screen p0");
     let screen1 = app
-        .camera
+        .camera()
         .viewport_point_of(
             measure::pixel_to_physical(
                 [ruler.center[0] + 1.0, ruler.center[1]],

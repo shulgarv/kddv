@@ -30,9 +30,10 @@ fn settings_modal_blocks_viewer_input_and_resets_hold() {
     assert_eq!(requested_position(&app).slice, 1);
     assert!(app.gestures.is_active());
     let outstanding = match &app.state {
-        ViewState::Directory(directory) => {
-            directory.session.outstanding_id().expect("initial request")
-        }
+        ViewState::Directory(directory) => directory
+            .session()
+            .outstanding_id()
+            .expect("initial request"),
         _ => panic!("not in directory"),
     };
 
@@ -43,7 +44,7 @@ fn settings_modal_blocks_viewer_input_and_resets_hold() {
     assert!(!app.gestures.is_active());
     assert!(app.scroll_trace.flush().is_empty());
 
-    let preset_before = app.window_slot;
+    let preset_before = app.window_slot();
     let blocked_events = [
         press(egui::Key::J, Some(egui::Key::J)),
         press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown)),
@@ -55,7 +56,7 @@ fn settings_modal_blocks_viewer_input_and_resets_hold() {
     assert!(early.blocking);
     assert!(!early.close_window);
     assert_eq!(requested_position(&app).slice, 1);
-    assert_eq!(app.window_slot, preset_before);
+    assert_eq!(app.window_slot(), preset_before);
     assert!(matches!(app.state, ViewState::Directory(_)));
     assert!(app.settings_modal.is_some());
 
@@ -357,8 +358,8 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
     for percent in [1u32, 2, 10] {
         let base = 1.0 - f64::from(percent) / 100.0;
         app.viewer_settings.zoom_step_percent = percent;
-        app.camera.reset_fit(300.0, 400.0);
-        let center_before = app.camera.center();
+        app.camera_mut().reset_fit(300.0, 400.0);
+        let center_before = app.camera().center();
 
         // Z+J, Z+K, Z+ArrowDown and Z+ArrowUp all use the configured base.
         let events = parsed_viewer_events(&[
@@ -366,9 +367,9 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
             press(egui::Key::J, Some(egui::Key::J)),
         ]);
         app.process_viewer_events(&events, ms(0));
-        assert!(close(app.camera.zoom(), 1.0 / base), "{percent}% Z+J");
-        assert!(close(app.camera.center()[0], center_before[0]));
-        assert!(close(app.camera.center()[1], center_before[1]));
+        assert!(close(app.camera().zoom(), 1.0 / base), "{percent}% Z+J");
+        assert!(close(app.camera().center()[0], center_before[0]));
+        assert!(close(app.camera().center()[1], center_before[1]));
         let events = parsed_viewer_events(&[
             key_event(
                 egui::Key::J,
@@ -386,7 +387,7 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
             press(egui::Key::K, Some(egui::Key::K)),
         ]);
         app.process_viewer_events(&events, ms(1));
-        assert!(close(app.camera.zoom(), 1.0), "{percent}% Z+K back");
+        assert!(close(app.camera().zoom(), 1.0), "{percent}% Z+K back");
         let events = parsed_viewer_events(&[
             key_event(
                 egui::Key::K,
@@ -405,7 +406,7 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
         ]);
         app.process_viewer_events(&events, ms(2));
         assert!(
-            close(app.camera.zoom(), 1.0 / base),
+            close(app.camera().zoom(), 1.0 / base),
             "{percent}% Z+ArrowDown"
         );
         let events = parsed_viewer_events(&[
@@ -425,7 +426,7 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
             press(egui::Key::ArrowUp, Some(egui::Key::ArrowUp)),
         ]);
         app.process_viewer_events(&events, ms(3));
-        assert!(close(app.camera.zoom(), 1.0), "{percent}% Z+ArrowUp back");
+        assert!(close(app.camera().zoom(), 1.0), "{percent}% Z+ArrowUp back");
         let events = parsed_viewer_events(&[
             key_event(
                 egui::Key::ArrowUp,
@@ -443,10 +444,10 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
         app.process_viewer_events(&events, ms(4));
 
         // Plain +/- use the same base.
-        app.camera.reset_fit(300.0, 400.0);
+        app.camera_mut().reset_fit(300.0, 400.0);
         let events = parsed_viewer_events(&[press(egui::Key::Equals, Some(egui::Key::Equals))]);
         app.process_viewer_events(&events, ms(5));
-        assert!(close(app.camera.zoom(), 1.0 / base), "{percent}% +");
+        assert!(close(app.camera().zoom(), 1.0 / base), "{percent}% +");
         let events = parsed_viewer_events(&[
             key_event(
                 egui::Key::Equals,
@@ -457,7 +458,7 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
             press(egui::Key::Minus, Some(egui::Key::Minus)),
         ]);
         app.process_viewer_events(&events, ms(6));
-        assert!(close(app.camera.zoom(), 1.0), "{percent}% - back");
+        assert!(close(app.camera().zoom(), 1.0), "{percent}% - back");
         let events = parsed_viewer_events(&[key_event(
             egui::Key::Minus,
             Some(egui::Key::Minus),
@@ -467,12 +468,12 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
         app.process_viewer_events(&events, ms(7));
 
         // Several individual steps match one coalesced step.
-        app.camera.reset_fit(300.0, 400.0);
+        app.camera_mut().reset_fit(300.0, 400.0);
         for _ in 0..5 {
             assert!(app.zoom_camera(1, 1));
         }
-        let single = app.camera;
-        app.camera.reset_fit(300.0, 400.0);
+        let single = app.camera();
+        app.camera_mut().reset_fit(300.0, 400.0);
         let events = parsed_viewer_events(&[
             press(egui::Key::Z, Some(egui::Key::Z)),
             press(egui::Key::J, Some(egui::Key::J)),
@@ -493,15 +494,15 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
             ),
         ]);
         app.process_viewer_events(&events, ms(9));
-        app.camera.reset_fit(300.0, 400.0);
+        app.camera_mut().reset_fit(300.0, 400.0);
         assert!(app.apply_camera_action(GestureAction::Zoom(1), 5));
-        assert!(close(single.zoom(), app.camera.zoom()));
-        assert!(close(single.center()[0], app.camera.center()[0]));
-        assert!(close(single.center()[1], app.camera.center()[1]));
+        assert!(close(single.zoom(), app.camera().zoom()));
+        assert!(close(single.center()[0], app.camera().center()[0]));
+        assert!(close(single.center()[1], app.camera().center()[1]));
 
         // A accelerates repeats without changing the per-step factor:
         // A + hold + -> steps at 0 and 8 ms, each the configured base.
-        app.camera.reset_fit(300.0, 400.0);
+        app.camera_mut().reset_fit(300.0, 400.0);
         let events = parsed_viewer_events(&[
             press(egui::Key::A, Some(egui::Key::A)),
             key_event(
@@ -512,11 +513,11 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
             ),
         ]);
         app.process_viewer_events(&events, ms(10));
-        assert!(close(app.camera.zoom(), 1.0 / base));
+        assert!(close(app.camera().zoom(), 1.0 / base));
         assert_eq!(app.auto_scroll_step(ms(17)), Some(ms(1)));
-        assert!(close(app.camera.zoom(), 1.0 / base));
+        assert!(close(app.camera().zoom(), 1.0 / base));
         assert!(app.auto_scroll_step(ms(18)).is_some());
-        assert!(close(app.camera.zoom(), (1.0 / base).powi(2)));
+        assert!(close(app.camera().zoom(), (1.0 / base).powi(2)));
         let events = parsed_viewer_events(&[
             key_event(
                 egui::Key::Equals,
@@ -540,7 +541,7 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
         let area_min = app.view_geometry.unwrap().area.min;
         let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
         let start_camera = Camera::fit(300.0, 400.0);
-        app.camera = start_camera;
+        app.set_camera(start_camera);
         app.process_pointer_events(
             &[pointer_button(centre, egui::PointerButton::Secondary, true)],
             ms(20),
@@ -549,12 +550,12 @@ fn zoom_percent_setting_changes_keyboard_gestures_only() {
             &[pointer_moved(egui::pos2(centre.x, centre.y - 100.0))],
             ms(21),
         );
-        assert!(close(app.camera.zoom(), 1.0 / 0.9), "{percent}% drag in");
+        assert!(close(app.camera().zoom(), 1.0 / 0.9), "{percent}% drag in");
         app.process_pointer_events(
             &[pointer_moved(egui::pos2(centre.x, centre.y + 100.0))],
             ms(22),
         );
-        assert!(close(app.camera.zoom(), 0.9), "{percent}% drag out");
+        assert!(close(app.camera().zoom(), 0.9), "{percent}% drag out");
         app.process_pointer_events(
             &[pointer_button(
                 centre,
@@ -587,8 +588,11 @@ fn inverted_pan_flips_keyboard_directions_only() {
     for invert in [false, true] {
         app.viewer_settings.invert_pan = invert;
         for (key, viewer_key, (dx, dy)) in cases {
-            app.camera.reset_fit(300.0, 400.0);
-            let before = app.camera.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+            app.camera_mut().reset_fit(300.0, 400.0);
+            let before = app
+                .camera()
+                .screen_rect(800.0, 600.0, 300.0, 400.0)
+                .unwrap();
             let expected = if invert { (-dx, -dy) } else { (dx, dy) };
             let events = parsed_viewer_events(&[
                 key_event(key, Some(key), true, egui::Modifiers::CTRL),
@@ -600,7 +604,10 @@ fn inverted_pan_flips_keyboard_directions_only() {
             assert_eq!(app.gestures.active_key(), None);
             // The helper identifies the same expected direction.
             let _ = viewer_key;
-            let after = app.camera.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+            let after = app
+                .camera()
+                .screen_rect(800.0, 600.0, 300.0, 400.0)
+                .unwrap();
             assert!(
                 close(after.min[0], before.min[0] + expected.0)
                     && close(after.min[1], before.min[1] + expected.1),
@@ -614,10 +621,13 @@ fn inverted_pan_flips_keyboard_directions_only() {
     // Middle-button dragging still moves the image with the pointer when
     // keyboard panning is inverted.
     app.viewer_settings.invert_pan = true;
-    app.camera.reset_fit(300.0, 400.0);
+    app.camera_mut().reset_fit(300.0, 400.0);
     let area_min = app.view_geometry.unwrap().area.min;
     let centre = egui::pos2(area_min.x + 400.0, area_min.y + 300.0);
-    let before = app.camera.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+    let before = app
+        .camera()
+        .screen_rect(800.0, 600.0, 300.0, 400.0)
+        .unwrap();
     app.process_pointer_events(
         &[pointer_button(centre, egui::PointerButton::Middle, true)],
         ms(10),
@@ -626,7 +636,10 @@ fn inverted_pan_flips_keyboard_directions_only() {
         &[pointer_moved(egui::pos2(centre.x + 24.0, centre.y + 24.0))],
         ms(11),
     );
-    let after = app.camera.screen_rect(800.0, 600.0, 300.0, 400.0).unwrap();
+    let after = app
+        .camera()
+        .screen_rect(800.0, 600.0, 300.0, 400.0)
+        .unwrap();
     assert!(close(after.min[0], before.min[0] + 24.0));
     assert!(close(after.min[1], before.min[1] + 24.0));
     app.process_pointer_events(
@@ -653,11 +666,11 @@ fn applying_settings_preserves_camera_and_writes_only_on_apply() {
             egui::TextureOptions::LINEAR,
         ),
     });
-    app.camera.reset_fit(
+    app.camera_mut().reset_fit(
         FrameState::new().image().display_width(),
         FrameState::new().image().display_height(),
     );
-    app.camera_key = Some(CameraKey::Synthetic);
+    app.set_camera_key(Some(CameraKey::Synthetic));
     app.view_geometry = Some(ViewGeometry {
         area: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0)),
         image_width: FrameState::new().image().display_width(),
@@ -665,7 +678,7 @@ fn applying_settings_preserves_camera_and_writes_only_on_apply() {
     });
     assert!(app.zoom_camera(1, 4));
     assert!(app.pan_camera(1, 1, 2));
-    let camera_before = app.camera;
+    let camera_before = app.camera();
 
     let f12 = [press(egui::Key::F12, Some(egui::Key::F12))];
     let enter = [press(egui::Key::Enter, Some(egui::Key::Enter))];
@@ -683,7 +696,11 @@ fn applying_settings_preserves_camera_and_writes_only_on_apply() {
     assert!(early.apply_settings);
     assert!(app.try_apply_scroll_settings(ms(1)));
     assert!(app.settings_modal.is_none());
-    assert_eq!(app.camera, camera_before, "apply keeps the image position");
+    assert_eq!(
+        app.camera(),
+        camera_before,
+        "apply keeps the image position"
+    );
     assert_eq!(app.viewer_settings.zoom_step_percent, 1);
     assert!(app.viewer_settings.invert_pan);
     assert_eq!(app.gestures.timing().start_ms, 120);
@@ -700,7 +717,7 @@ fn applying_settings_preserves_camera_and_writes_only_on_apply() {
         press(egui::Key::J, Some(egui::Key::J)),
     ]);
     app.process_viewer_events(&events, ms(2));
-    assert!(close(app.camera.zoom(), camera_before.zoom() / 0.99));
+    assert!(close(app.camera().zoom(), camera_before.zoom() / 0.99));
     let events = parsed_viewer_events(&[
         key_event(
             egui::Key::J,
@@ -728,7 +745,7 @@ fn applying_settings_preserves_camera_and_writes_only_on_apply() {
         ),
     ]);
     app.process_viewer_events(&events, ms(3));
-    let after_pan = app.camera;
+    let after_pan = app.camera();
     assert_ne!(after_pan.center(), camera_before.center());
 }
 
@@ -834,11 +851,11 @@ fn help_opens_in_allowed_states_and_not_while_loading() {
 
     let mut failed = directory_app(2);
     let request = match &mut failed.state {
-        ViewState::Directory(directory) => directory.session.sync().expect("initial request"),
+        ViewState::Directory(directory) => directory.session_mut().sync().expect("initial request"),
         _ => panic!("not in directory"),
     };
     let outcome = match &mut failed.state {
-        ViewState::Directory(directory) => directory.session.handle_response(
+        ViewState::Directory(directory) => directory.session_mut().handle_response(
             DecodeResponse {
                 generation: request.generation,
                 id: request.id,
@@ -932,9 +949,10 @@ fn help_modal_blocks_input_stops_gestures_and_finishes_trace() {
     assert_eq!(requested_position(&app).slice, 1);
     assert!(app.gestures.is_active());
     let outstanding = match &app.state {
-        ViewState::Directory(directory) => {
-            directory.session.outstanding_id().expect("initial request")
-        }
+        ViewState::Directory(directory) => directory
+            .session()
+            .outstanding_id()
+            .expect("initial request"),
         _ => panic!("not in directory"),
     };
     app.process_pointer_events(
@@ -953,9 +971,9 @@ fn help_modal_blocks_input_stops_gestures_and_finishes_trace() {
     assert!(app.pointer_gesture.is_none());
     assert!(app.scroll_trace.flush().is_empty());
 
-    let preset_before = app.window_slot;
+    let preset_before = app.window_slot();
     let slice_before = requested_position(&app).slice;
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     let blocked_events = [
         press(egui::Key::J, Some(egui::Key::J)),
         press(egui::Key::K, Some(egui::Key::K)),
@@ -974,8 +992,8 @@ fn help_modal_blocks_input_stops_gestures_and_finishes_trace() {
     assert!(!early.close_window);
     assert!(matches!(app.state, ViewState::Directory(_)));
     assert_eq!(requested_position(&app).slice, slice_before);
-    assert_eq!(app.window_slot, preset_before);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.window_slot(), preset_before);
+    assert_eq!(app.camera(), camera_before);
     assert!(app.pointer_gesture.is_none());
     assert!(!app.gestures.is_active());
     assert!(app.help_modal.is_some());
@@ -1040,7 +1058,7 @@ fn help_modal_focuses_search_types_and_releases_focus_on_close() {
 
     // Keys that normally navigate or set W/C are swallowed by help.
     let slice_before = requested_position(&app).slice;
-    let preset_before = app.window_slot;
+    let preset_before = app.window_slot();
     let keys = [
         press(egui::Key::J, Some(egui::Key::J)),
         press(egui::Key::K, Some(egui::Key::K)),
@@ -1052,7 +1070,7 @@ fn help_modal_focuses_search_types_and_releases_focus_on_close() {
     let early = app.process_early_input(&keys, ms(1), &ctx);
     assert!(early.blocking);
     assert_eq!(requested_position(&app).slice, slice_before);
-    assert_eq!(app.window_slot, preset_before);
+    assert_eq!(app.window_slot(), preset_before);
 
     // Text typed goes into the search field, not the viewer.
     let text = vec![egui::Event::Text("jk12".into())];
@@ -1061,7 +1079,7 @@ fn help_modal_focuses_search_types_and_releases_focus_on_close() {
     assert_eq!(app.help_modal.as_ref().unwrap().query, "jk12");
     assert!(help::filter("jk12").is_empty());
     assert_eq!(requested_position(&app).slice, slice_before);
-    assert_eq!(app.window_slot, preset_before);
+    assert_eq!(app.window_slot(), preset_before);
 
     // Clearing via Backspace returns the full list.
     for step in 0..4 {

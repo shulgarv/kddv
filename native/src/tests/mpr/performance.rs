@@ -160,7 +160,7 @@ fn n12a_state(app: &KddvApp) -> N12aState {
         point: mpr.view.point_patient(),
         orientation: mpr.view.orientation().cloned(),
         cameras: mpr.cameras,
-        camera: app.camera,
+        camera: app.camera(),
     }
 }
 
@@ -226,14 +226,14 @@ fn n12a_install_mpr(
         layout,
         budget,
     );
-    let slot = app.window_slot;
+    let slot = app.window_slot();
     let values = app.current_window_values();
     if let Err(failure) = mpr.sync_frames(slot, values) {
         panic!("N12a base sync: {}", failure.message);
     }
     mpr.crosshair_visible = lines;
     app.mpr = Some(mpr);
-    app.camera = app.mpr.as_ref().expect("mpr").cameras[MprProjection::Sagittal.index()];
+    app.set_camera(app.mpr.as_ref().expect("mpr").cameras[MprProjection::Sagittal.index()]);
     app.mpr_notice = None;
     app.reset_gestures();
     app.ensure_mpr_textures(ctx);
@@ -270,7 +270,7 @@ fn n12a_overlay_and_draw(
         let draw_started = std::time::Instant::now();
         let mut output = ctx.run_ui(input, |ui| {
             let mpr = app.mpr.as_ref().expect("mpr");
-            let _ = draw_mpr_pane(ui, mpr, &app.camera, false, &overlay);
+            let _ = draw_mpr_pane(ui, mpr, &app.camera(), false, &overlay);
         });
         output.textures_delta.clear();
         (overlay_us, draw_started.elapsed().as_micros())
@@ -390,7 +390,7 @@ fn run_n12a_probe(slices: usize) {
     let voxel = base_mpr.view.nearest_voxel();
     let base_state = n12a_state(&app);
     let base_view = base_mpr.view.clone();
-    let slot = app.window_slot;
+    let slot = app.window_slot();
     let values = app.current_window_values();
     assert_eq!(base_state.active, MprProjection::Sagittal);
     println!(
@@ -901,9 +901,10 @@ fn run_n12d_2d_route(
             "N12d 2D route step {index}"
         );
         let id = match &app.state {
-            ViewState::Directory(directory) => {
-                directory.session.outstanding_id().expect("N12d 2D request")
-            }
+            ViewState::Directory(directory) => directory
+                .session()
+                .outstanding_id()
+                .expect("N12d 2D request"),
             _ => panic!("N12d 2D directory expected"),
         };
         let decode_started = std::time::Instant::now();
@@ -945,7 +946,7 @@ fn run_n12d_2d_route(
                 panic!("N12d 2D directory expected");
             };
             let view = directory.shown.as_ref().expect("N12d 2D shown");
-            let _ = draw_image(ui, view, &app.camera, false, &overlay);
+            let _ = draw_image(ui, view, &app.camera(), false, &overlay);
         });
         output.textures_delta.clear();
         let draw_done = std::time::Instant::now();
@@ -1049,7 +1050,7 @@ fn n12d_render_single(ctx: &egui::Context, app: &mut KddvApp) {
     let mut drawn = None;
     let mut output = ctx.run_ui(input, |ui| {
         let mpr = app.mpr.as_ref().expect("mpr");
-        drawn = Some(draw_mpr_pane(ui, mpr, &app.camera, false, &overlay));
+        drawn = Some(draw_mpr_pane(ui, mpr, &app.camera(), false, &overlay));
     });
     output.textures_delta.clear();
     let drawn = drawn.expect("N12d single pane drawn");
@@ -1248,7 +1249,7 @@ fn run_n12d_mpr_route(
         voxel: mpr.view.nearest_voxel(),
         orientation: mpr.view.orientation().cloned(),
         cameras: mpr.cameras,
-        camera: app.camera,
+        camera: app.camera(),
         plane_keys: MprProjection::ALL.map(|projection| {
             Some(
                 mpr.view
@@ -1258,9 +1259,10 @@ fn run_n12d_mpr_route(
             )
         }),
         source_slice: match &app.state {
-            ViewState::Directory(directory) => {
-                directory.session.shown().map(|shown| shown.position.slice)
-            }
+            ViewState::Directory(directory) => directory
+                .session()
+                .shown()
+                .map(|shown| shown.position.slice),
             _ => None,
         },
     };

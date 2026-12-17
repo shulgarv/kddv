@@ -54,10 +54,10 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
-        let request = directory.session.sync().expect("initial request");
-        let outcome = directory.session.handle_response(
+        let request = directory.session_mut().sync().expect("initial request");
+        let outcome = directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session.generation(),
+                generation: directory.session().generation(),
                 id: request.id,
                 result: Ok(image0.clone()),
             },
@@ -83,11 +83,11 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
         image_width: 32.0,
         image_height: 32.0,
     });
-    app.camera.reset_fit(32.0, 32.0);
-    app.camera_key = Some(CameraKey::Series {
+    app.camera_mut().reset_fit(32.0, 32.0);
+    app.set_camera_key(Some(CameraKey::Series {
         generation: 0,
         series: 0,
-    });
+    }));
     assert_eq!(
         app.current_info_prefix().as_deref(),
         Some("Серия 1/1 · Срез 1/2 · Im 10")
@@ -99,17 +99,17 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
-        assert!(directory.session.navigate_slice(1));
-        directory.session.sync().expect("slice 2 request").id
+        assert!(directory.session_mut().navigate_slice(1));
+        directory.session_mut().sync().expect("slice 2 request").id
     };
     {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
         assert!(matches!(
-            directory.session.handle_response(
+            directory.session_mut().handle_response(
                 DecodeResponse {
-                    generation: directory.session.generation(),
+                    generation: directory.session().generation(),
                     id: id0,
                     result: Ok(frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 1024])
                         .unwrap()
@@ -130,9 +130,9 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
-        directory.session.handle_response(
+        directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session.generation(),
+                generation: directory.session().generation(),
                 id: id1,
                 result: Ok(image1),
             },
@@ -157,16 +157,16 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
-        assert!(directory.session.navigate_slice(-1));
-        directory.session.sync().expect("slice 1 request").id
+        assert!(directory.session_mut().navigate_slice(-1));
+        directory.session_mut().sync().expect("slice 1 request").id
     };
     let failed = {
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not directory");
         };
-        directory.session.handle_response(
+        directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session.generation(),
+                generation: directory.session().generation(),
                 id: id2,
                 result: Err(LoadError::Corrupt),
             },
@@ -184,6 +184,6 @@ fn n09d_im_updates_with_shown_image_and_ignores_stale_or_failed_frames() {
     assert_eq!(app.current_info_prefix(), None);
     if let ViewState::Directory(directory) = &app.state {
         assert!(directory.shown.is_none());
-        assert!(directory.session.shown().is_none());
+        assert!(directory.session().shown().is_none());
     }
 }

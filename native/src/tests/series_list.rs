@@ -186,7 +186,7 @@ fn keyboard_focus_boundaries_cancel_keep_camera_tool_and_measurements() {
     complete_pending_directory_frame(&mut app, &ctx, ms(0));
     install_geometry(&mut app);
     assert!(app.zoom_camera(1, 2));
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     let frame_key = app.current_frame_key().expect("shown frame key");
     let line = LineMeasurement::new([0.0, 0.0], [5.0, 5.0]).expect("line");
     assert!(app.measurements.push(frame_key, Measurement::Line(line)));
@@ -198,7 +198,7 @@ fn keyboard_focus_boundaries_cancel_keep_camera_tool_and_measurements() {
     assert!(app.series_list_modal.is_some());
     assert!(app.active_tool.is_some());
     assert_eq!(app.measurements.get(frame_key).len(), 1);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
 
     let key_down = [press(egui::Key::K, Some(egui::Key::K))];
     app.process_early_input(&key_down, ms(3), &ctx);
@@ -216,7 +216,7 @@ fn keyboard_focus_boundaries_cancel_keep_camera_tool_and_measurements() {
     assert_eq!(app.series_list_modal.as_ref().unwrap().model.focus(), 1);
     assert!(app.active_tool.is_some());
     assert_eq!(app.measurements.get(frame_key).len(), 1);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
 
     app.process_early_input(
         &[press(egui::Key::Escape, Some(egui::Key::Escape))],
@@ -228,7 +228,7 @@ fn keyboard_focus_boundaries_cancel_keep_camera_tool_and_measurements() {
     assert_eq!(requested_position(&app).slice, 0);
     assert!(app.active_tool.is_some());
     assert_eq!(app.measurements.get(frame_key).len(), 1);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
     assert!(app.auto_scroll_step(ms(100)).is_none());
 
     // Keyboard commit selects the focused stable key and starts at slice 0.
@@ -296,8 +296,8 @@ fn list_switch_keeps_old_labels_until_frame_and_ignores_late_response() {
         .unwrap()
         .starts_with("Серия 1/3"));
     if let ViewState::Directory(directory) = &app.state {
-        assert_eq!(directory.session.shown().unwrap().position.series, 0);
-        assert_eq!(directory.session.shown().unwrap().position.slice, 0);
+        assert_eq!(directory.session().shown().unwrap().position.series, 0);
+        assert_eq!(directory.session().shown().unwrap().position.slice, 0);
     }
     let current_id = current_outstanding(&app).expect("series 1 request");
     assert!(current_id > stale_id);
@@ -318,7 +318,7 @@ fn list_switch_keeps_old_labels_until_frame_and_ignores_late_response() {
         .unwrap()
         .starts_with("Серия 1/3"));
     if let ViewState::Directory(directory) = &app.state {
-        assert_eq!(directory.session.shown().unwrap().position.series, 0);
+        assert_eq!(directory.session().shown().unwrap().position.series, 0);
     }
 
     app.finish_decode(
@@ -336,8 +336,8 @@ fn list_switch_keeps_old_labels_until_frame_and_ignores_late_response() {
         .unwrap()
         .starts_with("Серия 2/3"));
     if let ViewState::Directory(directory) = &app.state {
-        assert_eq!(directory.session.shown().unwrap().position.series, 1);
-        assert_eq!(directory.session.shown().unwrap().position.slice, 0);
+        assert_eq!(directory.session().shown().unwrap().position.series, 1);
+        assert_eq!(directory.session().shown().unwrap().position.slice, 0);
     }
 }
 
@@ -368,7 +368,7 @@ fn decode_error_keeps_list_usable_and_switching_ignores_late_results() {
     if let ViewState::Directory(directory) = &app.state {
         assert!(directory.shown.is_none());
         assert_eq!(
-            directory.session.error_message(),
+            directory.session().error_message(),
             Some(LoadError::Corrupt.message())
         );
     }
@@ -416,8 +416,8 @@ fn decode_error_keeps_list_usable_and_switching_ignores_late_results() {
         .unwrap()
         .starts_with("Серия 1/3"));
     if let ViewState::Directory(directory) = &app.state {
-        assert!(directory.session.error_message().is_none());
-        assert_eq!(directory.session.shown().unwrap().position.series, 0);
+        assert!(directory.session().error_message().is_none());
+        assert_eq!(directory.session().shown().unwrap().position.series, 0);
     }
 }
 
@@ -768,7 +768,7 @@ fn n13f_keyboard_and_mouse_two_date_flow_keeps_isolation_and_cancels() {
         }
 
         // Cancelling a focused change restores the exact previous view.
-        let camera_before = app.camera;
+        let camera_before = app.camera();
         let info_before = app.current_info_prefix();
         let position_before = requested_position(&app);
         match route {
@@ -796,7 +796,7 @@ fn n13f_keyboard_and_mouse_two_date_flow_keeps_isolation_and_cancels() {
         assert!(app.series_list_modal.is_none());
         assert_eq!(requested_position(&app), position_before);
         assert_eq!(app.current_info_prefix(), info_before);
-        assert_eq!(app.camera, camera_before);
+        assert_eq!(app.camera(), camera_before);
         assert!(app.mpr.is_none());
 
         if route == AcceptanceRoute::Keyboard {

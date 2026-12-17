@@ -54,8 +54,8 @@ fn n11c_mpr_texture_failure_restores_exact_source_and_next_step() {
         Some("Аксиал 2/4 · Исх. срез 2/4 · Im 3")
     );
     if let ViewState::Directory(directory) = &app.state {
-        assert_eq!(directory.session.requested_position().slice, 1);
-        assert_eq!(directory.session.shown().unwrap().position.slice, 1);
+        assert_eq!(directory.session().requested_position().slice, 1);
+        assert_eq!(directory.session().shown().unwrap().position.slice, 1);
         // The cached 2D frame is still A while MPR is active: the exact bug setup.
         assert_eq!(
             directory.shown.as_ref().unwrap().frame.image().hu(),
@@ -107,7 +107,7 @@ fn n11c_mpr_texture_failure_restores_exact_source_and_next_step() {
         assert_eq!(view.texture.resolution(), [5, 4]);
     }
     assert_eq!(
-        app.camera,
+        app.camera(),
         Camera::fit(restored.display_width(), restored.display_height())
     );
 
@@ -157,9 +157,9 @@ fn n11c_mpr_texture_failure_restores_exact_source_and_next_step() {
     assert_eq!(app.current_image_ref(), None);
     if let ViewState::Directory(directory) = &app.state {
         assert!(directory.shown.is_none());
-        assert!(directory.session.shown().is_none());
+        assert!(directory.session().shown().is_none());
         assert_eq!(
-            directory.session.error_message(),
+            directory.session().error_message(),
             Some(LoadError::Corrupt.message())
         );
     }
@@ -254,7 +254,7 @@ fn n11c_mpr_failure_after_a_b_a_restores_a_and_measurement_keys() {
     assert_eq!(app.current_frame_key(), Some(a_key));
     assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
     assert_eq!(
-        app.camera,
+        app.camera(),
         Camera::fit(
             app.current_image_ref().unwrap().display_width(),
             app.current_image_ref().unwrap().display_height()
@@ -460,7 +460,7 @@ fn n13d_series_list_from_mpr_cancels_without_leaving_mpr_and_commits_via_switch_
     press_tab(&mut app, &ctx, 11);
     let info_before = app.current_info_prefix();
     let requested_before = requested_position(&app);
-    let camera_before = app.camera;
+    let camera_before = app.camera();
 
     app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], ms(20), &ctx);
     assert!(app.mpr.is_some());
@@ -482,7 +482,7 @@ fn n13d_series_list_from_mpr_cancels_without_leaving_mpr_and_commits_via_switch_
     assert!(app.mpr.is_some());
     assert_eq!(requested_position(&app), requested_before);
     assert_eq!(app.current_info_prefix(), info_before);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
 
     app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], ms(22), &ctx);
     app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(23), &ctx);

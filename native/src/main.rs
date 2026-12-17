@@ -5,9 +5,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use kddv_native::camera::{self, Camera};
+use kddv_native::camera::{self, Camera, CameraKey};
 use kddv_native::dicom::{self, LoadError};
-use kddv_native::frame::{self, FrameState, WindowLevel, WindowLevels, WindowSlot, WindowValues};
+use kddv_native::frame::{
+    self, FrameState, WindowChoice, WindowLevel, WindowLevels, WindowSlot, WindowValues,
+};
 use kddv_native::gesture::{GestureAction, GestureController, GestureInput, ViewerKey};
 use kddv_native::help;
 use kddv_native::loader::{self, LoadingVisual};
@@ -26,6 +28,7 @@ use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel};
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
+use kddv_native::workspace::{PlaceId, Workspace};
 
 mod measure_ui;
 use measure_ui::*;
@@ -41,6 +44,8 @@ use series_list_ui::*;
 
 mod settings_ui;
 use settings_ui::*;
+
+mod view_place;
 
 mod cursor;
 use cursor::*;
@@ -282,11 +287,21 @@ struct LoadedView {
 }
 
 struct DirectoryView {
-    session: Session,
+    workspace: Workspace,
     shown: Option<LoadedView>,
     skipped: usize,
     sources_total: usize,
     sources_failed: usize,
+}
+
+impl DirectoryView {
+    fn session(&self) -> &Session {
+        self.workspace.active_session()
+    }
+
+    fn session_mut(&mut self) -> &mut Session {
+        self.workspace.active_session_mut()
+    }
 }
 
 /// Last drawn image viewport; input uses it before the next draw.
@@ -309,15 +324,6 @@ impl ViewGeometry {
     fn center_anchor(&self) -> [f64; 2] {
         [self.viewport_width() * 0.5, self.viewport_height() * 0.5]
     }
-}
-
-/// Identity of the frame series whose camera is currently active. A reset is
-/// bound to a frame that was actually shown, never to a stale response/error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CameraKey {
-    Synthetic,
-    File(u64),
-    Series { generation: u64, series: usize },
 }
 
 /// Cursor gesture started on the image viewport. The start camera and pointer
@@ -633,9 +639,8 @@ struct KddvApp {
     list_pool: Option<ListPool>,
     decode_worker: Option<DecodeWorker>,
     generation: u64,
-    window_slot: WindowSlot,
+    single_window: WindowChoice,
     window_levels: WindowLevels,
-    manual_window: Option<WindowValues>,
     w_held: bool,
     w_anchor: Option<WindowDragAnchor>,
     last_pointer_pos: Option<[f64; 2]>,
@@ -646,8 +651,8 @@ struct KddvApp {
     animation_clock: Instant,
     loader_visual: Option<LoadingVisual>,
     gestures: GestureController,
-    camera: Camera,
-    camera_key: Option<CameraKey>,
+    single_camera: Camera,
+    single_camera_key: Option<CameraKey>,
     view_geometry: Option<ViewGeometry>,
     measurements: MeasurementStore,
     active_tool: Option<ActiveTool>,
@@ -722,9 +727,8 @@ impl KddvApp {
             list_pool,
             decode_worker,
             generation: 0,
-            window_slot: WindowSlot::default(),
+            single_window: WindowChoice::default(),
             window_levels,
-            manual_window: None,
             w_held: false,
             w_anchor: None,
             last_pointer_pos: None,
@@ -735,8 +739,8 @@ impl KddvApp {
             animation_clock: Instant::now(),
             loader_visual: None,
             gestures: GestureController::new(viewer_settings.timing),
-            camera: Camera::default(),
-            camera_key: None,
+            single_camera: Camera::default(),
+            single_camera_key: None,
             view_geometry: None,
             measurements: MeasurementStore::default(),
             active_tool: None,
@@ -770,14 +774,16 @@ impl KddvApp {
             Startup::Synthetic => {
                 let frame = FrameState::from_image_with_window(
                     frame::synthetic_image(),
-                    app.window_slot,
+                    app.window_slot(),
                     app.current_window_values(),
                 );
-                app.camera.reset_fit(
+                let mut camera = Camera::default();
+                camera.reset_fit(
                     frame.image().display_width(),
                     frame.image().display_height(),
                 );
-                app.camera_key = Some(CameraKey::Synthetic);
+                app.single_camera = camera;
+                app.single_camera_key = Some(CameraKey::Synthetic);
                 let texture = cc.egui_ctx.load_texture(
                     "synthetic-frame",
                     gray_image(&frame),
@@ -872,7 +878,7 @@ impl KddvApp {
             ViewState::Synthetic(_) => Some(FrameKey::Synthetic),
             ViewState::Image(_) => Some(FrameKey::File(self.generation)),
             ViewState::Directory(directory) => {
-                directory.session.shown().map(|shown| FrameKey::Series {
+                directory.session().shown().map(|shown| FrameKey::Series {
                     generation: self.generation,
                     series: shown.position.series,
                     slice: shown.position.slice,
@@ -908,9 +914,8 @@ impl KddvApp {
     ) -> Option<[f64; 2]> {
         let vw = geometry.viewport_width();
         let vh = geometry.viewport_height();
-        let rect = self
-            .camera
-            .screen_rect(vw, vh, geometry.image_width, geometry.image_height)?;
+        let camera = self.camera();
+        let rect = camera.screen_rect(vw, vh, geometry.image_width, geometry.image_height)?;
         let min_x = rect.min[0].max(0.0).min(vw);
         let max_x = rect.max[0].clamp(0.0, vw);
         let min_y = rect.min[1].max(0.0).min(vh);
@@ -919,13 +924,8 @@ impl KddvApp {
             return None;
         }
         let local = [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5];
-        let physical = self.camera.image_point_at(
-            local,
-            vw,
-            vh,
-            geometry.image_width,
-            geometry.image_height,
-        )?;
+        let physical =
+            camera.image_point_at(local, vw, vh, geometry.image_width, geometry.image_height)?;
         Some(measure::physical_to_pixel(physical, spacing))
     }
 
@@ -935,7 +935,7 @@ impl KddvApp {
             f64::from(pos.x - geometry.area.min.x),
             f64::from(pos.y - geometry.area.min.y),
         ];
-        let physical = self.camera.image_point_at(
+        let physical = self.camera().image_point_at(
             local,
             geometry.viewport_width(),
             geometry.viewport_height(),
@@ -964,13 +964,15 @@ impl KddvApp {
             ViewState::Synthetic(_) => Some("SYNTHETIC".to_string()),
             ViewState::Image(view) => Some(single_file_info_prefix(view.frame.image())),
             ViewState::Directory(directory) => {
-                let shown = directory.session.shown()?;
+                let shown = directory.session().shown()?;
                 let view = directory.shown.as_ref()?;
                 Some(directory_info_prefix(
                     shown.position.series + 1,
-                    directory.session.series_count(),
+                    directory.session().series_count(),
                     shown.position.slice + 1,
-                    directory.session.series_frame_count(shown.position.series),
+                    directory
+                        .session()
+                        .series_frame_count(shown.position.series),
                     view.frame.image().instance_number(),
                 ))
             }
@@ -985,7 +987,7 @@ impl KddvApp {
         match &self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => Some(view.frame.image()),
             ViewState::Directory(directory) => {
-                directory.session.shown()?;
+                directory.session().shown()?;
                 directory.shown.as_ref().map(|view| view.frame.image())
             }
             ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => None,
@@ -997,7 +999,7 @@ impl KddvApp {
         physical: [f64; 2],
         geometry: ViewGeometry,
     ) -> Option<egui::Pos2> {
-        let local = self.camera.viewport_point_of(
+        let local = self.camera().viewport_point_of(
             physical,
             geometry.viewport_width(),
             geometry.viewport_height(),
@@ -1022,11 +1024,11 @@ impl KddvApp {
         image_width: f64,
         image_height: f64,
     ) -> bool {
-        if self.camera_key == Some(key) {
+        if self.camera_key() == Some(key) {
             return false;
         }
-        self.camera.reset_fit(image_width, image_height);
-        self.camera_key = Some(key);
+        self.camera_mut().reset_fit(image_width, image_height);
+        self.set_camera_key(Some(key));
         self.pointer_gesture = None;
         true
     }
@@ -1038,7 +1040,8 @@ impl KddvApp {
         let anchor = self
             .tool_anchor_viewport()
             .unwrap_or_else(|| geometry.center_anchor());
-        self.camera.zoom_by_steps(
+        let mut camera = self.camera();
+        let changed = camera.zoom_by_steps(
             direction,
             steps,
             self.viewer_settings.zoom_step_percent,
@@ -1047,7 +1050,9 @@ impl KddvApp {
             geometry.viewport_width(),
             geometry.viewport_height(),
             anchor,
-        )
+        );
+        self.set_camera(camera);
+        changed
     }
 
     fn pan_camera(&mut self, dx: i32, dy: i32, steps: u32) -> bool {
@@ -1062,14 +1067,17 @@ impl KddvApp {
             dx_points = -dx_points;
             dy_points = -dy_points;
         }
-        self.camera.pan_by_points(
+        let mut camera = self.camera();
+        let changed = camera.pan_by_points(
             dx_points,
             dy_points,
             geometry.image_width,
             geometry.image_height,
             geometry.viewport_width(),
             geometry.viewport_height(),
-        )
+        );
+        self.set_camera(camera);
+        changed
     }
 
     fn apply_camera_action(&mut self, action: GestureAction, steps: u32) -> bool {
@@ -1087,11 +1095,12 @@ impl KddvApp {
         let Some(geometry) = self.view_geometry else {
             return false;
         };
-        let before = self.camera;
-        self.camera
-            .reset_fit(geometry.image_width, geometry.image_height);
+        let before = self.camera();
+        let mut camera = before;
+        camera.reset_fit(geometry.image_width, geometry.image_height);
+        self.set_camera(camera);
         self.mpr_store_active_camera();
-        self.camera != before
+        camera != before
     }
 
     /// Space fits only the active camera; an old keyboard/mouse camera
@@ -1144,7 +1153,7 @@ impl KddvApp {
             | ViewState::Image(_)
             | ViewState::Error { .. } => true,
             ViewState::Directory(directory) => {
-                directory.shown.is_some() || directory.session.error_message().is_some()
+                directory.shown.is_some() || directory.session().error_message().is_some()
             }
             ViewState::Loading => false,
         }
@@ -1157,12 +1166,11 @@ impl KddvApp {
     }
 
     fn current_window_values(&self) -> WindowValues {
-        self.manual_window
-            .unwrap_or_else(|| self.window_levels.level(self.window_slot).values())
+        self.window_choice().values(&self.window_levels)
     }
 
     fn current_window_display(&self) -> String {
-        let level = self.window_levels.level(self.window_slot);
+        let level = self.window_levels.level(self.window_slot());
         format!("{} {}", level.name(), self.current_window_values().label())
     }
 
@@ -1173,8 +1181,8 @@ impl KddvApp {
         if self.current_window_values() == values {
             return false;
         }
-        self.manual_window = Some(values);
-        let slot = self.window_slot;
+        self.window_choice_mut().set_manual(values);
+        let slot = self.window_slot();
         self.apply_window_to_views(slot, values)
     }
 
@@ -1229,8 +1237,7 @@ impl KddvApp {
 
     fn set_window_slot(&mut self, slot: WindowSlot) {
         let values = self.window_levels.level(slot).values();
-        self.window_slot = slot;
-        self.manual_window = None;
+        self.window_choice_mut().set_preset(slot);
         self.w_anchor = None;
         self.apply_window_to_views(slot, values);
     }
@@ -1320,8 +1327,8 @@ impl KddvApp {
         }
         let model = match &self.state {
             ViewState::Directory(directory) => SeriesListModel::new(
-                directory.session.catalog(),
-                directory.session.requested_position().series,
+                directory.session().catalog(),
+                directory.session().requested_position().series,
             ),
             _ => return,
         };
@@ -1339,9 +1346,9 @@ impl KddvApp {
         let series_index = if let Some(mpr) = &self.mpr {
             mpr.view.key.series
         } else {
-            directory.session.shown()?.position.series
+            directory.session().shown()?.position.series
         };
-        let series = directory.session.catalog().series.get(series_index)?;
+        let series = directory.session().catalog().series.get(series_index)?;
         Some(SeriesKey::new(series))
     }
 
@@ -1406,7 +1413,7 @@ impl KddvApp {
         let generation = self.generation;
         let jobs: Vec<ThumbnailJob> = match &self.state {
             ViewState::Directory(directory) => {
-                let catalog = directory.session.catalog();
+                let catalog = directory.session().catalog();
                 visible
                     .iter()
                     .filter_map(|key| {
@@ -1508,9 +1515,9 @@ impl KddvApp {
             Ok(()) => {
                 self.windows_modal = None;
                 self.window_levels = levels;
-                self.manual_window = None;
+                self.clear_manual_window();
                 self.w_anchor = None;
-                let slot = self.window_slot;
+                let slot = self.window_slot();
                 let values = self.window_levels.level(slot).values();
                 // Re-renders the shown frame from cached HU only if the active
                 // slot's numbers actually changed; renaming or editing another
@@ -1782,9 +1789,13 @@ impl KddvApp {
         self.reset_scroll_abort(now);
         self.measurements.clear();
         self.ellipse_cache.clear();
-        self.manual_window = None;
-        self.camera = Camera::default();
-        self.camera_key = None;
+        let preset = self.window_slot();
+        self.single_window = WindowChoice::new(preset);
+        self.single_camera = Camera::default();
+        self.single_camera_key = None;
+        if let ViewState::Directory(directory) = &mut self.state {
+            directory.workspace.active_place_mut().reset_camera();
+        }
         self.view_geometry = None;
         self.generation += 1;
         if let Some(pool) = &self.open_pool {
@@ -1807,9 +1818,13 @@ impl KddvApp {
         self.reset_scroll_abort(now);
         self.measurements.clear();
         self.ellipse_cache.clear();
-        self.manual_window = None;
-        self.camera = Camera::default();
-        self.camera_key = None;
+        let preset = self.window_slot();
+        self.single_window = WindowChoice::new(preset);
+        self.single_camera = Camera::default();
+        self.single_camera_key = None;
+        if let ViewState::Directory(directory) = &mut self.state {
+            directory.workspace.active_place_mut().reset_camera();
+        }
         self.view_geometry = None;
         self.generation += 1;
         let generation = self.generation;
@@ -1967,9 +1982,9 @@ impl KddvApp {
 
     fn navigate_slice_requested(&mut self, delta: i32) -> i32 {
         if let ViewState::Directory(directory) = &mut self.state {
-            let before = directory.session.requested_position().slice as i64;
-            directory.session.navigate_slice(delta);
-            let after = directory.session.requested_position().slice as i64;
+            let before = directory.session().requested_position().slice as i64;
+            directory.session_mut().navigate_slice(delta);
+            let after = directory.session().requested_position().slice as i64;
             (after - before) as i32
         } else {
             0
@@ -1991,13 +2006,13 @@ impl KddvApp {
             return None;
         };
         directory.shown.as_ref()?;
-        let requested = directory.session.requested_position();
-        if let Some(shown) = directory.session.shown() {
+        let requested = directory.session().requested_position();
+        if let Some(shown) = directory.session().shown() {
             if shown.position.series != requested.series {
                 return None;
             }
         }
-        let slice_count = directory.session.series_frame_count(requested.series);
+        let slice_count = directory.session().series_frame_count(requested.series);
         if slice_count == 0 {
             return None;
         }
@@ -2008,7 +2023,7 @@ impl KddvApp {
         let ViewState::Directory(directory) = &self.state else {
             return false;
         };
-        let slice = directory.session.requested_position().slice;
+        let slice = directory.session().requested_position().slice;
         slice == 0 || slice + 1 >= slice_count
     }
 
@@ -2161,7 +2176,7 @@ impl KddvApp {
             self.scroll_trace.end_hold(now, true);
         }
         if let ViewState::Directory(directory) = &mut self.state {
-            directory.session.navigate_slice_boundary(last)
+            directory.session_mut().navigate_slice_boundary(last)
         } else {
             false
         }
@@ -2169,7 +2184,7 @@ impl KddvApp {
 
     fn navigate_series_requested(&mut self, delta: i32) -> bool {
         if let ViewState::Directory(directory) = &mut self.state {
-            directory.session.navigate_series(delta)
+            directory.session_mut().navigate_series(delta)
         } else {
             false
         }
@@ -2180,9 +2195,9 @@ impl KddvApp {
     fn sync_directory_now(&mut self, now: Duration, owner: Option<u64>) {
         let (old_id, request, still_outstanding) = match &mut self.state {
             ViewState::Directory(directory) => {
-                let old_id = directory.session.outstanding_id();
-                let request = directory.session.sync();
-                let still_outstanding = directory.session.outstanding_id();
+                let old_id = directory.session().outstanding_id();
+                let request = directory.session_mut().sync();
+                let still_outstanding = directory.session().outstanding_id();
                 (old_id, request, still_outstanding)
             }
             _ => return,
@@ -2727,7 +2742,7 @@ impl KddvApp {
                                 ]);
                                 self.pointer_gesture = Some(PointerGesture::Zoom {
                                     anchor,
-                                    start_camera: self.camera,
+                                    start_camera: self.camera(),
                                     start_pointer: [f64::from(pos.x), f64::from(pos.y)],
                                 });
                             }
@@ -2753,7 +2768,7 @@ impl KddvApp {
                                 self.reset_camera_to_fit();
                             } else if self.pointer_gesture.is_none() {
                                 self.pointer_gesture = Some(PointerGesture::Pan {
-                                    start_camera: self.camera,
+                                    start_camera: self.camera(),
                                     start_pointer: [f64::from(pos.x), f64::from(pos.y)],
                                 });
                             }
@@ -2842,7 +2857,7 @@ impl KddvApp {
                                 geometry.viewport_height(),
                                 anchor,
                             );
-                            self.camera = camera;
+                            self.set_camera(camera);
                         }
                         PointerGesture::Pan {
                             start_camera,
@@ -2859,7 +2874,7 @@ impl KddvApp {
                                 geometry.viewport_width(),
                                 geometry.viewport_height(),
                             );
-                            self.camera = camera;
+                            self.set_camera(camera);
                         }
                         PointerGesture::Scroll { last_y, remainder } => {
                             if self.apply_slice_drag_move(pointer[1], geometry, last_y, remainder) {
@@ -2919,7 +2934,9 @@ impl KddvApp {
                     (true, true)
                 } else {
                     match &self.state {
-                        ViewState::Directory(directory) => (true, !directory.session.is_loading()),
+                        ViewState::Directory(directory) => {
+                            (true, !directory.session().is_loading())
+                        }
                         _ => (false, false),
                     }
                 };
@@ -2987,7 +3004,7 @@ impl KddvApp {
                 }
                 self.sync_directory_now(now, step_owner);
                 let loading = match &self.state {
-                    ViewState::Directory(directory) => directory.session.is_loading(),
+                    ViewState::Directory(directory) => directory.session().is_loading(),
                     _ => false,
                 };
                 if loading {
@@ -3079,7 +3096,9 @@ impl KddvApp {
         self.active_tool = None;
         self.tool_drag = None;
         self.ellipse_cache.clear();
-        self.manual_window = None;
+        let preset = self.window_slot();
+        self.clear_manual_window();
+        self.single_window = WindowChoice::new(preset);
         self.reset_w_gesture();
         match target {
             LoadedTarget::File(Ok(image)) => {
@@ -3093,13 +3112,13 @@ impl KddvApp {
                 } else {
                     let width = image.display_width();
                     let height = image.display_height();
-                    let slot = self.window_slot;
+                    let slot = self.window_slot();
                     let values = self.current_window_values();
                     let frame = FrameState::from_image_with_window(image, slot, values);
                     let texture =
                         ctx.load_texture("frame", gray_image(&frame), egui::TextureOptions::LINEAR);
-                    self.begin_camera_for_frame(CameraKey::File(self.generation), width, height);
                     self.state = ViewState::Image(LoadedView { frame, texture });
+                    self.begin_camera_for_frame(CameraKey::File(self.generation), width, height);
                 }
             }
             LoadedTarget::File(Err(error)) | LoadedTarget::Failed(error) => {
@@ -3131,11 +3150,16 @@ impl KddvApp {
                         sources_failed,
                     };
                 } else {
-                    let session = Session::with_generation(catalog, self.generation);
+                    let workspace = {
+                        let mut workspace = Workspace::new(self.generation, catalog);
+                        workspace.assign_series(PlaceId::ONE, 0);
+                        workspace.place_mut(PlaceId::ONE).set_preset(preset);
+                        workspace
+                    };
                     if self.decode_worker.is_some() {
-                        self.camera_key = None;
+                        self.single_camera_key = None;
                         self.state = ViewState::Directory(DirectoryView {
-                            session,
+                            workspace,
                             shown: None,
                             skipped,
                             sources_total,
@@ -3176,18 +3200,20 @@ impl KddvApp {
         }
         let response_id = response.id;
         let max_side = ctx.input(|input| input.max_texture_side);
-        let slot = self.window_slot;
+        let slot = self.window_slot();
         let values = self.current_window_values();
 
         let ViewState::Directory(directory) = &mut self.state else {
             return;
         };
-        let deferred = directory.session.pending_on_drag_path();
+        let deferred = directory.session().pending_on_drag_path();
         let outcome =
             if deferred && matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. })) {
-                directory.session.handle_drag_response(response, max_side)
+                directory
+                    .session_mut()
+                    .handle_drag_response(response, max_side)
             } else {
-                directory.session.handle_response(response, max_side)
+                directory.session_mut().handle_response(response, max_side)
             };
         self.apply_decode_outcome(ctx, response_id, outcome, slot, values, now);
         if deferred {
@@ -4160,8 +4186,8 @@ fn active_loader<'a>(
     match state {
         ViewState::Loading => {}
         ViewState::Directory(directory)
-            if directory.session.shown().is_none()
-                && directory.session.error_message().is_none() => {}
+            if directory.session().shown().is_none()
+                && directory.session().error_message().is_none() => {}
         _ => *visual = None,
     }
     visual.as_mut()
@@ -4631,7 +4657,7 @@ impl eframe::App for KddvApp {
         let mut ui_actions: Vec<UiAction> = Vec::new();
         let rendered_picker = matches!(self.state, ViewState::Picker);
         let scroll_to_selection = self.scroll_to_selection;
-        let camera = self.camera;
+        let camera = self.camera();
         let show_zoom_frame = self.gestures.z_held();
         let mut drawn_geometry: Option<ViewGeometry> = None;
         let mut mpr_panel_geometries_out: [Option<ViewGeometry>; 3] = [None, None, None];
@@ -4705,7 +4731,7 @@ impl eframe::App for KddvApp {
                             drawn_geometry = drawn.geometry;
                         }
                     } else if let (Some(view), true) =
-                        (&directory.shown, directory.session.shown().is_some())
+                        (&directory.shown, directory.session().shown().is_some())
                     {
                         if self.show_info {
                             draw_info_frame(
@@ -4716,7 +4742,7 @@ impl eframe::App for KddvApp {
                                 Some(&mut ui_actions),
                             );
                         }
-                        if let Some(message) = directory.session.error_message() {
+                        if let Some(message) = directory.session().error_message() {
                             ui.label(message);
                         }
                         let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
@@ -4744,7 +4770,7 @@ impl eframe::App for KddvApp {
                                 );
                             }
                         }
-                    } else if let Some(message) = directory.session.error_message() {
+                    } else if let Some(message) = directory.session().error_message() {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("Ошибка").strong());
                             ui.label(message);

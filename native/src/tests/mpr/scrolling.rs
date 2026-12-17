@@ -40,7 +40,7 @@ fn n11a_pointer_batch_matches_keys_and_split_packets_with_one_plane_build() {
         };
         let info = app.current_info_prefix().unwrap();
         let session_slice = match &app.state {
-            ViewState::Directory(directory) => directory.session.shown().unwrap().position.slice,
+            ViewState::Directory(directory) => directory.session().shown().unwrap().position.slice,
             _ => panic!("directory expected"),
         };
         app.ensure_mpr_textures(&ctx);
@@ -99,7 +99,7 @@ fn n11a_pointer_batch_matches_keys_and_split_packets_with_one_plane_build() {
     assert_eq!(keys.mpr.as_ref().unwrap().view.nearest_voxel(), one_voxel);
     assert_eq!(keys.current_info_prefix().unwrap(), one_info);
     let key_session_slice = match &keys.state {
-        ViewState::Directory(directory) => directory.session.shown().unwrap().position.slice,
+        ViewState::Directory(directory) => directory.session().shown().unwrap().position.slice,
         _ => panic!("directory expected"),
     };
     assert_eq!(key_session_slice, one_session);
@@ -480,7 +480,7 @@ fn n12d_scroll_deliver_2d(
                 .session
                 .outstanding_id()
                 .expect("N12d 2D decode request");
-            (id, directory.session.requested_position().slice)
+            (id, directory.session().requested_position().slice)
         }
         _ => panic!("N12d 2D directory expected"),
     };
@@ -640,7 +640,7 @@ fn n12d_scroll_render_single(ctx: &egui::Context, app: &mut KddvApp) {
     let mut drawn = None;
     let mut output = ctx.run_ui(input, |ui| {
         let mpr = app.mpr.as_ref().expect("mpr");
-        drawn = Some(draw_mpr_pane(ui, mpr, &app.camera, false, &overlay));
+        drawn = Some(draw_mpr_pane(ui, mpr, &app.camera(), false, &overlay));
     });
     output.textures_delta.clear();
     let drawn = drawn.expect("single pane drawn");
@@ -807,7 +807,7 @@ fn n12d_mpr_drag_and_keys_scroll_same_route_for_layouts_and_oblique() {
                     voxel: mpr.view.nearest_voxel(),
                     orientation: mpr.view.orientation().cloned(),
                     cameras: mpr.cameras,
-                    camera: app.camera,
+                    camera: app.camera(),
                     plane_keys: MprProjection::ALL.map(|projection| {
                         Some(
                             mpr.view
@@ -817,9 +817,10 @@ fn n12d_mpr_drag_and_keys_scroll_same_route_for_layouts_and_oblique() {
                         )
                     }),
                     source_slice: match &app.state {
-                        ViewState::Directory(directory) => {
-                            directory.session.shown().map(|shown| shown.position.slice)
-                        }
+                        ViewState::Directory(directory) => directory
+                            .session()
+                            .shown()
+                            .map(|shown| shown.position.slice),
                         _ => None,
                     },
                 };

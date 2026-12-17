@@ -28,10 +28,10 @@ fn n10c_c_toggles_only_crosshair_visibility_and_never_starts_from_2d() {
     let voxel = mpr.view.nearest_voxel();
     let active = mpr.view.active_projection();
     let info = app.current_info_prefix().unwrap();
-    let camera = app.camera;
+    let camera = app.camera();
     let frame_key = app.current_frame_key().unwrap();
     let session_slice = match &app.state {
-        ViewState::Directory(directory) => directory.session.shown().unwrap().position.slice,
+        ViewState::Directory(directory) => directory.session().shown().unwrap().position.slice,
         _ => panic!("directory"),
     };
     let image_signature = app.current_image_ref().map(|image| {
@@ -60,7 +60,7 @@ fn n10c_c_toggles_only_crosshair_visibility_and_never_starts_from_2d() {
     assert_eq!(mpr.view.point_patient(), point);
     assert_eq!(mpr.view.nearest_voxel(), voxel);
     assert_eq!(mpr.view.active_projection(), active);
-    assert_eq!(app.camera, camera);
+    assert_eq!(app.camera(), camera);
     assert_eq!(app.current_info_prefix().unwrap(), info);
     assert_eq!(app.current_frame_key(), Some(frame_key));
     assert_eq!(
@@ -75,7 +75,7 @@ fn n10c_c_toggles_only_crosshair_visibility_and_never_starts_from_2d() {
     );
     if let ViewState::Directory(directory) = &app.state {
         assert_eq!(
-            directory.session.shown().unwrap().position.slice,
+            directory.session().shown().unwrap().position.slice,
             session_slice
         );
     }
@@ -158,7 +158,7 @@ fn n10c_in_plane_shift_moves_point_with_hold_priority_and_clamps() {
     app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(0), &ctx);
     assert!(wait_for_mpr(&mut app, &ctx));
     let start = app.mpr.as_ref().unwrap().view.nearest_voxel();
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     let shift = |key: egui::Key| key_event(key, Some(key), true, egui::Modifiers::SHIFT);
     // Axial active: right/left x, down/up y, z and source frame unchanged.
     app.process_early_input(&[shift(egui::Key::L)], ms(1), &ctx);
@@ -169,7 +169,7 @@ fn n10c_in_plane_shift_moves_point_with_hold_priority_and_clamps() {
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Axial
     );
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
     assert_eq!(
         app.current_info_prefix().as_deref(),
         Some("Аксиал 2/4 · Исх. срез 2/4 · Im 2")
@@ -238,7 +238,7 @@ fn n10c_in_plane_shift_moves_point_with_hold_priority_and_clamps() {
         Some(format!("Сагиттал {}/6 · Исх. срез 1/4 · Im 1", start[0] + 1).as_str())
     );
     if let ViewState::Directory(directory) = &app.state {
-        assert_eq!(directory.session.shown().unwrap().position.slice, 0);
+        assert_eq!(directory.session().shown().unwrap().position.slice, 0);
     }
     // Returning to axial shows exactly that source slice and Im.
     app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(21), &ctx);
@@ -381,7 +381,7 @@ fn run_crosshair_scenario(crosshair: bool) -> CrosshairScenario {
     let image = app.current_image_ref().unwrap();
     let center_index = (image.rows() / 2) * image.columns() + image.columns() / 2;
     let session_slice = match &app.state {
-        ViewState::Directory(directory) => directory.session.shown().unwrap().position.slice,
+        ViewState::Directory(directory) => directory.session().shown().unwrap().position.slice,
         _ => panic!("directory"),
     };
     CrosshairScenario {
@@ -389,7 +389,7 @@ fn run_crosshair_scenario(crosshair: bool) -> CrosshairScenario {
         voxel: mpr.view.nearest_voxel(),
         active: mpr.view.active_projection(),
         layout: mpr.layout,
-        camera: app.camera,
+        camera: app.camera(),
         cameras: mpr.cameras,
         info: app.current_info_prefix().unwrap(),
         frame_key: app.current_frame_key().unwrap(),
@@ -432,7 +432,7 @@ fn n10c_crosshair_projects_with_zoom_and_stays_outside_visible_area() {
         assert!(app.zoom_camera(direction, steps));
         let physical = measure::pixel_to_physical(pixel, spacing);
         let local = app
-            .camera
+            .camera()
             .viewport_point_of(
                 physical,
                 geometry.viewport_width(),
@@ -462,7 +462,7 @@ fn n10c_crosshair_projects_with_zoom_and_stays_outside_visible_area() {
     let geometry = app.view_geometry.unwrap();
     let physical = measure::pixel_to_physical(pixel, spacing);
     let local = app
-        .camera
+        .camera()
         .viewport_point_of(
             physical,
             geometry.viewport_width(),

@@ -22,6 +22,15 @@ pub const DRAG_ZOOM_STEP_POINTS: f64 = 100.0;
 /// Pan step in logical screen points per key press.
 pub const PAN_STEP_POINTS: f64 = 24.0;
 
+/// Identity of the frame series whose camera is currently active. A reset is
+/// bound to a frame that was actually shown, never to a stale response/error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraKey {
+    Synthetic,
+    File(u64),
+    Series { generation: u64, series: usize },
+}
+
 /// Screen rectangle in viewport-local logical points (origin top-left, y down).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenRect {

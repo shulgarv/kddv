@@ -1,5 +1,7 @@
 //! Directory navigation state and decode request tracking, independent of egui.
 
+use std::sync::Arc;
+
 use crate::dicom::LoadError;
 use crate::frame::Image;
 use crate::series::Catalog;
@@ -63,19 +65,22 @@ struct Outstanding {
     position: Position,
 }
 
-/// Navigation and in-flight request state for a folder catalog.
+/// Navigation and in-flight request state for one active place/single view.
 ///
 /// `requested` is the target the user navigated to; `shown` is the frame whose
 /// pixels are actually displayed. Fast navigation accumulates in `requested`,
-/// and stale responses are recognized by request id.
+/// and stale responses are recognized by request id. The catalog is shared
+/// through an `Arc` so several places never copy it. An unassigned session has
+/// no requested position at all: an empty place is not series 0.
 pub struct Session {
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     generation: u64,
-    requested: Position,
+    requested: Option<Position>,
     shown: Option<ShownFrame>,
     outstanding: Option<Outstanding>,
     error: Option<(&'static str, Position)>,
     next_request_id: u64,
+    assignment_revision: u64,
 }
 
 impl Session {
@@ -86,14 +91,34 @@ impl Session {
     /// New study generation: local request ids start over, and responses from
     /// another generation are always stale even when their local id matches.
     pub fn with_generation(catalog: Catalog, generation: u64) -> Self {
+        Self::with_shared_catalog(Arc::new(catalog), generation)
+    }
+
+    /// Assigned single-place session sharing an immutable catalog.
+    pub fn with_shared_catalog(catalog: Arc<Catalog>, generation: u64) -> Self {
         Self {
             catalog,
             generation,
-            requested: Position::default(),
+            requested: Some(Position::default()),
             shown: None,
             outstanding: None,
             error: None,
             next_request_id: 1,
+            assignment_revision: 1,
+        }
+    }
+
+    /// Empty place/session with a shared catalog and no assigned series.
+    pub fn unassigned(catalog: Arc<Catalog>, generation: u64) -> Self {
+        Self {
+            catalog,
+            generation,
+            requested: None,
+            shown: None,
+            outstanding: None,
+            error: None,
+            next_request_id: 1,
+            assignment_revision: 0,
         }
     }
 
@@ -101,12 +126,60 @@ impl Session {
         self.generation
     }
 
+    pub fn shared_catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.catalog)
+    }
+
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
     }
 
-    pub fn requested_position(&self) -> Position {
+    /// Requested target, or `None` for an empty place.
+    pub fn requested(&self) -> Option<Position> {
         self.requested
+    }
+
+    /// Compatibility view of the requested target. Empty places should be
+    /// checked through `requested()`/`assigned_series()` instead of treating
+    /// this default as series 0.
+    pub fn requested_position(&self) -> Position {
+        self.requested.unwrap_or_default()
+    }
+
+    pub fn assigned_series(&self) -> Option<usize> {
+        self.requested.map(|position| position.series)
+    }
+
+    /// Increments whenever the assigned/requested series changes or is
+    /// cleared, so late work for an earlier assignment can be rejected.
+    pub fn assignment_revision(&self) -> u64 {
+        self.assignment_revision
+    }
+
+    /// Assign a catalog series to this session/place. Repeating the currently
+    /// assigned series is a no-op that keeps the requested slice.
+    pub fn assign_series_index(&mut self, series: usize) -> bool {
+        if self.catalog.series.get(series).is_none() {
+            return false;
+        }
+        if self.assigned_series() == Some(series) {
+            return false;
+        }
+        self.set_requested(Position { series, slice: 0 });
+        true
+    }
+
+    /// Remove the assignment and any shown/requested identity of this place.
+    pub fn clear_assignment(&mut self) -> bool {
+        if self.requested.is_none() {
+            return false;
+        }
+        self.requested = None;
+        self.shown = None;
+        self.outstanding = None;
+        self.error = None;
+        self.assignment_revision += 1;
+        true
     }
 
     pub fn shown(&self) -> Option<&ShownFrame> {
@@ -138,8 +211,11 @@ impl Session {
     }
 
     fn set_requested(&mut self, position: Position) {
-        if position != self.requested {
-            self.requested = position;
+        if self.requested != Some(position) {
+            if self.requested.map(|current| current.series) != Some(position.series) {
+                self.assignment_revision += 1;
+            }
+            self.requested = Some(position);
             self.error = None;
         }
     }
@@ -150,7 +226,9 @@ impl Session {
         if delta == 0 || self.catalog.series.is_empty() {
             return false;
         }
-        let current = self.requested;
+        let Some(current) = self.requested else {
+            return false;
+        };
         let Some(series) = self.catalog.series.get(current.series) else {
             return false;
         };
@@ -177,7 +255,9 @@ impl Session {
         if self.catalog.series.is_empty() {
             return false;
         }
-        let current = self.requested;
+        let Some(current) = self.requested else {
+            return false;
+        };
         let Some(series) = self.catalog.series.get(current.series) else {
             return false;
         };
@@ -200,20 +280,25 @@ impl Session {
     /// common point without decoding. Any outstanding decode becomes stale so
     /// a late 2D response cannot move the shown position backwards.
     pub fn align_shown_source_slice(&mut self, slice: usize) -> bool {
-        let current = self.requested;
+        let Some(current) = self.requested else {
+            return false;
+        };
         let Some(series) = self.catalog.series.get(current.series) else {
             return false;
         };
         let Some(frame) = series.frames.get(slice) else {
             return false;
         };
-        let changed = self.requested.slice != slice
+        let changed = current.slice != slice
             || self.shown.as_ref().is_some_and(|shown| {
                 shown.position.slice != slice || shown.sop_instance_uid != frame.sop_instance_uid
             });
         self.outstanding = None;
         self.error = None;
-        self.requested.slice = slice;
+        self.requested = Some(Position {
+            series: current.series,
+            slice,
+        });
         if let Some(shown) = &mut self.shown {
             if shown.position.series == current.series {
                 shown.position.slice = slice;
@@ -236,18 +321,13 @@ impl Session {
         if self.catalog.series.is_empty() || next >= self.catalog.series.len() {
             return false;
         }
-        let current = self.requested.series;
-        if next == current {
+        if self.assigned_series() == Some(next) {
             return false;
         }
-        let position = Position {
+        self.set_requested(Position {
             series: next,
             slice: 0,
-        };
-        if position == self.requested {
-            return false;
-        }
-        self.set_requested(position);
+        });
         true
     }
 
@@ -256,8 +336,11 @@ impl Session {
         if delta == 0 || self.catalog.series.is_empty() {
             return false;
         }
+        let Some(current_position) = self.requested else {
+            return false;
+        };
         let count = self.catalog.series.len();
-        let current = self.requested.series;
+        let current = current_position.series;
         let next = (current as i64 + i64::from(delta)).clamp(0, (count - 1) as i64) as usize;
         self.select_series_index(next)
     }
@@ -285,15 +368,19 @@ impl Session {
         if self.catalog.series.is_empty() {
             return None;
         }
+        let Some(requested) = self.requested else {
+            self.outstanding = None;
+            return None;
+        };
         self.catalog
             .series
-            .get(self.requested.series)
-            .and_then(|series| series.frames.get(self.requested.slice))?;
+            .get(requested.series)
+            .and_then(|series| series.frames.get(requested.slice))?;
 
         if self
             .error
             .as_ref()
-            .is_some_and(|(_, position)| *position != self.requested)
+            .is_some_and(|(_, position)| *position != requested)
         {
             self.error = None;
         }
@@ -301,7 +388,7 @@ impl Session {
         if self
             .shown
             .as_ref()
-            .is_some_and(|shown| shown.position == self.requested)
+            .is_some_and(|shown| shown.position == requested)
         {
             // Navigation returned to the frame already on screen: cancel any
             // waiting request instead of reading the same frame again.
@@ -312,7 +399,7 @@ impl Session {
         if self
             .error
             .as_ref()
-            .is_some_and(|(_, position)| *position == self.requested)
+            .is_some_and(|(_, position)| *position == requested)
         {
             // Do not retry a failed frame without an explicit navigation.
             self.outstanding = None;
@@ -322,23 +409,23 @@ impl Session {
         if self
             .outstanding
             .as_ref()
-            .is_some_and(|outstanding| outstanding.position == self.requested)
+            .is_some_and(|outstanding| outstanding.position == requested)
         {
             return None;
         }
 
-        let series = self.catalog.series.get(self.requested.series)?;
-        let frame = series.frames.get(self.requested.slice)?;
+        let series = self.catalog.series.get(requested.series)?;
+        let frame = series.frames.get(requested.slice)?;
         let id = self.next_request_id;
         self.next_request_id += 1;
         self.outstanding = Some(Outstanding {
             id,
-            position: self.requested,
+            position: requested,
         });
         Some(DecodeRequest {
             generation: self.generation,
             id,
-            position: self.requested,
+            position: requested,
             source: frame.source.clone(),
             sop_instance_uid: frame.sop_instance_uid.clone(),
         })
@@ -347,12 +434,13 @@ impl Session {
     /// A continuous drag can advance its target faster than decoding. Keep
     /// exactly one useful request, never one beyond the target or behind us.
     pub fn pending_on_drag_path(&self) -> bool {
-        let (Some(shown), Some(pending)) = (&self.shown, self.outstanding) else {
+        let (Some(shown), Some(pending), Some(to)) =
+            (&self.shown, self.outstanding, self.requested)
+        else {
             return false;
         };
         let from = shown.position;
         let via = pending.position;
-        let to = self.requested;
         from.series == to.series
             && via.series == to.series
             && ((from.slice < via.slice && via.slice < to.slice)
@@ -393,12 +481,13 @@ impl Session {
         if response.generation != self.generation {
             return ResponseOutcome::Stale;
         }
+        let Some(requested) = self.requested else {
+            return ResponseOutcome::Stale;
+        };
         let Some(outstanding) = self.outstanding else {
             return ResponseOutcome::Stale;
         };
-        if outstanding.id != response.id
-            || (!intermediate && outstanding.position != self.requested)
-        {
+        if outstanding.id != response.id || (!intermediate && outstanding.position != requested) {
             return ResponseOutcome::Stale;
         }
         self.outstanding = None;
@@ -1032,6 +1121,74 @@ mod tests {
                 slice: 1
             }
         );
+    }
+
+    #[test]
+    fn unassigned_session_is_empty_and_not_series_zero() {
+        let shared = Arc::new(catalog());
+        let mut session = Session::unassigned(Arc::clone(&shared), 4);
+        assert_eq!(session.generation(), 4);
+        assert_eq!(session.requested(), None);
+        assert_eq!(session.assigned_series(), None);
+        assert_eq!(session.assignment_revision(), 0);
+        assert!(session.shown().is_none());
+        assert!(session.sync().is_none());
+        assert!(!session.navigate_slice(1));
+        assert!(!session.navigate_slice_boundary(true));
+        assert!(!session.navigate_series(1));
+        assert!(!session.select_series_key("study.1", "series.1"));
+        assert!(!session.align_shown_source_slice(0));
+        assert!(matches!(
+            session.handle_response(response(1, Ok(image(1.0))), 8192),
+            ResponseOutcome::Stale
+        ));
+        // The shared catalog is still readable and not copied per session.
+        assert_eq!(session.catalog().series.len(), 2);
+        assert!(Arc::ptr_eq(&session.shared_catalog(), &shared));
+    }
+
+    #[test]
+    fn assignment_and_clear_track_revision_without_rereading_same_series() {
+        let catalog = catalog();
+        let mut session = Session::unassigned(Arc::new(catalog), 3);
+        assert!(session.assign_series_index(0));
+        assert_eq!(session.assignment_revision(), 1);
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 0,
+                slice: 0,
+            }
+        );
+        assert!(session.navigate_slice(1));
+        assert_eq!(session.assignment_revision(), 1);
+        assert!(!session.assign_series_index(0));
+        assert_eq!(
+            session.requested_position().slice,
+            1,
+            "repeating the assigned series keeps the slice"
+        );
+        assert_eq!(session.assignment_revision(), 1);
+        assert!(!session.assign_series_index(99));
+
+        assert!(session.assign_series_index(1));
+        assert_eq!(session.assignment_revision(), 2);
+        assert_eq!(
+            session.requested_position(),
+            Position {
+                series: 1,
+                slice: 0,
+            }
+        );
+        let request = session.sync().expect("request for assigned series");
+        assert_eq!(request.position.series, 1);
+        assert!(session.clear_assignment());
+        assert_eq!(session.assignment_revision(), 3);
+        assert!(session.requested().is_none());
+        assert!(session.shown().is_none());
+        assert!(!session.is_loading());
+        assert!(!session.clear_assignment());
+        assert!(session.sync().is_none());
     }
 
     #[test]

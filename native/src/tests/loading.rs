@@ -38,7 +38,7 @@ fn loading_mark_only_appears_while_waiting_for_first_frame() {
     for result in [Ok(image), Err(LoadError::Corrupt)] {
         let mut visual = Some(LoadingVisual::new(0.0));
         let mut state = ViewState::Directory(DirectoryView {
-            session: Session::new(catalog.clone()),
+            workspace: Workspace::from_session(Session::new(catalog.clone())),
             shown: None,
             skipped: 0,
             sources_total: 1,
@@ -48,8 +48,11 @@ fn loading_mark_only_appears_while_waiting_for_first_frame() {
         let ViewState::Directory(directory) = &mut state else {
             unreachable!()
         };
-        let request = directory.session.sync().expect("initial decode request");
-        let outcome = directory.session.handle_response(
+        let request = directory
+            .session_mut()
+            .sync()
+            .expect("initial decode request");
+        let outcome = directory.session_mut().handle_response(
             DecodeResponse {
                 generation: request.generation,
                 id: request.id,
@@ -65,9 +68,9 @@ fn loading_mark_only_appears_while_waiting_for_first_frame() {
         let ViewState::Directory(directory) = &mut state else {
             unreachable!()
         };
-        assert!(directory.session.navigate_slice(1));
-        assert!(directory.session.sync().is_some());
-        assert!(directory.session.error_message().is_none());
+        assert!(directory.session_mut().navigate_slice(1));
+        assert!(directory.session_mut().sync().is_some());
+        assert!(directory.session().error_message().is_none());
         assert!(active_loader(&state, &mut visual).is_none());
     }
 }
@@ -87,7 +90,7 @@ fn slice_drag_threshold_and_remainder_match_ohif_example() {
     install_viewer_geometry(&mut app, 300.0, 400.0);
     set_view_area_height(&mut app, 640.0);
     let start = drag_start(&app);
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     app.process_pointer_events(
         &[pointer_button(start, egui::PointerButton::Primary, true)],
         ms(0),
@@ -127,7 +130,7 @@ fn slice_drag_threshold_and_remainder_match_ohif_example() {
         ms(4),
     );
     assert!(app.pointer_gesture.is_none());
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
     // Dragging is not a keyboard hold and is not reported by scroll trace.
     assert!(!app.gestures.is_active());
     app.reset_scroll_abort(ms(5));
@@ -140,7 +143,7 @@ fn slice_drag_path_splitting_and_reversal_use_one_request_per_frame() {
     install_viewer_geometry(&mut app, 300.0, 400.0);
     set_view_area_height(&mut app, 640.0);
     if let ViewState::Directory(directory) = &mut app.state {
-        assert!(directory.session.navigate_slice(10));
+        assert!(directory.session_mut().navigate_slice(10));
     }
     let start = drag_start(&app);
     let mut events = vec![pointer_button(start, egui::PointerButton::Primary, true)];
@@ -170,7 +173,7 @@ fn slice_drag_path_splitting_and_reversal_use_one_request_per_frame() {
 
     // Reversing within one drag subtracts the unused remainder first.
     if let ViewState::Directory(directory) = &mut app.state {
-        assert!(directory.session.navigate_slice(-5));
+        assert!(directory.session_mut().navigate_slice(-5));
     }
     app.process_pointer_events(
         &[
@@ -210,7 +213,7 @@ fn slice_drag_bounds_keep_no_debt_and_reverse_after_one_threshold() {
     // 10 slices, height 200 -> max(2, 200/10) = 20 points per slice.
     set_view_area_height(&mut app, 200.0);
     if let ViewState::Directory(directory) = &mut app.state {
-        assert!(directory.session.navigate_slice(100));
+        assert!(directory.session_mut().navigate_slice(100));
     }
     assert_eq!(requested_position(&app).slice, 9);
     let start = drag_start(&app);
@@ -246,7 +249,7 @@ fn slice_drag_bounds_keep_no_debt_and_reverse_after_one_threshold() {
 
     // At the first slice outward movement also accumulates no debt.
     if let ViewState::Directory(directory) = &mut app.state {
-        assert!(directory.session.navigate_slice(-100));
+        assert!(directory.session_mut().navigate_slice(-100));
     }
     assert_eq!(requested_position(&app).slice, 0);
     app.process_pointer_events(
@@ -292,7 +295,7 @@ fn slice_drag_minimum_step_single_slice_and_single_file() {
 
     // A one-slice series never moves and submits no request.
     if let ViewState::Directory(directory) = &mut app.state {
-        assert!(directory.session.navigate_series(1));
+        assert!(directory.session_mut().navigate_series(1));
     }
     assert_eq!(requested_position(&app).slice, 0);
     let mut one_slice = directory_app_with_series(&[1]);
@@ -313,7 +316,7 @@ fn slice_drag_minimum_step_single_slice_and_single_file() {
     );
     assert_eq!(requested_position(&one_slice).slice, 0);
     let outstanding = match &one_slice.state {
-        ViewState::Directory(directory) => directory.session.outstanding_id(),
+        ViewState::Directory(directory) => directory.session().outstanding_id(),
         _ => panic!("not in directory"),
     };
     assert!(outstanding.is_none());
@@ -409,7 +412,7 @@ fn slice_drag_starts_from_requested_frame_and_replaces_pending_request() {
     set_view_area_height(&mut app, 640.0);
     if let ViewState::Directory(directory) = &mut app.state {
         // Shown is absent and requested is already ahead of slice 0.
-        assert!(directory.session.navigate_slice(5));
+        assert!(directory.session_mut().navigate_slice(5));
     }
     let start = drag_start(&app);
     app.process_pointer_events(
@@ -428,7 +431,10 @@ fn slice_drag_starts_from_requested_frame_and_replaces_pending_request() {
     assert_eq!(requested_position(&app).slice, 9);
     let first_id = match &app.state {
         ViewState::Directory(directory) => {
-            let id = directory.session.outstanding_id().expect("pending request");
+            let id = directory
+                .session()
+                .outstanding_id()
+                .expect("pending request");
             assert_eq!(id, 1);
             id
         }
@@ -462,9 +468,9 @@ fn slice_drag_starts_from_requested_frame_and_replaces_pending_request() {
     // The displaced response is stale and cannot move the shown frame.
     let image = kddv_native::frame::Image::new(1, 1, [1.0, 1.0], vec![0.0]).unwrap();
     if let ViewState::Directory(directory) = &mut app.state {
-        let outcome = directory.session.handle_response(
+        let outcome = directory.session_mut().handle_response(
             DecodeResponse {
-                generation: directory.session.generation(),
+                generation: directory.session().generation(),
                 id: first_id,
                 result: Ok(image),
             },
@@ -604,7 +610,7 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
     install_viewer_geometry(&mut app, 300.0, 400.0);
     set_view_area_height(&mut app, 640.0);
     let start = drag_start(&app);
-    let camera_before = app.camera;
+    let camera_before = app.camera();
 
     // Left drag scrolls without changing the camera.
     app.process_pointer_events(
@@ -620,7 +626,7 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
         ms(0),
     );
     assert_eq!(requested_position(&app).slice, 1);
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
 
     // Right-button zoom and middle-button pan still work and keep slices.
     let slice_before = requested_position(&app).slice;
@@ -636,9 +642,9 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
         ],
         ms(1),
     );
-    assert_ne!(app.camera.zoom(), camera_before.zoom());
+    assert_ne!(app.camera().zoom(), camera_before.zoom());
     assert_eq!(requested_position(&app).slice, slice_before);
-    let zoomed = app.camera;
+    let zoomed = app.camera();
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Middle, true),
@@ -651,7 +657,7 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
         ],
         ms(2),
     );
-    assert_ne!(app.camera.center(), zoomed.center());
+    assert_ne!(app.camera().center(), zoomed.center());
     assert_eq!(requested_position(&app).slice, slice_before);
 
     // A series-change key ends an active left drag.
@@ -681,9 +687,9 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
     install_viewer_geometry(&mut pending, 300.0, 400.0);
     set_view_area_height(&mut pending, 640.0);
     if let ViewState::Directory(directory) = &mut pending.state {
-        let request = directory.session.sync().expect("initial request");
+        let request = directory.session_mut().sync().expect("initial request");
         let image = kddv_native::frame::Image::new(4, 4, [1.0, 1.0], vec![0.0; 16]).unwrap();
-        let outcome = directory.session.handle_response(
+        let outcome = directory.session_mut().handle_response(
             DecodeResponse {
                 generation: request.generation,
                 id: request.id,
@@ -692,7 +698,7 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
             8192,
         );
         assert!(matches!(outcome, ResponseOutcome::Shown { .. }));
-        assert!(directory.session.navigate_series(1));
+        assert!(directory.session_mut().navigate_series(1));
     }
     let start = drag_start(&pending);
     pending.process_pointer_events(
@@ -749,7 +755,7 @@ fn batch_catalog_partial_failure_notice_and_multi_series_navigation() {
             assert_eq!(directory.sources_total, 4);
             assert_eq!(directory.sources_failed, 1);
             assert_eq!(directory.skipped, 3);
-            assert_eq!(directory.session.series_count(), 2);
+            assert_eq!(directory.session().series_count(), 2);
         }
         _ => panic!("batch catalog must keep usable series in directory view"),
     }

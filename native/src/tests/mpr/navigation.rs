@@ -97,11 +97,11 @@ fn n10a_tab_enters_sagittal_from_visible_center_and_cycles_with_cameras() {
     assert_eq!((meta.2, meta.3), (6, 5));
     if let ViewState::Directory(directory) = &app.state {
         assert_eq!(
-            directory.session.requested_position().slice,
+            directory.session().requested_position().slice,
             expected_voxel[2]
         );
         assert_eq!(
-            directory.session.shown().unwrap().position.slice,
+            directory.session().shown().unwrap().position.slice,
             expected_voxel[2]
         );
     }
@@ -109,32 +109,32 @@ fn n10a_tab_enters_sagittal_from_visible_center_and_cycles_with_cameras() {
 
     // Separate per-projection cameras and no extra reads on Tab cycles.
     assert!(app.zoom_camera(1, 3));
-    let sagittal_camera = app.camera;
+    let sagittal_camera = app.camera();
     press_tab(&mut app, &ctx, 1);
     assert_eq!(
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Coronal
     );
-    assert_ne!(app.camera, sagittal_camera);
+    assert_ne!(app.camera(), sagittal_camera);
     assert!(app.zoom_camera(-1, 2));
-    let coronal_camera = app.camera;
+    let coronal_camera = app.camera();
     press_tab(&mut app, &ctx, 2);
     assert_eq!(
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Axial
     );
-    let axial_camera = app.camera;
+    let axial_camera = app.camera();
     press_tab(&mut app, &ctx, 3);
     assert_eq!(
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Sagittal
     );
-    assert_eq!(app.camera, sagittal_camera);
+    assert_eq!(app.camera(), sagittal_camera);
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     press_tab(&mut app, &ctx, 4);
-    assert_eq!(app.camera, coronal_camera);
+    assert_eq!(app.camera(), coronal_camera);
     press_tab(&mut app, &ctx, 5);
-    assert_eq!(app.camera, axial_camera);
+    assert_eq!(app.camera(), axial_camera);
     assert_eq!(reads.load(Ordering::SeqCst), 5);
     assert!(app.mpr_pending.is_none());
 }
@@ -183,8 +183,8 @@ fn n10a_axial_navigation_updates_source_im_session_and_returns_same_frame() {
         Some("Аксиал 2/4 · Исх. срез 2/4 · Im 3")
     );
     if let ViewState::Directory(directory) = &app.state {
-        assert_eq!(directory.session.requested_position().slice, 1);
-        assert_eq!(directory.session.shown().unwrap().position.slice, 1);
+        assert_eq!(directory.session().requested_position().slice, 1);
+        assert_eq!(directory.session().shown().unwrap().position.slice, 1);
     }
     // Return to sagittal then axial without moving the point: same frame.
     press_tab(&mut app, &ctx, 5);
@@ -283,7 +283,7 @@ fn n10a_unavailable_cancel_repeated_tab_and_retry_after_error() {
             egui::TextureOptions::LINEAR,
         ),
     });
-    app.camera.reset_fit(
+    app.camera_mut().reset_fit(
         FrameState::new().image().display_width(),
         FrameState::new().image().display_height(),
     );
@@ -511,18 +511,18 @@ fn n10b_m_direct_triptych_equal_panels_hl_tab_click_and_cameras() {
         MprProjection::Sagittal
     );
     assert!(app.zoom_camera(1, 5));
-    let sagittal_camera = app.camera;
+    let sagittal_camera = app.camera();
     app.process_early_input(&[release_key(egui::Key::H)], ms(4), &ctx);
     app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(5), &ctx);
     assert_eq!(
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Axial
     );
-    let axial_camera = app.camera;
+    let axial_camera = app.camera();
     assert_ne!(axial_camera, sagittal_camera);
     app.process_early_input(&[release_key(egui::Key::H)], ms(6), &ctx);
     app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(7), &ctx);
-    assert_eq!(app.camera, sagittal_camera);
+    assert_eq!(app.camera(), sagittal_camera);
     app.process_early_input(&[release_key(egui::Key::L)], ms(8), &ctx);
     app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(9), &ctx);
     assert_eq!(
@@ -538,7 +538,7 @@ fn n10b_m_direct_triptych_equal_panels_hl_tab_click_and_cameras() {
     app.process_early_input(&[release_key(egui::Key::L)], ms(12), &ctx);
     app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(13), &ctx);
     app.process_early_input(&[release_key(egui::Key::H)], ms(14), &ctx);
-    assert_eq!(app.camera, sagittal_camera);
+    assert_eq!(app.camera(), sagittal_camera);
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
 
     // Tab cycles the active panel in column order without changing layout,
@@ -579,7 +579,7 @@ fn n10b_m_direct_triptych_equal_panels_hl_tab_click_and_cameras() {
 
     // Repeated M collapses to the active projection without resetting point
     // or camera, then expands back to three panels.
-    let camera_before = app.camera;
+    let camera_before = app.camera();
     app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(18), &ctx);
     assert_eq!(
         app.mpr.as_ref().unwrap().layout,
@@ -589,14 +589,14 @@ fn n10b_m_direct_triptych_equal_panels_hl_tab_click_and_cameras() {
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Sagittal
     );
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(19), &ctx);
     assert_eq!(
         app.mpr.as_ref().unwrap().layout,
         kddv_native::mpr_view::MprLayout::Triptych
     );
-    assert_eq!(app.camera, camera_before);
+    assert_eq!(app.camera(), camera_before);
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     assert_eq!(reads.load(Ordering::SeqCst), 4);
     // Click on axial panel after layout toggles still uses correct geometry.
@@ -625,7 +625,7 @@ fn n10b_m_direct_triptych_equal_panels_hl_tab_click_and_cameras() {
         MprProjection::Axial
     );
     assert!(active_cross(&app).center[0] > cross_before.center[0]);
-    let camera_before_ctrl = app.camera;
+    let camera_before_ctrl = app.camera();
     let ctrl_l = key_event(
         egui::Key::L,
         Some(egui::Key::L),
@@ -638,7 +638,7 @@ fn n10b_m_direct_triptych_equal_panels_hl_tab_click_and_cameras() {
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Axial
     );
-    assert_ne!(app.camera, camera_before_ctrl);
+    assert_ne!(app.camera(), camera_before_ctrl);
     app.process_early_input(
         &[press(egui::Key::Escape, Some(egui::Key::Escape))],
         ms(26),
@@ -685,7 +685,7 @@ fn n10b_m_from_single_projection_preserves_active_camera_point_and_f5_resets() {
     let point = app.mpr.as_ref().unwrap().view.point_patient();
     assert!(app.zoom_camera(1, 4));
     assert!(app.pan_camera(1, 1, 2));
-    let camera = app.camera;
+    let camera = app.camera();
     // M from a single projection opens the triptych with the same active
     // projection, point and camera; another M collapses back.
     app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(1), &ctx);
@@ -697,7 +697,7 @@ fn n10b_m_from_single_projection_preserves_active_camera_point_and_f5_resets() {
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Sagittal
     );
-    assert_eq!(app.camera, camera);
+    assert_eq!(app.camera(), camera);
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     assert!(app
         .mpr
@@ -720,7 +720,7 @@ fn n10b_m_from_single_projection_preserves_active_camera_point_and_f5_resets() {
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Sagittal
     );
-    assert_eq!(app.camera, camera);
+    assert_eq!(app.camera(), camera);
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     assert_eq!(reads.load(Ordering::SeqCst), 4);
     // F5 discards MPR state and returns to the picker.
@@ -752,19 +752,19 @@ fn n11d_space_fits_single_mpr_camera_and_preserves_point_info_and_other_cameras(
     let point = app.mpr.as_ref().unwrap().view.point_patient();
     let voxel = app.mpr.as_ref().unwrap().view.nearest_voxel();
     let info = app.current_info_prefix().unwrap();
-    let slot = app.window_slot;
+    let slot = app.window_slot();
     let session_slice = match &app.state {
-        ViewState::Directory(directory) => directory.session.shown().unwrap().position.slice,
+        ViewState::Directory(directory) => directory.session().shown().unwrap().position.slice,
         _ => panic!("directory"),
     };
     let cameras_before = app.mpr.as_ref().unwrap().cameras;
     assert!(app.zoom_camera(1, 4));
     assert!(app.pan_camera(1, 1, 2));
-    assert_ne!(app.camera, fit);
+    assert_ne!(app.camera(), fit);
 
     let space = [press(egui::Key::Space, Some(egui::Key::Space))];
     app.process_early_input(&space, ms(10), &ctx);
-    assert_eq!(app.camera, fit);
+    assert_eq!(app.camera(), fit);
     {
         let mpr = app.mpr.as_ref().unwrap();
         let active = mpr.active_projection();
@@ -782,10 +782,10 @@ fn n11d_space_fits_single_mpr_camera_and_preserves_point_info_and_other_cameras(
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     assert_eq!(app.mpr.as_ref().unwrap().view.nearest_voxel(), voxel);
     assert_eq!(app.current_info_prefix().unwrap(), info);
-    assert_eq!(app.window_slot, slot);
+    assert_eq!(app.window_slot(), slot);
     if let ViewState::Directory(directory) = &app.state {
         assert_eq!(
-            directory.session.shown().unwrap().position.slice,
+            directory.session().shown().unwrap().position.slice,
             session_slice
         );
     }
@@ -807,7 +807,7 @@ fn n11d_space_fits_single_mpr_camera_and_preserves_point_info_and_other_cameras(
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Sagittal
     );
-    assert_eq!(app.camera, fit);
+    assert_eq!(app.camera(), fit);
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     assert_eq!(app.current_info_prefix().unwrap(), info);
 }
@@ -839,7 +839,7 @@ fn n11d_space_fits_only_active_triptych_camera_and_keeps_it_after_focus_change()
     // Move the sagittal camera, then focus the axial panel and move it too.
     assert!(app.zoom_camera(1, 4));
     assert!(app.pan_camera(1, -1, 2));
-    let sag_moved = app.camera;
+    let sag_moved = app.camera();
     assert_ne!(sag_moved, sag_fit);
     app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
     app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
@@ -847,10 +847,10 @@ fn n11d_space_fits_only_active_triptych_camera_and_keeps_it_after_focus_change()
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Axial
     );
-    assert_eq!(app.camera, axial_fit);
+    assert_eq!(app.camera(), axial_fit);
     assert!(app.zoom_camera(1, 3));
     assert!(app.pan_camera(0, 1, 2));
-    assert_ne!(app.camera, axial_fit);
+    assert_ne!(app.camera(), axial_fit);
     let cor_camera = app.mpr.as_ref().unwrap().cameras[MprProjection::Coronal.index()];
     assert_eq!(cor_camera, cor_fit);
 
@@ -859,7 +859,7 @@ fn n11d_space_fits_only_active_triptych_camera_and_keeps_it_after_focus_change()
     let info = app.current_info_prefix().unwrap();
     let space = [press(egui::Key::Space, Some(egui::Key::Space))];
     app.process_early_input(&space, ms(10), &ctx);
-    assert_eq!(app.camera, axial_fit);
+    assert_eq!(app.camera(), axial_fit);
     {
         let mpr = app.mpr.as_ref().unwrap();
         assert_eq!(mpr.cameras[MprProjection::Axial.index()], axial_fit);
@@ -881,7 +881,7 @@ fn n11d_space_fits_only_active_triptych_camera_and_keeps_it_after_focus_change()
         app.mpr.as_ref().unwrap().view.active_projection(),
         MprProjection::Sagittal
     );
-    assert_eq!(app.camera, sag_moved);
+    assert_eq!(app.camera(), sag_moved);
     app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(13), &ctx);
     app.process_early_input(&[release_key(egui::Key::H)], ms(14), &ctx);
     assert_eq!(
@@ -889,14 +889,15 @@ fn n11d_space_fits_only_active_triptych_camera_and_keeps_it_after_focus_change()
         MprProjection::Axial
     );
     assert_eq!(
-        app.camera, axial_fit,
+        app.camera(),
+        axial_fit,
         "fitted active camera must survive panel focus change"
     );
 
     // Repeating Space on an already fitted panel changes nothing and leaves
     // no old camera gesture scheduled.
     app.process_early_input(&space, ms(15), &ctx);
-    assert_eq!(app.camera, axial_fit);
+    assert_eq!(app.camera(), axial_fit);
     {
         let mpr = app.mpr.as_ref().unwrap();
         assert_eq!(mpr.cameras[MprProjection::Axial.index()], axial_fit);

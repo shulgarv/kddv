@@ -1,0 +1,901 @@
+//! Layout, focus and per-place state for independent viewing windows.
+//!
+//! The workspace model is independent of egui: it owns the generation, one
+//! shared immutable catalog and four stable place identifiers. Textures and
+//! input routing are intentionally outside this module. Preset definitions are
+//! shared; each place remembers its selected preset and manual W/C.
+
+use std::sync::Arc;
+
+use crate::camera::{Camera, CameraKey};
+use crate::frame::{WindowChoice, WindowLevels, WindowSlot, WindowValues};
+use crate::series::Catalog;
+use crate::session::Session;
+
+/// Stable identity of one viewing place, independent from series numbers,
+/// layout slots and focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlaceId(u8);
+
+impl PlaceId {
+    pub const ONE: Self = Self(0);
+    pub const TWO: Self = Self(1);
+    pub const THREE: Self = Self(2);
+    pub const FOUR: Self = Self(3);
+    pub const ALL: [Self; 4] = [Self::ONE, Self::TWO, Self::THREE, Self::FOUR];
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    pub const fn number(self) -> u8 {
+        self.0 + 1
+    }
+}
+
+impl Default for PlaceId {
+    fn default() -> Self {
+        Self::ONE
+    }
+}
+
+/// Visible grid size: 1×1, 1×2 side by side, 2×2 row-major.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Single,
+    Pair,
+    Grid,
+}
+
+impl Layout {
+    pub const ALL: [Self; 3] = [Self::Single, Self::Pair, Self::Grid];
+
+    pub const fn visible_count(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Pair => 2,
+            Self::Grid => 4,
+        }
+    }
+
+    /// Columns and rows used to draw the visible places in row-major order.
+    pub const fn columns_rows(self) -> (usize, usize) {
+        match self {
+            Self::Single => (1, 1),
+            Self::Pair => (2, 1),
+            Self::Grid => (2, 2),
+        }
+    }
+}
+
+/// State owned by one place/window.
+pub struct Place {
+    id: PlaceId,
+    session: Session,
+    camera: Camera,
+    camera_key: Option<CameraKey>,
+    window: WindowChoice,
+}
+
+impl Place {
+    fn unassigned(id: PlaceId, catalog: Arc<Catalog>, generation: u64) -> Self {
+        Self {
+            id,
+            session: Session::unassigned(catalog, generation),
+            camera: Camera::default(),
+            camera_key: None,
+            window: WindowChoice::default(),
+        }
+    }
+
+    fn from_session(id: PlaceId, session: Session) -> Self {
+        Self {
+            id,
+            session,
+            camera: Camera::default(),
+            camera_key: None,
+            window: WindowChoice::default(),
+        }
+    }
+
+    pub fn id(&self) -> PlaceId {
+        self.id
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
+    pub fn assignment_revision(&self) -> u64 {
+        self.session.assignment_revision()
+    }
+
+    pub fn is_filled(&self) -> bool {
+        self.session.assigned_series().is_some()
+    }
+
+    pub fn camera(&self) -> Camera {
+        self.camera
+    }
+
+    pub fn camera_mut(&mut self) -> &mut Camera {
+        &mut self.camera
+    }
+
+    pub fn camera_key(&self) -> Option<CameraKey> {
+        self.camera_key
+    }
+
+    pub fn set_camera_key(&mut self, key: Option<CameraKey>) {
+        self.camera_key = key;
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.camera = Camera::default();
+        self.camera_key = None;
+    }
+
+    pub fn window_choice(&self) -> WindowChoice {
+        self.window
+    }
+
+    pub fn window_choice_mut(&mut self) -> &mut WindowChoice {
+        &mut self.window
+    }
+
+    pub fn window_values(&self, levels: &WindowLevels) -> WindowValues {
+        self.window.values(levels)
+    }
+
+    pub fn set_preset(&mut self, slot: WindowSlot) -> bool {
+        self.window.set_preset(slot)
+    }
+
+    pub fn set_manual_window(&mut self, values: WindowValues) -> bool {
+        self.window.set_manual(values)
+    }
+
+    pub fn clear_manual_window(&mut self) -> bool {
+        self.window.clear_manual()
+    }
+
+    fn reset_for_generation(&mut self, catalog: Arc<Catalog>, generation: u64) {
+        self.session = Session::unassigned(catalog, generation);
+        self.camera = Camera::default();
+        self.camera_key = None;
+        self.window = WindowChoice::default();
+    }
+}
+
+/// One open catalog: shared immutable data plus four independent places, a
+/// layout/order and the active focus.
+pub struct Workspace {
+    catalog: Arc<Catalog>,
+    generation: u64,
+    layout: Layout,
+    order: [PlaceId; 4],
+    active: PlaceId,
+    expanded: bool,
+    places: [Place; 4],
+}
+
+impl Workspace {
+    /// New generation with the shared catalog and four empty places.
+    pub fn new(generation: u64, catalog: Catalog) -> Self {
+        Self::with_shared_catalog(generation, Arc::new(catalog))
+    }
+
+    pub fn with_shared_catalog(generation: u64, catalog: Arc<Catalog>) -> Self {
+        let places = PlaceId::ALL.map(|id| Place::unassigned(id, Arc::clone(&catalog), generation));
+        Self {
+            catalog,
+            generation,
+            layout: Layout::Single,
+            order: PlaceId::ALL,
+            active: PlaceId::ONE,
+            expanded: false,
+            places,
+        }
+    }
+
+    /// Adapt an already assigned single-window session (existing tests and
+    /// paths) to the workspace: place one keeps it, places two–four stay empty
+    /// and share the same catalog.
+    pub fn from_session(session: Session) -> Self {
+        let catalog = session.shared_catalog();
+        let generation = session.generation();
+        let mut workspace = Self::with_shared_catalog(generation, catalog);
+        workspace.places[PlaceId::ONE.index()] = Place::from_session(PlaceId::ONE, session);
+        workspace
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn shared_catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.catalog)
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Full saved place order. Visible places are the prefix selected by the
+    /// current layout; identity itself never changes.
+    pub fn order(&self) -> [PlaceId; 4] {
+        self.order
+    }
+
+    pub fn visible(&self) -> &[PlaceId] {
+        &self.order[..self.layout.visible_count()]
+    }
+
+    pub fn is_visible(&self, place: PlaceId) -> bool {
+        self.visible().contains(&place)
+    }
+
+    pub fn active(&self) -> PlaceId {
+        self.active
+    }
+
+    pub fn place(&self, place: PlaceId) -> &Place {
+        &self.places[place.index()]
+    }
+
+    pub fn place_mut(&mut self, place: PlaceId) -> &mut Place {
+        &mut self.places[place.index()]
+    }
+
+    pub fn active_place(&self) -> &Place {
+        self.place(self.active)
+    }
+
+    pub fn active_place_mut(&mut self) -> &mut Place {
+        let active = self.active;
+        self.place_mut(active)
+    }
+
+    pub fn active_session(&self) -> &Session {
+        self.active_place().session()
+    }
+
+    pub fn active_session_mut(&mut self) -> &mut Session {
+        self.active_place_mut().session_mut()
+    }
+
+    pub fn assign_series(&mut self, place: PlaceId, series: usize) -> bool {
+        self.place_mut(place)
+            .session_mut()
+            .assign_series_index(series)
+    }
+
+    pub fn assign_series_key(
+        &mut self,
+        place: PlaceId,
+        study_instance_uid: &str,
+        series_instance_uid: &str,
+    ) -> bool {
+        let index = self.catalog.series.iter().position(|series| {
+            series.study_instance_uid == study_instance_uid
+                && series.series_instance_uid == series_instance_uid
+        });
+        match index {
+            Some(index) => self.assign_series(place, index),
+            None => false,
+        }
+    }
+
+    pub fn clear_place(&mut self, place: PlaceId) -> bool {
+        self.place_mut(place).session_mut().clear_assignment()
+    }
+
+    /// Change the visible layout without touching assignments, navigation,
+    /// cameras or windows. When shrinking, an active place that would fall
+    /// outside the visible prefix swaps with the last remaining place. Hidden
+    /// places stay in the saved order and return when the layout expands.
+    pub fn set_layout(&mut self, layout: Layout) -> bool {
+        if layout == self.layout {
+            return false;
+        }
+        let visible_count = layout.visible_count();
+        if let Some(active_slot) = self.order.iter().position(|&place| place == self.active) {
+            if active_slot >= visible_count {
+                let last_remaining = visible_count - 1;
+                self.order.swap(active_slot, last_remaining);
+            }
+        }
+        self.layout = layout;
+        self.expanded = false;
+        true
+    }
+
+    /// Focus a visible place. H/L-like stepping uses `focus_step`.
+    pub fn focus_place(&mut self, place: PlaceId) -> bool {
+        if place == self.active || !self.is_visible(place) {
+            return false;
+        }
+        if self.expanded && !self.place(place).is_filled() {
+            return false;
+        }
+        self.active = place;
+        true
+    }
+
+    /// Move focus cyclically over visible places, including empty ones in the
+    /// grid. In expanded mode only filled places of the current grid are
+    /// visited; in 1×1 there is nowhere to move.
+    pub fn focus_step(&mut self, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let visible = self.visible();
+        if visible.len() <= 1 {
+            return false;
+        }
+        let candidates: Vec<PlaceId> = if self.expanded {
+            visible
+                .iter()
+                .copied()
+                .filter(|&place| self.place(place).is_filled())
+                .collect()
+        } else {
+            visible.to_vec()
+        };
+        if candidates.is_empty() {
+            return false;
+        }
+        let current = candidates.iter().position(|&place| place == self.active);
+        let next = match current {
+            Some(current) => {
+                (current as i64 + i64::from(delta)).rem_euclid(candidates.len() as i64) as usize
+            }
+            None if delta > 0 => 0,
+            None => candidates.len() - 1,
+        };
+        let next_place = candidates[next];
+        if next_place == self.active {
+            return false;
+        }
+        self.active = next_place;
+        true
+    }
+
+    /// Expand the active filled place over the grid without reordering it.
+    pub fn expand(&mut self) -> bool {
+        if self.expanded || self.layout.visible_count() <= 1 || !self.active_place().is_filled() {
+            return false;
+        }
+        self.expanded = true;
+        true
+    }
+
+    /// Return from expansion to the grid, keeping the last shown place active.
+    pub fn collapse(&mut self) -> bool {
+        if !self.expanded {
+            return false;
+        }
+        self.expanded = false;
+        true
+    }
+
+    pub fn expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub fn toggle_expanded(&mut self) -> bool {
+        if self.expanded {
+            self.collapse()
+        } else {
+            self.expand()
+        }
+    }
+
+    /// Begin a new generation: clear all assignments, shown/requested state,
+    /// cameras, window selections and layout focus; keep only the new catalog.
+    pub fn reset_generation(&mut self, generation: u64, catalog: Catalog) {
+        self.catalog = Arc::new(catalog);
+        self.generation = generation;
+        self.layout = Layout::Single;
+        self.order = PlaceId::ALL;
+        self.active = PlaceId::ONE;
+        self.expanded = false;
+        for place in &mut self.places {
+            place.reset_for_generation(Arc::clone(&self.catalog), generation);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::WindowLevel;
+    use crate::series::{FrameRef, Series};
+    use std::path::PathBuf;
+
+    fn frame(name: &str) -> FrameRef {
+        FrameRef::file(PathBuf::from(format!("{name}.dcm")), name.to_string(), 0.0)
+    }
+
+    fn catalog() -> Catalog {
+        Catalog {
+            series: vec![
+                Series {
+                    study_instance_uid: "study.1".to_string(),
+                    series_instance_uid: "series.1".to_string(),
+                    series_number: Some(1),
+                    frames: vec![frame("s0f0"), frame("s0f1"), frame("s0f2")],
+                    ..Series::default()
+                },
+                Series {
+                    study_instance_uid: "study.1".to_string(),
+                    series_instance_uid: "series.2".to_string(),
+                    series_number: Some(2),
+                    frames: vec![frame("s1f0"), frame("s1f1")],
+                    ..Series::default()
+                },
+            ],
+            skipped: 0,
+            sources_total: 1,
+            sources_failed: 0,
+        }
+    }
+
+    fn workspace() -> Workspace {
+        Workspace::new(7, catalog())
+    }
+
+    #[test]
+    fn empty_place_is_not_series_zero_and_shares_the_catalog() {
+        let workspace = workspace();
+        assert_eq!(workspace.order(), PlaceId::ALL);
+        assert_eq!(workspace.visible(), &PlaceId::ALL[..1]);
+        assert_eq!(workspace.active(), PlaceId::ONE);
+        for id in PlaceId::ALL {
+            let place = workspace.place(id);
+            assert_eq!(place.id(), id);
+            assert_eq!(place.session().assigned_series(), None);
+            assert_eq!(place.session().requested(), None);
+            assert_eq!(place.session().shown(), None);
+            assert_eq!(place.assignment_revision(), 0);
+            assert!(!place.is_filled());
+        }
+        // All four places observe the same immutable catalog allocation.
+        assert!(Arc::ptr_eq(
+            &workspace.place(PlaceId::ONE).session().shared_catalog(),
+            &workspace.place(PlaceId::FOUR).session().shared_catalog()
+        ));
+        assert!(Arc::ptr_eq(
+            &workspace.place(PlaceId::ONE).session().shared_catalog(),
+            &workspace.shared_catalog()
+        ));
+    }
+
+    #[test]
+    fn layout_transition_table_keeps_active_visible_and_preserves_saved_places() {
+        // (from, active, to) -> expected active slot in the visible prefix.
+        let cases = [
+            (
+                Layout::Grid,
+                PlaceId::FOUR,
+                Layout::Pair,
+                PlaceId::FOUR,
+                1usize,
+            ),
+            (
+                Layout::Grid,
+                PlaceId::FOUR,
+                Layout::Single,
+                PlaceId::FOUR,
+                0,
+            ),
+            (
+                Layout::Grid,
+                PlaceId::THREE,
+                Layout::Pair,
+                PlaceId::THREE,
+                1,
+            ),
+            (
+                Layout::Grid,
+                PlaceId::THREE,
+                Layout::Single,
+                PlaceId::THREE,
+                0,
+            ),
+            (Layout::Grid, PlaceId::TWO, Layout::Single, PlaceId::TWO, 0),
+            (Layout::Pair, PlaceId::TWO, Layout::Single, PlaceId::TWO, 0),
+        ];
+        for (from, active, to, expected_active, expected_slot) in cases {
+            let mut workspace = workspace();
+            assert_eq!(workspace.layout(), Layout::Single);
+            assert!(workspace.set_layout(from));
+            assert!(workspace.focus_place(active));
+            assert!(workspace.set_layout(to));
+            assert_eq!(workspace.active(), expected_active, "{from:?}->{to:?}");
+            let slot = workspace
+                .visible()
+                .iter()
+                .position(|&place| place == expected_active)
+                .expect("active stays visible");
+            assert_eq!(slot, expected_slot, "{from:?}->{to:?}");
+
+            // Hidden places are kept, and expanding returns all four.
+            assert!(workspace.set_layout(Layout::Grid));
+            assert_eq!(workspace.visible().len(), 4);
+            assert_eq!(workspace.order().len(), 4);
+            let mut sorted = workspace.order();
+            sorted.sort();
+            assert_eq!(sorted, PlaceId::ALL);
+        }
+    }
+
+    #[test]
+    fn repeated_layout_and_focus_are_noops() {
+        let mut workspace = workspace();
+        assert!(!workspace.set_layout(Layout::Single));
+        assert!(!workspace.focus_place(PlaceId::ONE));
+        assert!(!workspace.focus_step(1));
+        assert!(!workspace.focus_step(-1));
+
+        assert!(workspace.set_layout(Layout::Pair));
+        let order = workspace.order();
+        assert!(!workspace.set_layout(Layout::Pair));
+        assert_eq!(workspace.order(), order);
+        assert_eq!(workspace.visible(), &[PlaceId::ONE, PlaceId::TWO]);
+        assert!(!workspace.focus_place(PlaceId::THREE));
+    }
+
+    #[test]
+    fn shrinking_swaps_only_the_active_place_with_last_remaining() {
+        let mut workspace = workspace();
+        assert!(workspace.set_layout(Layout::Grid));
+        assert!(workspace.focus_place(PlaceId::FOUR));
+        assert!(workspace.set_layout(Layout::Pair));
+        assert_eq!(
+            workspace.order(),
+            [PlaceId::ONE, PlaceId::FOUR, PlaceId::THREE, PlaceId::TWO]
+        );
+        assert_eq!(workspace.visible(), &[PlaceId::ONE, PlaceId::FOUR]);
+        assert_eq!(workspace.active(), PlaceId::FOUR);
+        // Expanding restores hidden places in their saved order.
+        assert!(workspace.set_layout(Layout::Grid));
+        assert_eq!(
+            workspace.order(),
+            [PlaceId::ONE, PlaceId::FOUR, PlaceId::THREE, PlaceId::TWO]
+        );
+    }
+
+    #[test]
+    fn layout_change_preserves_data_cameras_and_windows() {
+        let mut workspace = workspace();
+        assert!(workspace.set_layout(Layout::Grid));
+        assert!(workspace.assign_series(PlaceId::ONE, 0));
+        assert!(workspace.assign_series(PlaceId::TWO, 1));
+        assert!(workspace.assign_series(PlaceId::FOUR, 1));
+        workspace
+            .place_mut(PlaceId::ONE)
+            .camera_mut()
+            .zoom_by_factor(2.0, 100.0, 100.0, 100.0, 100.0, [50.0, 50.0]);
+        workspace
+            .place_mut(PlaceId::ONE)
+            .set_preset(WindowSlot::Three);
+        workspace
+            .place_mut(PlaceId::ONE)
+            .set_manual_window(WindowValues::new(800, 100).unwrap());
+        workspace
+            .place_mut(PlaceId::TWO)
+            .set_preset(WindowSlot::Two);
+        workspace
+            .place_mut(PlaceId::TWO)
+            .camera_mut()
+            .reset_fit(40.0, 80.0);
+        let _ = workspace.place_mut(PlaceId::ONE).session_mut().sync();
+        let shown_before = workspace.place(PlaceId::TWO).session().requested();
+        let camera_one = workspace.place(PlaceId::ONE).camera();
+        let camera_two = workspace.place(PlaceId::TWO).camera();
+        let window_one = workspace.place(PlaceId::ONE).window_choice();
+        let window_two = workspace.place(PlaceId::TWO).window_choice();
+
+        assert!(workspace.set_layout(Layout::Pair));
+        assert!(workspace.set_layout(Layout::Single));
+        assert!(workspace.set_layout(Layout::Grid));
+
+        assert_eq!(
+            workspace.place(PlaceId::ONE).session().assigned_series(),
+            Some(0)
+        );
+        assert_eq!(
+            workspace.place(PlaceId::TWO).session().assigned_series(),
+            Some(1)
+        );
+        assert_eq!(
+            workspace.place(PlaceId::FOUR).session().assigned_series(),
+            Some(1)
+        );
+        assert_eq!(
+            workspace.place(PlaceId::TWO).session().requested(),
+            shown_before
+        );
+        assert_eq!(workspace.place(PlaceId::ONE).camera(), camera_one);
+        assert_eq!(workspace.place(PlaceId::TWO).camera(), camera_two);
+        assert_eq!(workspace.place(PlaceId::ONE).window_choice(), window_one);
+        assert_eq!(workspace.place(PlaceId::TWO).window_choice(), window_two);
+    }
+
+    #[test]
+    fn expansion_does_not_reorder_and_cycles_only_filled_grid_places() {
+        let mut workspace = workspace();
+        assert!(workspace.set_layout(Layout::Grid));
+        assert!(workspace.assign_series(PlaceId::ONE, 0));
+        assert!(workspace.assign_series(PlaceId::THREE, 1));
+        assert!(workspace.expand());
+        let order = workspace.order();
+        assert_eq!(workspace.layout(), Layout::Grid);
+        assert_eq!(workspace.active(), PlaceId::ONE);
+
+        // Empty place two/four are skipped while expanded.
+        assert!(workspace.focus_step(1));
+        assert_eq!(workspace.active(), PlaceId::THREE);
+        assert!(workspace.focus_step(1));
+        assert_eq!(workspace.active(), PlaceId::ONE);
+        assert_eq!(workspace.order(), order);
+
+        // Expansion over the grid never reorders.
+        assert!(workspace.collapse());
+        assert!(workspace.expand());
+        assert_eq!(workspace.order(), order);
+
+        // In the grid focus includes empty places in row-major order.
+        assert!(workspace.collapse());
+        assert_eq!(workspace.active(), PlaceId::ONE);
+        assert!(workspace.focus_step(1));
+        assert_eq!(workspace.active(), PlaceId::TWO);
+        assert!(workspace.focus_step(1));
+        assert_eq!(workspace.active(), PlaceId::THREE);
+    }
+
+    #[test]
+    fn empty_active_cannot_expand_and_expanding_layout_change_collapses() {
+        let mut workspace = workspace();
+        assert!(workspace.set_layout(Layout::Pair));
+        assert!(!workspace.expand());
+        assert!(workspace.assign_series(PlaceId::ONE, 0));
+        assert!(workspace.expand());
+        assert!(workspace.expanded());
+        assert!(workspace.set_layout(Layout::Grid));
+        assert!(!workspace.expanded());
+
+        assert!(workspace.assign_series(PlaceId::THREE, 1));
+        assert!(workspace.expand());
+        assert!(workspace.focus_step(1));
+        assert_eq!(workspace.active(), PlaceId::THREE);
+        assert!(workspace.collapse());
+        assert_eq!(workspace.active(), PlaceId::THREE);
+        assert!(!workspace.expanded());
+        assert!(!workspace.collapse());
+        assert!(workspace.toggle_expanded());
+        assert!(workspace.expanded());
+        assert!(workspace.toggle_expanded());
+        assert!(!workspace.expanded());
+    }
+
+    #[test]
+    fn two_places_with_the_same_series_navigate_independently() {
+        let mut workspace = workspace();
+        assert!(workspace.set_layout(Layout::Pair));
+        assert!(workspace.assign_series(PlaceId::ONE, 0));
+        assert!(workspace.assign_series(PlaceId::TWO, 0));
+        // Repeating the same series on the same place keeps the slice.
+        assert!(workspace
+            .place_mut(PlaceId::ONE)
+            .session_mut()
+            .navigate_slice(1));
+        assert_eq!(
+            workspace
+                .place(PlaceId::ONE)
+                .session()
+                .requested_position()
+                .slice,
+            1
+        );
+        assert!(!workspace.assign_series(PlaceId::ONE, 0));
+        assert_eq!(
+            workspace
+                .place(PlaceId::ONE)
+                .session()
+                .requested_position()
+                .slice,
+            1
+        );
+
+        assert!(workspace
+            .place_mut(PlaceId::TWO)
+            .session_mut()
+            .navigate_slice(2));
+        assert_eq!(
+            workspace
+                .place(PlaceId::ONE)
+                .session()
+                .requested_position()
+                .slice,
+            1
+        );
+        assert_eq!(
+            workspace
+                .place(PlaceId::TWO)
+                .session()
+                .requested_position()
+                .slice,
+            2
+        );
+        // Each place has its own camera and window choice.
+        let mut one_camera = workspace.place(PlaceId::ONE).camera();
+        one_camera.reset_fit(10.0, 10.0);
+        one_camera.zoom_by_factor(3.0, 10.0, 10.0, 10.0, 10.0, [5.0, 5.0]);
+        *workspace.place_mut(PlaceId::ONE).camera_mut() = one_camera;
+        assert_ne!(
+            workspace.place(PlaceId::ONE).camera(),
+            workspace.place(PlaceId::TWO).camera()
+        );
+        workspace
+            .place_mut(PlaceId::ONE)
+            .set_preset(WindowSlot::Four);
+        assert_eq!(
+            workspace.place(PlaceId::ONE).window_choice().preset(),
+            WindowSlot::Four
+        );
+        assert_eq!(
+            workspace.place(PlaceId::TWO).window_choice().preset(),
+            WindowSlot::One
+        );
+    }
+
+    #[test]
+    fn presets_are_shared_while_manual_override_and_selection_are_per_place() {
+        let defaults = WindowLevels::default();
+        let custom = WindowLevel::new("Тест", 900, -50).expect("valid preset");
+        let levels = WindowLevels::from_array([
+            defaults.level(WindowSlot::One).clone(),
+            custom.clone(),
+            defaults.level(WindowSlot::Three).clone(),
+            defaults.level(WindowSlot::Four).clone(),
+        ]);
+        let mut workspace = workspace();
+        workspace
+            .place_mut(PlaceId::ONE)
+            .set_preset(WindowSlot::Two);
+        workspace
+            .place_mut(PlaceId::TWO)
+            .set_preset(WindowSlot::Two);
+        let manual = WindowValues::new(321, 45).expect("valid manual");
+        workspace.place_mut(PlaceId::ONE).set_manual_window(manual);
+
+        assert_eq!(workspace.place(PlaceId::ONE).window_values(&levels), manual);
+        assert_eq!(
+            workspace.place(PlaceId::TWO).window_values(&levels),
+            custom.values()
+        );
+        // Changing the shared preset updates the other place immediately.
+        let renamed = WindowLevel::new("Тест 2", 1000, 0).expect("valid preset");
+        let levels = WindowLevels::from_array([
+            defaults.level(WindowSlot::One).clone(),
+            renamed.clone(),
+            defaults.level(WindowSlot::Three).clone(),
+            defaults.level(WindowSlot::Four).clone(),
+        ]);
+        assert_eq!(
+            workspace.place(PlaceId::TWO).window_values(&levels),
+            renamed.values()
+        );
+        assert_eq!(
+            workspace.place(PlaceId::ONE).window_values(&levels),
+            manual,
+            "manual W/C stays on its own place"
+        );
+    }
+
+    #[test]
+    fn assignment_revision_changes_only_when_the_series_or_clear_changes() {
+        let mut workspace = workspace();
+        assert_eq!(workspace.place(PlaceId::ONE).assignment_revision(), 0);
+        assert!(workspace.assign_series(PlaceId::ONE, 0));
+        assert_eq!(workspace.place(PlaceId::ONE).assignment_revision(), 1);
+        assert!(!workspace.assign_series(PlaceId::ONE, 0));
+        assert_eq!(workspace.place(PlaceId::ONE).assignment_revision(), 1);
+        assert!(workspace
+            .place_mut(PlaceId::ONE)
+            .session_mut()
+            .navigate_slice(1));
+        assert_eq!(workspace.place(PlaceId::ONE).assignment_revision(), 1);
+        assert!(workspace.assign_series(PlaceId::ONE, 1));
+        assert_eq!(workspace.place(PlaceId::ONE).assignment_revision(), 2);
+        assert!(workspace.clear_place(PlaceId::ONE));
+        assert_eq!(workspace.place(PlaceId::ONE).assignment_revision(), 3);
+        assert!(!workspace.clear_place(PlaceId::ONE));
+        assert!(!workspace.assign_series(PlaceId::ONE, 99));
+    }
+
+    #[test]
+    fn new_generation_clears_assignments_cameras_and_windows() {
+        let mut workspace = workspace();
+        assert!(workspace.set_layout(Layout::Grid));
+        assert!(workspace.assign_series(PlaceId::ONE, 0));
+        assert!(workspace.assign_series(PlaceId::FOUR, 1));
+        workspace
+            .place_mut(PlaceId::FOUR)
+            .camera_mut()
+            .reset_fit(50.0, 50.0);
+        workspace
+            .place_mut(PlaceId::FOUR)
+            .camera_mut()
+            .zoom_by_factor(2.0, 50.0, 50.0, 50.0, 50.0, [25.0, 25.0]);
+        workspace
+            .place_mut(PlaceId::FOUR)
+            .set_preset(WindowSlot::Four);
+        workspace
+            .place_mut(PlaceId::FOUR)
+            .set_manual_window(WindowValues::new(600, 40).unwrap());
+        workspace
+            .place_mut(PlaceId::FOUR)
+            .set_camera_key(Some(CameraKey::Series {
+                generation: 7,
+                series: 0,
+            }));
+        assert!(workspace.focus_place(PlaceId::FOUR));
+
+        workspace.reset_generation(8, catalog());
+        assert_eq!(workspace.generation(), 8);
+        assert_eq!(workspace.layout(), Layout::Single);
+        assert_eq!(workspace.active(), PlaceId::ONE);
+        assert_eq!(workspace.order(), PlaceId::ALL);
+        assert!(!workspace.expanded());
+        for id in PlaceId::ALL {
+            let place = workspace.place(id);
+            assert_eq!(place.session().generation(), 8);
+            assert_eq!(place.session().assigned_series(), None);
+            assert_eq!(place.session().requested(), None);
+            assert_eq!(place.session().shown(), None);
+            assert_eq!(place.assignment_revision(), 0);
+            assert_eq!(place.camera(), Camera::default());
+            assert_eq!(place.camera_key(), None);
+            assert_eq!(place.window_choice(), WindowChoice::default());
+        }
+    }
+
+    #[test]
+    fn from_session_keeps_single_view_behavior_and_shares_catalog() {
+        let session = Session::new(catalog());
+        let workspace = Workspace::from_session(session);
+        assert_eq!(workspace.active(), PlaceId::ONE);
+        assert_eq!(
+            workspace.place(PlaceId::ONE).session().assigned_series(),
+            Some(0)
+        );
+        assert_eq!(
+            workspace
+                .place(PlaceId::ONE)
+                .session()
+                .requested_position()
+                .slice,
+            0
+        );
+        assert_eq!(
+            workspace.place(PlaceId::TWO).session().assigned_series(),
+            None
+        );
+        assert!(Arc::ptr_eq(
+            &workspace.place(PlaceId::ONE).session().shared_catalog(),
+            &workspace.place(PlaceId::TWO).session().shared_catalog()
+        ));
+    }
+}
