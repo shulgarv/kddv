@@ -77,6 +77,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         state: ViewState::Directory(DirectoryView {
             workspace: Workspace::from_session(Session::new(catalog)),
             shown: None,
+            other_views: [None, None, None],
             skipped: 0,
             sources_total: 1,
             sources_failed: 0,
@@ -102,6 +103,8 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         single_camera: Camera::default(),
         single_camera_key: None,
         view_geometry: None,
+        view_geometries: [None; 4],
+        view_geometry_layout: None,
         measurements: MeasurementStore::default(),
         active_tool: None,
         tool_drag: None,

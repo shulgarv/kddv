@@ -66,4 +66,35 @@ impl KddvApp {
     pub(super) fn clear_manual_window(&mut self) {
         self.window_choice_mut().clear_manual();
     }
+
+    /// Geometry used for input. A rectangle drawn for a previous layout is
+    /// never reused after the grid changed or the generation reset.
+    pub(super) fn active_view_geometry(&self) -> Option<ViewGeometry> {
+        if self.mpr.is_some() {
+            return self.view_geometry;
+        }
+        if let ViewState::Directory(directory) = &self.state {
+            let layout = directory.workspace.layout();
+            match self.view_geometry_layout {
+                Some(tag) if tag != layout => return None,
+                Some(_) => {
+                    let active = directory.workspace.active();
+                    return self.view_geometries[active.index()];
+                }
+                None if layout != Layout::Single => return None,
+                None => {}
+            }
+        }
+        self.view_geometry
+    }
+
+    pub(super) fn is_active_place(&self, place: PlaceId) -> bool {
+        matches!(&self.state, ViewState::Directory(directory) if directory.workspace.active() == place)
+    }
+
+    pub(super) fn reset_view_geometry(&mut self) {
+        self.view_geometry = None;
+        self.view_geometries = [None; 4];
+        self.view_geometry_layout = None;
+    }
 }

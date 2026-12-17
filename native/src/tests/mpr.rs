@@ -106,6 +106,7 @@ fn app_with_mpr_series(
     app.state = ViewState::Directory(DirectoryView {
         workspace: Workspace::from_session(session),
         shown: Some(LoadedView { frame, texture }),
+        other_views: [None, None, None],
         skipped: 0,
         sources_total: 1,
         sources_failed: 0,

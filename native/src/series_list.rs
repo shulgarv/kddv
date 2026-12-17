@@ -112,6 +112,64 @@ fn common_study_date(indices: &[usize], catalog: &Catalog) -> Option<String> {
     date.map(str::to_string)
 }
 
+fn ordered_studies(catalog: &Catalog) -> Vec<(String, Option<String>, Vec<usize>)> {
+    let mut by_study: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, series) in catalog.series.iter().enumerate() {
+        by_study
+            .entry(series.study_instance_uid.clone())
+            .or_default()
+            .push(index);
+    }
+
+    let mut raw: Vec<(String, Option<String>, Vec<usize>)> = by_study
+        .into_iter()
+        .map(|(study_uid, indices)| {
+            let date = common_study_date(&indices, catalog);
+            (study_uid, date, indices)
+        })
+        .collect();
+    raw.sort_by(|a, b| match (&a.1, &b.1) {
+        (Some(left), Some(right)) => right.cmp(left).then_with(|| a.0.cmp(&b.0)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.0.cmp(&b.0),
+    });
+    raw
+}
+
+fn study_label(date: &Option<String>, ordinal: usize, same_date_count: usize) -> String {
+    match (date, same_date_count > 1) {
+        (Some(value), false) => format_study_date(value),
+        (Some(value), true) => format!("{} · сеанс {}", format_study_date(value), ordinal),
+        (None, _) => format!("Дата не указана · сеанс {ordinal}"),
+    }
+}
+
+/// Compact date and series caption for a grid place. It mirrors the study
+/// list labels: tied or missing dates get the ordinal session tag, and no
+/// study or series UID is ever shown.
+pub fn compact_series_label(catalog: &Catalog, series_index: usize) -> Option<String> {
+    let series = catalog.series.get(series_index)?;
+    let raw = ordered_studies(catalog);
+    let position = raw
+        .iter()
+        .position(|(study_uid, _, _)| study_uid == &series.study_instance_uid)?;
+    let (_, date, _) = &raw[position];
+    let same_date_count = match date {
+        Some(value) => raw
+            .iter()
+            .filter(|(_, other, _)| other.as_deref() == Some(value.as_str()))
+            .count(),
+        None => 0,
+    };
+    let study = study_label(date, position + 1, same_date_count);
+    let number = match series.series_number {
+        Some(number) => format!("Серия {number}"),
+        None => "Серия без номера".to_string(),
+    };
+    Some(format!("{study} · {number}"))
+}
+
 impl SeriesListModel {
     /// Build the list for a catalog. Focus starts on `current_series` (the
     /// session's requested series) and falls back to the first row.
@@ -121,27 +179,7 @@ impl SeriesListModel {
 
     /// Empty places focus the first displayed row, not catalog index zero.
     pub fn for_assignment(catalog: &Catalog, current_series: Option<usize>) -> Self {
-        let mut by_study: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (index, series) in catalog.series.iter().enumerate() {
-            by_study
-                .entry(series.study_instance_uid.clone())
-                .or_default()
-                .push(index);
-        }
-
-        let mut raw: Vec<(String, Option<String>, Vec<usize>)> = by_study
-            .into_iter()
-            .map(|(study_uid, indices)| {
-                let date = common_study_date(&indices, catalog);
-                (study_uid, date, indices)
-            })
-            .collect();
-        raw.sort_by(|a, b| match (&a.1, &b.1) {
-            (Some(left), Some(right)) => right.cmp(left).then_with(|| a.0.cmp(&b.0)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.0.cmp(&b.0),
-        });
+        let raw = ordered_studies(catalog);
 
         let mut groups = Vec::with_capacity(raw.len());
         let mut rows = Vec::new();
@@ -154,13 +192,7 @@ impl SeriesListModel {
                     .count(),
                 None => 0,
             };
-            let label = match (&date, same_date_count > 1) {
-                (Some(value), false) => format_study_date(value),
-                (Some(value), true) => {
-                    format!("{} · сеанс {}", format_study_date(value), ordinal)
-                }
-                (None, _) => format!("Дата не указана · сеанс {ordinal}"),
-            };
+            let label = study_label(date, ordinal, same_date_count);
             let row_start = rows.len();
             for &series_index in indices {
                 let Some(series) = catalog.series.get(series_index) else {

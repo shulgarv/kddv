@@ -29,6 +29,7 @@ pub mod source;
 pub mod thumbnail;
 #[cfg(test)]
 mod timing;
+pub mod view_grid;
 pub mod workspace;
 pub mod zip;
 

@@ -40,6 +40,7 @@ fn loading_mark_only_appears_while_waiting_for_first_frame() {
         let mut state = ViewState::Directory(DirectoryView {
             workspace: Workspace::from_session(Session::new(catalog.clone())),
             shown: None,
+            other_views: [None, None, None],
             skipped: 0,
             sources_total: 1,
             sources_failed: 0,

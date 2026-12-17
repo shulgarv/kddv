@@ -31,10 +31,13 @@ use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel};
 use kddv_native::session::{fits_texture, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
-use kddv_native::workspace::{PlaceId, Workspace};
+use kddv_native::workspace::{Layout, PlaceId, Workspace};
 
 mod measure_ui;
 use measure_ui::*;
+
+mod place_ui;
+use place_ui::*;
 
 mod mpr_ui;
 use mpr_ui::*;
@@ -166,7 +169,10 @@ struct LoadedView {
 
 struct DirectoryView {
     workspace: Workspace,
+    /// Place one, kept under the historical field name for the 1×1 path and
+    /// existing tests. Places two–four are stored in `other_views`.
     shown: Option<LoadedView>,
+    other_views: [Option<LoadedView>; 3],
     skipped: usize,
     sources_total: usize,
     sources_failed: usize,
@@ -180,27 +186,25 @@ impl DirectoryView {
     fn session_mut(&mut self) -> &mut Session {
         self.workspace.active_session_mut()
     }
-}
 
-/// Last drawn image viewport; input uses it before the next draw.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ViewGeometry {
-    area: egui::Rect,
-    image_width: f64,
-    image_height: f64,
-}
-
-impl ViewGeometry {
-    fn viewport_width(&self) -> f64 {
-        f64::from(self.area.width())
+    fn view(&self, place: PlaceId) -> Option<&LoadedView> {
+        if place == PlaceId::ONE {
+            self.shown.as_ref()
+        } else {
+            self.other_views[place.index() - 1].as_ref()
+        }
     }
 
-    fn viewport_height(&self) -> f64 {
-        f64::from(self.area.height())
+    fn view_mut(&mut self, place: PlaceId) -> &mut Option<LoadedView> {
+        if place == PlaceId::ONE {
+            &mut self.shown
+        } else {
+            &mut self.other_views[place.index() - 1]
+        }
     }
 
-    fn center_anchor(&self) -> [f64; 2] {
-        [self.viewport_width() * 0.5, self.viewport_height() * 0.5]
+    fn active_view(&self) -> Option<&LoadedView> {
+        self.view(self.workspace.active())
     }
 }
 
@@ -532,6 +536,8 @@ struct KddvApp {
     single_camera: Camera,
     single_camera_key: Option<CameraKey>,
     view_geometry: Option<ViewGeometry>,
+    view_geometries: [Option<ViewGeometry>; 4],
+    view_geometry_layout: Option<Layout>,
     measurements: MeasurementStore,
     active_tool: Option<ActiveTool>,
     tool_drag: Option<ToolDragState>,
@@ -621,6 +627,8 @@ impl KddvApp {
             single_camera: Camera::default(),
             single_camera_key: None,
             view_geometry: None,
+            view_geometries: [None; 4],
+            view_geometry_layout: None,
             measurements: MeasurementStore::default(),
             active_tool: None,
             tool_drag: None,
@@ -744,7 +752,7 @@ impl KddvApp {
         }
         match &self.state {
             ViewState::Synthetic(_) | ViewState::Image(_) => true,
-            ViewState::Directory(directory) => directory.shown.is_some(),
+            ViewState::Directory(directory) => directory.active_view().is_some(),
             ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => false,
         }
     }
@@ -774,7 +782,7 @@ impl KddvApp {
         let key = self.current_frame_key()?;
         let image = match &self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => view.frame.image(),
-            ViewState::Directory(directory) => directory.shown.as_ref()?.frame.image(),
+            ViewState::Directory(directory) => directory.active_view()?.frame.image(),
             ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => return None,
         };
         Some((key, image.pixel_spacing(), image.columns(), image.rows()))
@@ -844,7 +852,7 @@ impl KddvApp {
             ViewState::Image(view) => Some(single_file_info_prefix(view.frame.image())),
             ViewState::Directory(directory) => {
                 let shown = directory.session().shown()?;
-                let view = directory.shown.as_ref()?;
+                let view = directory.active_view()?;
                 Some(directory_info_prefix(
                     shown.position.series + 1,
                     directory.session().series_count(),
@@ -867,7 +875,7 @@ impl KddvApp {
             ViewState::Synthetic(view) | ViewState::Image(view) => Some(view.frame.image()),
             ViewState::Directory(directory) => {
                 directory.session().shown()?;
-                directory.shown.as_ref().map(|view| view.frame.image())
+                directory.active_view().map(|view| view.frame.image())
             }
             ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => None,
         }
@@ -912,8 +920,37 @@ impl KddvApp {
         true
     }
 
+    fn begin_camera_for_place(
+        &mut self,
+        place: PlaceId,
+        key: CameraKey,
+        image_width: f64,
+        image_height: f64,
+    ) -> bool {
+        let active = match &self.state {
+            ViewState::Directory(directory) => Some(directory.workspace.active()),
+            _ => None,
+        };
+        let changed = if let ViewState::Directory(directory) = &mut self.state {
+            let target = directory.workspace.place_mut(place);
+            if target.camera_key() == Some(key) {
+                false
+            } else {
+                target.camera_mut().reset_fit(image_width, image_height);
+                target.set_camera_key(Some(key));
+                true
+            }
+        } else {
+            false
+        };
+        if changed && active == Some(place) {
+            self.pointer_gesture = None;
+        }
+        changed
+    }
+
     fn zoom_camera(&mut self, direction: i32, steps: u32) -> bool {
-        let Some(geometry) = self.view_geometry else {
+        let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
         let anchor = self
@@ -935,7 +972,7 @@ impl KddvApp {
     }
 
     fn pan_camera(&mut self, dx: i32, dy: i32, steps: u32) -> bool {
-        let Some(geometry) = self.view_geometry else {
+        let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
         let mut dx_points = f64::from(dx) * camera::PAN_STEP_POINTS * f64::from(steps);
@@ -971,7 +1008,7 @@ impl KddvApp {
     }
 
     fn reset_camera_to_fit(&mut self) -> bool {
-        let Some(geometry) = self.view_geometry else {
+        let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
         let before = self.camera();
@@ -1020,7 +1057,7 @@ impl KddvApp {
     fn can_open_scroll_settings(&self) -> bool {
         match &self.state {
             ViewState::Picker | ViewState::Synthetic(_) | ViewState::Image(_) => true,
-            ViewState::Directory(directory) => directory.shown.is_some(),
+            ViewState::Directory(directory) => directory.active_view().is_some(),
             ViewState::Loading | ViewState::Error { .. } => false,
         }
     }
@@ -1032,7 +1069,7 @@ impl KddvApp {
             | ViewState::Image(_)
             | ViewState::Error { .. } => true,
             ViewState::Directory(directory) => {
-                directory.shown.is_some() || directory.session().error_message().is_some()
+                directory.active_view().is_some() || directory.session().error_message().is_some()
             }
             ViewState::Loading => false,
         }
@@ -1092,6 +1129,7 @@ impl KddvApp {
         if let Some(mpr) = &mut self.mpr {
             changed |= mpr.apply_window(slot, values);
         }
+        let levels = self.window_levels.clone();
         match &mut self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => {
                 if view.frame.set_preset(slot, values) {
@@ -1101,11 +1139,20 @@ impl KddvApp {
                 }
             }
             ViewState::Directory(directory) => {
-                if let Some(view) = &mut directory.shown {
-                    if view.frame.set_preset(slot, values) {
-                        view.texture
-                            .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
-                        changed = true;
+                let active = directory.workspace.active();
+                for place_id in PlaceId::ALL {
+                    let (place_slot, place_values) = if place_id == active {
+                        (slot, values)
+                    } else {
+                        let choice = directory.workspace.place(place_id).window_choice();
+                        (choice.preset(), choice.values(&levels))
+                    };
+                    if let Some(view) = directory.view_mut(place_id) {
+                        if view.frame.set_preset(place_slot, place_values) {
+                            view.texture
+                                .set(gray_image(&view.frame), egui::TextureOptions::LINEAR);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1675,7 +1722,7 @@ impl KddvApp {
         if let ViewState::Directory(directory) = &mut self.state {
             directory.workspace.active_place_mut().reset_camera();
         }
-        self.view_geometry = None;
+        self.reset_view_geometry();
         self.generation += 1;
         if let Some(pool) = &self.open_pool {
             pool.reset(self.generation);
@@ -1704,7 +1751,7 @@ impl KddvApp {
         if let ViewState::Directory(directory) = &mut self.state {
             directory.workspace.active_place_mut().reset_camera();
         }
-        self.view_geometry = None;
+        self.reset_view_geometry();
         self.generation += 1;
         let generation = self.generation;
         if let Some(worker) = &self.decode_worker {
@@ -1886,7 +1933,7 @@ impl KddvApp {
         let ViewState::Directory(directory) = &self.state else {
             return None;
         };
-        directory.shown.as_ref()?;
+        directory.active_view()?;
         let requested = directory.session().requested()?;
         if let Some(shown) = directory.session().shown() {
             if shown.position.series != requested.series {
@@ -2073,39 +2120,63 @@ impl KddvApp {
         }
     }
 
-    /// Submit the session's current target if needed, updating trace counters
-    /// for replaced or cancelled in-flight requests.
+    /// Submit every assigned place's current target if needed, updating trace
+    /// counters for the active place's replaced or cancelled in-flight request.
     fn sync_directory_now(&mut self, now: Duration, owner: Option<u64>) {
-        let (old_id, request, still_outstanding) = match &mut self.state {
-            ViewState::Directory(directory) => {
-                let old_id = directory.session().outstanding_id();
-                let request = directory.session_mut().sync();
-                let still_outstanding = directory.session().outstanding_id();
-                (old_id, request, still_outstanding)
-            }
+        let active_place = match &self.state {
+            ViewState::Directory(directory) => directory.workspace.active(),
             _ => return,
         };
-        if let Some(old_id) = old_id {
-            let replaced = request.as_ref().is_some_and(|request| request.id != old_id);
+        let mut active_old = None;
+        let mut active_new_request = None;
+        let mut active_outstanding_after = None;
+        let mut requests = Vec::new();
+        if let ViewState::Directory(directory) = &mut self.state {
+            active_old = directory
+                .workspace
+                .place(active_place)
+                .session()
+                .outstanding_id();
+            for place_id in PlaceId::ALL {
+                let request = directory.workspace.place_mut(place_id).session_mut().sync();
+                if place_id == active_place {
+                    active_new_request = request.as_ref().map(|request| request.id);
+                    active_outstanding_after = directory
+                        .workspace
+                        .place(place_id)
+                        .session()
+                        .outstanding_id();
+                }
+                if let Some(request) = request {
+                    requests.push((place_id, request));
+                }
+            }
+        }
+        if let Some(old_id) = active_old {
+            let replaced = active_new_request.is_some_and(|id| id != old_id);
             if replaced {
                 self.scroll_trace.request_replaced(old_id, owner);
-            } else if request.is_none() && still_outstanding.is_none() {
+            } else if active_new_request.is_none() && active_outstanding_after.is_none() {
                 self.scroll_trace.request_cancelled(old_id);
             }
         }
-        if let Some(request) = request {
+        for (place_id, request) in requests {
             let id = request.id;
             let outcome = self
                 .decode_worker
                 .as_ref()
-                .map(|worker| worker.submit(PlaceId::ONE, request));
+                .map(|worker| worker.submit(place_id, request));
             match outcome {
                 None | Some(SubmitOutcome::Queued(_)) => {
-                    self.scroll_trace.request_issued(owner, id, now);
+                    if place_id == active_place {
+                        self.scroll_trace.request_issued(owner, id, now);
+                    }
                 }
                 Some(SubmitOutcome::BudgetExceeded { .. }) => {
                     if let ViewState::Directory(directory) = &mut self.state {
                         directory
+                            .workspace
+                            .place_mut(place_id)
                             .session_mut()
                             .note_budget_refusal(DECODE_BUDGET_MESSAGE);
                     }
@@ -2113,6 +2184,8 @@ impl KddvApp {
                 Some(SubmitOutcome::Stopped) => {
                     if let ViewState::Directory(directory) = &mut self.state {
                         directory
+                            .workspace
+                            .place_mut(place_id)
                             .session_mut()
                             .note_budget_refusal(LoadError::Io.message());
                     }
@@ -2468,7 +2541,7 @@ impl KddvApp {
 
     fn process_pointer_events(&mut self, events: &[egui::Event], now: Duration) {
         let has_image = self.has_viewer_image();
-        let mut geometry = self.view_geometry;
+        let mut geometry = self.active_view_geometry();
         let mut slice_changed = false;
         for event in events {
             match event {
@@ -2534,7 +2607,7 @@ impl KddvApp {
                         continue;
                     }
                     if *pressed && self.mpr_activate_panel_at(*pos).is_some() {
-                        geometry = self.view_geometry;
+                        geometry = self.active_view_geometry();
                     }
                     let Some(geometry) = geometry else {
                         self.pointer_gesture = None;
@@ -2733,7 +2806,7 @@ impl KddvApp {
                                 .is_some_and(|mpr| mpr.view.active_projection() != panel)
                             {
                                 self.mpr_restore_gesture_panel(panel);
-                                geometry = self.view_geometry;
+                                geometry = self.active_view_geometry();
                             }
                         }
                     }
@@ -3064,6 +3137,7 @@ impl KddvApp {
                         self.state = ViewState::Directory(DirectoryView {
                             workspace,
                             shown: None,
+                            other_views: [None, None, None],
                             skipped,
                             sources_total,
                             sources_failed,
@@ -3142,7 +3216,9 @@ impl KddvApp {
                                         .session_mut()
                                         .note_budget_refusal(DECODE_BUDGET_MESSAGE);
                                 }
-                                self.scroll_trace.response(response_id, false, now);
+                                if self.is_active_place(place) {
+                                    self.scroll_trace.response(response_id, false, now);
+                                }
                                 return;
                             }
                         }
@@ -3171,7 +3247,9 @@ impl KddvApp {
                             .session_mut()
                             .note_budget_refusal(DECODE_BUDGET_MESSAGE);
                     }
-                    self.scroll_trace.response(response_id, false, now);
+                    if self.is_active_place(place) {
+                        self.scroll_trace.response(response_id, false, now);
+                    }
                     return;
                 }
             };
@@ -3239,9 +3317,12 @@ impl KddvApp {
         values: WindowValues,
         now: Duration,
     ) {
+        let active_place = self.is_active_place(place);
         let shown = matches!(outcome, ResponseOutcome::Shown { .. });
-        self.scroll_trace.response(response_id, shown, now);
-        if !matches!(&outcome, ResponseOutcome::Stale) {
+        if active_place {
+            self.scroll_trace.response(response_id, shown, now);
+        }
+        if active_place && !matches!(&outcome, ResponseOutcome::Stale) {
             let preserve_cross = self.preserve_cross_scroll
                 && self.active_tool.as_ref().is_some_and(|tool| {
                     tool.kind == ToolKind::CrossRuler
@@ -3290,24 +3371,30 @@ impl KddvApp {
                     generation: self.generation,
                     series: position.series,
                 };
-                if place == PlaceId::ONE && self.mpr.is_none() {
-                    self.begin_camera_for_frame(key, image.display_width(), image.display_height());
+                if self.mpr.is_none() {
+                    self.begin_camera_for_place(
+                        place,
+                        key,
+                        image.display_width(),
+                        image.display_height(),
+                    );
                 }
                 let frame = FrameState::from_image_with_window(image, slot, values);
                 let colors = gray_image(&frame);
-                if place == PlaceId::ONE {
-                    if let ViewState::Directory(directory) = &mut self.state {
-                        match &mut directory.shown {
-                            Some(view) => {
-                                view.frame = frame;
-                                view.texture.set(colors, egui::TextureOptions::LINEAR);
-                            }
-                            None => {
-                                let texture =
-                                    ctx.load_texture("frame", colors, egui::TextureOptions::LINEAR);
-                                directory.shown = Some(LoadedView { frame, texture });
-                            }
+                if let ViewState::Directory(directory) = &mut self.state {
+                    if directory.view(place).is_some() {
+                        if let Some(view) = directory.view_mut(place).as_mut() {
+                            view.frame = frame;
+                            view.texture.set(colors, egui::TextureOptions::LINEAR);
                         }
+                    } else {
+                        let name = if place == PlaceId::ONE {
+                            "frame".to_string()
+                        } else {
+                            format!("frame-place-{}", place.number())
+                        };
+                        let texture = ctx.load_texture(name, colors, egui::TextureOptions::LINEAR);
+                        *directory.view_mut(place) = Some(LoadedView { frame, texture });
                     }
                 }
             }
@@ -3315,16 +3402,16 @@ impl KddvApp {
                 // Old pixels must not be presented as the failed slice. The
                 // camera and manual W/C are deliberately kept: an error does
                 // not recentre or reset the window.
-                self.pointer_gesture = None;
-                self.last_middle_click = None;
-                self.reset_w_gesture();
+                if active_place {
+                    self.pointer_gesture = None;
+                    self.last_middle_click = None;
+                    self.reset_w_gesture();
+                }
                 if let Some(worker) = &self.decode_worker {
                     let _ = worker.clear_displayed(place);
                 }
-                if place == PlaceId::ONE {
-                    if let ViewState::Directory(directory) = &mut self.state {
-                        directory.shown = None;
-                    }
+                if let ViewState::Directory(directory) = &mut self.state {
+                    *directory.view_mut(place) = None;
                 }
             }
         }
@@ -3365,291 +3452,6 @@ fn gray_image(frame: &FrameState) -> egui::ColorImage {
         }
     }
     egui::ColorImage::new(size, pixels)
-}
-
-struct ImageDraw {
-    showed: bool,
-    geometry: Option<ViewGeometry>,
-}
-
-/// Crosshair lines in continuous image pixel coordinates: the common point and
-/// the two actual plane-intersection directions (not necessarily axis-aligned).
-#[derive(Clone, Copy, Debug)]
-struct CrosshairOverlay {
-    center: [f64; 2],
-    directions: [[f64; 2]; 2],
-}
-
-fn draw_image(
-    ui: &mut egui::Ui,
-    view: &LoadedView,
-    camera: &Camera,
-    show_zoom_frame: bool,
-    overlay: &ToolOverlay,
-) -> ImageDraw {
-    draw_frame_image(
-        ui,
-        &view.frame,
-        Some(view.texture.id()),
-        camera,
-        show_zoom_frame,
-        overlay,
-    )
-}
-
-fn draw_frame_image(
-    ui: &mut egui::Ui,
-    frame_state: &FrameState,
-    texture: Option<egui::TextureId>,
-    camera: &Camera,
-    show_zoom_frame: bool,
-    overlay: &ToolOverlay,
-) -> ImageDraw {
-    let available = ui.available_size();
-    let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-    draw_frame_image_in_area(
-        ui,
-        frame_state,
-        texture,
-        camera,
-        show_zoom_frame,
-        overlay,
-        area,
-        None,
-    )
-}
-
-fn draw_frame_image_in_area(
-    ui: &mut egui::Ui,
-    frame_state: &FrameState,
-    texture: Option<egui::TextureId>,
-    camera: &Camera,
-    show_zoom_frame: bool,
-    overlay: &ToolOverlay,
-    area: egui::Rect,
-    crosshair: Option<CrosshairOverlay>,
-) -> ImageDraw {
-    let image = frame_state.image();
-    let width = image.display_width();
-    let height = image.display_height();
-    if !width.is_finite()
-        || !height.is_finite()
-        || width <= 0.0
-        || height <= 0.0
-        || !area.width().is_finite()
-        || !area.height().is_finite()
-        || area.width() <= 0.0
-        || area.height() <= 0.0
-    {
-        return ImageDraw {
-            showed: false,
-            geometry: None,
-        };
-    }
-    let geometry = ViewGeometry {
-        area,
-        image_width: width,
-        image_height: height,
-    };
-    let Some(screen) = camera.screen_rect(
-        f64::from(area.width()),
-        f64::from(area.height()),
-        width,
-        height,
-    ) else {
-        return ImageDraw {
-            showed: false,
-            geometry: Some(geometry),
-        };
-    };
-    let min = egui::pos2(
-        area.min.x + screen.min[0] as f32,
-        area.min.y + screen.min[1] as f32,
-    );
-    let max = egui::pos2(
-        area.min.x + screen.max[0] as f32,
-        area.min.y + screen.max[1] as f32,
-    );
-    if !min.x.is_finite() || !min.y.is_finite() || !max.x.is_finite() || !max.y.is_finite() {
-        return ImageDraw {
-            showed: false,
-            geometry: Some(geometry),
-        };
-    }
-    let draw_rect = egui::Rect::from_min_max(min, max);
-    let clip = area.intersect(ui.clip_rect());
-    if let Some(texture) = texture {
-        if clip.width() > 0.0 && clip.height() > 0.0 {
-            ui.painter().with_clip_rect(clip).image(
-                texture,
-                draw_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-        }
-    }
-    let image_clip = area.intersect(ui.clip_rect()).intersect(draw_rect);
-    if image_clip.width() > 0.0 && image_clip.height() > 0.0 {
-        let painter = ui.painter().with_clip_rect(image_clip);
-        let panel_clip = area.intersect(ui.clip_rect());
-        let label_painter = ui.painter().with_clip_rect(panel_clip);
-        let spacing = image.pixel_spacing();
-        if let Some(crosshair) = crosshair {
-            let physical = measure::pixel_to_physical(crosshair.center, spacing);
-            if let Some(local) = camera.viewport_point_of(
-                physical,
-                f64::from(area.width()),
-                f64::from(area.height()),
-                width,
-                height,
-            ) {
-                let center = egui::pos2(area.min.x + local[0] as f32, area.min.y + local[1] as f32);
-                if image_clip.contains(center) {
-                    if let Some(scale) = camera.scale(
-                        f64::from(area.width()),
-                        f64::from(area.height()),
-                        width,
-                        height,
-                    ) {
-                        let stroke = egui::Stroke::new(
-                            1.0,
-                            egui::Color32::from_rgba_unmultiplied(235, 245, 255, 155),
-                        );
-                        for direction in crosshair.directions {
-                            let screen = egui::vec2(
-                                (direction[0] * spacing[1] * scale) as f32,
-                                (direction[1] * spacing[0] * scale) as f32,
-                            );
-                            if let Some(segments) =
-                                crosshair_line_segments(image_clip, center, screen, 6.0)
-                            {
-                                for [a, b] in segments {
-                                    painter.line_segment([a, b], stroke);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let to_screen = |pixel: [f64; 2]| -> Option<egui::Pos2> {
-            let physical = measure::pixel_to_physical(pixel, spacing);
-            let local = camera.viewport_point_of(
-                physical,
-                f64::from(area.width()),
-                f64::from(area.height()),
-                width,
-                height,
-            )?;
-            Some(egui::pos2(
-                area.min.x + local[0] as f32,
-                area.min.y + local[1] as f32,
-            ))
-        };
-        for overlay_measurement in &overlay.fixed {
-            match overlay_measurement.measurement {
-                Measurement::Line(line) => {
-                    let color = measurement_color(ToolKind::Ruler, false, overlay.colors);
-                    draw_measure_line(&painter, &line, spacing, &to_screen, None, false, color);
-                }
-                Measurement::Ellipse(ellipse) => {
-                    let color = measurement_color(ToolKind::Ellipse, false, overlay.colors);
-                    draw_measure_ellipse(
-                        &painter,
-                        &label_painter,
-                        panel_clip,
-                        &ellipse,
-                        spacing,
-                        &to_screen,
-                        overlay_measurement.ellipse_stats,
-                        overlay.density,
-                        overlay.interpolated,
-                        false,
-                        color,
-                    );
-                }
-                Measurement::CrossRuler(ruler) => {
-                    if let Some(scale) = camera.scale(
-                        f64::from(area.width()),
-                        f64::from(area.height()),
-                        width,
-                        height,
-                    ) {
-                        let color = measurement_color(ToolKind::CrossRuler, false, overlay.colors);
-                        draw_measure_cross(
-                            &painter, &ruler, &to_screen, scale, image_clip, false, color,
-                        );
-                    }
-                }
-            }
-        }
-        if let Some(overlay_draft) = &overlay.draft {
-            match (overlay_draft.kind, overlay_draft.draft) {
-                (ToolKind::Ruler, ToolDraft::Ruler(draft)) => {
-                    let color = measurement_color(ToolKind::Ruler, true, overlay.colors);
-                    draw_measure_line(
-                        &painter,
-                        &draft.line,
-                        spacing,
-                        &to_screen,
-                        Some(draft.active_end),
-                        true,
-                        color,
-                    );
-                }
-                (ToolKind::Ellipse, ToolDraft::Ellipse(ellipse)) => {
-                    let color = measurement_color(ToolKind::Ellipse, true, overlay.colors);
-                    draw_measure_ellipse(
-                        &painter,
-                        &label_painter,
-                        panel_clip,
-                        &ellipse,
-                        spacing,
-                        &to_screen,
-                        overlay_draft.ellipse_stats,
-                        overlay.density,
-                        overlay.interpolated,
-                        true,
-                        color,
-                    );
-                }
-                (ToolKind::CrossRuler, ToolDraft::CrossRuler(ruler)) => {
-                    if let Some(scale) = camera.scale(
-                        f64::from(area.width()),
-                        f64::from(area.height()),
-                        width,
-                        height,
-                    ) {
-                        let color = measurement_color(ToolKind::CrossRuler, true, overlay.colors);
-                        draw_measure_cross(
-                            &painter, &ruler, &to_screen, scale, image_clip, true, color,
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let tool_frame = overlay.draft.is_some();
-    if tool_frame {
-        ui.painter().rect_stroke(
-            area,
-            0.0,
-            egui::Stroke::new(2.0, TOOL_FRAME_COLOR),
-            egui::StrokeKind::Inside,
-        );
-    } else if show_zoom_frame {
-        ui.painter().rect_stroke(
-            area,
-            0.0,
-            egui::Stroke::new(2.0, ZOOM_FRAME_COLOR),
-            egui::StrokeKind::Inside,
-        );
-    }
-    ImageDraw {
-        showed: true,
-        geometry: Some(geometry),
-    }
 }
 
 fn primary_with_alpha(opacity: f32) -> egui::Color32 {
@@ -4679,6 +4481,8 @@ impl eframe::App for KddvApp {
         let scroll_to_selection = self.scroll_to_selection;
         let show_zoom_frame = self.gestures.z_held();
         let mut drawn_geometry: Option<ViewGeometry> = None;
+        let mut place_geometries: [Option<ViewGeometry>; 4] = [None; 4];
+        let mut drawn_layout: Option<Layout> = None;
         let mut mpr_panel_geometries_out: [Option<ViewGeometry>; 3] = [None, None, None];
         let mut showed_image = false;
         egui::CentralPanel::default()
@@ -4713,6 +4517,7 @@ impl eframe::App for KddvApp {
                     }
                 }
                 ViewState::Directory(directory) => {
+                    drawn_layout = Some(directory.workspace.layout());
                     if let Some(notice) =
                         source_failure_notice(directory.sources_failed, directory.sources_total)
                     {
@@ -4749,27 +4554,41 @@ impl eframe::App for KddvApp {
                             showed_image = drawn.showed;
                             drawn_geometry = drawn.geometry;
                         }
-                    } else if let (Some(view), true) =
-                        (&directory.shown, directory.session().shown().is_some())
-                    {
-                        if self.show_info {
-                            draw_info_frame(
-                                ui,
-                                &view.frame,
-                                info_prefix.as_deref(),
-                                &window_display,
-                                Some(&mut ui_actions),
-                            );
+                    } else {
+                        let layout = directory.workspace.layout();
+                        let grid_mode = layout != Layout::Single || directory.workspace.expanded();
+                        let has_shown = directory.active_view().is_some()
+                            && directory.session().shown().is_some();
+                        if grid_mode || has_shown {
+                            let mut options = PlaceDrawOptions {
+                                show_info: self.show_info,
+                                compact_labels: grid_mode,
+                                show_zoom_frame,
+                                overlay: &overlay,
+                                info_prefix: info_prefix.as_deref(),
+                                window_display: &window_display,
+                                actions: Some(&mut ui_actions),
+                            };
+                            let outcome = draw_directory_places(ui, directory, &mut options);
+                            showed_image = outcome.showed;
+                            drawn_geometry = outcome.active_geometry;
+                            place_geometries = outcome.geometries;
+                        } else if let Some(message) = directory.session().error_message() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("Ошибка").strong());
+                                ui.label(message);
+                                ui.label(format!("Пропущено: {}", directory.skipped));
+                                change_study_button(ui, &mut ui_actions);
+                            });
+                        } else {
+                            draw_pending(ui, &mut ui_actions);
                         }
-                        if let Some(message) = directory.session().error_message() {
-                            ui.label(message);
-                        }
-                        let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
-                        showed_image = drawn.showed;
-                        drawn_geometry = drawn.geometry;
                         if let Some(label) = &mpr_progress_label {
-                            if let Some(geometry) = drawn.geometry {
-                                ui.painter().text(
+                            if let Some(geometry) = drawn_geometry {
+                                let painter = ui
+                                    .painter()
+                                    .with_clip_rect(geometry.area.intersect(ui.clip_rect()));
+                                painter.text(
                                     geometry.area.min + egui::vec2(8.0, 8.0),
                                     egui::Align2::LEFT_TOP,
                                     label,
@@ -4779,8 +4598,11 @@ impl eframe::App for KddvApp {
                             }
                         }
                         if let Some(notice) = &mpr_notice {
-                            if let Some(geometry) = drawn.geometry {
-                                ui.painter().text(
+                            if let Some(geometry) = drawn_geometry {
+                                let painter = ui
+                                    .painter()
+                                    .with_clip_rect(geometry.area.intersect(ui.clip_rect()));
+                                painter.text(
                                     geometry.area.min + egui::vec2(8.0, 26.0),
                                     egui::Align2::LEFT_TOP,
                                     notice,
@@ -4789,15 +4611,6 @@ impl eframe::App for KddvApp {
                                 );
                             }
                         }
-                    } else if let Some(message) = directory.session().error_message() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Ошибка").strong());
-                            ui.label(message);
-                            ui.label(format!("Пропущено: {}", directory.skipped));
-                            change_study_button(ui, &mut ui_actions);
-                        });
-                    } else {
-                        draw_pending(ui, &mut ui_actions);
                     }
                 }
                 ViewState::Loading => draw_pending(ui, &mut ui_actions),
@@ -4823,6 +4636,13 @@ impl eframe::App for KddvApp {
             });
 
         self.view_geometry = drawn_geometry;
+        if matches!(self.state, ViewState::Directory(_)) {
+            self.view_geometries = place_geometries;
+            self.view_geometry_layout = drawn_layout;
+        } else {
+            self.view_geometries = [None; 4];
+            self.view_geometry_layout = None;
+        }
         if mpr_triptych {
             self.set_mpr_panel_geometries(mpr_panel_geometries_out);
         }

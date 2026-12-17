@@ -711,7 +711,7 @@ impl KddvApp {
         if Some(tool.key) != self.current_frame_key() {
             return None;
         }
-        let geometry = self.view_geometry?;
+        let geometry = self.active_view_geometry()?;
         let (_, spacing, _, _) = self.current_image_meta()?;
         let point = match tool.draft {
             ToolDraft::RulerPending => return None,
@@ -733,7 +733,7 @@ impl KddvApp {
         let Some((key, spacing, columns, rows)) = self.current_image_meta() else {
             return false;
         };
-        let Some(geometry) = self.view_geometry else {
+        let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
         let draft = match kind {
@@ -882,7 +882,7 @@ impl KddvApp {
                     self.active_tool.as_ref().map(|tool| tool.draft),
                     Some(ToolDraft::RulerPending)
                 ) {
-                    self.view_geometry
+                    self.active_view_geometry()
                         .and_then(|geometry| self.visible_image_center_pixel(spacing, geometry))
                 } else {
                     None

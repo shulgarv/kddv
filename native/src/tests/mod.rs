@@ -5,6 +5,7 @@ mod common;
 mod cursor_idle;
 mod dialogs;
 mod gestures;
+mod grid;
 mod info;
 mod input;
 mod loading;
