@@ -1440,10 +1440,14 @@ mod tests {
         let base = MprOrientation::from_volume(&volume).expect("base");
         let mut orientation = base.clone();
         let active = PlaneKind::Axial;
-        let mut point_unchanged = point;
-        for _ in 0..12000 {
+        for step in 1..=12000 {
             assert!(orientation.rotate(active, 0.03));
-            assert_eq!(point_unchanged, point);
+            if step % 1000 == 0 {
+                for kind in KINDS {
+                    let plane = orientation.plane(&volume, point, kind).expect("plane");
+                    assert_plane_through(&plane, point);
+                }
+            }
         }
         assert_eq!(orientation.frame(active), base.frame(active));
         assert_orthonormal(&orientation);
