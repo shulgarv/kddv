@@ -12,6 +12,7 @@ run = runpy.run_path(str(Path(__file__).with_name("native-check.py")))["run"]
 class Check(unittest.TestCase):
     def exercise(self, mode):
         with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as stub:
+            stub.return_value = subprocess.CompletedProcess([], 0, stdout="")
             run(mode, Path(tmp))
             return stub.call_args_list
 
@@ -34,6 +35,28 @@ class Check(unittest.TestCase):
         self.assertIn("--ignored", args)
         self.assertIn("--release", args)
         self.assertIn("large_", args)
+
+    def test_manual(self):
+        with patch("builtins.print"):
+            calls = self.exercise("manual")
+        self.assertEqual([Path(c.args[0][-1]).name for c in calls[-3:]],
+                         ["mpr-inferior", "inferior.zip", "two-series"])
+        self.assertTrue(all(c.args[0][0] == "nix" for c in calls[-3:]))
+
+    def test_full_summary_and_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as stub, \
+                patch("builtins.print") as output:
+            result = subprocess.CompletedProcess([], 0, stdout="noise\nN11A_LARGE ok\ntest result: ok")
+            stub.return_value = result
+            run("full", Path(tmp))
+            self.assertEqual([c.args[0] for c in output.call_args_list],
+                             ["N11A_LARGE ok", "test result: ok"])
+            result.returncode = 1
+            result.stdout = "panic detail"
+            (Path(tmp) / "retry").mkdir()
+            with self.assertRaises(subprocess.CalledProcessError):
+                run("full", Path(tmp) / "retry")
+            self.assertEqual(output.call_args.args[0], "panic detail")
 
     def test_failure_stops(self):
         with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "stub")) as stub:

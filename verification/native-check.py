@@ -18,7 +18,7 @@ def run(mode, root):
         subprocess.run(args, check=True, env=env)
 
     call("cargo", "fmt", *MANIFEST, "--check")
-    test = ["cargo", "test", "--locked", *MANIFEST]
+    test = ["cargo", "test", "--quiet", "--locked", *MANIFEST]
     if mode == "quick":
         call(*test)
         return
@@ -34,10 +34,23 @@ def run(mode, root):
     for direction in ("superior", "inferior"):
         call(sys.executable, "-m", "zipfile", "-c", str(fixtures / f"{direction}.zip"),
              str(fixtures / f"mpr-{direction}"))
+    if mode == "manual":
+        for case in ("mpr-inferior", "inferior.zip", "two-series"):
+            print(f"Close the window to continue: {case}", flush=True)
+            call("nix", "run", ".#kddv-native", "--", str(fixtures / case))
+        return
     for number in ("03", "04", "07"):
         env[f"KDDV_N{number}_FIXTURES"] = str(fixtures)
-    call(*test, "--release", "--", "--include-ignored", "--test-threads=1",
-         "--show-output")
+    args = [*test, "--release", "--", "--include-ignored", "--test-threads=1",
+            "--show-output"]
+    # Leave compiler diagnostics on stderr. Never discard a failing test's output.
+    result = subprocess.run(args, env=env, stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        print(result.stdout, file=sys.stderr)
+        result.check_returncode()
+    for line in result.stdout.splitlines():
+        if line.startswith(("N11", "test result:")):
+            print(line)
 
 
 def revision():
@@ -49,7 +62,7 @@ def revision():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("quick", "full", "bench"))
+    parser.add_argument("mode", choices=("quick", "full", "bench", "manual"))
     mode = parser.parse_args().mode
     if not any(line in ('ID=nixos', 'ID="nixos"')
                for line in Path('/etc/os-release').read_text().splitlines()):
@@ -64,7 +77,8 @@ def main():
         return error.returncode
     if revision() != sha:
         raise SystemExit("Revision changed during verification")
-    print(f"Native {mode} OK {sha}")
+    status = "windows closed" if mode == "manual" else "OK"
+    print(f"Native {mode} {status} {sha}")
     return 0
 
 
