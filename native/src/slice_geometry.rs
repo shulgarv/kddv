@@ -1232,23 +1232,46 @@ mod tests {
             Err(MprError::IncompatibleGeometry)
         );
         let inside_spacing = [spacing[0], spacing[1] + 0.5 * PIXEL_SPACING_TOLERANCE_MM];
-        assert!(frame_stack(
-            orientation,
-            &[pos(0.0, [0.0, 0.0]), pos(1.0, [0.0, 0.0])],
-            inside_spacing,
-            3,
-            4,
-        )
-        .is_ok());
-        let outside_spacing = [spacing[0], spacing[1] + 2.0 * PIXEL_SPACING_TOLERANCE_MM];
-        assert_eq!(
-            frame_stack(
+        let frames_inside_spacing = vec![
+            test_frame(
+                "spacing-a",
+                pos(0.0, [0.0, 0.0]),
                 orientation,
-                &[pos(0.0, [0.0, 0.0]), pos(1.0, [0.0, 0.0])],
+                spacing,
+                3,
+                4,
+            ),
+            test_frame(
+                "spacing-b",
+                pos(1.0, [0.0, 0.0]),
+                orientation,
+                inside_spacing,
+                3,
+                4,
+            ),
+        ];
+        assert!(SliceStack::from_series(&test_series(frames_inside_spacing)).is_ok());
+        let outside_spacing = [spacing[0], spacing[1] + 2.0 * PIXEL_SPACING_TOLERANCE_MM];
+        let frames_outside_spacing = vec![
+            test_frame(
+                "spacing-a",
+                pos(0.0, [0.0, 0.0]),
+                orientation,
+                spacing,
+                3,
+                4,
+            ),
+            test_frame(
+                "spacing-b",
+                pos(1.0, [0.0, 0.0]),
+                orientation,
                 outside_spacing,
                 3,
                 4,
             ),
+        ];
+        assert_eq!(
+            SliceStack::from_series(&test_series(frames_outside_spacing)),
             Err(MprError::IncompatibleGeometry)
         );
         let different_sizes = vec![
