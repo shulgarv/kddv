@@ -21,6 +21,7 @@ pub mod scroll;
 pub mod series;
 pub mod session;
 pub mod settings;
+pub mod slice_geometry;
 pub mod source;
 pub mod zip;
 

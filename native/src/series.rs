@@ -24,11 +24,16 @@ pub struct FrameRef {
     /// DICOM InstanceNumber (0020,0013) for display only. Never used for
     /// ordering, duplicate resolution or measurement identity.
     pub instance_number: Option<i64>,
+    /// Projection used for deterministic 2D sorting only; slice geometry
+    /// recomputes depth from the actual `position` along the frame normal.
     pub projection_mm: f64,
-    /// Minimal geometry needed by MPR; the full header is not duplicated.
+    /// Actual `ImagePositionPatient` in patient LPS. The slice model uses it
+    /// for depth/lateral offsets and plane origin instead of `Im` or
+    /// `SliceThickness`.
     pub position: [f64; 3],
+    /// Actual `ImageOrientationPatient` (column then row direction cosines).
     pub orientation: [f64; 6],
-    /// DICOM `[row_spacing, column_spacing]` in millimetres.
+    /// Actual DICOM `[row_spacing, column_spacing]` in millimetres.
     pub pixel_spacing: [f64; 2],
     pub rows: usize,
     pub columns: usize,
@@ -810,6 +815,32 @@ mod tests {
         let catalog = build_catalog(vec![(PathBuf::from("bad.dcm"), bad)], 0);
         assert!(catalog.series.is_empty());
         assert_eq!(catalog.skipped, 1);
+    }
+
+    #[test]
+    fn n11g_catalog_keeps_shifted_and_variable_series_for_2d_order() {
+        let mut a = header("shift.a", [0.0, 0.0, 0.0]);
+        let mut b = header("shift.b", [0.7, 0.0, 2.5]);
+        let mut c = header("shift.c", [1.1, 0.2, 7.0]);
+        for frame in [&mut a, &mut b, &mut c] {
+            frame.series_instance_uid = "series.shift".to_string();
+        }
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("c.dcm"), c),
+                (PathBuf::from("a.dcm"), a),
+                (PathBuf::from("b.dcm"), b),
+            ],
+            0,
+        );
+        assert_eq!(catalog.skipped, 0);
+        assert_eq!(catalog.series.len(), 1);
+        assert_eq!(order(&catalog, 0), vec!["shift.a", "shift.b", "shift.c"]);
+        let stack = crate::slice_geometry::SliceStack::from_series(&catalog.series[0]).unwrap();
+        assert_eq!(
+            stack.class,
+            crate::slice_geometry::SliceStackClass::ParallelVariable
+        );
     }
 
     #[test]

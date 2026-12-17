@@ -3,20 +3,17 @@
 //! order: `x` along the first IOP triplet with `PixelSpacing[1]`, `y` along
 //! the second with `PixelSpacing[0]`, `z` along the slice normal in projection
 //! order. No rescale, window or interpolation is applied when sampling the
-//! orthogonal planes at integer voxel indices.
+//! orthogonal planes at integer voxel indices. Parallel-frame classification
+//! and per-frame position mapping live in `slice_geometry`.
 
 use crate::hu_store::{HuFormat, HuStore, HuStoreBuilder};
 use crate::series::{normal_from_orientation, Series};
+use crate::slice_geometry::{SliceStack, SliceStackClass};
 
-/// Orientation unit length and orthogonality tolerance (same as the catalog).
-pub const ORIENTATION_TOLERANCE: f64 = 1e-4;
-/// Pixel spacing compatibility between frames in millimetres.
-pub const PIXEL_SPACING_TOLERANCE_MM: f64 = 1e-4;
-/// Duplicate/lateral position tolerance in millimetres.
-pub const POSITION_TOLERANCE_MM: f64 = 1e-3;
-/// Slice step uniformity: absolute + relative tolerance against the mean step.
-pub const SLICE_STEP_REL_TOLERANCE: f64 = 1e-3;
-pub const SLICE_STEP_ABS_TOLERANCE_MM: f64 = 1e-4;
+pub use crate::slice_geometry::{
+    ORIENTATION_TOLERANCE, PIXEL_SPACING_TOLERANCE_MM, POSITION_TOLERANCE_MM,
+    SLICE_STEP_ABS_TOLERANCE_MM, SLICE_STEP_REL_TOLERANCE,
+};
 /// Grid axes within this angle of patient axes count as axis-aligned; beyond
 /// it the sections are reported as oblique (oriented along the series).
 pub const GRID_ALIGNMENT_TOLERANCE_DEG: f64 = 0.1;
@@ -28,9 +25,12 @@ pub enum MprError {
     IncompatibleGeometry,
     AmbiguousOrientation,
     DuplicatePosition,
+    DuplicateDepth,
     WrongOrder,
     LateralShift,
     IrregularStep,
+    NoOverlap,
+    GapTooLarge,
     OutOfRange,
 }
 
@@ -46,9 +46,12 @@ impl MprError {
                 "Неоднозначная ориентация: оси снимка не ортонормированы."
             }
             Self::DuplicatePosition => "Повторяющиеся положения срезов.",
+            Self::DuplicateDepth => "Срезы имеют одинаковую глубину вдоль нормали.",
             Self::WrongOrder => "Нарушен порядок срезов вдоль нормали.",
             Self::LateralShift => "Срезы смещены вбок относительно общей оси серии.",
             Self::IrregularStep => "Неравномерный шаг или разрыв между срезами.",
+            Self::NoOverlap => "Соседние срезы не перекрываются в плоскости изображения.",
+            Self::GapTooLarge => "Слишком большой пропуск между соседними срезами.",
             Self::OutOfRange => "Индекс плоскости вне диапазона.",
         }
     }
@@ -64,10 +67,6 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
-}
-
-fn norm(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -181,119 +180,35 @@ fn sign_toward(axis: [f64; 3], desired: [f64; 3]) -> i8 {
 }
 
 impl VolumeGeometry {
-    /// Validate a series in N04 order and derive its single grid geometry.
-    /// Never repairs bad data: unsuitable geometry returns a short reason.
+    /// Validate a series in N04 order and derive its single orthogonal grid
+    /// geometry. Shifted and variable-step parallel stacks are classified in
+    /// `slice_geometry`; they are not routed through this legacy volume model
+    /// until N11i. Never repairs bad data: unsuitable geometry returns a short
+    /// reason.
     pub fn from_series(series: &Series) -> Result<Self, MprError> {
+        let stack = SliceStack::from_series(series)?;
+        match stack.class {
+            SliceStackClass::OrthogonalGrid => {}
+            SliceStackClass::RegularLateralShift => return Err(MprError::LateralShift),
+            SliceStackClass::ParallelVariable => {
+                return Err(if stack.uniform_depth {
+                    MprError::LateralShift
+                } else {
+                    MprError::IrregularStep
+                });
+            }
+        }
+
         let frames = &series.frames;
-        if frames.len() < 2 {
-            return Err(MprError::TooFewFrames);
-        }
         let first = &frames[0];
-        if first.rows == 0 || first.columns == 0 {
-            return Err(MprError::IncompatibleGeometry);
-        }
-        if !finite3(first.position)
-            || !first.orientation.iter().all(|value| value.is_finite())
-            || !first.pixel_spacing.iter().all(|value| value.is_finite())
-        {
-            return Err(MprError::NonFinite);
-        }
-        if !(first.pixel_spacing[0] > 0.0 && first.pixel_spacing[1] > 0.0) {
-            return Err(MprError::IncompatibleGeometry);
-        }
         let (axis_x, axis_y, axis_z) =
             orientation_vectors(first.orientation).ok_or(MprError::AmbiguousOrientation)?;
-
-        for frame in frames.iter().skip(1) {
-            if !finite3(frame.position)
-                || !frame.orientation.iter().all(|value| value.is_finite())
-                || !frame.pixel_spacing.iter().all(|value| value.is_finite())
-            {
-                return Err(MprError::NonFinite);
-            }
-            if frame.rows != first.rows || frame.columns != first.columns {
-                return Err(MprError::IncompatibleGeometry);
-            }
-            if !(frame.pixel_spacing[0] > 0.0 && frame.pixel_spacing[1] > 0.0)
-                || (frame.pixel_spacing[0] - first.pixel_spacing[0]).abs()
-                    > PIXEL_SPACING_TOLERANCE_MM
-                || (frame.pixel_spacing[1] - first.pixel_spacing[1]).abs()
-                    > PIXEL_SPACING_TOLERANCE_MM
-            {
-                return Err(MprError::IncompatibleGeometry);
-            }
-            if frame
-                .orientation
-                .iter()
-                .zip(first.orientation.iter())
-                .any(|(a, b)| (a - b).abs() > ORIENTATION_TOLERANCE)
-            {
-                return Err(MprError::IncompatibleGeometry);
-            }
-            orientation_vectors(frame.orientation).ok_or(MprError::AmbiguousOrientation)?;
-        }
-
-        let mut projections = Vec::with_capacity(frames.len());
-        for frame in frames {
-            let projection = dot(frame.position, axis_z);
-            if !projection.is_finite() {
-                return Err(MprError::NonFinite);
-            }
-            projections.push(projection);
-        }
-        let mut deltas = Vec::with_capacity(frames.len() - 1);
-        for index in 1..frames.len() {
-            let delta_projection = projections[index] - projections[index - 1];
-            let delta_position = sub(frames[index].position, frames[index - 1].position);
-            if !delta_projection.is_finite() || !finite3(delta_position) {
-                return Err(MprError::NonFinite);
-            }
-            let distance = norm(delta_position);
-            if !distance.is_finite() {
-                return Err(MprError::NonFinite);
-            }
-            if delta_projection.abs() <= POSITION_TOLERANCE_MM {
-                if distance <= POSITION_TOLERANCE_MM {
-                    return Err(MprError::DuplicatePosition);
-                }
-                return Err(MprError::LateralShift);
-            }
-            if delta_projection < 0.0 {
-                return Err(MprError::WrongOrder);
-            }
-            let axial = [
-                axis_z[0] * delta_projection,
-                axis_z[1] * delta_projection,
-                axis_z[2] * delta_projection,
-            ];
-            let residual = norm(sub(delta_position, axial));
-            if !residual.is_finite() {
-                return Err(MprError::NonFinite);
-            }
-            if residual > POSITION_TOLERANCE_MM {
-                return Err(MprError::LateralShift);
-            }
-            deltas.push(delta_projection);
-        }
-        let slices = frames.len();
-        let slice_spacing = (projections[slices - 1] - projections[0]) / (slices - 1) as f64;
-        if !slice_spacing.is_finite() || !(slice_spacing > 0.0) {
-            return Err(MprError::IncompatibleGeometry);
-        }
-        let step_tolerance = SLICE_STEP_ABS_TOLERANCE_MM + SLICE_STEP_REL_TOLERANCE * slice_spacing;
-        if deltas
-            .iter()
-            .any(|delta| (delta - slice_spacing).abs() > step_tolerance)
-        {
-            return Err(MprError::IrregularStep);
-        }
-
         let spacing_mm = [
             first.pixel_spacing[1],
             first.pixel_spacing[0],
-            slice_spacing,
+            stack.mean_step_mm,
         ];
-        let dimensions = [first.columns, first.rows, slices];
+        let dimensions = [first.columns, first.rows, frames.len()];
         let tilt_deg = [axis_x, axis_y, axis_z]
             .into_iter()
             .map(axis_tilt_deg)
