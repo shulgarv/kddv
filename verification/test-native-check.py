@@ -50,12 +50,13 @@ class Check(unittest.TestCase):
             stub.return_value = result
             run("full", Path(tmp))
             self.assertEqual([c.args[0] for c in output.call_args_list],
-                             ["test result: ok",
-                              "Benchmark lines omitted: 2 (use full --details for timings)"])
+                             ["test result: ok"])
+            self.assertNotIn("--show-output", stub.call_args.args[0])
             output.reset_mock()
             detailed = Path(tmp) / "detailed"
             detailed.mkdir()
             run("full", detailed, details=True)
+            self.assertIn("--show-output", stub.call_args.args[0])
             self.assertEqual([c.args[0] for c in output.call_args_list],
                              ["N11A_LARGE ok", "N12A_LARGE ok", "test result: ok"])
             result.returncode = 1
@@ -63,6 +64,7 @@ class Check(unittest.TestCase):
             (Path(tmp) / "retry").mkdir()
             with self.assertRaises(subprocess.CalledProcessError):
                 run("full", Path(tmp) / "retry")
+            self.assertNotIn("--show-output", stub.call_args.args[0])
             self.assertEqual(output.call_args.args[0], "panic detail")
 
     def test_failure_stops(self):

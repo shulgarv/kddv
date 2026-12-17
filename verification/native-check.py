@@ -41,24 +41,18 @@ def run(mode, root, *, details=False):
         return
     for number in ("03", "04", "07"):
         env[f"KDDV_N{number}_FIXTURES"] = str(fixtures)
-    args = [*test, "--release", "--", "--include-ignored", "--test-threads=1",
-            "--show-output"]
+    args = [*test, "--release", "--", "--include-ignored", "--test-threads=1"]
+    # libtest already prints failing tests. Request successful output only for timings.
+    if details:
+        args.append("--show-output")
     # Leave compiler diagnostics on stderr. Never discard a failing test's output.
     result = subprocess.run(args, env=env, stdout=subprocess.PIPE, text=True)
     if result.returncode:
         print(result.stdout, file=sys.stderr)
         result.check_returncode()
-    hidden = 0
     for line in result.stdout.splitlines():
-        if line.startswith("test result:"):
+        if line.startswith("test result:") or (details and line.startswith(("N11", "N12"))):
             print(line)
-        elif line.startswith(("N11", "N12")):
-            if details:
-                print(line)
-            else:
-                hidden += 1
-    if hidden:
-        print(f"Benchmark lines omitted: {hidden} (use full --details for timings)")
 
 
 def revision():
