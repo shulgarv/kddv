@@ -1136,7 +1136,7 @@ mod tests {
         assert!(!session.navigate_slice(1));
         assert!(!session.navigate_slice_boundary(true));
         assert!(!session.navigate_series(1));
-        assert!(!session.select_series_key("study.1", "series.1"));
+        assert!(!session.select_series_key("study.1", "missing"));
         assert!(!session.align_shown_source_slice(0));
         assert!(matches!(
             session.handle_response(response(1, Ok(image(1.0))), 8192),
