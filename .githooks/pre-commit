@@ -1,0 +1,3 @@
+#!/bin/sh
+# Только в клонах, где этот хук подключён явно.
+exec python3 verification/check-docs.py --staged
