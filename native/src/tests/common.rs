@@ -411,6 +411,17 @@ pub(super) fn complete_pending_directory_frame(
     ctx: &egui::Context,
     now: Duration,
 ) {
+    let image =
+        kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 1024]).expect("frame image");
+    complete_pending_directory_frame_with(app, ctx, now, image);
+}
+
+pub(super) fn complete_pending_directory_frame_with(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    now: Duration,
+    image: kddv_native::frame::Image,
+) {
     let (id, generation) = match &app.state {
         ViewState::Directory(directory) => (
             directory
@@ -425,8 +436,6 @@ pub(super) fn complete_pending_directory_frame(
         let ViewState::Directory(directory) = &mut app.state else {
             panic!("not a directory");
         };
-        let image = kddv_native::frame::Image::new(32, 32, [1.0, 1.0], vec![0.0; 1024])
-            .expect("frame image");
         directory.session.handle_response(
             DecodeResponse {
                 generation,

@@ -368,7 +368,9 @@ impl EllipseMeasurement {
 
 /// Pixel-center statistics of one ellipse on one image.
 /// Population standard deviation divides by `count`; area is geometric
-/// `pi * rx_mm * ry_mm`, not the number of selected centers.
+/// `pi * rx_mm * ry_mm`, not the number of selected centers nor the area of
+/// valid pixels. Invalid coverage samples are excluded from every numeric
+/// statistic; `inside_pixels` and `covered_pixels` describe coverage separately.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EllipseStats {
     pub count: usize,
@@ -377,6 +379,11 @@ pub struct EllipseStats {
     pub max: Option<f64>,
     pub sd: Option<f64>,
     pub area_mm2: f64,
+    /// Pixel centers of the image inside the ellipse, covered or not.
+    pub inside_pixels: usize,
+    /// Inside pixel centers whose coverage bit is valid (non-finite stored
+    /// samples still belong to covered data, not to the mask).
+    pub covered_pixels: usize,
 }
 
 impl EllipseStats {
@@ -387,7 +394,19 @@ impl EllipseStats {
         max: None,
         sd: None,
         area_mm2: 0.0,
+        inside_pixels: 0,
+        covered_pixels: 0,
     };
+
+    /// Some, but not all, pixel centers inside the ellipse have data.
+    pub fn is_partial_coverage(&self) -> bool {
+        self.covered_pixels > 0 && self.covered_pixels < self.inside_pixels
+    }
+
+    /// No covered pixel center lies inside the ellipse (no density).
+    pub fn has_no_coverage(&self) -> bool {
+        self.covered_pixels == 0
+    }
 
     fn empty_with_area(ellipse: &EllipseMeasurement) -> Self {
         Self {
@@ -398,7 +417,8 @@ impl EllipseStats {
 }
 
 /// Iterate only the bounding rectangle and test pixel centers in physical
-/// millimetre coordinates. Uses cached HU from `Image`; W/C is never read.
+/// millimetre coordinates. Uses cached covered HU from `Image::hu_at`; W/C is
+/// never read and uncovered slots are never interpreted as HU.
 pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStats {
     if !ellipse.is_valid() {
         return EllipseStats::EMPTY;
@@ -429,7 +449,8 @@ pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStat
     if min_x > max_x || min_y > max_y {
         return empty;
     }
-    let hu = image.hu();
+    let mut inside_pixels = 0usize;
+    let mut covered_pixels = 0usize;
     let mut count = 0usize;
     let mut mean = 0.0_f64;
     let mut m2 = 0.0_f64;
@@ -439,8 +460,9 @@ pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStat
         for x in min_x..=max_x {
             let point = [x as f64, y as f64];
             if ellipse.contains_pixel(point, spacing) {
-                let index = y * columns + x;
-                if let Some(&value) = hu.get(index) {
+                inside_pixels += 1;
+                if let Some(value) = image.hu_at(x, y) {
+                    covered_pixels += 1;
                     if value.is_finite() {
                         count += 1;
                         let delta = value - mean;
@@ -455,7 +477,12 @@ pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStat
         }
     }
     if count == 0 {
-        empty
+        EllipseStats {
+            area_mm2: ellipse.area_mm2(),
+            inside_pixels,
+            covered_pixels,
+            ..EllipseStats::EMPTY
+        }
     } else {
         let variance = (m2 / count as f64).max(0.0);
         EllipseStats {
@@ -465,6 +492,8 @@ pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStat
             max: Some(max),
             sd: Some(variance.sqrt()),
             area_mm2: ellipse.area_mm2(),
+            inside_pixels,
+            covered_pixels,
         }
     }
 }
@@ -1180,5 +1209,73 @@ mod tests {
         }
         assert!((resized.radii_mm[0] - 3.0).abs() < 1e-9);
         assert_eq!(resized.radii_mm[1], 2.0);
+    }
+
+    #[test]
+    fn n11i0_ellipse_stats_exclude_masked_samples_and_mark_coverage() {
+        let columns = 5usize;
+        let rows = 5usize;
+        let invalid =
+            |x: usize, y: usize| (x == 3 && y == 2) || (x == 2 && y == 3) || (x == 4 && y == 4);
+        let value = |x: usize, y: usize| match (x, y) {
+            (2, 2) | (2, 1) => 0.0,
+            (1, 2) | (1, 1) => -1000.0,
+            (3, 2) => 5000.0,
+            (2, 3) => f64::NAN,
+            (4, 4) => 0.0,
+            _ => 100.0,
+        };
+        let hu: Vec<f64> = (0..columns * rows)
+            .map(|index| value(index % columns, index / columns))
+            .collect();
+        let mask = crate::frame::CoverageMask::from_validity(columns * rows, |index| {
+            !invalid(index % columns, index / columns)
+        })
+        .expect("mask");
+        let image = Image::new(columns, rows, [1.0, 1.0], hu.clone())
+            .expect("image")
+            .with_coverage(mask)
+            .expect("mask");
+
+        // Fully covered ellipse: identical to the unmasked image.
+        let full = EllipseMeasurement::new([1.0, 1.0], [0.4, 0.4]).expect("ellipse");
+        let full_stats = ellipse_stats(&image, &full);
+        let unmasked = Image::new(columns, rows, [1.0, 1.0], hu).expect("unmasked");
+        assert_eq!(full_stats, ellipse_stats(&unmasked, &full));
+        assert_eq!(full_stats.count, 1);
+        assert_eq!(full_stats.mean, Some(-1000.0));
+        assert_eq!(full_stats.inside_pixels, 1);
+        assert_eq!(full_stats.covered_pixels, 1);
+        assert!(!full_stats.is_partial_coverage());
+        assert!(!full_stats.has_no_coverage());
+
+        // Partial ellipse: only the three covered pixel centers contribute.
+        let partial = EllipseMeasurement::new([2.0, 2.0], [1.0, 1.0]).expect("ellipse");
+        let stats = ellipse_stats(&image, &partial);
+        assert_eq!(stats.inside_pixels, 5);
+        assert_eq!(stats.covered_pixels, 3);
+        assert!(stats.is_partial_coverage());
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.min, Some(-1000.0));
+        assert_eq!(stats.max, Some(0.0));
+        let mean = -1000.0 / 3.0;
+        assert!((stats.mean.expect("mean") - mean).abs() < 1e-12);
+        let sd = (2_000_000.0_f64 / 9.0).sqrt();
+        assert!((stats.sd.expect("sd") - sd).abs() < 1e-12);
+        assert!((stats.area_mm2 - std::f64::consts::PI).abs() < 1e-12);
+
+        // Empty masked ellipse: no samples, no density, geometric area kept.
+        let empty = EllipseMeasurement::new([4.0, 4.0], [0.4, 0.4]).expect("ellipse");
+        let empty_stats = ellipse_stats(&image, &empty);
+        assert_eq!(empty_stats.inside_pixels, 1);
+        assert_eq!(empty_stats.covered_pixels, 0);
+        assert!(empty_stats.has_no_coverage());
+        assert!(!empty_stats.is_partial_coverage());
+        assert_eq!(empty_stats.count, 0);
+        assert_eq!(empty_stats.mean, None);
+        assert_eq!(empty_stats.min, None);
+        assert_eq!(empty_stats.max, None);
+        assert_eq!(empty_stats.sd, None);
+        assert!((empty_stats.area_mm2 - std::f64::consts::PI * 0.16).abs() < 1e-12);
     }
 }

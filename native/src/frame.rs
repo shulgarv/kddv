@@ -7,6 +7,8 @@ use crate::LinearWindow;
 pub const FRAME_SIDE: usize = 512;
 /// Number of pixels in the synthetic frame.
 pub const FRAME_PIXELS: usize = FRAME_SIDE * FRAME_SIDE;
+/// Bits in one packed coverage-mask word.
+const COVERAGE_WORD_BITS: usize = u64::BITS as usize;
 
 /// Number of editable window slots bound to the physical digit keys 1–4.
 pub const WINDOW_SLOT_COUNT: usize = 4;
@@ -277,8 +279,135 @@ fn column_hu(x: usize) -> f64 {
     f64::from(4 * x as i32 - 1024)
 }
 
+/// Bit-packed per-pixel coverage for an image with regions without data.
+/// Row-major; `true` means the matching HU slot is a valid sample. Fully covered
+/// images keep no mask at all. Absence of data is represented by this mask, not
+/// by NaN or a special HU value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageMask {
+    bits: Vec<u64>,
+    len: usize,
+    valid_count: usize,
+}
+
+impl CoverageMask {
+    /// Allocation size in bytes for `pixels` one-bit coverage flags.
+    pub fn bytes_for(pixels: usize) -> Option<usize> {
+        let words = pixels
+            .checked_add(COVERAGE_WORD_BITS - 1)?
+            .checked_div(COVERAGE_WORD_BITS)?;
+        words.checked_mul(std::mem::size_of::<u64>())
+    }
+
+    fn empty(len: usize) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        let words = len
+            .checked_add(COVERAGE_WORD_BITS - 1)?
+            .checked_div(COVERAGE_WORD_BITS)?;
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(words).ok()?;
+        bits.resize(words, 0);
+        Some(Self {
+            bits,
+            len,
+            valid_count: 0,
+        })
+    }
+
+    /// Build a mask from a per-pixel validity predicate. Rejects zero length.
+    pub fn from_validity(len: usize, mut is_valid: impl FnMut(usize) -> bool) -> Option<Self> {
+        let mut mask = Self::empty(len)?;
+        for index in 0..len {
+            if is_valid(index) {
+                mask.mark_valid(index);
+            }
+        }
+        Some(mask)
+    }
+
+    /// Build a mask from packed little-endian bits. Rejects zero length,
+    /// wrong word count and non-zero unused high bits in the last word.
+    pub fn from_words(len: usize, bits: Vec<u64>) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        let expected_words = len
+            .checked_add(COVERAGE_WORD_BITS - 1)?
+            .checked_div(COVERAGE_WORD_BITS)?;
+        if bits.len() != expected_words {
+            return None;
+        }
+        let used_in_last = len % COVERAGE_WORD_BITS;
+        if used_in_last != 0 {
+            let allowed = (1u64 << used_in_last) - 1;
+            if bits[expected_words - 1] & !allowed != 0 {
+                return None;
+            }
+        }
+        let valid_count = bits
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum::<usize>();
+        Some(Self {
+            bits,
+            len,
+            valid_count,
+        })
+    }
+
+    fn mark_valid(&mut self, index: usize) {
+        let Some(word) = self.bits.get_mut(index / COVERAGE_WORD_BITS) else {
+            return;
+        };
+        let bit = 1u64 << (index % COVERAGE_WORD_BITS);
+        if *word & bit == 0 {
+            *word |= bit;
+            self.valid_count += 1;
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn is_valid(&self, index: usize) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        self.bits
+            .get(index / COVERAGE_WORD_BITS)
+            .is_some_and(|word| word & (1u64 << (index % COVERAGE_WORD_BITS)) != 0)
+    }
+
+    pub fn valid_count(&self) -> usize {
+        self.valid_count
+    }
+
+    pub fn invalid_count(&self) -> usize {
+        self.len - self.valid_count
+    }
+
+    pub fn all_valid(&self) -> bool {
+        self.valid_count == self.len
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.bits
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>())
+    }
+}
+
 /// Decoded image in row-major order: one value per pixel, already in HU.
 /// Pixel spacing is `[row_spacing, column_spacing]` as in DICOM PixelSpacing.
+/// An optional coverage mask marks samples without data; the raw `hu` slot at an
+/// uncovered pixel is not a measurement and must not be read (`hu_at`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     columns: usize,
@@ -286,6 +415,7 @@ pub struct Image {
     pixel_spacing: [f64; 2],
     hu: Vec<f64>,
     instance_number: Option<i64>,
+    coverage: Option<CoverageMask>,
 }
 
 impl Image {
@@ -312,7 +442,92 @@ impl Image {
             pixel_spacing,
             hu,
             instance_number: None,
+            coverage: None,
         })
+    }
+
+    /// Attach a coverage mask after validating its length against the image.
+    /// An all-valid mask is dropped: fully covered images allocate no second
+    /// array. Use `Image::new` for regular 2D and orthogonal MPR frames.
+    pub fn with_coverage(mut self, mask: CoverageMask) -> Option<Self> {
+        if mask.len() != self.hu.len() {
+            return None;
+        }
+        if mask.all_valid() {
+            self.coverage = None;
+        } else {
+            self.coverage = Some(mask);
+        }
+        Some(self)
+    }
+
+    pub fn coverage(&self) -> Option<&CoverageMask> {
+        self.coverage.as_ref()
+    }
+
+    /// Row-major coverage of one stored pixel. Unmasked images are covered.
+    pub fn is_covered_index(&self, index: usize) -> bool {
+        if index >= self.hu.len() {
+            return false;
+        }
+        self.coverage
+            .as_ref()
+            .is_none_or(|mask| mask.is_valid(index))
+    }
+
+    pub fn is_pixel_covered(&self, column: usize, row: usize) -> bool {
+        if column >= self.columns || row >= self.rows {
+            return false;
+        }
+        let Some(index) = row
+            .checked_mul(self.columns)
+            .and_then(|value| value.checked_add(column))
+        else {
+            return false;
+        };
+        self.is_covered_index(index)
+    }
+
+    /// Whether the pixel displayed under a continuous pixel-centre point has
+    /// data. The point maps to the containing pixel (`[-0.5, columns-0.5)`);
+    /// out-of-image or non-finite points are uncovered.
+    pub fn is_point_covered(&self, point: [f64; 2]) -> bool {
+        if !point[0].is_finite() || !point[1].is_finite() {
+            return false;
+        }
+        let epsilon = 1e-9;
+        if point[0] < -0.5 - epsilon
+            || point[1] < -0.5 - epsilon
+            || point[0] > self.columns as f64 - 0.5 + epsilon
+            || point[1] > self.rows as f64 - 0.5 + epsilon
+        {
+            return false;
+        }
+        let column =
+            ((point[0] + 0.5).floor() as isize).clamp(0, self.columns as isize - 1) as usize;
+        let row = ((point[1] + 0.5).floor() as isize).clamp(0, self.rows as isize - 1) as usize;
+        self.is_pixel_covered(column, row)
+    }
+
+    /// HU of one covered pixel. Returns `None` outside the image or outside
+    /// coverage, so raw invalid slots never become numeric results.
+    pub fn hu_at(&self, column: usize, row: usize) -> Option<f64> {
+        if column >= self.columns || row >= self.rows {
+            return None;
+        }
+        let index = row.checked_mul(self.columns)?.checked_add(column)?;
+        if !self.is_covered_index(index) {
+            return None;
+        }
+        self.hu.get(index).copied()
+    }
+
+    /// Controlled CPU bytes: HU storage plus the optional coverage mask.
+    pub fn bytes_used(&self) -> usize {
+        self.hu
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(self.coverage.as_ref().map_or(0, |mask| mask.bytes_used()))
     }
 
     /// Attach optional DICOM InstanceNumber (0020,0013) parsed alongside the
@@ -359,10 +574,33 @@ impl Image {
     }
 
     /// Convert cached HU values to 8-bit gray through the given window.
-    /// This is the single rendering path for synthetic and decoded images.
+    /// Uncovered slots become `0` here and are never passed to the window; the
+    /// display uses `render_rgb`/the cached coverage to paint them as background.
     pub fn render(&self, window: LinearWindow) -> Vec<u8> {
         let mut pixels = Vec::with_capacity(self.hu.len());
-        pixels.extend(self.hu.iter().map(|&value| window.gray(value)));
+        for (index, &value) in self.hu.iter().enumerate() {
+            pixels.push(if self.is_covered_index(index) {
+                window.gray(value)
+            } else {
+                0
+            });
+        }
+        pixels
+    }
+
+    /// Render row-major RGB8. Covered pixels pass through the window; uncovered
+    /// pixels receive `background` verbatim for every W/C and never read the
+    /// raw HU slot.
+    pub fn render_rgb(&self, window: LinearWindow, background: [u8; 3]) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(self.hu.len().saturating_mul(3));
+        for (index, &value) in self.hu.iter().enumerate() {
+            if self.is_covered_index(index) {
+                let gray = window.gray(value);
+                pixels.extend_from_slice(&[gray, gray, gray]);
+            } else {
+                pixels.extend_from_slice(&background);
+            }
+        }
         pixels
     }
 }
@@ -823,5 +1061,127 @@ mod tests {
         assert_eq!(image.instance_number(), Some(205));
         assert_eq!(image.pixel_spacing(), [1.0, 1.0]);
         assert_eq!(image.hu(), &[0.0]);
+    }
+
+    #[test]
+    fn n11i0_coverage_mask_validation_bytes_and_hu_at() {
+        let mask =
+            CoverageMask::from_validity(5, |index| matches!(index, 0 | 2 | 4)).expect("mask");
+        assert_eq!(mask.len(), 5);
+        assert_eq!(mask.valid_count(), 3);
+        assert_eq!(mask.invalid_count(), 2);
+        assert!(!mask.all_valid());
+        assert!(mask.is_valid(0) && !mask.is_valid(1) && mask.is_valid(4));
+        assert!(!mask.is_valid(5));
+        assert_eq!(CoverageMask::bytes_for(5), Some(8));
+        assert_eq!(CoverageMask::bytes_for(0), Some(0));
+        assert_eq!(CoverageMask::bytes_for(usize::MAX), None);
+        assert!(CoverageMask::from_validity(0, |_| true).is_none());
+        assert_eq!(
+            CoverageMask::from_words(5, vec![0b10101]),
+            Some(mask.clone())
+        );
+        assert!(CoverageMask::from_words(5, vec![0b101010]).is_none());
+        assert!(CoverageMask::from_words(5, vec![0b10101, 0]).is_none());
+        assert!(CoverageMask::from_words(5, Vec::new()).is_none());
+        assert!(CoverageMask::from_words(64, vec![0; 2]).is_none());
+        assert!(CoverageMask::from_words(64, vec![u64::MAX]).is_some());
+
+        let image =
+            Image::new(2, 2, [1.0, 1.0], vec![0.0, -1000.0, f64::NAN, 40.0]).expect("image");
+        assert!(image.coverage().is_none());
+        assert!(image.is_point_covered([0.0, 0.0]));
+        assert_eq!(image.hu_at(1, 0), Some(-1000.0));
+        assert_eq!(image.hu_at(2, 0), None);
+        assert_eq!(image.hu_at(0, 2), None);
+        let wrong = CoverageMask::from_validity(3, |index| index == 0).expect("wrong mask");
+        assert!(image.clone().with_coverage(wrong).is_none());
+
+        let partial = CoverageMask::from_validity(4, |index| index != 1).expect("partial");
+        let masked = image.with_coverage(partial.clone()).expect("valid mask");
+        assert_eq!(masked.coverage(), Some(&partial));
+        assert_eq!(masked.hu_at(0, 0), Some(0.0));
+        assert_eq!(masked.hu_at(1, 0), None);
+        assert_eq!(masked.hu_at(0, 1), None);
+        assert_eq!(masked.hu_at(1, 1), Some(40.0));
+        assert!(!masked.is_point_covered([1.0, 0.0]));
+        assert!(masked.is_point_covered([0.0, 0.0]));
+        assert!(masked.is_pixel_covered(0, 0));
+        assert!(!masked.is_pixel_covered(2, 0));
+        assert!(
+            masked.bytes_used()
+                >= masked.hu().len() * std::mem::size_of::<f64>()
+                    + CoverageMask::bytes_for(4).expect("mask bytes")
+        );
+
+        let all_valid = CoverageMask::from_validity(4, |_| true).expect("all valid");
+        let covered = Image::new(2, 2, [1.0, 1.0], vec![0.0; 4])
+            .expect("image")
+            .with_coverage(all_valid)
+            .expect("mask");
+        assert!(covered.coverage().is_none());
+    }
+
+    #[test]
+    fn n11i0_masked_render_uses_background_at_boundary_for_any_wc() {
+        let rows = 4;
+        let columns = 5;
+        let valid = [
+            true, true, false, false, true, true, false, false, true, true, false, true, true,
+            false, false, true, false, true, true, false,
+        ];
+        let mut hu = Vec::with_capacity(valid.len());
+        for (index, &covered) in valid.iter().enumerate() {
+            hu.push(if covered {
+                if index % 2 == 0 {
+                    0.0
+                } else {
+                    -1000.0
+                }
+            } else if index % 3 == 0 {
+                f64::NAN
+            } else if index % 3 == 1 {
+                0.0
+            } else {
+                -1000.0
+            });
+        }
+        let mask = CoverageMask::from_validity(valid.len(), |index| valid[index]).expect("mask");
+        let image = Image::new(columns, rows, [1.0, 1.0], hu)
+            .expect("image")
+            .with_coverage(mask)
+            .expect("mask");
+        let background = [20, 20, 22];
+        let windows = [
+            LinearWindow::new(400.0, 40.0).expect("window 1"),
+            LinearWindow::new(1200.0, -500.0).expect("window 2"),
+        ];
+        for window in windows {
+            let rgb = image.render_rgb(window, background);
+            let gray = image.render(window);
+            for (index, &covered) in valid.iter().enumerate() {
+                let rgb_pixel = [rgb[index * 3], rgb[index * 3 + 1], rgb[index * 3 + 2]];
+                if covered {
+                    let value = if index % 2 == 0 { 0.0 } else { -1000.0 };
+                    let expected = window.gray(value);
+                    assert_eq!(gray[index], expected);
+                    assert_eq!(rgb_pixel, [expected, expected, expected]);
+                } else {
+                    assert_eq!(gray[index], 0);
+                    assert_eq!(rgb_pixel, background);
+                }
+            }
+            assert_ne!(&rgb[0..3], &background[..]);
+            assert_ne!(&rgb[3..6], &background[..]);
+        }
+        let first = image.render_rgb(windows[0], background);
+        let second = image.render_rgb(windows[1], background);
+        assert_ne!(first, second);
+        for (index, &covered) in valid.iter().enumerate() {
+            if !covered {
+                assert_eq!(&first[index * 3..index * 3 + 3], &background[..]);
+                assert_eq!(&second[index * 3..index * 3 + 3], &background[..]);
+            }
+        }
     }
 }

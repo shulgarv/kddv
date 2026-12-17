@@ -2877,7 +2877,19 @@ impl KddvApp {
 
 fn gray_image(frame: &FrameState) -> egui::ColorImage {
     let image = frame.image();
-    egui::ColorImage::from_gray([image.columns(), image.rows()], frame.pixels())
+    let size = [image.columns(), image.rows()];
+    if image.coverage().is_none() {
+        return egui::ColorImage::from_gray(size, frame.pixels());
+    }
+    let mut pixels = Vec::with_capacity(frame.pixels().len());
+    for (index, &gray) in frame.pixels().iter().enumerate() {
+        if image.is_covered_index(index) {
+            pixels.push(egui::Color32::from_gray(gray));
+        } else {
+            pixels.push(BACKGROUND);
+        }
+    }
+    egui::ColorImage::new(size, pixels)
 }
 
 struct ImageDraw {

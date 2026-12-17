@@ -3065,3 +3065,109 @@ fn n11f_budget_failure_message_and_f5_release_panel_volume() {
         "F5 must drop panel and cache Arcs"
     );
 }
+
+#[test]
+fn n11i0_masked_mpr_pane_texture_uses_background_and_window_cache() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([12, 8, 6], [0.6, 0.8, 1.25]);
+    let mut app = n11a_app(&ctx, "kddv-test-n11i0-mask", &synthetic, 2, true);
+    let sagittal = MprProjection::Sagittal;
+    let ids = mpr_texture_ids(&app);
+    let (projection, index, geometry, texture, columns, rows, spacing) = {
+        let mpr = app.mpr.as_ref().expect("mpr");
+        let pane = mpr.panes[sagittal.index()].as_ref().expect("pane");
+        let image = pane.frame.image();
+        (
+            pane.projection,
+            pane.index,
+            pane.geometry,
+            pane.texture.clone(),
+            image.columns(),
+            image.rows(),
+            image.pixel_spacing(),
+        )
+    };
+    let invalid = |column: usize, row: usize| (column + row) % 3 == 0;
+    let mut hu = Vec::with_capacity(columns * rows);
+    let mut valid = Vec::with_capacity(columns * rows);
+    for row in 0..rows {
+        for column in 0..columns {
+            if invalid(column, row) {
+                hu.push(f64::NAN);
+                valid.push(false);
+            } else {
+                hu.push(if (column + row) % 2 == 0 {
+                    0.0
+                } else {
+                    -1000.0
+                });
+                valid.push(true);
+            }
+        }
+    }
+    let mask = kddv_native::frame::CoverageMask::from_validity(columns * rows, |idx| valid[idx])
+        .expect("mask");
+    let image = kddv_native::frame::Image::new(columns, rows, spacing, hu)
+        .expect("image")
+        .with_coverage(mask)
+        .expect("mask");
+    let slot = WindowSlot::One;
+    let values = WindowValues::new(400, 40).expect("window");
+    app.mpr.as_mut().unwrap().panes[sagittal.index()] = Some(MprPane::from_image(
+        projection, index, geometry, image, slot, values, texture,
+    ));
+    n11a_reset_counts(&mut app);
+    let updates = capture_mpr_texture_updates(&ctx, &mut app, &ids);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].0, ids[sagittal.index()]);
+    assert_eq!(mpr_texture_ids(&app), ids);
+    let pane_image = {
+        let pane = app.mpr.as_ref().unwrap().panes[sagittal.index()]
+            .as_ref()
+            .unwrap();
+        assert!(!pane.texture_dirty);
+        assert!(pane.frame.image().coverage().is_some());
+        gray_image(&pane.frame)
+    };
+    assert!(updates[0].1.image == egui::ImageData::from(pane_image.clone()));
+    let background = [BACKGROUND.r(), BACKGROUND.g(), BACKGROUND.b()];
+    let check_background = |image: &egui::ColorImage| {
+        let pixels = image.pixels();
+        assert_eq!(pixels.len(), columns * rows);
+        for row in 0..rows {
+            for column in 0..columns {
+                let pixel = pixels[row * columns + column];
+                if invalid(column, row) {
+                    assert_eq!(
+                        [pixel.r(), pixel.g(), pixel.b()],
+                        background,
+                        "uncovered pixel {column}/{row}"
+                    );
+                } else {
+                    assert_eq!(pixel.r(), pixel.g());
+                    assert_eq!(pixel.g(), pixel.b());
+                }
+            }
+        }
+    };
+    check_background(&pane_image);
+
+    let next_values = WindowValues::new(1200, -500).expect("window 2");
+    assert!(app.apply_window_to_views(slot, next_values));
+    let updates2 = capture_mpr_texture_updates(&ctx, &mut app, &ids);
+    let sagittal_update = updates2
+        .iter()
+        .find(|(id, _)| *id == ids[sagittal.index()])
+        .expect("sagittal texture update");
+    let pane_image2 = {
+        let pane = app.mpr.as_ref().unwrap().panes[sagittal.index()]
+            .as_ref()
+            .unwrap();
+        assert!(!pane.texture_dirty);
+        gray_image(&pane.frame)
+    };
+    assert!(sagittal_update.1.image == egui::ImageData::from(pane_image2.clone()));
+    assert_ne!(pane_image, pane_image2);
+    check_background(&pane_image2);
+    assert_eq!(mpr_texture_ids(&app), ids);
+}

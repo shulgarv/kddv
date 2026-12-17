@@ -9,6 +9,7 @@
 //! classification and per-frame position mapping live in `slice_geometry`.
 
 use crate::cancel::CancelFlag;
+use crate::frame::{CoverageMask, Image};
 use crate::hu_store::{HuFormat, HuStore, HuStoreBuilder};
 use crate::series::{normal_from_orientation, Series};
 use crate::slice_geometry::{SlicePlane, SliceStack, SliceStackClass, MAX_SLICE_GAP_MM};
@@ -1065,6 +1066,26 @@ impl SampledPlane {
             .capacity()
             .saturating_mul(std::mem::size_of::<f64>())
             .saturating_add(self.mask.bytes_used())
+    }
+
+    /// Convert a sampled plane into a display/measurement `Image`.
+    /// Coverage travels with the image and uncovered slots are never read.
+    /// An all-valid mask is dropped by `Image::with_coverage`; mismatched
+    /// dimensions, spacing or mask values are rejected.
+    pub fn into_image(self) -> Option<Image> {
+        let Self { spec, values, mask } = self;
+        let pixels = spec.columns.checked_mul(spec.rows)?;
+        if mask.len != pixels {
+            return None;
+        }
+        let image = Image::new(
+            spec.columns,
+            spec.rows,
+            [spec.row_step_mm, spec.column_step_mm],
+            values,
+        )?;
+        let coverage = CoverageMask::from_words(mask.len, mask.bits)?;
+        image.with_coverage(coverage)
     }
 }
 
@@ -3234,5 +3255,112 @@ mod tests {
             StackSampler::new(&stack, &wrong_store).err(),
             Some(SampleError::Geometry)
         );
+    }
+
+    #[test]
+    fn n11i0_sampled_plane_into_image_preserves_mask_spacing_and_bytes() {
+        let coeff = [0.75_f64, -0.5, 0.125];
+        let base = 17.25_f64;
+        let frames = variable_shifted_frames([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let (stack, store) = stack_with_linear_store(frames, coeff, base);
+        let sampler = StackSampler::new(&stack, &store).expect("sampler");
+        let cancel = CancelFlag::new();
+        let spec = PlaneSampleSpec {
+            origin: [11.0, 20.0, 29.5],
+            column_dir: [0.0, 0.0, 1.0],
+            row_dir: [0.0, 1.0, 0.0],
+            column_step_mm: 0.5,
+            row_step_mm: 0.35,
+            columns: 12,
+            rows: 6,
+        };
+        let plane = sampler.sample_plane(&spec, &cancel).expect("partial plane");
+        assert!(plane.mask.valid_count() > 0);
+        assert!(plane.mask.invalid_count() > 0);
+        let expected: Vec<Option<u64>> = (0..plane.len())
+            .map(|index| {
+                plane
+                    .hu_at(index % spec.columns, index / spec.columns)
+                    .map(f64::to_bits)
+            })
+            .collect();
+        let bytes = plane.bytes_used();
+        let image = plane.into_image().expect("image");
+        assert_eq!(image.columns(), spec.columns);
+        assert_eq!(image.rows(), spec.rows);
+        assert_eq!(
+            image.pixel_spacing(),
+            [spec.row_step_mm, spec.column_step_mm]
+        );
+        assert!(image.coverage().is_some());
+        assert_eq!(image.bytes_used(), bytes);
+        for row in 0..spec.rows {
+            for column in 0..spec.columns {
+                let index = row * spec.columns + column;
+                assert_eq!(
+                    image.hu_at(column, row).map(f64::to_bits),
+                    expected[index],
+                    "HU mismatch at {column}/{row}"
+                );
+            }
+        }
+
+        // A fully covered sampled plane drops the mask entirely.
+        let full_spec = PlaneSampleSpec {
+            origin: stack.frames[0].position,
+            column_dir: stack.frames[0].column_dir,
+            row_dir: stack.frames[0].row_dir,
+            column_step_mm: stack.frames[0].column_spacing_mm(),
+            row_step_mm: stack.frames[0].row_spacing_mm(),
+            columns: stack.frames[0].columns,
+            rows: stack.frames[0].rows,
+        };
+        let full = sampler
+            .sample_plane(&full_spec, &cancel)
+            .expect("full plane");
+        assert!(full.mask.all_valid());
+        let full_image = full.into_image().expect("full image");
+        assert!(full_image.coverage().is_none());
+        for row in 0..full_spec.rows {
+            for column in 0..full_spec.columns {
+                let patient = plane_point(&full_spec, column, row);
+                let expected = affine_hu(patient, coeff, base);
+                let actual = full_image.hu_at(column, row).expect("covered HU");
+                assert!((actual - expected).abs() <= 1e-8);
+            }
+        }
+
+        // Invalid mask/value lengths and spacing are rejected by conversion.
+        let bad_spec = PlaneSampleSpec {
+            origin: [0.0; 3],
+            column_dir: [1.0, 0.0, 0.0],
+            row_dir: [0.0, 1.0, 0.0],
+            column_step_mm: 1.0,
+            row_step_mm: 1.0,
+            columns: 2,
+            rows: 2,
+        };
+        let bad_mask = PlaneMask::empty(3).expect("mask");
+        let bad_plane = SampledPlane {
+            spec: bad_spec,
+            values: vec![0.0; 4],
+            mask: bad_mask,
+        };
+        assert!(bad_plane.into_image().is_none());
+        let wrong_values = SampledPlane {
+            spec: bad_spec,
+            values: vec![0.0; 3],
+            mask: PlaneMask::empty(4).expect("mask"),
+        };
+        assert!(wrong_values.into_image().is_none());
+        let zero_spacing = SampledPlane {
+            spec: PlaneSampleSpec {
+                row_step_mm: 0.0,
+                ..bad_spec
+            },
+            values: vec![0.0; 4],
+            mask: PlaneMask::empty(4).expect("mask"),
+        };
+        assert!(zero_spacing.into_image().is_none());
     }
 }

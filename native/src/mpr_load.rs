@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, LoadError};
-use crate::frame::Image;
+use crate::frame::{CoverageMask, Image};
 use crate::hu_store::{
     classify_frame, metadata_bytes as hu_metadata_bytes, HuFormat, HuStoreBuilder, HuStoreError,
 };
@@ -121,11 +121,13 @@ pub struct VolumePlan {
     pub min_volume_bytes: usize,
     /// Per-slice metadata reserved up front for the whole volume.
     pub metadata_bytes: usize,
-    /// Sum of all three visible plane HU buffers (`f64`, triptych worst case).
+    /// Sum of all three visible plane HU buffers (`f64`) plus one-bit
+    /// coverage masks (triptych worst case).
     pub plane_bytes: usize,
-    /// One extra replacement plane while a panel is synchronized.
+    /// One extra replacement plane while a panel is synchronized, including
+    /// its coverage mask.
     pub replacement_bytes: usize,
-    /// `plane_bytes + replacement_bytes` (masks will add to this stage).
+    /// `plane_bytes + replacement_bytes`.
     pub plane_peak_bytes: usize,
     /// Temporary source/decoded frame workspace for one frame.
     pub temporary_bytes: usize,
@@ -187,17 +189,13 @@ pub fn plan_volume(
         plane_sizes(&plane); // checked 2D sizes stay valid
         plane_pixels[slot] = pixels;
     }
-    let plane_pixels_sum = plane_pixels
-        .iter()
-        .try_fold(0usize, |sum, &pixels| sum.checked_add(pixels))
-        .ok_or(MprLoadError::Overflow)?;
     let max_plane_pixels = plane_pixels.iter().copied().max().unwrap_or(0);
-    let plane_bytes = plane_pixels_sum
-        .checked_mul(std::mem::size_of::<f64>())
-        .ok_or(MprLoadError::Overflow)?;
-    let replacement_bytes = max_plane_pixels
-        .checked_mul(std::mem::size_of::<f64>())
-        .ok_or(MprLoadError::Overflow)?;
+    let plane_bytes = plane_pixels.iter().try_fold(0usize, |sum, &pixels| {
+        plane_storage_bytes(pixels)
+            .and_then(|bytes| sum.checked_add(bytes))
+            .ok_or(MprLoadError::Overflow)
+    })?;
+    let replacement_bytes = plane_storage_bytes(max_plane_pixels).ok_or(MprLoadError::Overflow)?;
     let plane_peak_bytes = plane_bytes
         .checked_add(replacement_bytes)
         .ok_or(MprLoadError::Overflow)?;
@@ -228,6 +226,14 @@ pub fn plan_volume(
 
 fn plane_sizes(plane: &crate::mpr::PlaneGeometry) -> (usize, usize) {
     (plane.columns, plane.rows)
+}
+
+/// One visible plane's controlled storage: `f64` HU slots plus its one-bit
+/// coverage mask, matching `frame::Image::bytes_used` worst case.
+fn plane_storage_bytes(pixels: usize) -> Option<usize> {
+    let hu_bytes = pixels.checked_mul(std::mem::size_of::<f64>())?;
+    let mask_bytes = CoverageMask::bytes_for(pixels)?;
+    hu_bytes.checked_add(mask_bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -964,8 +970,15 @@ mod tests {
         assert_eq!(plan.plane_pixels, [262_144, 174_592, 174_592]);
         let plane_sum: usize = plan.plane_pixels.iter().sum();
         let max_plane = *plan.plane_pixels.iter().max().unwrap();
-        assert_eq!(plan.plane_bytes, plane_sum * 8);
-        assert_eq!(plan.replacement_bytes, max_plane * 8);
+        let mask_sum: usize = plan
+            .plane_pixels
+            .iter()
+            .map(|&pixels| CoverageMask::bytes_for(pixels).unwrap())
+            .sum();
+        let max_mask = CoverageMask::bytes_for(max_plane).unwrap();
+        assert!(max_mask > 0);
+        assert_eq!(plan.plane_bytes, plane_sum * 8 + mask_sum);
+        assert_eq!(plan.replacement_bytes, max_plane * 8 + max_mask);
         assert_eq!(
             plan.plane_peak_bytes,
             plan.plane_bytes + plan.replacement_bytes

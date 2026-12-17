@@ -858,6 +858,8 @@ fn n09b1_ellipse_label_formats_single_and_multiple_metrics() {
         max: Some(7.0),
         sd: Some(2.0),
         area_mm2: 6.0 * std::f64::consts::PI,
+        inside_pixels: 5,
+        covered_pixels: 5,
     };
     assert_eq!(
         ellipse_label(Some(stats), DensityMetrics::default()),
@@ -896,6 +898,8 @@ fn n09b1_ellipse_label_formats_single_and_multiple_metrics() {
         max: None,
         sd: None,
         area_mm2: 6.0 * std::f64::consts::PI,
+        inside_pixels: 0,
+        covered_pixels: 0,
     };
     assert_eq!(ellipse_label(Some(empty), DensityMetrics::default()), "—");
     assert_eq!(
@@ -918,6 +922,8 @@ fn n09b1_ellipse_label_formats_single_and_multiple_metrics() {
         max: Some(-12.5),
         sd: Some(0.0),
         area_mm2: 0.0,
+        inside_pixels: 1,
+        covered_pixels: 1,
     };
     assert_eq!(
         ellipse_label(Some(negative), DensityMetrics::default()),
@@ -1802,6 +1808,8 @@ fn n10r2_ellipse_label_parts_one_and_five_metrics() {
         max: Some(7.0),
         sd: Some(2.0),
         area_mm2: 6.0 * std::f64::consts::PI,
+        inside_pixels: 5,
+        covered_pixels: 5,
     };
     let one = ellipse_label_parts(Some(stats), DensityMetrics::default());
     assert_eq!(one, vec!["4.0 HU".to_string()]);
@@ -2422,4 +2430,218 @@ fn n11d_space_keeps_shift_d_priority_in_waiting_and_started_ruler() {
     assert_eq!(draft_after.line, draft_before.line);
     assert_eq!(app.camera, moved);
     assert!(app.measurements.is_empty());
+}
+
+fn masked_test_image(
+    columns: usize,
+    rows: usize,
+    spacing: [f64; 2],
+    invalid: impl Fn(usize, usize) -> bool,
+) -> kddv_native::frame::Image {
+    let mut hu = Vec::with_capacity(columns * rows);
+    let mut valid = Vec::with_capacity(columns * rows);
+    for row in 0..rows {
+        for column in 0..columns {
+            if invalid(column, row) {
+                hu.push(0.0);
+                valid.push(false);
+            } else {
+                hu.push(if (column + row) % 2 == 0 {
+                    0.0
+                } else {
+                    -1000.0
+                });
+                valid.push(true);
+            }
+        }
+    }
+    let mask =
+        kddv_native::frame::CoverageMask::from_validity(columns * rows, |index| valid[index])
+            .expect("mask");
+    kddv_native::frame::Image::new(columns, rows, spacing, hu)
+        .expect("image")
+        .with_coverage(mask)
+        .expect("valid mask")
+}
+
+fn replace_shown_test_image(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    image: kddv_native::frame::Image,
+) {
+    let frame = FrameState::from_image(image);
+    let texture = ctx.load_texture(
+        "masked-test-frame",
+        gray_image(&frame),
+        egui::TextureOptions::LINEAR,
+    );
+    let ViewState::Directory(directory) = &mut app.state else {
+        panic!("directory expected");
+    };
+    directory.shown = Some(LoadedView { frame, texture });
+}
+
+#[test]
+fn n11i0_ellipse_label_marks_partial_and_empty_masked_coverage() {
+    let partial = EllipseStats {
+        count: 3,
+        mean: Some(-333.3333333333333),
+        min: Some(-1000.0),
+        max: Some(0.0),
+        sd: Some(471.4045207910317),
+        area_mm2: std::f64::consts::PI,
+        inside_pixels: 5,
+        covered_pixels: 3,
+    };
+    let metrics = DensityMetrics {
+        mean: true,
+        min: true,
+        max: true,
+        sd: true,
+        area: true,
+    };
+    let parts = ellipse_label_parts(Some(partial), metrics);
+    assert!(parts
+        .iter()
+        .any(|part| part.contains("частичное покрытие 3/5")));
+    let label = ellipse_label(Some(partial), metrics);
+    assert!(label.contains("площадь 3.1 мм²"), "{label}");
+    assert_eq!(
+        ellipse_label_parts(Some(partial), DensityMetrics::default()),
+        vec![
+            "-333.3 HU".to_string(),
+            "частичное покрытие 3/5".to_string()
+        ]
+    );
+    let empty = EllipseStats {
+        count: 0,
+        mean: None,
+        min: None,
+        max: None,
+        sd: None,
+        area_mm2: std::f64::consts::PI * 0.16,
+        inside_pixels: 1,
+        covered_pixels: 0,
+    };
+    let default_label = ellipse_label(Some(empty), DensityMetrics::default());
+    assert_eq!(default_label, "— · нет покрытия");
+    assert!(!default_label.contains("HU"));
+    let area_label = ellipse_label(Some(empty), metrics);
+    assert!(area_label.contains("нет покрытия"), "{area_label}");
+    assert!(area_label.contains("площадь 0.5 мм²"), "{area_label}");
+    assert!(!area_label.contains("HU"), "{area_label}");
+}
+
+#[test]
+fn n11i0_empty_coverage_blocks_starting_measurements() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(32, 32, [1.0, 1.0]);
+    let empty = masked_test_image(32, 32, [1.0, 1.0], |_, _| true);
+    replace_shown_test_image(&mut app, &ctx, empty);
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(0), &ctx);
+    assert!(app.active_tool.is_none());
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(1), &ctx);
+    assert!(app.active_tool.is_none());
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(2), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("armed").draft,
+        ToolDraft::RulerPending
+    ));
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(3), &ctx);
+    assert!(matches!(
+        app.active_tool.expect("still armed").draft,
+        ToolDraft::RulerPending
+    ));
+    assert!(app.measurements.is_empty());
+    let geometry = app.view_geometry.expect("geometry");
+    let center = app
+        .visible_image_center_pixel([1.0, 1.0], geometry)
+        .expect("center");
+    assert!(!app.start_ruler_pointer(center));
+    assert!(matches!(
+        app.active_tool.expect("still armed").draft,
+        ToolDraft::RulerPending
+    ));
+
+    let partial_image = masked_test_image(32, 32, [1.0, 1.0], |column, row| {
+        (17..=19).contains(&column) && row == 15
+    });
+    replace_shown_test_image(&mut app, &ctx, partial_image);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(4),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(5), &ctx);
+    assert_eq!(app.active_tool.expect("ellipse").kind, ToolKind::Ellipse);
+    let ellipse = active_ellipse(&app);
+    let overlay = app.prepare_tool_overlay();
+    let stats = overlay.draft.expect("draft").ellipse_stats.expect("stats");
+    assert!(stats.covered_pixels > 0, "{stats:?}");
+    assert!(stats.is_partial_coverage(), "{stats:?}");
+    assert_eq!(stats.area_mm2.to_bits(), ellipse.area_mm2().to_bits());
+    let label = ellipse_label(Some(stats), app.viewer_settings.density);
+    assert!(label.contains("частичное покрытие"), "{label}");
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(6),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    let key = app.current_frame_key().expect("frame key");
+    assert_eq!(app.measurements.get(key).len(), 1);
+}
+
+#[test]
+fn n11i0_ellipse_stats_cache_updates_when_frame_changes_to_masked() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[2], 32, 32, [1.0, 1.0]);
+    let key0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let key1 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 1,
+    };
+    let ellipse = EllipseMeasurement::new([10.0, 10.0], [2.0, 2.0]).expect("ellipse");
+    assert!(app.measurements.push(key0, Measurement::Ellipse(ellipse)));
+    assert!(app.measurements.push(key1, Measurement::Ellipse(ellipse)));
+    let stats0 = app.prepare_tool_overlay().fixed[0]
+        .ellipse_stats
+        .expect("stats0");
+    assert!(stats0.count > 0);
+    assert!(!stats0.is_partial_coverage());
+    assert_eq!(stats0.covered_pixels, stats0.inside_pixels);
+
+    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(1), &ctx);
+    let masked = masked_test_image(32, 32, [1.0, 1.0], |column, row| {
+        (9..=12).contains(&column) && (8..=11).contains(&row) && (column + row) % 2 == 0
+    });
+    complete_pending_directory_frame_with(&mut app, &ctx, ms(2), masked);
+    assert_eq!(app.current_frame_key(), Some(key1));
+    let stats1 = app.prepare_tool_overlay().fixed[0]
+        .ellipse_stats
+        .expect("stats1");
+    assert_ne!(stats1, stats0);
+    assert!(stats1.is_partial_coverage());
+    assert!(stats1.covered_pixels < stats1.inside_pixels);
+    assert!(stats1.count < stats0.count);
+
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(3), &ctx);
+    complete_pending_directory_frame(&mut app, &ctx, ms(4));
+    assert_eq!(app.current_frame_key(), Some(key0));
+    let stats0_again = app.prepare_tool_overlay().fixed[0]
+        .ellipse_stats
+        .expect("stats0 again");
+    assert_eq!(stats0_again, stats0);
 }

@@ -179,8 +179,22 @@ pub(super) fn ellipse_label_parts(
             None => "—".to_string(),
         }
     };
+    let coverage_note = if stats.is_partial_coverage() {
+        Some(format!(
+            "частичное покрытие {}/{}",
+            stats.covered_pixels, stats.inside_pixels
+        ))
+    } else if stats.has_no_coverage() && stats.inside_pixels > 0 {
+        Some("нет покрытия".to_string())
+    } else {
+        None
+    };
     if metrics.mean && !metrics.min && !metrics.max && !metrics.sd && !metrics.area {
-        return vec![hu_value(stats.mean)];
+        let mut parts = vec![hu_value(stats.mean)];
+        if let Some(note) = coverage_note {
+            parts.push(note);
+        }
+        return parts;
     }
     let mut parts = Vec::new();
     if metrics.mean {
@@ -197,6 +211,9 @@ pub(super) fn ellipse_label_parts(
     }
     if metrics.area {
         parts.push(format!("площадь {:.1} мм²", stats.area_mm2));
+    }
+    if let Some(note) = coverage_note {
+        parts.push(note);
     }
     if parts.is_empty() {
         vec!["—".to_string()]
@@ -695,6 +712,12 @@ impl KddvApp {
                 let Some(center) = self.visible_image_center_pixel(spacing, geometry) else {
                     return false;
                 };
+                if !self
+                    .current_image_ref()
+                    .is_some_and(|image| image.is_point_covered(center))
+                {
+                    return false;
+                }
                 let Some(ellipse) = EllipseMeasurement::centered(center, spacing, columns, rows)
                 else {
                     return false;
@@ -705,6 +728,12 @@ impl KddvApp {
                 let Some(center) = self.visible_image_center_pixel(spacing, geometry) else {
                     return false;
                 };
+                if !self
+                    .current_image_ref()
+                    .is_some_and(|image| image.is_point_covered(center))
+                {
+                    return false;
+                }
                 let Some(ruler) = CrossRulerMeasurement::centered(center, columns, rows) else {
                     return false;
                 };
@@ -828,6 +857,20 @@ impl KddvApp {
                 } else {
                     None
                 };
+                if matches!(
+                    self.active_tool.as_ref().map(|tool| tool.draft),
+                    Some(ToolDraft::RulerPending)
+                ) {
+                    let Some(center) = pending_center else {
+                        return false;
+                    };
+                    if !self
+                        .current_image_ref()
+                        .is_some_and(|image| image.is_point_covered(center))
+                    {
+                        return false;
+                    }
+                }
                 let Some(tool) = self.active_tool.as_mut() else {
                     return false;
                 };
@@ -1009,6 +1052,12 @@ impl KddvApp {
     /// the waiting state.
     pub(super) fn start_ruler_pointer(&mut self, pixel: [f64; 2]) -> bool {
         if !self.active_tool_on_shown_frame() {
+            return false;
+        }
+        if !self
+            .current_image_ref()
+            .is_some_and(|image| image.is_point_covered(pixel))
+        {
             return false;
         }
         let Some(tool) = self.active_tool.as_mut() else {

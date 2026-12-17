@@ -45,6 +45,31 @@ fn plane_display_size(geometry: &kddv_native::mpr::PlaneGeometry) -> (f64, f64) 
     )
 }
 
+impl MprPane {
+    /// Build one display pane from an image with optional coverage mask.
+    /// Reused for direct N10/N11b planes and sampled N11h/N11i planes; an
+    /// existing texture handle is kept when dimensions match and marked dirty
+    /// so masked background pixels are uploaded before display.
+    pub(super) fn from_image(
+        projection: MprProjection,
+        index: usize,
+        geometry: kddv_native::mpr::PlaneGeometry,
+        image: frame::Image,
+        slot: WindowSlot,
+        values: WindowValues,
+        previous_texture: Option<egui::TextureHandle>,
+    ) -> Self {
+        Self {
+            projection,
+            index,
+            geometry,
+            frame: FrameState::from_image_with_window(image, slot, values),
+            texture: previous_texture,
+            texture_dirty: true,
+        }
+    }
+}
+
 impl MprUi {
     pub(super) fn new(
         volume: std::sync::Arc<kddv_native::mpr::MprVolume>,
@@ -139,19 +164,20 @@ impl MprUi {
                     None
                 }
             });
-            let frame = FrameState::from_image_with_window(image, slot, values);
+            let frame = MprPane::from_image(
+                projection,
+                index,
+                geometry,
+                image,
+                slot,
+                values,
+                previous_texture,
+            );
             #[cfg(test)]
             {
                 self.plane_builds[projection.index()] += 1;
             }
-            self.panes[projection.index()] = Some(MprPane {
-                projection,
-                index,
-                geometry,
-                frame,
-                texture: previous_texture,
-                texture_dirty: true,
-            });
+            self.panes[projection.index()] = Some(frame);
         }
         Ok(())
     }
