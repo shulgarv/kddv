@@ -3,7 +3,7 @@ use kddv_native::mpr_load::MprSeriesKey;
 use kddv_native::mpr_orientation::{MprOrientation, ObliquePlane, PlaneGeometryKey};
 use kddv_native::mpr_view::MprLayout;
 
-static N12A_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static N12_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 #[ignore]
@@ -111,7 +111,7 @@ fn n11k_large_rotation_hold_timing() {
 #[test]
 #[ignore = "release N12a rotation stage probe for 512x512x341"]
 fn n12a_large_rotation_stage_probe_341() {
-    let _guard = N12A_PROBE_LOCK
+    let _guard = N12_PROBE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     run_n12a_probe(341);
@@ -120,10 +120,28 @@ fn n12a_large_rotation_stage_probe_341() {
 #[test]
 #[ignore = "release N12a rotation stage probe for 512x512x554"]
 fn n12a_large_rotation_stage_probe_554() {
-    let _guard = N12A_PROBE_LOCK
+    let _guard = N12_PROBE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     run_n12a_probe(554);
+}
+
+#[test]
+#[ignore = "release N12d long-series scroll probe for 512x512x341"]
+fn n12d_large_scroll_probe_341() {
+    let _guard = N12_PROBE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    run_n12d_scroll_probe(341);
+}
+
+#[test]
+#[ignore = "release N12d long-series scroll probe for 512x512x554"]
+fn n12d_large_scroll_probe_554() {
+    let _guard = N12_PROBE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    run_n12d_scroll_probe(554);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -766,5 +784,621 @@ fn run_n12a_probe(slices: usize) {
             "full_with_draw",
             &full_with_draw,
         );
+    }
+}
+
+fn n12d_route_steps() -> Vec<i32> {
+    let mut steps = Vec::with_capacity(crate::timing::RUNS);
+    steps.extend(std::iter::repeat(1).take(55));
+    steps.extend(std::iter::repeat(-1).take(25));
+    steps.extend(std::iter::repeat(1).take(25));
+    assert_eq!(steps.len(), crate::timing::RUNS);
+    steps
+}
+
+fn n12d_print_stage(
+    volume: &str,
+    mode: &str,
+    layout: &str,
+    plane: &str,
+    input: &str,
+    stage: &str,
+    times: &[u128],
+) {
+    println!(
+        "N12D_LARGE_STAGE volume={volume} mode={mode} layout={layout} plane={plane} input={input} stage={stage} gpu=not_measured {}",
+        crate::timing::summary(times)
+    );
+}
+
+struct N12d2dTimings {
+    input: Vec<u128>,
+    decode: Vec<u128>,
+    apply: Vec<u128>,
+    overlay: Vec<u128>,
+    draw: Vec<u128>,
+    no_render: Vec<u128>,
+    with_draw: Vec<u128>,
+}
+
+struct N12d2dOutcome {
+    final_slice: usize,
+    final_info: String,
+    final_pixels: Vec<u8>,
+    events: u64,
+    nav_events: u64,
+    updates: u64,
+    route_us: u128,
+    timings: N12d2dTimings,
+}
+
+fn run_n12d_2d_route(
+    ctx: &egui::Context,
+    synthetic: &Synthetic,
+    slices: usize,
+    input: &str,
+) -> N12d2dOutcome {
+    let shown_slice = slices / 2;
+    let name = format!("kddv-test-n12d-2d-{slices}-{input}");
+    let loader = MprLoader::spawn_with_reader(&name, || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(ctx, synthetic, false, shown_slice, loader);
+    let geometry = app.view_geometry.expect("2D geometry");
+    let threshold = slice_drag_threshold(f64::from(geometry.area.height()), slices);
+    assert!(
+        (threshold - 2.0).abs() < 1e-9,
+        "N12d 2D threshold {threshold}"
+    );
+    let start = geometry.area.center();
+    let steps = n12d_route_steps();
+    let mut input_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut decode_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut apply_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut overlay_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut draw_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut no_render_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut with_draw_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut events_total = 0u64;
+    let mut nav_total = 0u64;
+    let mut updates = 0u64;
+    let mut y = start.y;
+    let route_started = std::time::Instant::now();
+    if input == "drag" {
+        app.process_early_input(
+            &[
+                pointer_moved(start),
+                pointer_button(start, egui::PointerButton::Primary, true),
+            ],
+            ms(0),
+            ctx,
+        );
+        events_total += 2;
+    }
+    for (index, direction) in steps.iter().copied().enumerate() {
+        let now = ms(100 + index as u64 * 20);
+        let before = requested_position(&app).slice;
+        let events: Vec<egui::Event> = if input == "drag" {
+            let mut batch = Vec::with_capacity(4);
+            for _ in 0..4 {
+                y += direction as f32 * (threshold as f32 / 4.0);
+                batch.push(pointer_moved(egui::pos2(start.x, y)));
+            }
+            batch
+        } else {
+            let key = if direction > 0 {
+                egui::Key::K
+            } else {
+                egui::Key::J
+            };
+            vec![press(key, Some(key))]
+        };
+        let started = std::time::Instant::now();
+        app.process_early_input(&events, now, ctx);
+        let input_done = std::time::Instant::now();
+        let after = requested_position(&app).slice;
+        assert_eq!(
+            after as i64,
+            before as i64 + i64::from(direction),
+            "N12d 2D route step {index}"
+        );
+        let id = match &app.state {
+            ViewState::Directory(directory) => {
+                directory.session.outstanding_id().expect("N12d 2D request")
+            }
+            _ => panic!("N12d 2D directory expected"),
+        };
+        let decode_started = std::time::Instant::now();
+        let image = synthetic.image_with_instance(after, Some(after as i64 + 1));
+        let decode_done = std::time::Instant::now();
+        let response = DecodeResponse {
+            generation: app.generation,
+            id,
+            result: Ok(image),
+        };
+        let apply_started = std::time::Instant::now();
+        app.finish_decode(ctx, now, response);
+        let apply_done = std::time::Instant::now();
+        match &app.state {
+            ViewState::Directory(directory) => assert_eq!(
+                directory
+                    .session
+                    .shown()
+                    .expect("shown 2D frame")
+                    .position
+                    .slice,
+                after
+            ),
+            _ => panic!("N12d 2D directory expected"),
+        }
+        let overlay_started = std::time::Instant::now();
+        let overlay = app.prepare_tool_overlay();
+        let overlay_done = std::time::Instant::now();
+        let draw_started = std::time::Instant::now();
+        let screen = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(screen, |ui| {
+            let ViewState::Directory(directory) = &app.state else {
+                panic!("N12d 2D directory expected");
+            };
+            let view = directory.shown.as_ref().expect("N12d 2D shown");
+            let _ = draw_image(ui, view, &app.camera, false, &overlay);
+        });
+        output.textures_delta.clear();
+        let draw_done = std::time::Instant::now();
+        input_times.push(input_done.duration_since(started).as_micros());
+        decode_times.push(decode_done.duration_since(decode_started).as_micros());
+        apply_times.push(apply_done.duration_since(apply_started).as_micros());
+        overlay_times.push(overlay_done.duration_since(overlay_started).as_micros());
+        draw_times.push(draw_done.duration_since(draw_started).as_micros());
+        no_render_times.push(apply_done.duration_since(started).as_micros());
+        with_draw_times.push(draw_done.duration_since(started).as_micros());
+        updates += 1;
+        if input == "drag" {
+            events_total += events.len() as u64;
+            nav_total += events.len() as u64;
+        } else {
+            events_total += 1;
+            nav_total += 1;
+            let key = if direction > 0 {
+                egui::Key::K
+            } else {
+                egui::Key::J
+            };
+            app.process_early_input(&[release_key(key)], now + ms(1), ctx);
+            events_total += 1;
+            assert_eq!(requested_position(&app).slice, after);
+        }
+    }
+    if input == "drag" {
+        let release = pointer_button(egui::pos2(start.x, y), egui::PointerButton::Primary, false);
+        app.process_early_input(&[release], ms(100 + steps.len() as u64 * 20), ctx);
+        events_total += 1;
+        assert!(app.pointer_gesture.is_none());
+    }
+    let route_us = route_started.elapsed().as_micros();
+    let final_slice = requested_position(&app).slice;
+    match &app.state {
+        ViewState::Directory(directory) => assert_eq!(
+            directory
+                .session
+                .shown()
+                .expect("final shown")
+                .position
+                .slice,
+            final_slice
+        ),
+        _ => panic!("N12d 2D directory expected"),
+    }
+    let final_info = app.current_info_prefix().expect("final info");
+    let final_pixels = shown_pixels(&app);
+    N12d2dOutcome {
+        final_slice,
+        final_info,
+        final_pixels,
+        events: events_total,
+        nav_events: nav_total,
+        updates,
+        route_us,
+        timings: N12d2dTimings {
+            input: input_times,
+            decode: decode_times,
+            apply: apply_times,
+            overlay: overlay_times,
+            draw: draw_times,
+            no_render: no_render_times,
+            with_draw: with_draw_times,
+        },
+    }
+}
+
+fn n12d_print_2d(volume: &str, spacing: &str, input: &str, outcome: &N12d2dOutcome) {
+    println!(
+        "N12D_LARGE_META volume={volume} spacing={spacing} mode=2d layout=single plane=straight input={input} events={} nav_events={} updates={} final_slice={} route_us={} builds=not_applicable texture_loads=not_applicable",
+        outcome.events,
+        outcome.nav_events,
+        outcome.updates,
+        outcome.final_slice,
+        outcome.route_us,
+    );
+    for (stage, times) in [
+        ("input_sync", &outcome.timings.input),
+        ("decode_frame", &outcome.timings.decode),
+        ("apply_frame", &outcome.timings.apply),
+        ("overlay_egui", &outcome.timings.overlay),
+        ("draw_egui_cpu", &outcome.timings.draw),
+        ("full_no_render", &outcome.timings.no_render),
+        ("full_with_draw", &outcome.timings.with_draw),
+    ] {
+        n12d_print_stage(volume, "2d", "single", "straight", input, stage, times);
+    }
+}
+
+fn n12d_render_single(ctx: &egui::Context, app: &mut KddvApp) {
+    let overlay = app.prepare_tool_overlay();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 720.0),
+        )),
+        ..Default::default()
+    };
+    let mut drawn = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        let mpr = app.mpr.as_ref().expect("mpr");
+        drawn = Some(draw_mpr_pane(ui, mpr, &app.camera, false, &overlay));
+    });
+    output.textures_delta.clear();
+    let drawn = drawn.expect("N12d single pane drawn");
+    assert!(drawn.showed, "N12d single pane drew no image");
+    app.view_geometry = drawn.geometry;
+}
+
+fn n12d_install_mpr_config(
+    ctx: &egui::Context,
+    app: &mut KddvApp,
+    volume: &Arc<MprVolume>,
+    key: MprSeriesKey,
+    voxel: [usize; 3],
+    budget: usize,
+    layout: MprLayout,
+    oblique: bool,
+) {
+    n12a_install_mpr(ctx, app, volume, key, voxel, budget, layout, false);
+    if oblique {
+        let mpr = app.mpr.as_mut().expect("mpr");
+        assert!(mpr.view.rotate_active(30.0), "N12d oblique rotation");
+    }
+    app.process_early_input(&[press(egui::Key::Tab, Some(egui::Key::Tab))], ms(0), ctx);
+    app.ensure_mpr_textures(ctx);
+    assert_eq!(
+        app.mpr.as_ref().expect("mpr").view.active_projection(),
+        MprProjection::Coronal
+    );
+    if layout.is_triptych() {
+        let (geometries, active, showed) = render_triptych(ctx, app, egui::vec2(900.0, 720.0));
+        assert!(geometries.iter().all(Option::is_some));
+        assert!(showed, "N12d triptych drew no image");
+        app.view_geometry = Some(active.expect("N12d active panel geometry"));
+    } else {
+        n12d_render_single(ctx, app);
+    }
+    app.ensure_mpr_textures(ctx);
+    reset_mpr_counts(app);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct N12dMprFinal {
+    active: MprProjection,
+    point: [f64; 3],
+    voxel: [usize; 3],
+    orientation: Option<MprOrientation>,
+    cameras: [Camera; 3],
+    camera: Camera,
+    plane_keys: [Option<PlaneGeometryKey>; 3],
+    source_slice: Option<usize>,
+}
+
+struct N12dMprTimings {
+    input_flush: Vec<u128>,
+    texture: Vec<u128>,
+    overlay: Vec<u128>,
+    draw: Vec<u128>,
+    no_render: Vec<u128>,
+    with_draw: Vec<u128>,
+}
+
+struct N12dMprOutcome {
+    final_state: N12dMprFinal,
+    events: u64,
+    nav_events: u64,
+    updates: u64,
+    builds_total: [u64; 3],
+    loads_total: [u64; 3],
+    route_us: u128,
+    timings: N12dMprTimings,
+}
+
+fn run_n12d_mpr_route(
+    ctx: &egui::Context,
+    app: &mut KddvApp,
+    layout: MprLayout,
+    input: &str,
+) -> N12dMprOutcome {
+    let active = app.mpr.as_ref().expect("mpr").view.active_projection();
+    assert_eq!(active, MprProjection::Coronal);
+    let geometry = app.view_geometry.expect("MPR geometry");
+    let dimension = app.mpr.as_ref().expect("mpr").view.plane_dimension(active);
+    let threshold = slice_drag_threshold(f64::from(geometry.area.height()), dimension);
+    assert!(
+        (threshold - 2.0).abs() < 1e-9,
+        "N12d MPR threshold {threshold}"
+    );
+    let start = geometry.area.center();
+    let steps = n12d_route_steps();
+    let mut input_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut texture_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut overlay_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut draw_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut no_render_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut with_draw_times = Vec::with_capacity(crate::timing::RUNS);
+    let mut events_total = 0u64;
+    let mut nav_total = 0u64;
+    let mut updates = 0u64;
+    let mut builds_total = [0u64; 3];
+    let mut loads_total = [0u64; 3];
+    let mut y = start.y;
+    let route_started = std::time::Instant::now();
+    if input == "drag" {
+        app.process_early_input(
+            &[
+                pointer_moved(start),
+                pointer_button(start, egui::PointerButton::Primary, true),
+            ],
+            ms(0),
+            ctx,
+        );
+        events_total += 2;
+    }
+    for (index, direction) in steps.iter().copied().enumerate() {
+        let now = ms(1000 + index as u64 * 20);
+        let before_point = app.mpr.as_ref().expect("mpr").view.point_patient();
+        let events: Vec<egui::Event> = if input == "drag" {
+            let mut batch = Vec::with_capacity(4);
+            for _ in 0..4 {
+                y += direction as f32 * (threshold as f32 / 4.0);
+                batch.push(pointer_moved(egui::pos2(start.x, y)));
+            }
+            batch
+        } else {
+            let key = if direction > 0 {
+                egui::Key::K
+            } else {
+                egui::Key::J
+            };
+            vec![press(key, Some(key))]
+        };
+        reset_mpr_counts(app);
+        let started = std::time::Instant::now();
+        app.process_early_input(&events, now, ctx);
+        let input_done = std::time::Instant::now();
+        let after_point = app.mpr.as_ref().expect("mpr").view.point_patient();
+        assert_ne!(after_point, before_point, "N12d MPR route step {index}");
+        let mpr = app.mpr.as_ref().expect("mpr");
+        assert_eq!(
+            mpr.plane_builds,
+            [0, 0, 1],
+            "N12d MPR builds at step {index}"
+        );
+        let builds = mpr.plane_builds;
+        app.ensure_mpr_textures(ctx);
+        let texture_done = std::time::Instant::now();
+        let loads = app.mpr.as_ref().expect("mpr").texture_loads;
+        assert_eq!(loads, [0, 0, 1], "N12d MPR loads at step {index}");
+        let (overlay_us, draw_us) = n12a_overlay_and_draw(ctx, app, layout);
+        let draw_done = std::time::Instant::now();
+        input_times.push(input_done.duration_since(started).as_micros());
+        texture_times.push(texture_done.duration_since(input_done).as_micros());
+        overlay_times.push(overlay_us);
+        draw_times.push(draw_us);
+        no_render_times.push(texture_done.duration_since(started).as_micros());
+        with_draw_times.push(draw_done.duration_since(started).as_micros());
+        for axis in 0..3 {
+            builds_total[axis] += builds[axis];
+            loads_total[axis] += loads[axis];
+        }
+        updates += 1;
+        if input == "drag" {
+            events_total += events.len() as u64;
+            nav_total += events.len() as u64;
+        } else {
+            events_total += 1;
+            nav_total += 1;
+            let key = if direction > 0 {
+                egui::Key::K
+            } else {
+                egui::Key::J
+            };
+            reset_mpr_counts(app);
+            app.process_early_input(&[release_key(key)], now + ms(1), ctx);
+            events_total += 1;
+            let mpr = app.mpr.as_ref().expect("mpr");
+            assert_eq!(mpr.plane_builds, [0; 3], "N12d release builds");
+            assert_eq!(mpr.texture_loads, [0; 3], "N12d release loads");
+            assert_eq!(mpr.view.point_patient(), after_point);
+        }
+    }
+    if input == "drag" {
+        let release = pointer_button(egui::pos2(start.x, y), egui::PointerButton::Primary, false);
+        reset_mpr_counts(app);
+        app.process_early_input(&[release], ms(1000 + steps.len() as u64 * 20), ctx);
+        events_total += 1;
+        assert!(app.pointer_gesture.is_none());
+        let mpr = app.mpr.as_ref().expect("mpr");
+        assert_eq!(mpr.plane_builds, [0; 3], "N12d final release builds");
+    }
+    let route_us = route_started.elapsed().as_micros();
+    let mpr = app.mpr.as_ref().expect("mpr");
+    let final_state = N12dMprFinal {
+        active: mpr.view.active_projection(),
+        point: mpr.view.point_patient(),
+        voxel: mpr.view.nearest_voxel(),
+        orientation: mpr.view.orientation().cloned(),
+        cameras: mpr.cameras,
+        camera: app.camera,
+        plane_keys: MprProjection::ALL.map(|projection| {
+            Some(
+                mpr.view
+                    .oblique_plane(projection)
+                    .expect("N12d final oblique plane")
+                    .identity(),
+            )
+        }),
+        source_slice: match &app.state {
+            ViewState::Directory(directory) => {
+                directory.session.shown().map(|shown| shown.position.slice)
+            }
+            _ => None,
+        },
+    };
+    N12dMprOutcome {
+        final_state,
+        events: events_total,
+        nav_events: nav_total,
+        updates,
+        builds_total,
+        loads_total,
+        route_us,
+        timings: N12dMprTimings {
+            input_flush: input_times,
+            texture: texture_times,
+            overlay: overlay_times,
+            draw: draw_times,
+            no_render: no_render_times,
+            with_draw: with_draw_times,
+        },
+    }
+}
+
+fn n12d_print_mpr(
+    volume: &str,
+    spacing: &str,
+    layout: MprLayout,
+    oblique: bool,
+    input: &str,
+    outcome: &N12dMprOutcome,
+) {
+    let layout_label = if layout.is_triptych() {
+        "triptych"
+    } else {
+        "single"
+    };
+    let plane_label = if oblique { "oblique30" } else { "straight" };
+    println!(
+        "N12D_LARGE_META volume={volume} spacing={spacing} mode=mpr layout={layout_label} plane={plane_label} input={input} events={} nav_events={} updates={} builds_total={:?} texture_loads_total={:?} final_voxel={:?} final_point={:?} route_us={} active=Coronal",
+        outcome.events,
+        outcome.nav_events,
+        outcome.updates,
+        outcome.builds_total,
+        outcome.loads_total,
+        outcome.final_state.voxel,
+        outcome.final_state.point,
+        outcome.route_us,
+    );
+    for (stage, times) in [
+        ("input_flush", &outcome.timings.input_flush),
+        ("texture_egui", &outcome.timings.texture),
+        ("overlay_egui", &outcome.timings.overlay),
+        ("draw_egui_cpu", &outcome.timings.draw),
+        ("full_no_render", &outcome.timings.no_render),
+        ("full_with_draw", &outcome.timings.with_draw),
+    ] {
+        n12d_print_stage(
+            volume,
+            "mpr",
+            layout_label,
+            plane_label,
+            input,
+            stage,
+            times,
+        );
+    }
+}
+
+fn run_n12d_scroll_probe(slices: usize) {
+    let ctx = egui::Context::default();
+    let synthetic = match slices {
+        341 => Synthetic::large(),
+        554 => Synthetic::large_554(),
+        _ => Synthetic::large_with_slices(slices),
+    };
+    let volume_label = format!("512x512x{slices}");
+    let spacing_label = format!(
+        "{}/{}/{}",
+        synthetic.spacing[0], synthetic.spacing[1], synthetic.spacing[2]
+    );
+
+    {
+        let drag = run_n12d_2d_route(&ctx, &synthetic, slices, "drag");
+        let keys = run_n12d_2d_route(&ctx, &synthetic, slices, "keys");
+        assert_eq!(drag.final_slice, keys.final_slice, "N12d 2D final slice");
+        assert_eq!(drag.final_info, keys.final_info, "N12d 2D final info");
+        assert_eq!(drag.final_pixels, keys.final_pixels, "N12d 2D final pixels");
+        assert_eq!(drag.updates, keys.updates, "N12d 2D update count");
+        assert_eq!(drag.updates as usize, crate::timing::RUNS);
+        assert!(drag.nav_events > keys.nav_events);
+        n12d_print_2d(&volume_label, &spacing_label, "drag", &drag);
+        n12d_print_2d(&volume_label, &spacing_label, "keys", &keys);
+    }
+
+    let shown_slice = slices / 2;
+    let mut app = mpr_app(
+        &ctx,
+        &format!("kddv-test-n12d-large-{slices}"),
+        &synthetic,
+        shown_slice,
+        false,
+    );
+    let base_mpr = app.mpr.as_ref().expect("mpr");
+    let volume: Arc<MprVolume> = Arc::clone(&base_mpr.view.volume);
+    let key = base_mpr.view.key;
+    let budget = base_mpr.budget_bytes;
+    let voxel = base_mpr.view.nearest_voxel();
+    for layout in [MprLayout::Single, MprLayout::Triptych] {
+        for oblique in [false, true] {
+            let mut pair = Vec::new();
+            for input in ["drag", "keys"] {
+                n12d_install_mpr_config(
+                    &ctx, &mut app, &volume, key, voxel, budget, layout, oblique,
+                );
+                let outcome = run_n12d_mpr_route(&ctx, &mut app, layout, input);
+                assert_eq!(outcome.updates as usize, crate::timing::RUNS);
+                assert_eq!(
+                    outcome.builds_total,
+                    [0, 0, crate::timing::RUNS as u64],
+                    "N12d MPR builds total"
+                );
+                assert_eq!(
+                    outcome.loads_total,
+                    [0, 0, crate::timing::RUNS as u64],
+                    "N12d MPR loads total"
+                );
+                n12d_print_mpr(
+                    &volume_label,
+                    &spacing_label,
+                    layout,
+                    oblique,
+                    input,
+                    &outcome,
+                );
+                pair.push(outcome);
+            }
+            assert_eq!(pair[0].final_state, pair[1].final_state);
+            assert_eq!(pair[0].updates, pair[1].updates);
+            assert!(pair[0].nav_events > pair[1].nav_events);
+        }
     }
 }

@@ -465,3 +465,378 @@ fn n11a_tool_command_flushes_pending_drag_and_f5_cancels_deferred_target() {
     assert!(app.mpr_pending.is_none());
     assert!(matches!(app.state, ViewState::Picker));
 }
+
+fn n12d_scroll_deliver_2d(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    synthetic: &Synthetic,
+    now: Duration,
+) {
+    let (id, slice) = match &app.state {
+        ViewState::Directory(directory) => {
+            let id = directory
+                .session
+                .outstanding_id()
+                .expect("N12d 2D decode request");
+            (id, directory.session.requested_position().slice)
+        }
+        _ => panic!("N12d 2D directory expected"),
+    };
+    let image = synthetic.image_with_instance(slice, Some(slice as i64 + 1));
+    app.finish_decode(
+        ctx,
+        now,
+        DecodeResponse {
+            generation: app.generation,
+            id,
+            result: Ok(image),
+        },
+    );
+    match &app.state {
+        ViewState::Directory(directory) => assert_eq!(
+            directory
+                .session
+                .shown()
+                .expect("shown frame")
+                .position
+                .slice,
+            slice
+        ),
+        _ => panic!("N12d 2D directory expected"),
+    }
+}
+
+#[test]
+fn n12d_2d_drag_and_keys_scroll_same_route_and_final_frame() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([24, 16, 30]);
+    let slices = 30;
+    let route = [1, 1, 1, 1, 1, -1, -1, 1, 1, 1];
+    let net: i32 = route.iter().sum();
+    let run = |input: &str| -> (usize, usize, String, Vec<u8>, u64, u64, u64) {
+        let name = format!("kddv-test-n12d-2d-{input}");
+        let loader = MprLoader::spawn_with_reader(&name, || {}, synthetic.reader()).unwrap();
+        let mut app = app_with_mpr_loader(&ctx, &synthetic, false, slices / 2, loader);
+        let geometry = app.view_geometry.expect("2D geometry");
+        let threshold = slice_drag_threshold(f64::from(geometry.area.height()), slices);
+        assert!((threshold - 20.0).abs() < 1e-9, "threshold {threshold}");
+        let start = geometry.area.center();
+        let mut y = start.y;
+        let mut events_total = 0u64;
+        let mut nav_total = 0u64;
+        let mut updates = 0u64;
+        if input == "drag" {
+            app.process_early_input(
+                &[
+                    pointer_moved(start),
+                    pointer_button(start, egui::PointerButton::Primary, true),
+                ],
+                ms(0),
+                &ctx,
+            );
+            events_total += 2;
+        }
+        for (index, direction) in route.iter().copied().enumerate() {
+            let now = ms(100 + index as u64 * 20);
+            let before = requested_position(&app).slice;
+            let events: Vec<egui::Event> = if input == "drag" {
+                let mut batch = Vec::with_capacity(4);
+                for _ in 0..4 {
+                    y += direction as f32 * (threshold as f32 / 4.0);
+                    batch.push(pointer_moved(egui::pos2(start.x, y)));
+                }
+                batch
+            } else {
+                let key = if direction > 0 {
+                    egui::Key::K
+                } else {
+                    egui::Key::J
+                };
+                vec![press(key, Some(key))]
+            };
+            app.process_early_input(&events, now, &ctx);
+            let after = requested_position(&app).slice;
+            assert_eq!(
+                after as i64,
+                before as i64 + i64::from(direction),
+                "2D route step {index}"
+            );
+            n12d_scroll_deliver_2d(&mut app, &ctx, &synthetic, now);
+            updates += 1;
+            if input == "drag" {
+                events_total += events.len() as u64;
+                nav_total += events.len() as u64;
+            } else {
+                events_total += 1;
+                nav_total += 1;
+                let key = if direction > 0 {
+                    egui::Key::K
+                } else {
+                    egui::Key::J
+                };
+                app.process_early_input(&[release_key(key)], now + ms(1), &ctx);
+                events_total += 1;
+                assert_eq!(requested_position(&app).slice, after);
+            }
+        }
+        if input == "drag" {
+            let release =
+                pointer_button(egui::pos2(start.x, y), egui::PointerButton::Primary, false);
+            app.process_early_input(&[release], ms(400), &ctx);
+            events_total += 1;
+            assert!(app.pointer_gesture.is_none());
+        }
+        let requested = requested_position(&app).slice;
+        let shown = match &app.state {
+            ViewState::Directory(directory) => {
+                directory
+                    .session
+                    .shown()
+                    .expect("final shown")
+                    .position
+                    .slice
+            }
+            _ => panic!("N12d 2D directory expected"),
+        };
+        assert_eq!(requested, shown);
+        (
+            requested,
+            shown,
+            app.current_info_prefix().expect("final info"),
+            shown_pixels(&app),
+            events_total,
+            nav_total,
+            updates,
+        )
+    };
+    let drag = run("drag");
+    let keys = run("keys");
+    let expected_final = (slices / 2) as i32 + net;
+    assert_eq!(drag.0, expected_final as usize);
+    assert_eq!(keys.0, expected_final as usize);
+    assert_eq!(drag.0, keys.0);
+    assert_eq!(drag.1, keys.1);
+    assert_eq!(drag.2, keys.2);
+    assert_eq!(drag.3, keys.3);
+    assert_eq!(drag.6, route.len() as u64);
+    assert_eq!(keys.6, route.len() as u64);
+    assert_eq!(drag.4, 43);
+    assert_eq!(keys.4, 20);
+    assert_eq!(drag.5, 40);
+    assert_eq!(keys.5, 10);
+}
+
+fn n12d_scroll_render_single(ctx: &egui::Context, app: &mut KddvApp) {
+    let overlay = app.prepare_tool_overlay();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 720.0),
+        )),
+        ..Default::default()
+    };
+    let mut drawn = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        let mpr = app.mpr.as_ref().expect("mpr");
+        drawn = Some(draw_mpr_pane(ui, mpr, &app.camera, false, &overlay));
+    });
+    output.textures_delta.clear();
+    let drawn = drawn.expect("single pane drawn");
+    assert!(drawn.showed);
+    app.view_geometry = drawn.geometry;
+}
+
+#[test]
+fn n12d_mpr_drag_and_keys_scroll_same_route_for_layouts_and_oblique() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([24, 24, 30]);
+    let slices = 30;
+    let route = [1, 1, 1, 1, -1, -1, 1, 1, 1];
+    #[derive(Debug, PartialEq)]
+    struct FinalState {
+        active: MprProjection,
+        point: [f64; 3],
+        voxel: [usize; 3],
+        orientation: Option<MprOrientation>,
+        cameras: [Camera; 3],
+        camera: Camera,
+        plane_keys: [Option<PlaneGeometryKey>; 3],
+        source_slice: Option<usize>,
+    }
+    for layout in [MprLayout::Single, MprLayout::Triptych] {
+        for oblique in [false, true] {
+            let run = |input: &str| -> (FinalState, u64, u64, u64, [u64; 3], [u64; 3]) {
+                let name = format!(
+                    "kddv-test-n12d-mpr-{}-{}-{input}",
+                    if layout.is_triptych() {
+                        "triptych"
+                    } else {
+                        "single"
+                    },
+                    if oblique { "oblique" } else { "straight" }
+                );
+                let mut app = mpr_app(&ctx, &name, &synthetic, slices / 2, layout.is_triptych());
+                if oblique {
+                    let mpr = app.mpr.as_mut().expect("mpr");
+                    assert!(mpr.view.rotate_active(30.0));
+                }
+                app.process_early_input(
+                    &[press(egui::Key::Tab, Some(egui::Key::Tab))],
+                    ms(0),
+                    &ctx,
+                );
+                app.ensure_mpr_textures(&ctx);
+                assert_eq!(
+                    app.mpr.as_ref().expect("mpr").view.active_projection(),
+                    MprProjection::Coronal
+                );
+                if layout.is_triptych() {
+                    let (geometries, active, showed) =
+                        render_triptych(&ctx, &mut app, egui::vec2(900.0, 720.0));
+                    assert!(geometries.iter().all(Option::is_some));
+                    assert!(showed);
+                    app.view_geometry = Some(active.expect("active panel geometry"));
+                } else {
+                    n12d_scroll_render_single(&ctx, &mut app);
+                }
+                set_view_area_height(&mut app, 480.0);
+                assert_eq!(
+                    app.mpr.as_ref().expect("mpr").view.is_oblique(),
+                    oblique,
+                    "orientation mode"
+                );
+                let geometry = app.view_geometry.expect("MPR geometry");
+                let active = app.mpr.as_ref().expect("mpr").view.active_projection();
+                let dimension = app.mpr.as_ref().expect("mpr").view.plane_dimension(active);
+                let threshold = slice_drag_threshold(f64::from(geometry.area.height()), dimension);
+                assert!((threshold - 20.0).abs() < 1e-9, "threshold {threshold}");
+                let start = geometry.area.center();
+                let mut y = start.y;
+                let mut events_total = 0u64;
+                let mut nav_total = 0u64;
+                let mut updates = 0u64;
+                let mut builds_total = [0u64; 3];
+                let mut loads_total = [0u64; 3];
+                if input == "drag" {
+                    app.process_early_input(
+                        &[
+                            pointer_moved(start),
+                            pointer_button(start, egui::PointerButton::Primary, true),
+                        ],
+                        ms(0),
+                        &ctx,
+                    );
+                    events_total += 2;
+                }
+                for (index, direction) in route.iter().copied().enumerate() {
+                    let now = ms(100 + index as u64 * 20);
+                    let before = app.mpr.as_ref().expect("mpr").view.point_patient();
+                    let events: Vec<egui::Event> = if input == "drag" {
+                        let mut batch = Vec::with_capacity(4);
+                        for _ in 0..4 {
+                            y += direction as f32 * (threshold as f32 / 4.0);
+                            batch.push(pointer_moved(egui::pos2(start.x, y)));
+                        }
+                        batch
+                    } else {
+                        let key = if direction > 0 {
+                            egui::Key::K
+                        } else {
+                            egui::Key::J
+                        };
+                        vec![press(key, Some(key))]
+                    };
+                    reset_mpr_counts(&mut app);
+                    app.process_early_input(&events, now, &ctx);
+                    let after = app.mpr.as_ref().expect("mpr").view.point_patient();
+                    assert_ne!(after, before, "MPR route step {index}");
+                    let mpr = app.mpr.as_ref().expect("mpr");
+                    assert_eq!(mpr.plane_builds, [0, 0, 1], "builds step {index}");
+                    let builds = mpr.plane_builds;
+                    app.ensure_mpr_textures(&ctx);
+                    let loads = app.mpr.as_ref().expect("mpr").texture_loads;
+                    assert_eq!(loads, [0, 0, 1], "loads step {index}");
+                    for axis in 0..3 {
+                        builds_total[axis] += builds[axis];
+                        loads_total[axis] += loads[axis];
+                    }
+                    updates += 1;
+                    if input == "drag" {
+                        events_total += events.len() as u64;
+                        nav_total += events.len() as u64;
+                    } else {
+                        events_total += 1;
+                        nav_total += 1;
+                        let key = if direction > 0 {
+                            egui::Key::K
+                        } else {
+                            egui::Key::J
+                        };
+                        reset_mpr_counts(&mut app);
+                        app.process_early_input(&[release_key(key)], now + ms(1), &ctx);
+                        events_total += 1;
+                        let mpr = app.mpr.as_ref().expect("mpr");
+                        assert_eq!(mpr.plane_builds, [0; 3]);
+                        assert_eq!(mpr.texture_loads, [0; 3]);
+                        assert_eq!(mpr.view.point_patient(), after);
+                    }
+                }
+                if input == "drag" {
+                    let release =
+                        pointer_button(egui::pos2(start.x, y), egui::PointerButton::Primary, false);
+                    reset_mpr_counts(&mut app);
+                    app.process_early_input(&[release], ms(400), &ctx);
+                    events_total += 1;
+                    assert!(app.pointer_gesture.is_none());
+                    assert_eq!(app.mpr.as_ref().expect("mpr").plane_builds, [0; 3]);
+                }
+                let mpr = app.mpr.as_ref().expect("mpr");
+                let final_state = FinalState {
+                    active: mpr.view.active_projection(),
+                    point: mpr.view.point_patient(),
+                    voxel: mpr.view.nearest_voxel(),
+                    orientation: mpr.view.orientation().cloned(),
+                    cameras: mpr.cameras,
+                    camera: app.camera,
+                    plane_keys: MprProjection::ALL.map(|projection| {
+                        Some(
+                            mpr.view
+                                .oblique_plane(projection)
+                                .expect("final plane")
+                                .identity(),
+                        )
+                    }),
+                    source_slice: match &app.state {
+                        ViewState::Directory(directory) => {
+                            directory.session.shown().map(|shown| shown.position.slice)
+                        }
+                        _ => None,
+                    },
+                };
+                (
+                    final_state,
+                    events_total,
+                    nav_total,
+                    updates,
+                    builds_total,
+                    loads_total,
+                )
+            };
+            let drag = run("drag");
+            let keys = run("keys");
+            assert_eq!(drag.0, keys.0, "final state");
+            assert_eq!(drag.0.active, MprProjection::Coronal);
+            assert_eq!(drag.3, route.len() as u64);
+            assert_eq!(keys.3, route.len() as u64);
+            let expected_builds = [0, 0, route.len() as u64];
+            assert_eq!(drag.4, expected_builds);
+            assert_eq!(drag.5, expected_builds);
+            assert_eq!(keys.4, expected_builds);
+            assert_eq!(keys.5, expected_builds);
+            assert_eq!(drag.1, 2 + 4 * route.len() as u64 + 1);
+            assert_eq!(keys.1, 2 * route.len() as u64);
+            assert_eq!(drag.2, 4 * route.len() as u64);
+            assert_eq!(keys.2, route.len() as u64);
+        }
+    }
+}
