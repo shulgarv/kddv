@@ -2260,7 +2260,10 @@ fn n11b_texture_reuse_dirty_updates_and_invisible_pane_headless() {
     let coronal = MprProjection::Coronal;
 
     // A window that keeps neighboring planes distinguishable in gray bytes.
-    assert!(app.apply_window_to_views(WindowSlot::One, WindowValues::new(400, 1400).unwrap(),));
+    // Ставим её через штатный вход (manual_window): прямой
+    // apply_window_to_views не обновляет текущее окно, и пересобранная
+    // после прокрутки панель получила бы прежние значения.
+    assert!(app.apply_manual_window(WindowValues::new(400, 1400).unwrap()));
     let window_updates = capture_mpr_texture_updates(&ctx, &mut app, &ids);
     assert_eq!(window_updates.len(), 3);
     for (id, delta) in &window_updates {

@@ -1043,15 +1043,16 @@ mod tests {
                     }
                 }
             }
-            assert!(volume
-                .plane_pixels(PlaneKind::Axial, dimensions[2])
-                .is_none());
-            assert!(volume
-                .plane_pixels(PlaneKind::Sagittal, dimensions[0])
-                .is_none());
-            assert!(volume
-                .plane_pixels(PlaneKind::Coronal, dimensions[1])
-                .is_none());
+            // Индекс за пределами проекции даёт None. Границу берём по самой
+            // проекции: при переставленном IOP сагиттальная и коронарная
+            // плоскости меняются осями, и dimensions[] для них не годится.
+            for kind in PlaneKind::ALL {
+                let past_end = volume.plane_dimension(kind);
+                assert!(
+                    volume.plane_pixels(kind, past_end).is_none(),
+                    "{orientation:?} {kind:?}"
+                );
+            }
         }
     }
 
