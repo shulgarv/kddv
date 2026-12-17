@@ -1751,6 +1751,47 @@ fn n11a_reset_counts(app: &mut KddvApp) {
     }
 }
 
+fn mpr_texture_ids(app: &KddvApp) -> [egui::TextureId; 3] {
+    let mpr = app.mpr.as_ref().expect("mpr");
+    MprProjection::ALL.map(|projection| {
+        mpr.panes[projection.index()]
+            .as_ref()
+            .expect("pane")
+            .texture
+            .as_ref()
+            .expect("texture")
+            .id()
+    })
+}
+
+fn capture_mpr_texture_updates(
+    ctx: &egui::Context,
+    app: &mut KddvApp,
+    ids: &[egui::TextureId; 3],
+) -> Vec<(egui::TextureId, egui::epaint::ImageDelta)> {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 720.0),
+        )),
+        ..Default::default()
+    };
+    let mut updates = Vec::new();
+    let mut output = ctx.run_ui(input, |_ui| {
+        app.ensure_mpr_textures(ctx);
+    });
+    for (id, deltas) in output.textures_delta.set.iter() {
+        if !ids.contains(id) {
+            continue;
+        }
+        for delta in deltas {
+            updates.push((*id, delta.clone()));
+        }
+    }
+    output.textures_delta.clear();
+    updates
+}
+
 #[test]
 fn n11a_pointer_batch_matches_keys_and_split_packets_with_one_plane_build() {
     let ctx = egui::Context::default();
@@ -2199,6 +2240,146 @@ fn n11a_tool_command_flushes_pending_drag_and_f5_cancels_deferred_target() {
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());
     assert!(matches!(app.state, ViewState::Picker));
+}
+
+#[test]
+fn n11b_texture_reuse_dirty_updates_and_invisible_pane_headless() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([12, 8, 6], [0.6, 0.8, 1.25]);
+    let mut app = n11a_app(&ctx, "kddv-test-n11b-texture", &synthetic, 2, true);
+    let ids = mpr_texture_ids(&app);
+    let sagittal = MprProjection::Sagittal;
+    let axial = MprProjection::Axial;
+    let coronal = MprProjection::Coronal;
+
+    // A window that keeps neighboring planes distinguishable in gray bytes.
+    assert!(app.apply_window_to_views(WindowSlot::One, WindowValues::new(400, 1400).unwrap(),));
+    let window_updates = capture_mpr_texture_updates(&ctx, &mut app, &ids);
+    assert_eq!(window_updates.len(), 3);
+    for (id, delta) in &window_updates {
+        assert!(ids.contains(id));
+        assert!(delta.pos.is_none());
+    }
+    assert_eq!(mpr_texture_ids(&app), ids);
+    n11a_reset_counts(&mut app);
+
+    let old_gray = gray_image(
+        &app.mpr.as_ref().unwrap().panes[sagittal.index()]
+            .as_ref()
+            .unwrap()
+            .frame,
+    );
+    {
+        let mpr = app.mpr.as_mut().unwrap();
+        let current = mpr.view.plane_index(sagittal);
+        let dimension = mpr.view.plane_dimension(sagittal);
+        let (direction, steps) = if current + 4 < dimension {
+            (1, 4u32)
+        } else if current >= 4 {
+            (-1, 4u32)
+        } else {
+            (1, (dimension - 1 - current) as u32)
+        };
+        assert!(steps > 0);
+        assert!(mpr.view.scroll_active(direction, steps));
+    }
+    app.flush_mpr_target();
+    {
+        let mpr = app.mpr.as_ref().unwrap();
+        assert_eq!(mpr.plane_builds, [0, 1, 0]);
+        let pane = mpr.panes[sagittal.index()].as_ref().unwrap();
+        assert_eq!(pane.texture.as_ref().unwrap().id(), ids[sagittal.index()]);
+        assert!(pane.texture_dirty);
+        assert_eq!(
+            mpr.panes[axial.index()]
+                .as_ref()
+                .unwrap()
+                .texture
+                .as_ref()
+                .unwrap()
+                .id(),
+            ids[axial.index()]
+        );
+        assert_eq!(
+            mpr.panes[coronal.index()]
+                .as_ref()
+                .unwrap()
+                .texture
+                .as_ref()
+                .unwrap()
+                .id(),
+            ids[coronal.index()]
+        );
+    }
+    let updates = capture_mpr_texture_updates(&ctx, &mut app, &ids);
+    assert_eq!(
+        updates.len(),
+        1,
+        "only the changed visible panel is uploaded"
+    );
+    assert_eq!(updates[0].0, ids[sagittal.index()]);
+    assert!(updates[0].1.pos.is_none());
+    let pane = app.mpr.as_ref().unwrap().panes[sagittal.index()]
+        .as_ref()
+        .unwrap();
+    let new_gray = gray_image(&pane.frame);
+    assert_ne!(old_gray, new_gray);
+    assert_eq!(updates[0].1.image, egui::ImageData::from(new_gray));
+    assert!(!pane.texture_dirty);
+    assert_eq!(app.mpr.as_ref().unwrap().texture_loads, [0, 1, 0]);
+    assert_eq!(mpr_texture_ids(&app), ids);
+
+    let no_updates = capture_mpr_texture_updates(&ctx, &mut app, &ids);
+    assert!(no_updates.is_empty());
+    assert_eq!(app.mpr.as_ref().unwrap().texture_loads, [0, 1, 0]);
+    assert!(!app.apply_window_to_views(WindowSlot::One, WindowValues::new(400, 1400).unwrap(),));
+    assert!(capture_mpr_texture_updates(&ctx, &mut app, &ids).is_empty());
+    assert_eq!(app.mpr.as_ref().unwrap().plane_builds, [0, 1, 0]);
+
+    // Collapse to the active sagittal pane; axial and coronal are hidden.
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(5), &ctx);
+    assert!(!app.mpr.as_ref().unwrap().layout.is_triptych());
+    assert!(app.apply_window_to_views(WindowSlot::One, WindowValues::new(500, 1400).unwrap(),));
+    n11a_reset_counts(&mut app);
+    let hidden_updates = capture_mpr_texture_updates(&ctx, &mut app, &ids);
+    assert_eq!(hidden_updates.len(), 1);
+    assert_eq!(hidden_updates[0].0, ids[sagittal.index()]);
+    {
+        let mpr = app.mpr.as_ref().unwrap();
+        assert_eq!(mpr.texture_loads, [0, 1, 0]);
+        assert!(!mpr.panes[sagittal.index()].as_ref().unwrap().texture_dirty);
+        assert!(mpr.panes[axial.index()].as_ref().unwrap().texture_dirty);
+        assert!(mpr.panes[coronal.index()].as_ref().unwrap().texture_dirty);
+    }
+    assert_eq!(mpr_texture_ids(&app), ids);
+
+    n11a_reset_counts(&mut app);
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(6), &ctx);
+    assert!(app.mpr.as_ref().unwrap().layout.is_triptych());
+    let expanded_updates = capture_mpr_texture_updates(&ctx, &mut app, &ids);
+    assert_eq!(expanded_updates.len(), 2);
+    assert!(expanded_updates
+        .iter()
+        .any(|(id, _)| *id == ids[axial.index()]));
+    assert!(expanded_updates
+        .iter()
+        .any(|(id, _)| *id == ids[coronal.index()]));
+    assert!(!expanded_updates
+        .iter()
+        .any(|(id, _)| *id == ids[sagittal.index()]));
+    let mpr = app.mpr.as_ref().unwrap();
+    assert_eq!(mpr.texture_loads, [1, 0, 1]);
+    for (id, delta) in expanded_updates {
+        let projection = MprProjection::ALL
+            .into_iter()
+            .find(|projection| ids[projection.index()] == id)
+            .unwrap();
+        let pane = mpr.panes[projection.index()].as_ref().unwrap();
+        let expected: egui::ImageData = gray_image(&pane.frame).into();
+        assert_eq!(delta.image, expected, "{projection:?}");
+        assert!(!pane.texture_dirty);
+    }
+    assert_eq!(mpr_texture_ids(&app), ids);
 }
 
 #[test]

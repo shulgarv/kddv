@@ -20,6 +20,7 @@ pub(super) struct MprPane {
     pub(super) geometry: kddv_native::mpr::PlaneGeometry,
     pub(super) frame: FrameState,
     pub(super) texture: Option<egui::TextureHandle>,
+    pub(super) texture_dirty: bool,
 }
 
 pub(super) struct MprUi {
@@ -127,6 +128,16 @@ impl MprUi {
                 pixels,
             )
             .ok_or_else(|| "Неверные размеры плоскости MPR".to_string())?;
+            let previous_texture = self.panes[projection.index()].as_ref().and_then(|old| {
+                if old.projection == projection
+                    && old.frame.image().columns() == geometry.columns
+                    && old.frame.image().rows() == geometry.rows
+                {
+                    old.texture.clone()
+                } else {
+                    None
+                }
+            });
             let frame = FrameState::from_image_with_window(image, slot, values);
             #[cfg(test)]
             {
@@ -137,7 +148,8 @@ impl MprUi {
                 index,
                 geometry,
                 frame,
-                texture: None,
+                texture: previous_texture,
+                texture_dirty: true,
             });
         }
         Ok(())
@@ -150,27 +162,39 @@ impl MprUi {
     ) -> Result<(), &'static str> {
         for projection in self.visible_projections() {
             let index = self.view.plane_index(projection);
-            let Some(pane) = self.panes[projection.index()].as_mut() else {
-                return Err("Плоскость MPR не подготовлена");
-            };
-            if pane.projection != projection || pane.index != index {
-                return Err("Плоскость MPR не соответствует точке");
+            let mut uploaded = false;
+            {
+                let Some(pane) = self.panes[projection.index()].as_mut() else {
+                    return Err("Плоскость MPR не подготовлена");
+                };
+                if pane.projection != projection || pane.index != index {
+                    return Err("Плоскость MPR не соответствует точке");
+                }
+                if pane.texture.is_none() || pane.texture_dirty {
+                    let (columns, rows) = {
+                        let image = pane.frame.image();
+                        (image.columns(), image.rows())
+                    };
+                    if !fits_texture(columns, rows, max_texture_side) {
+                        return Err("Размер плоскости MPR превышает лимит GPU");
+                    }
+                    let gray = gray_image(&pane.frame);
+                    if let Some(texture) = &mut pane.texture {
+                        texture.set(gray, egui::TextureOptions::LINEAR);
+                    } else {
+                        pane.texture = Some(ctx.load_texture(
+                            format!("mpr-{}-{}x{}", projection.index(), columns, rows),
+                            gray,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    pane.texture_dirty = false;
+                    uploaded = true;
+                }
             }
-            if pane.texture.is_none() {
-                let image = pane.frame.image();
-                if !fits_texture(image.columns(), image.rows(), max_texture_side) {
-                    return Err("Размер плоскости MPR превышает лимит GPU");
-                }
-                let name = format!("mpr-{}-{}", projection.index(), index);
-                #[cfg(test)]
-                {
-                    self.texture_loads[projection.index()] += 1;
-                }
-                pane.texture = Some(ctx.load_texture(
-                    name,
-                    gray_image(&pane.frame),
-                    egui::TextureOptions::LINEAR,
-                ));
+            #[cfg(test)]
+            if uploaded {
+                self.texture_loads[projection.index()] += 1;
             }
         }
         Ok(())
@@ -180,9 +204,7 @@ impl MprUi {
         let mut changed = false;
         for pane in self.panes.iter_mut().flatten() {
             if pane.frame.set_preset(slot, values) {
-                if let Some(texture) = &mut pane.texture {
-                    texture.set(gray_image(&pane.frame), egui::TextureOptions::LINEAR);
-                }
+                pane.texture_dirty = true;
                 changed = true;
             }
         }
@@ -850,10 +872,15 @@ pub(super) fn draw_mpr_pane(
     let crosshair = mpr
         .crosshair_visible
         .then(|| pane.geometry.patient_to_pixel(mpr.view.point_patient()));
+    let texture = pane
+        .texture
+        .as_ref()
+        .filter(|_| !pane.texture_dirty)
+        .map(|texture| texture.id());
     draw_frame_image_in_area(
         ui,
         &pane.frame,
-        pane.texture.as_ref().map(|texture| texture.id()),
+        texture,
         camera,
         show_zoom_frame,
         overlay,
@@ -874,10 +901,15 @@ fn draw_mpr_panel(
     active: bool,
     crosshair_pixel: Option<[f64; 2]>,
 ) -> ImageDraw {
+    let texture = pane
+        .texture
+        .as_ref()
+        .filter(|_| !pane.texture_dirty)
+        .map(|texture| texture.id());
     let drawn = draw_frame_image_in_area(
         ui,
         &pane.frame,
-        pane.texture.as_ref().map(|texture| texture.id()),
+        texture,
         camera,
         show_zoom_frame,
         overlay,

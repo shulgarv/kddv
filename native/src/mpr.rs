@@ -771,10 +771,84 @@ impl MprVolume {
             let end = start.checked_add(slice_size)?;
             return self.hu.get(start..end).map(<[f64]>::to_vec);
         }
-        let mut pixels = Vec::with_capacity(geometry.columns.checked_mul(geometry.rows)?);
-        for row in 0..geometry.rows {
-            for column in 0..geometry.columns {
-                pixels.push(self.plane_pixel_hu(kind, index, column, row)?);
+        let (origin, col_step, row_step, columns, rows) =
+            self.geometry.voxel_mapping(kind, index)?;
+        let dimensions = self.geometry.dimensions;
+        let last_col = (columns - 1) as i64;
+        let last_row = (rows - 1) as i64;
+        let col_offset = [
+            i64::from(col_step[0]) * last_col,
+            i64::from(col_step[1]) * last_col,
+            i64::from(col_step[2]) * last_col,
+        ];
+        let row_offset = [
+            i64::from(row_step[0]) * last_row,
+            i64::from(row_step[1]) * last_row,
+            i64::from(row_step[2]) * last_row,
+        ];
+        let corners = [
+            origin,
+            [
+                origin[0] + col_offset[0],
+                origin[1] + col_offset[1],
+                origin[2] + col_offset[2],
+            ],
+            [
+                origin[0] + row_offset[0],
+                origin[1] + row_offset[1],
+                origin[2] + row_offset[2],
+            ],
+            [
+                origin[0] + col_offset[0] + row_offset[0],
+                origin[1] + col_offset[1] + row_offset[1],
+                origin[2] + col_offset[2] + row_offset[2],
+            ],
+        ];
+        let stride_y = dimensions[0] as i64;
+        let stride_z = stride_y * dimensions[1] as i64;
+        let linear = |voxel: [i64; 3]| voxel[0] + voxel[1] * stride_y + voxel[2] * stride_z;
+        let mut min_linear = i64::MAX;
+        let mut max_linear = i64::MIN;
+        for corner in corners {
+            for axis in 0..3 {
+                if corner[axis] < 0 || corner[axis] as usize >= dimensions[axis] {
+                    return None;
+                }
+            }
+            let at = linear(corner);
+            min_linear = min_linear.min(at);
+            max_linear = max_linear.max(at);
+        }
+        if min_linear < 0 || max_linear >= self.hu.len() as i64 {
+            return None;
+        }
+        let start = linear(origin);
+        let col_linear = i64::from(col_step[0])
+            + i64::from(col_step[1]) * stride_y
+            + i64::from(col_step[2]) * stride_z;
+        let row_linear = i64::from(row_step[0])
+            + i64::from(row_step[1]) * stride_y
+            + i64::from(row_step[2]) * stride_z;
+        let mut pixels = Vec::with_capacity(columns.checked_mul(rows)?);
+        let hu = &self.hu;
+        if col_linear == 1 {
+            for row in 0..rows {
+                let row_start = (start + row_linear * row as i64) as usize;
+                pixels.extend_from_slice(&hu[row_start..row_start + columns]);
+            }
+        } else if col_linear == -1 {
+            for row in 0..rows {
+                let row_end = (start + row_linear * row as i64) as usize;
+                let row_begin = row_end + 1 - columns;
+                pixels.extend(hu[row_begin..row_end + 1].iter().rev().copied());
+            }
+        } else {
+            for row in 0..rows {
+                let row_start = start + row_linear * row as i64;
+                for column in 0..columns {
+                    let at = row_start + col_linear * column as i64;
+                    pixels.push(hu[at as usize]);
+                }
             }
         }
         Some(pixels)
@@ -879,6 +953,106 @@ mod tests {
             }
         }
         (MprVolume::new(geometry, hu).unwrap(), value)
+    }
+
+    fn reference_plane_pixels(volume: &MprVolume, kind: PlaneKind, index: usize) -> Vec<f64> {
+        let plane = volume.plane_geometry(kind, index).expect("plane geometry");
+        let mut pixels = Vec::with_capacity(plane.columns * plane.rows);
+        for row in 0..plane.rows {
+            for column in 0..plane.columns {
+                let patient = plane.pixel_patient_position(column as f64, row as f64);
+                let voxel = volume.geometry.patient_to_voxel(patient);
+                let rounded = [voxel[0].round(), voxel[1].round(), voxel[2].round()];
+                for axis in 0..3 {
+                    assert!(
+                        (voxel[axis] - rounded[axis]).abs() < 1e-6,
+                        "{kind:?} {index} pixel {column},{row} axis {axis}: {voxel:?}"
+                    );
+                }
+                let voxel = [
+                    rounded[0] as usize,
+                    rounded[1] as usize,
+                    rounded[2] as usize,
+                ];
+                pixels.push(volume.hu_at_index(voxel).expect("reference voxel"));
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn plane_pixels_match_independent_reference_bitwise() {
+        let dimensions = [7usize, 4, 5];
+        let spacing = [0.6_f64, 0.8, 1.25];
+        let origin = [10.0_f64, 20.0, 30.0];
+        let angle = 17.0_f64.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let orientations = [
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 1.0, 0.0, 0.0],
+            [cos, sin, 0.0, -sin, cos, 0.0],
+            [1.0, 0.0, 0.0, 0.0, cos, sin],
+        ];
+        for orientation in orientations {
+            let series = synthetic_series(dimensions, spacing, origin, orientation);
+            let geometry = VolumeGeometry::from_series(&series).unwrap();
+            let total = dimensions[0] * dimensions[1] * dimensions[2];
+            let mut hu = Vec::with_capacity(total);
+            for index in 0..total {
+                let value = match index % 13 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    _ => ((index as f64) * 0.3125 - 41.7) / 7.0 + ((index % 7) as f64) * 0.125,
+                };
+                hu.push(value);
+            }
+            let volume = MprVolume::new(geometry, hu).unwrap();
+            for kind in PlaneKind::ALL {
+                for index in 0..volume.plane_dimension(kind) {
+                    let actual = volume.plane_pixels(kind, index).unwrap();
+                    let expected = reference_plane_pixels(&volume, kind, index);
+                    assert_eq!(
+                        actual.len(),
+                        expected.len(),
+                        "{orientation:?} {kind:?} {index}"
+                    );
+                    for (pixel, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{orientation:?} {kind:?} {index} pixel {pixel}: {got} vs {want}"
+                        );
+                    }
+                    let plane = volume.plane_geometry(kind, index).unwrap();
+                    let spacing = [plane.row_spacing_mm, plane.column_spacing_mm];
+                    let actual_image =
+                        crate::frame::Image::new(plane.columns, plane.rows, spacing, actual)
+                            .unwrap();
+                    let expected_image =
+                        crate::frame::Image::new(plane.columns, plane.rows, spacing, expected)
+                            .unwrap();
+                    for (width, center) in [(12.0, -1.0), (80.0, 0.0)] {
+                        let window = crate::LinearWindow::new(width, center).unwrap();
+                        assert_eq!(
+                            actual_image.render(window),
+                            expected_image.render(window),
+                            "{orientation:?} {kind:?} {index} W/C {width}/{center}"
+                        );
+                    }
+                }
+            }
+            assert!(volume
+                .plane_pixels(PlaneKind::Axial, dimensions[2])
+                .is_none());
+            assert!(volume
+                .plane_pixels(PlaneKind::Sagittal, dimensions[0])
+                .is_none());
+            assert!(volume
+                .plane_pixels(PlaneKind::Coronal, dimensions[1])
+                .is_none());
+        }
     }
 
     #[test]
@@ -1379,6 +1553,49 @@ mod tests {
             None
         );
         assert_eq!(geometry.source_positions.len(), 3);
+    }
+
+    #[test]
+    #[ignore = "release timing probe for the 512x512x341 synthetic volume"]
+    fn n11b_large_plane_sampling_timing() {
+        let dimensions = [512usize, 512, 341];
+        let spacing = [0.6_f64, 0.8, 1.25];
+        let origin = [0.0_f64; 3];
+        let orientation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let series = synthetic_series(dimensions, spacing, origin, orientation);
+        let geometry = VolumeGeometry::from_series(&series).unwrap();
+        let [columns, rows, slices] = dimensions;
+        let mut hu = Vec::with_capacity(columns * rows * slices);
+        for z in 0..slices {
+            for y in 0..rows {
+                for x in 0..columns {
+                    hu.push(1000.0 + 100.0 * x as f64 + 10.0 * y as f64 + z as f64 + 0.25);
+                }
+            }
+        }
+        let volume = MprVolume::new(geometry, hu).unwrap();
+        for (kind, index) in [
+            (PlaneKind::Axial, 170),
+            (PlaneKind::Sagittal, 256),
+            (PlaneKind::Coronal, 256),
+        ] {
+            let plane = volume.plane_geometry(kind, index).unwrap();
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                let pixels = volume.plane_pixels(kind, index).unwrap();
+                times.push(started.elapsed().as_micros());
+                assert_eq!(pixels.len(), plane.columns * plane.rows);
+            }
+            let mut sorted = times.clone();
+            sorted.sort_unstable();
+            let median = sorted[sorted.len() / 2];
+            let p95 = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+            println!(
+                "N11B_LARGE kind={kind:?} index={index} pixels={} samples_us={times:?} median_us={median} p95_us={p95}",
+                plane.columns * plane.rows
+            );
+        }
     }
 
     #[test]
