@@ -1048,7 +1048,6 @@ fn n14d_empty_assignment_failure_rolls_back_with_error_and_retry() {
 
 #[test]
 fn n14d_series_list_target_generation_place_and_revision_are_fixed_at_open() {
-    let ctx = egui::Context::default();
     let mut app = empty_grid_app(&[2, 2]);
     let key1 = series_key(&app, 1);
     app.open_series_list_for(PlaceId::ONE, ms(0));

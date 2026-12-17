@@ -356,7 +356,7 @@ fn click_opens_series_list(ui: &egui::Ui, rect: egui::Rect, place_id: PlaceId) -
     }
     ui.interact(
         rect,
-        egui::Id::new(("kddv-place-open-series", place_id)),
+        egui::Id::unique(("kddv-place-open-series", place_id)),
         egui::Sense::click(),
     )
     .clicked()
