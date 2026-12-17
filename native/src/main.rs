@@ -31,6 +31,8 @@ use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel, SeriesLi
 use kddv_native::session::{fits_texture, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
+use kddv_native::view_grid::PlaceRects;
+use kddv_native::view_route::{PointerAction, PointerMap, PointerRegionKind, ViewRoute};
 use kddv_native::workspace::{Layout, PlaceId, Workspace};
 
 mod measure_ui;
@@ -52,6 +54,10 @@ mod settings_ui;
 use settings_ui::*;
 
 mod view_place;
+use view_place::GridPointerRoute;
+
+mod view_route_ui;
+use view_route_ui::*;
 
 mod cursor;
 use cursor::*;
@@ -539,6 +545,10 @@ struct KddvApp {
     view_geometry: Option<ViewGeometry>,
     view_geometries: [Option<ViewGeometry>; 4],
     view_geometry_layout: Option<Layout>,
+    view_geometry_expanded: bool,
+    view_place_rects: Option<PlaceRects>,
+    pointer_map: PointerMap,
+    view_route: ViewRoute,
     measurements: MeasurementStore,
     active_tool: Option<ActiveTool>,
     tool_drag: Option<ToolDragState>,
@@ -630,6 +640,10 @@ impl KddvApp {
             view_geometry: None,
             view_geometries: [None; 4],
             view_geometry_layout: None,
+            view_geometry_expanded: false,
+            view_place_rects: None,
+            pointer_map: PointerMap::default(),
+            view_route: ViewRoute::default(),
             measurements: MeasurementStore::default(),
             active_tool: None,
             tool_drag: None,
@@ -736,6 +750,7 @@ impl KddvApp {
         self.last_middle_click = None;
         self.gg_prefix = None;
         self.reset_w_gesture();
+        self.view_route.end_capture();
     }
 
     fn reset_scroll_abort(&mut self, now: Duration) {
@@ -1172,6 +1187,7 @@ impl KddvApp {
     fn stop_gestures_for_modal(&mut self, now: Duration) {
         let was_slice = self.gestures.is_slice_active();
         self.reset_gestures();
+        self.end_pointer_capture();
         if was_slice {
             // Keep the last in-flight response in the trace and let it finish
             // normally; only the hold itself is stopped.
@@ -1183,6 +1199,7 @@ impl KddvApp {
         if self.help_modal.is_some() || self.windows_modal.is_some() {
             return;
         }
+        self.view_route.cancel_chooser();
         self.stop_gestures_for_modal(now);
         self.settings_modal = Some(ScrollSettingsDialog::new(self.viewer_settings));
     }
@@ -1194,6 +1211,7 @@ impl KddvApp {
         {
             return;
         }
+        self.view_route.cancel_chooser();
         self.stop_gestures_for_modal(now);
         self.help_modal = Some(HelpDialog::new());
     }
@@ -1205,6 +1223,7 @@ impl KddvApp {
         {
             return;
         }
+        self.view_route.cancel_chooser();
         self.stop_gestures_for_modal(now);
         self.windows_modal = Some(WindowsDialog::new(&self.window_levels));
     }
@@ -1239,6 +1258,7 @@ impl KddvApp {
                 .set_tool_slice_keys(kind == ToolKind::CrossRuler);
         }
         self.active_tool = active_tool;
+        self.end_pointer_capture();
         if was_slice {
             self.scroll_trace.end_hold(now, true);
         }
@@ -1260,6 +1280,7 @@ impl KddvApp {
         {
             return;
         }
+        self.view_route.cancel_chooser();
         let (model, target) = match &self.state {
             ViewState::Directory(directory) => {
                 let current = directory.workspace.place(place).session().assigned_series();
@@ -1700,6 +1721,10 @@ impl KddvApp {
             };
         }
 
+        if let Some(early) = self.handle_layout_chooser_early_input(events, f5, escape, now, ctx) {
+            return early;
+        }
+
         if escape {
             if self.cancel_mpr_preparation() {
                 return EarlyInput {
@@ -1750,6 +1775,9 @@ impl KddvApp {
                         apply_settings: false,
                         apply_windows: false,
                     };
+                }
+                if let Some(early) = self.open_layout_chooser_early_input(events, now) {
+                    return early;
                 }
                 if let Some(slot) = window_slot_from_events(events) {
                     // W/C slot changes re-render shown frames, so finish any
@@ -1822,6 +1850,7 @@ impl KddvApp {
             directory.workspace.active_place_mut().reset_camera();
         }
         self.reset_view_geometry();
+        self.view_route.reset();
         self.generation += 1;
         if let Some(pool) = &self.open_pool {
             pool.reset(self.generation);
@@ -1851,6 +1880,7 @@ impl KddvApp {
             directory.workspace.active_place_mut().reset_camera();
         }
         self.reset_view_geometry();
+        self.view_route.reset();
         self.generation += 1;
         let generation = self.generation;
         if let Some(worker) = &self.decode_worker {
@@ -2365,6 +2395,20 @@ impl KddvApp {
                         self.mpr_select_neighbor(delta);
                         continue;
                     }
+                    if matches!(key, ViewerKey::H | ViewerKey::L)
+                        && !shift
+                        && !ctrl
+                        && !blocked
+                        && self.mpr.is_none()
+                        && self.active_tool.is_none()
+                        && !self.gestures.tool_mode()
+                        && !self.gestures.r_held()
+                        && !self.gestures.z_held()
+                    {
+                        let delta = if key == ViewerKey::H { -1 } else { 1 };
+                        self.step_view_focus(delta, now);
+                        continue;
+                    }
                     let was_slice = self.gestures.is_slice_active();
                     let step = self.gestures.handle(
                         GestureInput::Press {
@@ -2498,6 +2542,7 @@ impl KddvApp {
                     self.last_middle_click = None;
                     self.gg_prefix = None;
                     self.reset_w_gesture();
+                    self.end_pointer_capture();
                     if was_slice && !self.gestures.is_slice_active() {
                         self.scroll_trace.end_hold(now, true);
                     }
@@ -2520,11 +2565,14 @@ impl KddvApp {
                         if self.mpr_scroll(delta, 1) {
                             changed = true;
                         }
-                    } else if self.navigate_slice_requested(delta) != 0 {
-                        if self.active_tool.is_some() {
-                            self.reset_gestures();
+                    } else {
+                        self.activate_place_under_pointer(now);
+                        if self.navigate_slice_requested(delta) != 0 {
+                            if self.active_tool.is_some() {
+                                self.reset_gestures();
+                            }
+                            changed = true;
                         }
-                        changed = true;
                     }
                 }
                 ViewerEvent::ToolCommand(command) => {
@@ -2549,7 +2597,10 @@ impl KddvApp {
                 ViewerEvent::CommitTool => {
                     self.gg_prefix = None;
                     self.flush_mpr_target();
-                    self.commit_active_tool();
+                    let committed = self.commit_active_tool();
+                    if !committed && self.active_tool.is_none() && self.mpr.is_none() {
+                        self.toggle_view_expand(now);
+                    }
                 }
                 ViewerEvent::DeleteLast => {
                     self.gg_prefix = None;
@@ -2643,7 +2694,7 @@ impl KddvApp {
     }
 
     fn process_pointer_events(&mut self, events: &[egui::Event], now: Duration) {
-        let has_image = self.has_viewer_image();
+        let mut has_image = self.has_viewer_image();
         let mut geometry = self.active_view_geometry();
         let mut slice_changed = false;
         for event in events {
@@ -2662,17 +2713,22 @@ impl KddvApp {
                     }
                     if *pressed {
                         self.flush_mpr_target();
+                        // Pressing W cancels any mouse gesture already begun so
+                        // movement cannot zoom/pan/scroll and correct W/C at once.
+                        self.pointer_gesture = None;
+                        self.tool_drag = None;
+                        self.last_middle_click = None;
+                        self.end_pointer_capture();
+                        self.activate_place_under_pointer(now);
+                        has_image = self.has_viewer_image();
+                        geometry = self.active_view_geometry();
                         if !has_image {
                             self.reset_w_gesture();
                             continue;
                         }
                         self.w_held = true;
                         self.w_anchor = None;
-                        // Pressing W cancels any mouse gesture already begun so
-                        // movement cannot zoom/pan/scroll and correct W/C at once.
-                        self.pointer_gesture = None;
-                        self.tool_drag = None;
-                        self.last_middle_click = None;
+                        self.begin_pointer_capture();
                         if let (Some(geometry), Some(pointer)) = (geometry, self.last_pointer_pos) {
                             let pos = egui::pos2(pointer[0] as f32, pointer[1] as f32);
                             if geometry.area.contains(pos) {
@@ -2685,6 +2741,7 @@ impl KddvApp {
                     } else {
                         self.w_held = false;
                         self.w_anchor = None;
+                        self.end_pointer_capture();
                     }
                 }
                 egui::Event::PointerButton {
@@ -2703,6 +2760,24 @@ impl KddvApp {
                         self.pointer_gesture = None;
                         self.last_middle_click = None;
                         continue;
+                    }
+                    if *pressed {
+                        match self.route_grid_pointer_press(*pos, *button, *modifiers, now) {
+                            GridPointerRoute::Consumed => {
+                                self.pointer_gesture = None;
+                                self.tool_drag = None;
+                                self.last_middle_click = None;
+                                continue;
+                            }
+                            GridPointerRoute::Retargeted => {
+                                has_image = self.has_viewer_image();
+                                geometry = self.active_view_geometry();
+                            }
+                            GridPointerRoute::Pass => {}
+                        }
+                        self.begin_pointer_capture();
+                    } else {
+                        self.end_pointer_capture();
                     }
                     if !has_image {
                         self.pointer_gesture = None;
@@ -2812,6 +2887,7 @@ impl KddvApp {
                                 self.tool_drag = None;
                             }
                             self.mpr_clear_pointer_panel();
+                            self.end_pointer_capture();
                         }
                         (egui::PointerButton::Secondary, true) => {
                             if self.pointer_gesture.is_none() && geometry.area.contains(*pos) {
@@ -2830,6 +2906,7 @@ impl KddvApp {
                             if matches!(self.pointer_gesture, Some(PointerGesture::Zoom { .. })) {
                                 self.pointer_gesture = None;
                             }
+                            self.end_pointer_capture();
                         }
                         (egui::PointerButton::Middle, true) => {
                             let in_area = geometry.area.contains(*pos);
@@ -2868,6 +2945,7 @@ impl KddvApp {
                                 }
                                 self.pointer_gesture = None;
                             }
+                            self.end_pointer_capture();
                         }
                         _ => {}
                     }
@@ -2971,6 +3049,7 @@ impl KddvApp {
                     self.tool_drag = None;
                     self.last_middle_click = None;
                     self.w_anchor = None;
+                    self.end_pointer_capture();
                     self.mpr_clear_pointer_panel();
                     if matches!(event, egui::Event::PointerGone) {
                         // Pausing while the pointer is out of the window keeps
@@ -4173,8 +4252,10 @@ fn draw_info_frame(
     prefix: Option<&str>,
     window_display: &str,
     actions: Option<&mut Vec<UiAction>>,
-) {
+    grid_button: bool,
+) -> Option<egui::Rect> {
     let image = frame.image();
+    let mut grid_icon = None;
     ui.horizontal_wrapped(|ui| {
         if let Some(prefix) = prefix {
             if let Some(actions) = actions {
@@ -4185,8 +4266,12 @@ fn draw_info_frame(
         }
         ui.label(format!("W/C {window_display}"));
         ui.label(format!("{}×{}", image.columns(), image.rows()));
+        if grid_button {
+            grid_icon = draw_grid_icon_button(ui);
+        }
     });
     ui.add_space(6.0);
+    grid_icon
 }
 
 fn change_study_button(ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
@@ -4602,6 +4687,9 @@ impl eframe::App for KddvApp {
         let mut drawn_geometry: Option<ViewGeometry> = None;
         let mut place_geometries: [Option<ViewGeometry>; 4] = [None; 4];
         let mut drawn_layout: Option<Layout> = None;
+        let mut drawn_expanded = false;
+        let mut place_rects: Option<PlaceRects> = None;
+        let mut place_pointer_map = PointerMap::default();
         let mut mpr_panel_geometries_out: [Option<ViewGeometry>; 3] = [None, None, None];
         let mut showed_image = false;
         egui::CentralPanel::default()
@@ -4612,12 +4700,13 @@ impl eframe::App for KddvApp {
                 }
                 ViewState::Synthetic(view) | ViewState::Image(view) => {
                     if self.show_info {
-                        draw_info_frame(
+                        let _ = draw_info_frame(
                             ui,
                             &view.frame,
                             info_prefix.as_deref(),
                             &window_display,
                             None,
+                            false,
                         );
                     }
                     let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
@@ -4637,6 +4726,7 @@ impl eframe::App for KddvApp {
                 }
                 ViewState::Directory(directory) => {
                     drawn_layout = Some(directory.workspace.layout());
+                    drawn_expanded = directory.workspace.expanded();
                     if let Some(notice) =
                         source_failure_notice(directory.sources_failed, directory.sources_total)
                     {
@@ -4661,12 +4751,13 @@ impl eframe::App for KddvApp {
                             drawn_geometry = active_geometry;
                         } else if let Some(pane) = mpr.active_pane() {
                             if self.show_info {
-                                draw_info_frame(
+                                let _ = draw_info_frame(
                                     ui,
                                     &pane.frame,
                                     info_prefix.as_deref(),
                                     &window_display,
                                     Some(&mut ui_actions),
+                                    false,
                                 );
                             }
                             let drawn = draw_mpr_pane(ui, mpr, &camera, show_zoom_frame, &overlay);
@@ -4692,6 +4783,8 @@ impl eframe::App for KddvApp {
                             showed_image = outcome.showed;
                             drawn_geometry = outcome.active_geometry;
                             place_geometries = outcome.geometries;
+                            place_rects = outcome.rects;
+                            place_pointer_map = outcome.pointer_map;
                         } else if let Some(message) = directory.session().error_message() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new("Ошибка").strong());
@@ -4758,9 +4851,15 @@ impl eframe::App for KddvApp {
         if matches!(self.state, ViewState::Directory(_)) {
             self.view_geometries = place_geometries;
             self.view_geometry_layout = drawn_layout;
+            self.view_geometry_expanded = drawn_expanded;
+            self.view_place_rects = place_rects;
+            self.pointer_map = place_pointer_map;
         } else {
             self.view_geometries = [None; 4];
             self.view_geometry_layout = None;
+            self.view_geometry_expanded = false;
+            self.view_place_rects = None;
+            self.pointer_map.clear();
         }
         if mpr_triptych {
             self.set_mpr_panel_geometries(mpr_panel_geometries_out);
@@ -4781,6 +4880,7 @@ impl eframe::App for KddvApp {
         }
         let series_list_action = self.draw_series_list(&ctx);
         self.apply_series_list_action(series_list_action, now);
+        self.draw_and_apply_layout_chooser(&ctx, now);
         let mut apply_after_draw = early.apply_settings;
         if let Some(dialog) = self.settings_modal.as_mut() {
             match draw_scroll_settings_modal(&ctx, dialog) {

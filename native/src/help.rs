@@ -159,6 +159,42 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
+        action: "Выбрать раскладку окон: 1 — одно, 2 — два рядом, 4 — сетка",
+        keys: "V, затем 1 / 2 / 4 или клик",
+        keywords: "раскладка окна окно сетка одно два рядом выбор временный v 1 2 4 клик фон отмена",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Открыть выбор раскладки значком сетки в строке снимка",
+        keys: "Мышь",
+        keywords: "мышь значок сетки раскладка окна строка снимка подробности информация доступный",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Переключить фокус между видимыми окнами (H — назад, L — вперёд)",
+        keys: "H / L",
+        keywords: "фокус окно окна место сетка места видимые пустые h l циклически переключить раскрытие возврат",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Раскрыть активное окно или вернуть сетку",
+        keys: "Enter / компактное действие у рамки",
+        keywords: "раскрыть раскрытие вернуть вернуться сетка enter компактное действие рамка наведение фокус последнее",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Окно под курсором: клик для фокуса, компактные действия у рамки при наведении",
+        keys: "Мышь",
+        keywords: "мышь клик фокус окно место рамка наведение компактные действия раскрытие возврат переход соседнее",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Колесо или начало жеста адресуют окно под указателем; захват не переходит к соседнему",
+        keys: "Колесо / жест мыши",
+        keywords: "колесо мышь жест окно место указатель захват соседнее граница наведение обращение адрес",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
         action: "Проекция MPR: исходная, сагиттальная, корональная (Tab)",
         keys: "Tab",
         keywords: "mpr кт объём проекция аксиальная сагиттальная корональная срез tab переключить вид",
@@ -664,6 +700,27 @@ mod tests {
         assert!(actions("Esc")
             .iter()
             .any(|action| action.contains("закрыть без изменений")));
+        assert!(actions("V")
+            .iter()
+            .any(|action| action.contains("раскладку окон")));
+        assert!(actions("раскладка окон")
+            .iter()
+            .any(|action| action.contains("раскладку окон")));
+        assert!(actions("значок сетки")
+            .iter()
+            .any(|action| action.contains("значком сетки")));
+        assert!(actions("фокус между окнами")
+            .iter()
+            .any(|action| action.contains("фокус между видимыми")));
+        assert!(actions("раскрыть окно")
+            .iter()
+            .any(|action| action.contains("Раскрыть активное окно")));
+        assert!(actions("рамка наведение")
+            .iter()
+            .any(|action| action.contains("компактные действия у рамки")));
+        assert!(actions("захват")
+            .iter()
+            .any(|action| action.contains("захват не переходит")));
         for query in ["Shift+D", "линейка", "отрезок", "мм"] {
             assert!(
                 actions(query)

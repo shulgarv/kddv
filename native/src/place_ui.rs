@@ -330,6 +330,93 @@ pub(super) struct PlacesDrawOutcome {
     pub(super) showed: bool,
     pub(super) active_geometry: Option<ViewGeometry>,
     pub(super) geometries: [Option<ViewGeometry>; 4],
+    pub(super) rects: Option<PlaceRects>,
+    pub(super) pointer_map: PointerMap,
+}
+
+fn grid_rect_of(rect: egui::Rect) -> GridRect {
+    GridRect::new(
+        f64::from(rect.min.x),
+        f64::from(rect.min.y),
+        f64::from(rect.max.x),
+        f64::from(rect.max.y),
+    )
+}
+
+fn paint_compact_action(ui: &egui::Ui, rect: egui::Rect, label: &str, hovered: bool) {
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(
+        rect,
+        3.0,
+        if hovered {
+            egui::Color32::from_rgb(57, 71, 66)
+        } else {
+            egui::Color32::from_black_alpha(170)
+        },
+    );
+    painter.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0, egui::Color32::from_gray(210)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        egui::Color32::from_gray(235),
+    );
+}
+
+/// Compact frame-edge actions shown while the pointer is over a place cell.
+/// They are recorded in the pointer map and routed by the same focus/expand
+/// commands as the keyboard.
+#[allow(clippy::too_many_arguments)]
+fn draw_place_edge_actions(
+    ui: &egui::Ui,
+    cell: egui::Rect,
+    place_id: PlaceId,
+    filled: bool,
+    expanded: bool,
+    hover: Option<egui::Pos2>,
+    pointer_map: &mut PointerMap,
+) -> bool {
+    let Some(hover) = hover else {
+        return false;
+    };
+    if !cell.contains(hover) {
+        return false;
+    }
+    let mut entries: Vec<(PointerAction, &'static str)> = vec![
+        (PointerAction::FocusStep(-1), "<"),
+        (PointerAction::FocusStep(1), ">"),
+    ];
+    if expanded {
+        entries.push((PointerAction::ToggleExpand, "-"));
+    } else if filled {
+        entries.push((PointerAction::ExpandPlace(place_id), "+"));
+    }
+    let size = 20.0_f32;
+    let gap = 4.0_f32;
+    let total = entries.len() as f32 * size + (entries.len().saturating_sub(1)) as f32 * gap;
+    if cell.width() < size + 8.0 || cell.height() < total + 8.0 {
+        return false;
+    }
+    let x = cell.max.x - size - 4.0;
+    let top = (cell.center().y - total * 0.5)
+        .max(cell.min.y + 4.0)
+        .min(cell.max.y - total - 4.0);
+    let mut over_action = false;
+    for (index, (action, label)) in entries.into_iter().enumerate() {
+        let y = top + index as f32 * (size + gap);
+        let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(size, size));
+        let hovered = rect.contains(hover);
+        over_action |= hovered;
+        paint_compact_action(ui, rect, label, hovered);
+        pointer_map.push_action(grid_rect_of(rect), action);
+    }
+    over_action
 }
 
 fn draw_compact_label(ui: &egui::Ui, area: egui::Rect, label: &str) -> egui::Rect {
@@ -439,6 +526,8 @@ pub(super) fn draw_directory_places(
         showed: false,
         active_geometry: None,
         geometries: [None; 4],
+        rects: None,
+        pointer_map: PointerMap::default(),
     };
 
     if !grid_mode {
@@ -450,15 +539,23 @@ pub(super) fn draw_directory_places(
                     let info_prefix = options.info_prefix;
                     let window_display = options.window_display;
                     if let Some(actions) = options.actions.as_mut() {
-                        draw_info_frame(
+                        let _ = draw_info_frame(
                             ui,
                             &view.frame,
                             info_prefix,
                             window_display,
                             Some(&mut **actions),
+                            false,
                         );
                     } else {
-                        draw_info_frame(ui, &view.frame, info_prefix, window_display, None);
+                        let _ = draw_info_frame(
+                            ui,
+                            &view.frame,
+                            info_prefix,
+                            window_display,
+                            None,
+                            false,
+                        );
                     }
                 }
             }
@@ -491,22 +588,24 @@ pub(super) fn draw_directory_places(
 
     // Grid / expanded: optional details for the active place, then the place
     // rectangles partition the remaining content area.
+    let mut grid_icon_rect = None;
     if options.show_info {
         if let Some(view) = active_view {
             if active_session.shown().is_some() {
                 let info_prefix = options.info_prefix;
                 let window_display = options.window_display;
-                if let Some(actions) = options.actions.as_mut() {
+                grid_icon_rect = if let Some(actions) = options.actions.as_mut() {
                     draw_info_frame(
                         ui,
                         &view.frame,
                         info_prefix,
                         window_display,
                         Some(&mut **actions),
-                    );
+                        true,
+                    )
                 } else {
-                    draw_info_frame(ui, &view.frame, info_prefix, window_display, None);
-                }
+                    draw_info_frame(ui, &view.frame, info_prefix, window_display, None, true)
+                };
             }
         }
     }
@@ -533,6 +632,22 @@ pub(super) fn draw_directory_places(
         expanded,
         ui.ctx().pixels_per_point(),
     );
+    outcome.rects = Some(rects);
+    let grid_icon_rect = match grid_icon_rect {
+        Some(rect) => Some(rect),
+        None => draw_grid_icon_at(
+            ui,
+            egui::Rect::from_min_size(
+                egui::pos2(content_rect.max.x - 28.0, content_rect.min.y + 6.0),
+                egui::vec2(22.0, 18.0),
+            ),
+        ),
+    };
+    if let Some(rect) = grid_icon_rect {
+        outcome
+            .pointer_map
+            .push_action(grid_rect_of(rect), PointerAction::OpenLayoutChooser);
+    }
     let places: Vec<PlaceId> = if expanded {
         vec![active]
     } else {
@@ -540,6 +655,10 @@ pub(super) fn draw_directory_places(
     };
     let catalog = directory.workspace.catalog();
     let empty_overlay = ToolOverlay::default();
+    let hover = ui.input(|input| input.pointer.hover_pos());
+    let over_grid_icon = |hover: Option<egui::Pos2>| {
+        hover.is_some_and(|pos| grid_icon_rect.is_some_and(|rect| rect.contains(pos)))
+    };
     for place_id in places {
         let Some(rect) = rects.rect(place_id) else {
             continue;
@@ -561,6 +680,11 @@ pub(super) fn draw_directory_places(
         let view = directory.view(place_id);
         let painter = ui.painter().with_clip_rect(cell);
         painter.rect_filled(cell, 0.0, BACKGROUND);
+        let filled = place.is_filled();
+        let placeholder_click = matches!(display, PlaceDisplay::Empty | PlaceDisplay::Failed);
+        if placeholder_click {
+            outcome.pointer_map.push_blocked(grid_rect_of(cell));
+        }
 
         if display.shows_frame() {
             if let (Some(view), Some(shown)) = (view, session.shown()) {
@@ -590,6 +714,7 @@ pub(super) fn draw_directory_places(
                 if options.compact_labels {
                     if let Some(label) = compact_series_label(catalog, shown.position.series) {
                         let label_rect = draw_compact_label(ui, cell, &label);
+                        outcome.pointer_map.push_blocked(grid_rect_of(label_rect));
                         if click_opens_series_list(ui, label_rect, place_id) {
                             if let Some(actions) = options.actions.as_mut() {
                                 actions.push(UiAction::OpenSeriesListAt(place_id));
@@ -639,12 +764,23 @@ pub(super) fn draw_directory_places(
                     draw_loading_placeholder(ui, cell);
                 }
             }
-            if matches!(display, PlaceDisplay::Empty | PlaceDisplay::Failed)
-                && click_opens_series_list(ui, cell, place_id)
-            {
-                if let Some(actions) = options.actions.as_mut() {
-                    actions.push(UiAction::OpenSeriesListAt(place_id));
-                }
+        }
+        let over_edge_action = draw_place_edge_actions(
+            ui,
+            cell,
+            place_id,
+            filled,
+            expanded,
+            hover,
+            &mut outcome.pointer_map,
+        );
+        if placeholder_click
+            && !over_edge_action
+            && !over_grid_icon(hover)
+            && click_opens_series_list(ui, cell, place_id)
+        {
+            if let Some(actions) = options.actions.as_mut() {
+                actions.push(UiAction::OpenSeriesListAt(place_id));
             }
         }
     }

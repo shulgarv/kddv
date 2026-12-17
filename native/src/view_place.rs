@@ -3,6 +3,14 @@
 //! the same behavior through the app fallback fields.
 
 use super::*;
+use kddv_native::view_route::PointerRegion;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GridPointerRoute {
+    Pass,
+    Retargeted,
+    Consumed,
+}
 
 impl KddvApp {
     pub(super) fn camera(&self) -> Camera {
@@ -67,21 +75,25 @@ impl KddvApp {
         self.window_choice_mut().clear_manual();
     }
 
-    /// Geometry used for input. A rectangle drawn for a previous layout is
-    /// never reused after the grid changed or the generation reset.
+    /// Geometry used for input. A rectangle drawn for a previous layout or
+    /// expansion state is never reused after the grid changed or the
+    /// generation reset.
     pub(super) fn active_view_geometry(&self) -> Option<ViewGeometry> {
         if self.mpr.is_some() {
             return self.view_geometry;
         }
         if let ViewState::Directory(directory) = &self.state {
             let layout = directory.workspace.layout();
+            let expanded = directory.workspace.expanded();
             match self.view_geometry_layout {
-                Some(tag) if tag != layout => return None,
+                Some(tag) if tag != layout || self.view_geometry_expanded != expanded => {
+                    return None;
+                }
                 Some(_) => {
                     let active = directory.workspace.active();
                     return self.view_geometries[active.index()];
                 }
-                None if layout != Layout::Single => return None,
+                None if layout != Layout::Single || expanded => return None,
                 None => {}
             }
         }
@@ -92,9 +104,357 @@ impl KddvApp {
         matches!(&self.state, ViewState::Directory(directory) if directory.workspace.active() == place)
     }
 
+    /// Layout commands stay in the test-only grid scenario until N14f; the
+    /// workspace already starts in 1×1 for the normal catalog path.
+    pub(super) fn layout_commands_available(&self) -> bool {
+        matches!(
+            &self.state,
+            ViewState::Directory(directory)
+                if directory.workspace.layout() != Layout::Single || directory.workspace.expanded()
+        )
+    }
+
+    /// Cell under a logical screen point from the last drawn grid. A stale
+    /// layout/expansion stamp is rejected just like stale view geometry.
+    pub(super) fn place_at_pointer(&self, point: [f64; 2]) -> Option<PlaceId> {
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        if self.view_geometry_layout != Some(directory.workspace.layout())
+            || self.view_geometry_expanded != directory.workspace.expanded()
+        {
+            return None;
+        }
+        self.view_place_rects.as_ref()?.hit(point)
+    }
+
+    pub(super) fn pointer_region_at(&self, point: [f64; 2]) -> Option<PointerRegion> {
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        if self.view_geometry_layout != Some(directory.workspace.layout())
+            || self.view_geometry_expanded != directory.workspace.expanded()
+        {
+            return None;
+        }
+        self.pointer_map.at(point)
+    }
+
+    pub(super) fn begin_pointer_capture(&mut self) {
+        let place = match &self.state {
+            ViewState::Directory(directory) => Some(directory.workspace.active()),
+            _ => None,
+        };
+        if let Some(place) = place {
+            self.view_route.begin_capture(place);
+        } else {
+            self.view_route.end_capture();
+        }
+    }
+
+    pub(super) fn end_pointer_capture(&mut self) {
+        self.view_route.end_capture();
+    }
+
+    /// A target/layout change, modal or focus loss interrupts held actions and
+    /// anchors so they cannot migrate to another window.
+    pub(super) fn interrupt_holds_and_anchors(&mut self, now: Duration) {
+        let was_slice = self.gestures.is_slice_active();
+        self.gestures.cancel_holds();
+        if was_slice {
+            self.scroll_trace.end_hold(now, true);
+        }
+        self.pointer_gesture = None;
+        self.tool_drag = None;
+        self.last_middle_click = None;
+        self.preserve_cross_scroll = false;
+        self.gg_prefix = None;
+        self.reset_w_gesture();
+        self.view_route.end_capture();
+    }
+
+    pub(super) fn open_layout_chooser(&mut self, now: Duration) -> bool {
+        if !self.layout_commands_available() || self.mpr.is_some() || self.active_tool.is_some() {
+            return false;
+        }
+        let opened = self.view_route.open_chooser();
+        if opened {
+            self.stop_gestures_for_modal(now);
+            self.view_route.end_capture();
+        }
+        opened
+    }
+
+    pub(super) fn cancel_layout_chooser(&mut self) -> bool {
+        self.view_route.cancel_chooser()
+    }
+
+    pub(super) fn apply_layout_chooser_action(
+        &mut self,
+        action: LayoutChooserModalAction,
+        now: Duration,
+    ) {
+        match action {
+            LayoutChooserModalAction::None => {}
+            LayoutChooserModalAction::Cancel => {
+                self.cancel_layout_chooser();
+            }
+            LayoutChooserModalAction::Choose(layout) => {
+                self.choose_layout(layout, now);
+            }
+        }
+    }
+
+    pub(super) fn draw_and_apply_layout_chooser(&mut self, ctx: &egui::Context, now: Duration) {
+        if !self.view_route.chooser_open() {
+            return;
+        }
+        let current = match &self.state {
+            ViewState::Directory(directory) => directory.workspace.layout(),
+            _ => Layout::Single,
+        };
+        let action = crate::view_route_ui::draw_layout_chooser(ctx, current);
+        self.apply_layout_chooser_action(action, now);
+    }
+
+    pub(super) fn open_layout_chooser_early_input(
+        &mut self,
+        events: &[egui::Event],
+        now: Duration,
+    ) -> Option<EarlyInput> {
+        if !crate::series_list_ui::unmodified_key_pressed_once(events, egui::Key::V)
+            || !self.layout_commands_available()
+            || !self.open_layout_chooser(now)
+        {
+            return None;
+        }
+        Some(EarlyInput {
+            blocking: true,
+            close_window: false,
+            apply_settings: false,
+            apply_windows: false,
+        })
+    }
+
+    /// Early input while the temporary layout chooser owns the viewer. Modals
+    /// are already checked by the caller and keep priority over the grid.
+    pub(super) fn handle_layout_chooser_early_input(
+        &mut self,
+        events: &[egui::Event],
+        f5: bool,
+        escape: bool,
+        now: Duration,
+        ctx: &egui::Context,
+    ) -> Option<EarlyInput> {
+        if !self.view_route.chooser_open() {
+            return None;
+        }
+        if f5 {
+            self.return_to_picker(ctx);
+            return Some(EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            });
+        }
+        if escape {
+            self.cancel_layout_chooser();
+            return Some(EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            });
+        }
+        if let Some(layout) = crate::view_route_ui::layout_choice_from_events(events) {
+            self.choose_layout(layout, now);
+        }
+        Some(EarlyInput {
+            blocking: true,
+            close_window: false,
+            apply_settings: false,
+            apply_windows: false,
+        })
+    }
+
+    pub(super) fn choose_layout(&mut self, layout: Layout, now: Duration) -> bool {
+        let changed = {
+            let KddvApp {
+                state, view_route, ..
+            } = self;
+            match state {
+                ViewState::Directory(directory) => {
+                    view_route.choose_layout(&mut directory.workspace, layout)
+                }
+                _ => {
+                    view_route.cancel_chooser();
+                    false
+                }
+            }
+        };
+        if changed {
+            self.interrupt_holds_and_anchors(now);
+        }
+        changed
+    }
+
+    pub(super) fn focus_view_place(&mut self, place: PlaceId, now: Duration) -> bool {
+        if self.mpr.is_some() || self.active_tool.is_some() {
+            return false;
+        }
+        let changed = {
+            let KddvApp {
+                state, view_route, ..
+            } = self;
+            match state {
+                ViewState::Directory(directory) => {
+                    view_route.focus_place(&mut directory.workspace, place)
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.interrupt_holds_and_anchors(now);
+        }
+        changed
+    }
+
+    pub(super) fn step_view_focus(&mut self, delta: i32, now: Duration) -> bool {
+        if self.mpr.is_some() || self.active_tool.is_some() {
+            return false;
+        }
+        let changed = {
+            let KddvApp {
+                state, view_route, ..
+            } = self;
+            match state {
+                ViewState::Directory(directory) => {
+                    view_route.focus_step(&mut directory.workspace, delta)
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.interrupt_holds_and_anchors(now);
+        }
+        changed
+    }
+
+    pub(super) fn toggle_view_expand(&mut self, now: Duration) -> bool {
+        if self.mpr.is_some() || self.active_tool.is_some() {
+            return false;
+        }
+        let changed = {
+            let KddvApp {
+                state, view_route, ..
+            } = self;
+            match state {
+                ViewState::Directory(directory) => {
+                    view_route.toggle_expand(&mut directory.workspace)
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.interrupt_holds_and_anchors(now);
+        }
+        changed
+    }
+
+    pub(super) fn expand_view_place(&mut self, place: PlaceId, now: Duration) -> bool {
+        let focused = self.focus_view_place(place, now);
+        let expanded = self.toggle_view_expand(now);
+        focused || expanded
+    }
+
+    pub(super) fn activate_place_under_pointer(&mut self, now: Duration) -> bool {
+        if !self.layout_commands_available()
+            || self.mpr.is_some()
+            || self.active_tool.is_some()
+            || self.pointer_gesture.is_some()
+            || self.view_route.captured().is_some()
+        {
+            return false;
+        }
+        let Some(pointer) = self.last_pointer_pos else {
+            return false;
+        };
+        let Some(place) = self.place_at_pointer(pointer) else {
+            return false;
+        };
+        self.focus_view_place(place, now)
+    }
+
+    /// Route one pointer press in a visible grid through the recorded compact
+    /// controls or to the place under the pointer. Modals, tools, MPR and
+    /// modifiers take priority over grid routing.
+    pub(super) fn route_grid_pointer_press(
+        &mut self,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+        now: Duration,
+    ) -> GridPointerRoute {
+        if self.mpr.is_some() || self.active_tool.is_some() || !self.layout_commands_available() {
+            return GridPointerRoute::Pass;
+        }
+        if modifiers.any() {
+            return GridPointerRoute::Pass;
+        }
+        let point = [f64::from(pos.x), f64::from(pos.y)];
+        if let Some(region) = self.pointer_region_at(point) {
+            match region.kind {
+                PointerRegionKind::Blocked => return GridPointerRoute::Consumed,
+                PointerRegionKind::Action(action) => {
+                    if button == egui::PointerButton::Primary {
+                        match action {
+                            PointerAction::FocusStep(delta) => {
+                                self.step_view_focus(delta, now);
+                            }
+                            PointerAction::ExpandPlace(place) => {
+                                self.expand_view_place(place, now);
+                            }
+                            PointerAction::ToggleExpand => {
+                                self.toggle_view_expand(now);
+                            }
+                            PointerAction::OpenLayoutChooser => {
+                                self.open_layout_chooser(now);
+                            }
+                        }
+                    }
+                    return GridPointerRoute::Consumed;
+                }
+            }
+        }
+        if self.pointer_gesture.is_some() || self.view_route.captured().is_some() {
+            return GridPointerRoute::Pass;
+        }
+        if !matches!(
+            button,
+            egui::PointerButton::Primary
+                | egui::PointerButton::Secondary
+                | egui::PointerButton::Middle
+        ) {
+            return GridPointerRoute::Pass;
+        }
+        let Some(place) = self.place_at_pointer(point) else {
+            return GridPointerRoute::Pass;
+        };
+        if self.focus_view_place(place, now) {
+            GridPointerRoute::Retargeted
+        } else {
+            GridPointerRoute::Pass
+        }
+    }
+
     pub(super) fn reset_view_geometry(&mut self) {
         self.view_geometry = None;
         self.view_geometries = [None; 4];
         self.view_geometry_layout = None;
+        self.view_geometry_expanded = false;
+        self.view_place_rects = None;
+        self.pointer_map.clear();
+        self.view_route.end_capture();
     }
 }
