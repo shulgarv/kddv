@@ -702,6 +702,14 @@ fn n12d_mpr_drag_and_keys_scroll_same_route_for_layouts_and_oblique() {
                     n12d_scroll_render_single(&ctx, &mut app);
                 }
                 set_view_area_height(&mut app, 480.0);
+                if let Some(mpr) = app.mpr.as_mut() {
+                    for geometry in mpr.panel_geometries.iter_mut().flatten() {
+                        geometry.area = egui::Rect::from_min_size(
+                            geometry.area.min,
+                            egui::vec2(geometry.area.width(), 480.0),
+                        );
+                    }
+                }
                 assert_eq!(
                     app.mpr.as_ref().expect("mpr").view.is_oblique(),
                     oblique,
