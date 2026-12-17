@@ -5,7 +5,11 @@
   # см. `nix flake update` и `git diff flake.lock`.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
-  outputs = { self, nixpkgs }:
+  # Crane — библиотека сборки Rust: зависимости отдельным выводом, чтобы
+  # правка native/src не пересобирала 300+ крейтов. Своих inputs у Crane нет.
+  inputs.crane.url = "github:ipetkov/crane";
+
+  outputs = { self, nixpkgs, crane }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       # Одинаковые наборы outputs для каждой поддерживаемой архитектуры.
@@ -24,8 +28,9 @@
         kddv-local = pkgs.callPackage ./nix/kddv-local.nix { inherit (self.packages.${system}) kddv-server; };
         kddv-desktop = pkgs.callPackage ./nix/kddv-desktop.nix { inherit (self.packages.${system}) kddv-server; };
         # Экспериментальный Rust-просмотрщик: отдельный пакет, Electron и
-        # сервер не затрагивает.
-        kddv-native = pkgs.callPackage ./nix/kddv-native.nix { };
+        # сервер не затрагивает. Crane передаётся явно: его нет в nixpkgs,
+        # это отдельный flake-input.
+        kddv-native = pkgs.callPackage ./nix/kddv-native.nix { inherit crane; };
       });
 
       # apps.<system>.default → `nix run` / `nix run .#`

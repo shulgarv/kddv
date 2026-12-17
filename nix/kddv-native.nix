@@ -1,15 +1,23 @@
 # KDDV Native: экспериментальный просмотрщик на Rust (синтетический кадр).
 #
-# Собирается из native/ через rustPlatform.buildRustPackage с Cargo.lock из
-# крейта: пользовательский Rust для сборки не нужен. В src попадают только
-# Cargo.toml, Cargo.lock и src/, без target/, карточек задач и README.
+# Собирается из native/ через Crane (github:ipetkov/crane) с Cargo.lock из
+# крейта: пользовательский Rust для сборки не нужен. Crane делит сборку на
+# два вывода (derivation):
+#
+#   kddv-native-deps  — все 300+ зависимостей. src подменяется на dummySrc
+#                       (пустые .rs), поэтому от содержимого native/src этот
+#                       вывод не зависит: правка кода его не пересобирает,
+#                       пока не изменились Cargo.toml, Cargo.lock или rustc.
+#   kddv-native       — сам крейт и тесты, с готовым cargoArtifacts из
+#                       kddv-native-deps. Пересобирается на каждую правку.
 #
 # winit и wgpu загружают оконные библиотеки и Vulkan loader через dlopen,
 # поэтому бинарнику нужен LD_LIBRARY_PATH. Обёртка добавляет только этот
 # бинарник и только пути из pinned nixpkgs, сохраняя пользовательское
 # окружение; графику, драйверы и ICD по-прежнему выбирает хост.
 { lib
-, rustPlatform
+, pkgs
+, crane
 , makeWrapper
 , wayland
 , libxkbcommon
@@ -38,29 +46,32 @@ let
     libxinerama
     libxt
   ];
-in
-rustPlatform.buildRustPackage {
-  pname = "kddv-native";
-  inherit version;
 
-  # Только исходники крейта. target/ — результат локального cargo build,
-  # tasks/ — карточки задач, README в сборке не участвует.
-  src = lib.cleanSourceWith {
-    src = ./../native;
-    filter = path: _type:
-      let name = builtins.baseNameOf (toString path);
-      in !(builtins.elem name [ "target" "tasks" "README.md" ]);
+  craneLib = crane.mkLib pkgs;
+
+  # Только исходники крейта: cleanCargoSource оставляет Cargo.toml,
+  # Cargo.lock, .cargo/ и .rs, отбрасывая target/, tasks/ и README.md.
+  src = craneLib.cleanCargoSource ./../native;
+
+  # Общие аргументы обоих выводов: одной копией, чтобы deps и крейт
+  # собирались одинаковыми флагами и против одинаковых библиотек.
+  commonArgs = {
+    pname = "kddv-native";
+    inherit version src;
+    nativeBuildInputs = [ makeWrapper ];
+    buildInputs = runtimeLibs;
   };
 
-  # Версии зависимостей зафиксированы в Cargo.lock: importCargoLock тянет
-  # ровно их, отдельный cargoHash не нужен.
-  cargoLock.lockFile = ./../native/Cargo.lock;
+  # Зависимости: версии зафиксированы в Cargo.lock, crane сам их вендорит.
+  # Тесты здесь только компилируются (cargo test --no-run) — это кладёт в
+  # артефакты dev-зависимости, а сами тесты прогоняет второй вывод.
+  cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+in
+craneLib.buildPackage (commonArgs // {
+  inherit cargoArtifacts;
 
   # Тесты крейта (LinearWindow, кадр, выбор пресета) не требуют дисплея.
   doCheck = true;
-
-  nativeBuildInputs = [ makeWrapper ];
-  buildInputs = runtimeLibs;
 
   postFixup = ''
     wrapProgram "$out/bin/kddv-native" \
@@ -74,4 +85,4 @@ rustPlatform.buildRustPackage {
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;
   };
-}
+})
