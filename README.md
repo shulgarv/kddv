@@ -8,6 +8,9 @@ KDDV открывает локальные исследования DICOM без
 Сборка вьюера заморожена в `www/`: апстрим не обновляется, все изменения — это
 локальные патчи, применяемые скриптами с проверкой SHA-256.
 
+Отдельный экспериментальный просмотрщик на Rust для NixOS —
+[KDDV Native](native/README.md). Ниже описана версия Electron/OHIF.
+
 ## Что внутри
 
 | Путь | Что это |
@@ -294,26 +297,16 @@ escape-последовательностями внутри значения, �
 
 ## Разработка
 
-```bash
-cargo test --manifest-path server/Cargo.toml          # charset и разбор
-nix build .#kddv-server .#kddv-desktop .#kddv-local   # пакеты
-nix develop -c python3 test-local-metadata.py          # эталонные тесты
-node verification/test-config-sync.cjs                 # копии app-config.js совпадают
-KDDV_SERVER_BIN=$PWD/result/bin/kddv-server \
-  nix develop -c python3 verification/compare-metadata.py ~/Downloads/study
-```
+Для локальных сборок вне Raspberry Pi:
+`nix build .#kddv-server .#kddv-desktop .#kddv-local`.
+Правила работы — в [AGENTS.md](AGENTS.md).
 
-Браузерные проверки — Playwright плюс Chromium или Brave:
-
-```bash
-OHIF_PLAYWRIGHT_PATH=/tmp/ohif-browser-check/node_modules/playwright \
-OHIF_CHROMIUM_PATH=/run/current-system/sw/bin/brave \
-node verification/test-kddv-ui.cjs /tmp/kddv-fixtures/two-series
-```
-
-Искусственные серии создаёт `verification/make-import-fixtures.py`, их
-раскладка и все команды — в [AGENTS.md](AGENTS.md). Для проверок нужен сервер
-на `127.0.0.1:3000`: `KDDV_SITE=$PWD/www ./result/bin/kddv-local`.
+- [Правки вьюера и оболочки](docs/electron/development.md): источники,
+  патчи, синхронизация копий, настройки и журнал падений.
+- [Сервер](docs/electron/server.md): тесты разбора и сравнение с pydicom.
+- [MPR](docs/electron/mpr.md): геометрия, загрузка объёма и кеш.
+- [Проверки](docs/electron/verification.md): синтетика, запуск сервера,
+  Playwright и замеры.
 
 ## Ограничения
 
