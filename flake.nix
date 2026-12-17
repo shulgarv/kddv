@@ -7,7 +7,9 @@
 
   # Crane — библиотека сборки Rust: зависимости отдельным выводом, чтобы
   # правка native/src не пересобирала 300+ крейтов. Своих inputs у Crane нет.
-  inputs.crane.url = "github:ipetkov/crane";
+  # Ревизия — последняя до "Drop support for nixpkgs-26.05": свежий Crane
+  # требует nixpkgs-26.11 и ругается предупреждением на каждом вычислении.
+  inputs.crane.url = "github:ipetkov/crane?rev=5fd3efe6550462a93f5478f57b9076a9abe6cfbc";
 
   outputs = { self, nixpkgs, crane }:
     let
