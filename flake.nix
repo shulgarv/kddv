@@ -68,6 +68,7 @@
             # Rust-сервер (server/): cargo build и cargo test.
             pkgs.cargo
             pkgs.rustc
+            pkgs.rustfmt
             pkgs.stdenv.cc
           ];
           shellHook = ''
