@@ -2331,7 +2331,7 @@ fn n11b_texture_reuse_dirty_updates_and_invisible_pane_headless() {
         .unwrap();
     let new_gray = gray_image(&pane.frame);
     assert_ne!(old_gray, new_gray);
-    assert_eq!(updates[0].1.image, egui::ImageData::from(new_gray));
+    assert!(updates[0].1.image == egui::ImageData::from(new_gray));
     assert!(!pane.texture_dirty);
     assert_eq!(app.mpr.as_ref().unwrap().texture_loads, [0, 1, 0]);
     assert_eq!(mpr_texture_ids(&app), ids);
@@ -2383,7 +2383,7 @@ fn n11b_texture_reuse_dirty_updates_and_invisible_pane_headless() {
             .unwrap();
         let pane = mpr.panes[projection.index()].as_ref().unwrap();
         let expected: egui::ImageData = gray_image(&pane.frame).into();
-        assert_eq!(delta.image, expected, "{projection:?}");
+        assert!(delta.image == expected, "{projection:?}");
         assert!(!pane.texture_dirty);
     }
     assert_eq!(mpr_texture_ids(&app), ids);
@@ -2470,6 +2470,8 @@ fn n11c_mpr_texture_failure_restores_exact_source_and_next_step() {
     assert!(!app.gestures.mpr_plane_mode());
     assert!(app.active_tool.is_none());
 
+    // A's measurement must not appear on B.
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
     let expected_b = synthetic.slice_hu(1);
     let restored = app.current_image_ref().expect("restored B frame");
     assert_eq!(restored.hu(), expected_b.as_slice());
@@ -2493,8 +2495,6 @@ fn n11c_mpr_texture_failure_restores_exact_source_and_next_step() {
         assert_eq!(view.frame.image().instance_number(), Some(3));
         assert_eq!(view.texture.resolution(), [5, 4]);
     }
-    // A's measurement does not appear on B; camera fits the restored frame.
-    assert!(app.prepare_tool_overlay().fixed.is_empty());
     assert_eq!(
         app.camera,
         Camera::fit(restored.display_width(), restored.display_height())
