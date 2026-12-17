@@ -204,7 +204,6 @@ struct PendingTask {
 struct ActiveMeta {
     place_index: usize,
     cancel: CancelFlag,
-    reserved_bytes: usize,
 }
 
 struct ResultSlot {
@@ -641,7 +640,6 @@ fn worker_loop(
                     state.active = Some(ActiveMeta {
                         place_index: index,
                         cancel: pending.cancel.clone(),
-                        reserved_bytes: pending.reserved_bytes,
                     });
                     break Some(pending);
                 }
@@ -1460,7 +1458,8 @@ mod tests {
         dispatcher.submit(PlaceId::TWO, request(2, 1, 1, pos, "new"));
         // Old generation is still inside the decoder: release it; its result
         // must be discarded and the new generation is served next.
-        release.send(Action::Ok(image(1.0))).unwrap();
+        // A late error from the old generation is discarded the same way.
+        release.send(Action::Err(LoadError::Corrupt)).unwrap();
         assert_eq!(recv_started(&started), "new.dcm");
         release.send(Action::Ok(image(2.0))).unwrap();
         wait_wake(&wake);

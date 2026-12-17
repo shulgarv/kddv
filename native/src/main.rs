@@ -9,7 +9,7 @@ use kddv_native::decode::{
     checked_frame_pixels, DecodeDispatcher as DecodeWorker, DecodeFailure, SubmitOutcome,
     WorkerResponse,
 };
-use kddv_native::dicom::{self, LoadError};
+use kddv_native::dicom::LoadError;
 use kddv_native::frame::{
     self, FrameState, WindowChoice, WindowLevel, WindowLevels, WindowSlot, WindowValues,
 };
@@ -3175,7 +3175,7 @@ impl KddvApp {
                     return;
                 }
             };
-        self.apply_decode_outcome(ctx, place, response_id, outcome, slot, values, now);
+        self.apply_decode_outcome_for_place(ctx, place, response_id, outcome, slot, values, now);
         if deferred {
             self.sync_directory_now(now, None);
         }
@@ -3202,7 +3202,7 @@ impl KddvApp {
             } else {
                 directory.session_mut().handle_response(response, max_side)
             };
-        self.apply_decode_outcome(ctx, PlaceId::ONE, response_id, outcome, slot, values, now);
+        self.apply_decode_outcome(ctx, response_id, outcome, slot, values, now);
         if deferred {
             // Also advance past a failed intermediate frame or lost capture.
             self.sync_directory_now(now, None);
@@ -3210,6 +3210,26 @@ impl KddvApp {
     }
 
     fn apply_decode_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        response_id: u64,
+        outcome: ResponseOutcome,
+        slot: WindowSlot,
+        values: WindowValues,
+        now: Duration,
+    ) {
+        self.apply_decode_outcome_for_place(
+            ctx,
+            PlaceId::ONE,
+            response_id,
+            outcome,
+            slot,
+            values,
+            now,
+        );
+    }
+
+    fn apply_decode_outcome_for_place(
         &mut self,
         ctx: &egui::Context,
         place: PlaceId,
