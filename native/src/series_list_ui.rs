@@ -42,6 +42,11 @@ pub(super) enum SeriesListModalAction {
     Commit(SeriesKey),
 }
 
+pub(super) struct SeriesListModalOutput {
+    pub(super) action: SeriesListModalAction,
+    pub(super) visible: Vec<SeriesKey>,
+}
+
 fn series_list_modal_width(screen: egui::Rect) -> f32 {
     (screen.width() - 48.0).clamp(260.0, 620.0)
 }
@@ -54,7 +59,9 @@ pub(super) fn draw_series_list_modal(
     ctx: &egui::Context,
     dialog: &mut SeriesListDialog,
     shown_key: Option<&SeriesKey>,
-) -> SeriesListModalAction {
+    thumbnails: &Thumbnails,
+    thumbnail_textures: &mut HashMap<SeriesKey, egui::TextureHandle>,
+) -> SeriesListModalOutput {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::unique("kddv-series-list-backdrop"))
         .order(egui::Order::Middle)
@@ -75,6 +82,7 @@ pub(super) fn draw_series_list_modal(
     let total_rows = dialog.model.len();
     let scroll_to_focus = dialog.scroll_to_focus;
     let mut action = SeriesListModalAction::None;
+    let mut visible = Vec::new();
     let frame = egui::Frame::new()
         .fill(LOADER_BACKGROUND)
         .stroke(egui::Stroke::new(1.0, primary_with_alpha(0.55)))
@@ -151,6 +159,7 @@ pub(super) fn draw_series_list_modal(
                                 ui.scroll_to_rect(rect, Some(egui::Align::Center));
                             }
                             if ui.is_rect_visible(rect) {
+                                visible.push(row.key.clone());
                                 let bg = if is_focused {
                                     PICKER_BUTTON_BG
                                 } else if is_shown {
@@ -199,6 +208,54 @@ pub(super) fn draw_series_list_modal(
                                     egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
                                     egui::StrokeKind::Inside,
                                 );
+                                if let Some(thumbnail) = thumbnails.peek(&row.key) {
+                                    let texture = thumbnail_textures
+                                        .entry(row.key.clone())
+                                        .or_insert_with(|| {
+                                            let image = egui::ColorImage::from_gray(
+                                                [thumbnail.width(), thumbnail.height()],
+                                                thumbnail.pixels(),
+                                            );
+                                            ctx.load_texture(
+                                                "series-thumbnail",
+                                                image,
+                                                egui::TextureOptions::LINEAR,
+                                            )
+                                        });
+                                    let inner = thumb_rect.shrink(2.0);
+                                    let size = fit_rect_size(
+                                        thumbnail.width() as f32,
+                                        thumbnail.height() as f32,
+                                        inner.width(),
+                                        inner.height(),
+                                    );
+                                    let image_rect = egui::Rect::from_center_size(
+                                        thumb_rect.center(),
+                                        egui::vec2(size[0], size[1]),
+                                    );
+                                    painter.image(
+                                        texture.id(),
+                                        image_rect,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                } else {
+                                    let placeholder = if thumbnails.is_failed(&row.key) {
+                                        "—"
+                                    } else {
+                                        "…"
+                                    };
+                                    painter.text(
+                                        thumb_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        placeholder,
+                                        small_font.clone(),
+                                        egui::Color32::from_gray(120),
+                                    );
+                                }
                                 let mut title = row.number_label();
                                 if let Some(description) = &row.description {
                                     title.push_str(" · ");
@@ -261,7 +318,7 @@ pub(super) fn draw_series_list_modal(
     if scroll_to_focus {
         dialog.scroll_to_focus = false;
     }
-    action
+    SeriesListModalOutput { action, visible }
 }
 
 pub(super) fn unmodified_key_pressed_once(events: &[egui::Event], wanted: egui::Key) -> bool {

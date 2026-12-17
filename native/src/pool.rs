@@ -1,6 +1,7 @@
-//! Bounded worker pool that keeps only the latest pending request and
-//! cooperatively cancels older work.
+//! Bounded worker pools: the latest-only main-frame pool and a bounded
+//! multi-request queue pool for navigation thumbnails.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -129,6 +130,199 @@ impl<Req: Send + 'static, Res: Send + 'static> Drop for LatestPool<Req, Res> {
             cancel.cancel();
         }
         self.shared.condvar.notify_all();
+    }
+}
+
+struct BoundedTask<Req> {
+    id: u64,
+    request: Req,
+    cancel: CancelFlag,
+}
+
+struct BoundedPoolState<Req, Res> {
+    pending: VecDeque<BoundedTask<Req>>,
+    active: Vec<(u64, CancelFlag)>,
+    results: VecDeque<Res>,
+    next_id: u64,
+    max_pending: usize,
+    max_results: usize,
+    stop: bool,
+}
+
+struct BoundedPoolShared<Req, Res> {
+    state: Mutex<BoundedPoolState<Req, Res>>,
+    condvar: Condvar,
+}
+
+/// A fixed number of worker threads behind a bounded pending queue.
+///
+/// Unlike [`LatestPool`], several requests can wait in FIFO order. At most
+/// `max_pending` requests wait and at most `max_results` finished items are
+/// kept (the oldest result is dropped when the box is full). Cancelled or
+/// stopped work is discarded before publication. Threads are detached on drop
+/// and never joined from the UI thread.
+pub struct BoundedPool<Req: Send + 'static, Res: Send + 'static> {
+    shared: Arc<BoundedPoolShared<Req, Res>>,
+    _handles: Vec<JoinHandle<()>>,
+}
+
+impl<Req: Send + 'static, Res: Send + 'static> BoundedPool<Req, Res> {
+    pub fn spawn(
+        prefix: &str,
+        workers: usize,
+        max_pending: usize,
+        max_results: usize,
+        wake: impl Fn() + Send + Sync + 'static,
+        job: JobFn<Req, Res>,
+    ) -> Option<Self> {
+        let max_pending = max_pending.max(1);
+        let max_results = max_results.max(1);
+        let shared = Arc::new(BoundedPoolShared {
+            state: Mutex::new(BoundedPoolState {
+                pending: VecDeque::new(),
+                active: Vec::new(),
+                results: VecDeque::new(),
+                next_id: 1,
+                max_pending,
+                max_results,
+                stop: false,
+            }),
+            condvar: Condvar::new(),
+        });
+        let wake = Arc::new(wake);
+        let mut handles = Vec::new();
+        for index in 0..workers.max(1) {
+            let shared = Arc::clone(&shared);
+            let job = Arc::clone(&job);
+            let wake = Arc::clone(&wake);
+            let name = format!("{prefix}-{index}");
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(name)
+                .spawn(move || bounded_worker_loop(shared, job, wake))
+            {
+                handles.push(handle);
+            }
+        }
+        if handles.is_empty() {
+            return None;
+        }
+        Some(Self {
+            shared,
+            _handles: handles,
+        })
+    }
+
+    /// Append a request if the pending queue has room. Returns `false` when
+    /// the queue is full, stopped or has no workers.
+    pub fn submit(&self, request: Req) -> bool {
+        let mut state = self.shared.state.lock().expect("pool lock");
+        if state.stop || state.pending.len() >= state.max_pending {
+            return false;
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        state.pending.push_back(BoundedTask {
+            id,
+            request,
+            cancel: CancelFlag::new(),
+        });
+        self.shared.condvar.notify_one();
+        true
+    }
+
+    /// Drop pending requests for which `keep` returns `false`, cancelling them
+    /// and returning the removed requests. Active jobs are left to finish so
+    /// their responses can be filtered by the caller.
+    pub fn cancel_pending_except(&self, mut keep: impl FnMut(&Req) -> bool) -> Vec<Req> {
+        let mut state = self.shared.state.lock().expect("pool lock");
+        let mut removed = Vec::new();
+        let pending = std::mem::take(&mut state.pending);
+        for task in pending {
+            if keep(&task.request) {
+                state.pending.push_back(task);
+            } else {
+                task.cancel.cancel();
+                removed.push(task.request);
+            }
+        }
+        removed
+    }
+
+    /// Cancel all pending and active jobs and discard undrained results.
+    pub fn cancel_all(&self) {
+        let mut state = self.shared.state.lock().expect("pool lock");
+        state.results.clear();
+        while let Some(task) = state.pending.pop_front() {
+            task.cancel.cancel();
+        }
+        for (_, cancel) in &state.active {
+            cancel.cancel();
+        }
+    }
+
+    pub fn take_results(&self) -> Vec<Res> {
+        let mut state = self.shared.state.lock().expect("pool lock");
+        state.results.drain(..).collect()
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.shared.state.lock().expect("pool lock").pending.len()
+    }
+}
+
+impl<Req: Send + 'static, Res: Send + 'static> Drop for BoundedPool<Req, Res> {
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock().expect("pool lock");
+        state.stop = true;
+        state.results.clear();
+        while let Some(task) = state.pending.pop_front() {
+            task.cancel.cancel();
+        }
+        for (_, cancel) in &state.active {
+            cancel.cancel();
+        }
+        self.shared.condvar.notify_all();
+    }
+}
+
+fn bounded_worker_loop<Req: Send + 'static, Res: Send + 'static>(
+    shared: Arc<BoundedPoolShared<Req, Res>>,
+    job: JobFn<Req, Res>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    loop {
+        let task = {
+            let mut state = shared.state.lock().expect("pool lock");
+            loop {
+                if state.stop {
+                    return;
+                }
+                if let Some(task) = state.pending.pop_front() {
+                    if task.cancel.is_cancelled() {
+                        continue;
+                    }
+                    state.active.push((task.id, task.cancel.clone()));
+                    break task;
+                }
+                state = shared.condvar.wait(state).expect("pool wait");
+            }
+        };
+
+        let output = job(&task.request, &task.cancel);
+
+        let mut state = shared.state.lock().expect("pool lock");
+        state.active.retain(|(id, _)| *id != task.id);
+        if state.stop || task.cancel.is_cancelled() {
+            continue;
+        }
+        if let Some(result) = output {
+            if state.results.len() >= state.max_results {
+                state.results.pop_front();
+            }
+            state.results.push_back(result);
+            drop(state);
+            wake();
+        }
     }
 }
 

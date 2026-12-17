@@ -25,6 +25,7 @@ pub mod session;
 pub mod settings;
 pub mod slice_geometry;
 pub mod source;
+pub mod thumbnail;
 #[cfg(test)]
 mod timing;
 pub mod zip;

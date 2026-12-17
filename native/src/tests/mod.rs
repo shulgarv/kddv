@@ -11,4 +11,5 @@ mod loading;
 mod measurements;
 mod mpr;
 mod series_list;
+mod thumbnails;
 mod windows;

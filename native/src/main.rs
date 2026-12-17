@@ -25,6 +25,7 @@ use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel};
 use kddv_native::session::{fits_texture, DecodeRequest, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
+use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
 
 mod measure_ui;
 use measure_ui::*;
@@ -658,6 +659,8 @@ struct KddvApp {
     cursor_auto_hide: CursorAutoHide,
     help_modal: Option<HelpDialog>,
     series_list_modal: Option<SeriesListDialog>,
+    thumbnails: Thumbnails,
+    thumbnail_textures: HashMap<SeriesKey, egui::TextureHandle>,
     settings_modal: Option<ScrollSettingsDialog>,
     settings_path: Option<PathBuf>,
     windows_modal: Option<WindowsDialog>,
@@ -692,6 +695,11 @@ impl KddvApp {
             move || ctx.request_repaint()
         };
         let mpr_loader = MprLoader::spawn(mpr_wake);
+        let thumbnail_wake = {
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        };
+        let thumbnails = Thumbnails::spawn(0, thumbnail_wake);
         let (start_dir, fallback) = picker::start_directories();
         let settings_path = settings::config_file_path();
         let viewer_settings = settings_path
@@ -740,6 +748,8 @@ impl KddvApp {
             cursor_auto_hide: CursorAutoHide::default(),
             help_modal: None,
             series_list_modal: None,
+            thumbnails,
+            thumbnail_textures: HashMap::new(),
             settings_modal: None,
             settings_path,
             windows_modal: None,
@@ -1348,6 +1358,7 @@ impl KddvApp {
 
     fn commit_series_list(&mut self, key: &SeriesKey, now: Duration) {
         self.series_list_modal = None;
+        self.cancel_thumbnail_work();
         let changed = match &mut self.state {
             ViewState::Directory(directory) => directory
                 .session
@@ -1366,9 +1377,76 @@ impl KddvApp {
     fn apply_series_list_action(&mut self, action: SeriesListModalAction, now: Duration) {
         match action {
             SeriesListModalAction::None => {}
-            SeriesListModalAction::Cancel => self.series_list_modal = None,
+            SeriesListModalAction::Cancel => {
+                self.series_list_modal = None;
+                self.cancel_thumbnail_work();
+            }
             SeriesListModalAction::Commit(key) => self.commit_series_list(&key, now),
         }
+    }
+
+    fn cancel_thumbnail_work(&mut self) {
+        self.thumbnails.cancel_work();
+    }
+
+    fn reset_thumbnails(&mut self, generation: u64) {
+        self.thumbnails.reset(generation);
+        self.thumbnail_textures.clear();
+    }
+
+    fn poll_thumbnails(&mut self, ctx: &egui::Context) {
+        self.thumbnails.poll();
+        sync_thumbnail_textures(ctx, &self.thumbnails, &mut self.thumbnail_textures);
+    }
+
+    fn request_visible_thumbnails(&mut self, visible: &[SeriesKey]) {
+        let generation = self.generation;
+        let jobs: Vec<ThumbnailJob> = match &self.state {
+            ViewState::Directory(directory) => {
+                let catalog = directory.session.catalog();
+                visible
+                    .iter()
+                    .filter_map(|key| {
+                        let series = catalog
+                            .series
+                            .iter()
+                            .find(|series| &SeriesKey::new(series) == key)?;
+                        let frame_index = middle_frame_index(series.frames.len())?;
+                        let source = series.frames.get(frame_index)?.source.clone();
+                        Some(ThumbnailJob {
+                            generation,
+                            key: key.clone(),
+                            frame_index,
+                            source,
+                        })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        self.thumbnails.request_visible(&jobs);
+    }
+
+    fn draw_series_list(&mut self, ctx: &egui::Context) -> SeriesListModalAction {
+        let shown_key = self.current_shown_series_key();
+        let mut output = SeriesListModalOutput {
+            action: SeriesListModalAction::None,
+            visible: Vec::new(),
+        };
+        if let Some(dialog) = self.series_list_modal.as_mut() {
+            output = draw_series_list_modal(
+                ctx,
+                dialog,
+                shown_key.as_ref(),
+                &self.thumbnails,
+                &mut self.thumbnail_textures,
+            );
+        }
+        if self.series_list_modal.is_some() && matches!(output.action, SeriesListModalAction::None)
+        {
+            self.request_visible_thumbnails(&output.visible);
+        }
+        output.action
     }
 
     fn try_apply_scroll_settings(&mut self, now: Duration) -> bool {
@@ -1468,6 +1546,7 @@ impl KddvApp {
         if self.series_list_modal.is_some() {
             if escape {
                 self.series_list_modal = None;
+                self.cancel_thumbnail_work();
                 return EarlyInput {
                     blocking: true,
                     close_window: false,
@@ -1711,6 +1790,7 @@ impl KddvApp {
         if let Some(worker) = &self.decode_worker {
             worker.reset(self.generation);
         }
+        self.reset_thumbnails(self.generation);
         self.state = ViewState::Picker;
         self.loader_visual = None;
         self.ensure_picker_listing();
@@ -1733,6 +1813,7 @@ impl KddvApp {
         if let Some(worker) = &self.decode_worker {
             worker.reset(generation);
         }
+        self.reset_thumbnails(generation);
         generation
     }
 
@@ -2989,6 +3070,7 @@ impl KddvApp {
         // A new study starts with the active slot's preset, never with a
         // manual window left from the previous study.
         self.series_list_modal = None;
+        self.reset_thumbnails(self.generation);
         self.reset_mpr();
         self.measurements.clear();
         self.active_tool = None;
@@ -3198,6 +3280,25 @@ impl KddvApp {
                 }
             }
         }
+    }
+}
+
+fn sync_thumbnail_textures(
+    ctx: &egui::Context,
+    thumbnails: &Thumbnails,
+    textures: &mut HashMap<SeriesKey, egui::TextureHandle>,
+) {
+    textures.retain(|key, _| thumbnails.cache_contains(key));
+    for (key, thumbnail) in thumbnails.entries() {
+        if textures.contains_key(key) {
+            continue;
+        }
+        let image = egui::ColorImage::from_gray(
+            [thumbnail.width(), thumbnail.height()],
+            thumbnail.pixels(),
+        );
+        let texture = ctx.load_texture("series-thumbnail", image, egui::TextureOptions::LINEAR);
+        textures.insert(key.clone(), texture);
     }
 }
 
@@ -4656,6 +4757,9 @@ impl eframe::App for KddvApp {
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
         self.poll_mpr(&ctx, now);
+        if self.series_list_modal.is_some() {
+            self.poll_thumbnails(&ctx);
+        }
         self.flush_mpr_target();
         let scroll_repaint = if self.settings_modal.is_some()
             || self.help_modal.is_some()
@@ -4868,12 +4972,7 @@ impl eframe::App for KddvApp {
                 self.apply_ui_action(action, &ctx);
             }
         }
-        let series_list_shown_key = self.current_shown_series_key();
-        let mut series_list_action = SeriesListModalAction::None;
-        if let Some(dialog) = self.series_list_modal.as_mut() {
-            series_list_action =
-                draw_series_list_modal(&ctx, dialog, series_list_shown_key.as_ref());
-        }
+        let series_list_action = self.draw_series_list(&ctx);
         self.apply_series_list_action(series_list_action, now);
         let mut apply_after_draw = early.apply_settings;
         if let Some(dialog) = self.settings_modal.as_mut() {
