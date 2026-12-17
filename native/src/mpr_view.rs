@@ -1280,8 +1280,8 @@ mod tests {
             .intersection_pixel_lines(MprProjection::Axial)
             .expect("lines");
         for (_, line) in lines {
-            assert!((line.point[0] - active_before.point_pixel[0]).abs() <= 1e-9);
-            assert!((line.point[1] - active_before.point_pixel[1]).abs() <= 1e-9);
+            assert!((line.point[0] - plane_after.point_pixel[0]).abs() <= 1e-9);
+            assert!((line.point[1] - plane_after.point_pixel[1]).abs() <= 1e-9);
         }
         let ranges = view.active_movement_ranges().expect("ranges");
         assert!(ranges.normal.0 <= 0.0 && ranges.normal.1 >= 0.0);

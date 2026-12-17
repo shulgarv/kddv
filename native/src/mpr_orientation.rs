@@ -702,10 +702,7 @@ impl MprOrientation {
             }
         }
         order[2] = requested;
-        for (position, base_kind) in order.into_iter().enumerate() {
-            if position > 0 && base_kind == requested {
-                continue;
-            }
+        for base_kind in order {
             let index = match base_kind {
                 PlaneKind::Axial => Self::nearest_source_frame_index(volume, point)?,
                 _ => {
@@ -1179,6 +1176,24 @@ mod tests {
         }
     }
 
+    fn screen_line_angle(direction: [f64; 3], plane: &ObliquePlane) -> f64 {
+        let horizontal = dot(direction, plane.column_dir);
+        let vertical = dot(direction, plane.row_dir);
+        vertical.atan2(horizontal)
+    }
+
+    fn reduced_line_angle(mut angle: f64) -> f64 {
+        let pi = std::f64::consts::PI;
+        angle %= pi;
+        if angle <= -pi / 2.0 {
+            angle += pi;
+        }
+        if angle > pi / 2.0 {
+            angle -= pi;
+        }
+        angle
+    }
+
     fn assert_plane_through(plane: &ObliquePlane, point: [f64; 3]) {
         let offset = dot(sub(point, plane.position), plane.normal);
         assert!(offset.abs() <= 1e-8, "plane offset {offset}");
@@ -1302,10 +1317,7 @@ mod tests {
         let intersection_before = orientation
             .intersection_line(active, other, point)
             .expect("line");
-        let pixel_before = base_plane
-            .pixel_line_from_direction(intersection_before.point, intersection_before.direction)
-            .expect("pixel line");
-        let angle_before = pixel_before.direction[1].atan2(pixel_before.direction[0]);
+        let angle_before = screen_line_angle(intersection_before.direction, &base_plane);
 
         let angle_deg = 30.0_f64;
         assert!(orientation.rotate(active, angle_deg));
@@ -1314,24 +1326,9 @@ mod tests {
         let intersection_after = orientation
             .intersection_line(active, other, point)
             .expect("line");
-        let pixel_after = after_plane
-            .pixel_line_from_direction(intersection_after.point, intersection_after.direction)
-            .expect("pixel line");
-        let angle_after = pixel_after.direction[1].atan2(pixel_after.direction[0]);
-        let mut delta = angle_after - angle_before;
-        while delta <= -std::f64::consts::PI {
-            delta += 2.0 * std::f64::consts::PI;
-        }
-        while delta > std::f64::consts::PI {
-            delta -= 2.0 * std::f64::consts::PI;
-        }
-        let mut expected = angle_deg.to_radians();
-        if delta + std::f64::consts::PI < expected {
-            delta += std::f64::consts::PI;
-        }
-        if (delta - expected).abs() > std::f64::consts::PI / 2.0 {
-            expected -= std::f64::consts::PI;
-        }
+        let angle_after = screen_line_angle(intersection_after.direction, &after_plane);
+        let delta = reduced_line_angle(angle_after - angle_before);
+        let expected = angle_deg.to_radians();
         assert!((delta - expected).abs() <= 1e-9, "{delta} vs {expected}");
     }
 
@@ -1355,29 +1352,16 @@ mod tests {
             let before = orientation
                 .intersection_line(active, other, point)
                 .expect("line");
-            let pixel_before = base_plane
-                .pixel_line_from_direction(before.point, before.direction)
-                .expect("pixel line");
-            let angle_before = pixel_before.direction[1].atan2(pixel_before.direction[0]);
+            let angle_before = screen_line_angle(before.direction, &base_plane);
             assert!(orientation.rotate(active, 30.0));
             let after = orientation
                 .intersection_line(active, other, point)
                 .expect("line");
-            let pixel_after = base_plane
-                .pixel_line_from_direction(after.point, after.direction)
-                .expect("pixel line");
-            let angle_after = pixel_after.direction[1].atan2(pixel_after.direction[0]);
-            let mut delta = angle_after - angle_before;
-            while delta <= -std::f64::consts::PI {
-                delta += 2.0 * std::f64::consts::PI;
-            }
-            while delta > std::f64::consts::PI {
-                delta -= 2.0 * std::f64::consts::PI;
-            }
+            let angle_after = screen_line_angle(after.direction, &base_plane);
+            let delta = reduced_line_angle(angle_after - angle_before);
             let expected = 30.0_f64.to_radians();
-            let difference = (delta - expected).abs();
             assert!(
-                difference <= 1e-9 || ((difference - std::f64::consts::PI).abs() <= 1e-9),
+                (delta - expected).abs() <= 1e-9,
                 "{orientation_values:?} delta {delta} expected {expected}"
             );
         }
@@ -1395,7 +1379,7 @@ mod tests {
         let axial_after_first = orientation.frame(PlaneKind::Axial);
         assert!(orientation.rotate(PlaneKind::Sagittal, 47.0));
         assert_eq!(orientation.frame(PlaneKind::Sagittal), after_first_sagittal);
-        assert_eq!(
+        assert_ne!(
             orientation.frame(PlaneKind::Axial).normal,
             axial_after_first.normal
         );
