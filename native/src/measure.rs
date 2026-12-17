@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use crate::frame::Image;
-use crate::mpr::PlaneKind;
+use crate::mpr_orientation::PlaneGeometryKey;
 
 /// Continuous position in image pixel-centre coordinates.
 pub type PixelPoint = [f64; 2];
@@ -24,14 +24,26 @@ pub enum FrameKey {
         series: usize,
         slice: usize,
     },
-    /// Measurement fixed on one MPR plane at one integer layer. Separate from
-    /// `Series` so equal slice/plane indices never collide.
+    /// Measurement bound to one actual MPR plane. Identity includes the
+    /// study generation, series and quantized physical plane geometry
+    /// (`PlaneGeometryKey`): an equal index after rotation is another image,
+    /// while an unchanged active plane or exact return keeps the same key.
     Mpr {
         generation: u64,
         series: usize,
-        plane: PlaneKind,
-        index: usize,
+        geometry: PlaneGeometryKey,
     },
+}
+
+impl FrameKey {
+    /// True when the shown plane stores values sampled onto an interpolated
+    /// grid (oblique MPR or sampled reconstruction), not an original frame.
+    pub fn is_interpolated(self) -> bool {
+        match self {
+            Self::Mpr { geometry, .. } => geometry.is_interpolated(),
+            Self::Synthetic | Self::File(_) | Self::Series { .. } => false,
+        }
+    }
 }
 
 /// One length measurement between two pixel-centre points.

@@ -866,9 +866,6 @@ impl KddvApp {
     }
 
     fn active_tool_on_shown_frame(&self) -> bool {
-        if self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique()) {
-            return false;
-        }
         self.active_tool
             .as_ref()
             .is_some_and(|tool| Some(tool.key) == self.current_frame_key())
@@ -3173,6 +3170,7 @@ fn draw_frame_image_in_area(
                         &to_screen,
                         overlay_measurement.ellipse_stats,
                         overlay.density,
+                        overlay.interpolated,
                         false,
                         color,
                     );
@@ -3217,6 +3215,7 @@ fn draw_frame_image_in_area(
                         &to_screen,
                         overlay_draft.ellipse_stats,
                         overlay.density,
+                        overlay.interpolated,
                         true,
                         color,
                     );

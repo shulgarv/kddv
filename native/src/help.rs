@@ -318,9 +318,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
-        action: "Начать или отменить эллипс со средней плотностью",
+        action: "Начать или отменить эллипс со средней плотностью на показанной плоскости (на косой — по интерполированным HU)",
         keys: "E",
-        keywords: "измерение эллипс плотность среднее hu e начать отменить",
+        keywords: "измерение эллипс плотность среднее hu e начать отменить плоскость косая интерполированные hu маска",
     },
     HelpEntry {
         section: SECTION_MEASURE,
@@ -372,9 +372,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
-        action: "Зафиксировать временное измерение на показанном кадре",
+        action: "Зафиксировать временное измерение на показанном кадре или плоскости MPR",
         keys: "Enter",
-        keywords: "измерение линейка отрезок эллипс зафиксировать оставить enter фиксация",
+        keywords: "измерение линейка отрезок эллипс зафиксировать оставить enter фиксация плоскость mpr косая",
     },
     HelpEntry {
         section: SECTION_MEASURE,
@@ -384,9 +384,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
-        action: "Удалить последнее зафиксированное измерение текущего кадра",
+        action: "Удалить последнее зафиксированное измерение на показанной плоскости",
         keys: "Delete",
-        keywords: "измерение измерения удалить последнее delete кадр",
+        keywords: "измерение измерения удалить последнее delete кадр плоскость mpr косая",
     },
     HelpEntry {
         section: SECTION_MEASURE,
@@ -612,6 +612,19 @@ mod tests {
         assert!(actions("Delete")
             .iter()
             .any(|action| action.contains("Удалить последнее")));
+        for query in [
+            "показанной плоскости",
+            "плоскость MPR",
+            "интерполированным HU",
+            "косая",
+        ] {
+            assert!(
+                filter(query)
+                    .iter()
+                    .any(|entry| entry.action.contains("показанной плоскости")),
+                "{query:?}"
+            );
+        }
         for query in ["E", "эллипс", "плотность", "HU"] {
             assert!(
                 filter(query)

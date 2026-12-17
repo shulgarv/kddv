@@ -100,7 +100,10 @@ pub(super) struct ToolOverlay {
     pub(super) draft: Option<OverlayDraft>,
     pub(super) density: DensityMetrics,
     pub(super) colors: settings::MeasurementColors,
+    pub(super) interpolated: bool,
 }
+
+pub(super) const INTERPOLATED_DENSITY_NOTE: &str = "интерп. срез";
 
 pub(super) fn measurement_color(
     kind: ToolKind,
@@ -164,9 +167,10 @@ pub(super) fn draw_measure_line(
     );
 }
 
-pub(super) fn ellipse_label_parts(
+pub(super) fn ellipse_label_parts_for(
     stats: Option<EllipseStats>,
     metrics: DensityMetrics,
+    interpolated: bool,
 ) -> Vec<String> {
     let stats = stats.unwrap_or(EllipseStats::EMPTY);
     let has_samples = stats.count > 0;
@@ -194,6 +198,9 @@ pub(super) fn ellipse_label_parts(
         if let Some(note) = coverage_note {
             parts.push(note);
         }
+        if interpolated {
+            parts.push(INTERPOLATED_DENSITY_NOTE.to_string());
+        }
         return parts;
     }
     let mut parts = Vec::new();
@@ -216,10 +223,22 @@ pub(super) fn ellipse_label_parts(
         parts.push(note);
     }
     if parts.is_empty() {
-        vec!["—".to_string()]
-    } else {
-        parts
+        if interpolated {
+            return vec!["—".to_string(), INTERPOLATED_DENSITY_NOTE.to_string()];
+        }
+        return vec!["—".to_string()];
     }
+    if interpolated {
+        parts.push(INTERPOLATED_DENSITY_NOTE.to_string());
+    }
+    parts
+}
+
+pub(super) fn ellipse_label_parts(
+    stats: Option<EllipseStats>,
+    metrics: DensityMetrics,
+) -> Vec<String> {
+    ellipse_label_parts_for(stats, metrics, false)
 }
 
 #[allow(dead_code)]
@@ -236,6 +255,7 @@ pub(super) fn draw_measure_ellipse(
     to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
     stats: Option<EllipseStats>,
     metrics: DensityMetrics,
+    interpolated: bool,
     draft: bool,
     color: egui::Color32,
 ) {
@@ -269,7 +289,15 @@ pub(super) fn draw_measure_ellipse(
             }
         }
     }
-    draw_ellipse_label(label_painter, panel_rect, &points, stats, metrics, color);
+    draw_ellipse_label(
+        label_painter,
+        panel_rect,
+        &points,
+        stats,
+        metrics,
+        interpolated,
+        color,
+    );
 }
 
 const ELLIPSE_LABEL_FONT_PX: f32 = 12.0;
@@ -286,6 +314,7 @@ fn draw_ellipse_label(
     contour: &[egui::Pos2],
     stats: Option<EllipseStats>,
     metrics: DensityMetrics,
+    interpolated: bool,
     outline_color: egui::Color32,
 ) {
     let Some(first) = contour.first() else {
@@ -311,7 +340,7 @@ fn draw_ellipse_label(
     if !panel.is_finite() || panel.width() <= 0.0 || panel.height() <= 0.0 {
         return;
     }
-    let parts = ellipse_label_parts(stats, metrics);
+    let parts = ellipse_label_parts_for(stats, metrics, interpolated);
     let font = egui::FontId::proportional(ELLIPSE_LABEL_FONT_PX);
     let max_text_width =
         (panel.width() - 2.0 * label::ELLIPSE_LABEL_MARGIN - 2.0 * ELLIPSE_LABEL_PAD_X - 1.0)
@@ -568,6 +597,7 @@ pub(super) fn build_tool_overlay(
             draft,
             density,
             colors,
+            interpolated: frame_key.is_interpolated(),
         },
         required_keys,
     )
@@ -624,12 +654,6 @@ impl KddvApp {
     /// by frame and exact geometry, so a repaint or W/C change with unchanged
     /// geometry never walks pixel centers again.
     pub(super) fn prepare_tool_overlay(&mut self) -> ToolOverlay {
-        if self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique()) {
-            // Until N11l annotations are bound to real plane geometry; while
-            // tilted, hide them safely without deleting fixed measurements.
-            self.ellipse_cache.clear();
-            return ToolOverlay::default();
-        }
         let Some(frame_key) = self.current_frame_key() else {
             self.ellipse_cache.clear();
             return ToolOverlay::default();
@@ -706,9 +730,6 @@ impl KddvApp {
     }
 
     pub(super) fn start_tool(&mut self, kind: ToolKind, now: Duration) -> bool {
-        if self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique()) {
-            return false;
-        }
         let Some((key, spacing, columns, rows)) = self.current_image_meta() else {
             return false;
         };
@@ -826,8 +847,7 @@ impl KddvApp {
     }
 
     pub(super) fn delete_last_measurement(&mut self) -> bool {
-        if self.active_tool.is_some() || self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique())
-        {
+        if self.active_tool.is_some() {
             return false;
         }
         let Some(key) = self.current_frame_key() else {

@@ -179,6 +179,28 @@ impl MprUi {
         self.pane_for(self.active_projection())
     }
 
+    /// Stable measurement key of one actually shown plane: study generation,
+    /// series and the quantized `PlaneGeometryKey` of its pane.
+    pub(super) fn frame_key_for(&self, projection: MprProjection) -> Option<FrameKey> {
+        let geometry = self
+            .pane_for(projection)
+            .and_then(|pane| {
+                pane.geometry_key
+                    .or_else(|| pane.plane.as_ref().map(ObliquePlane::identity))
+            })
+            .or_else(|| {
+                self.view
+                    .oblique_plane(projection)
+                    .ok()
+                    .map(|plane| plane.identity())
+            })?;
+        Some(FrameKey::Mpr {
+            generation: self.view.key.generation,
+            series: self.view.key.series,
+            geometry,
+        })
+    }
+
     fn sync_failure(&mut self, message: String) -> MprSyncFailure {
         let preserved = self.valid_state;
         if preserved {
@@ -370,13 +392,7 @@ impl KddvApp {
 
     pub(super) fn mpr_frame_key(&self) -> Option<FrameKey> {
         let mpr = self.mpr.as_ref()?;
-        let projection = mpr.view.active_projection();
-        Some(FrameKey::Mpr {
-            generation: mpr.view.key.generation,
-            series: mpr.view.key.series,
-            plane: projection.kind(),
-            index: mpr.view.active_plane_index(),
-        })
+        mpr.frame_key_for(mpr.active_projection())
     }
 
     pub(super) fn mpr_image_meta(&self) -> Option<(FrameKey, [f64; 2], usize, usize)> {
@@ -555,6 +571,15 @@ impl KddvApp {
         }
         self.sync_mpr_frames();
         self.sync_mpr_session();
+        // A draft belongs to one actual plane geometry. Keep it on the
+        // unchanged active plane, cancel it when that plane changed.
+        let draft_mismatch = self
+            .active_tool
+            .as_ref()
+            .is_some_and(|tool| Some(tool.key) != self.current_frame_key());
+        if draft_mismatch {
+            self.reset_gestures();
+        }
     }
 
     pub(super) fn mpr_progress_label(&self) -> Option<String> {
@@ -879,23 +904,14 @@ impl KddvApp {
         let Some(mpr) = mpr.as_ref() else {
             return result;
         };
-        if mpr.view.is_oblique() {
-            // Hide incompatible per-index annotations on oblique panels until
-            // N11l binds them to real plane geometry; fixed data stays stored.
-            ellipse_cache.clear();
-            return result;
-        }
         let mut visible_keys = Vec::new();
         let mut required_all = Vec::new();
         for projection in MprProjection::ALL {
             let Some(pane) = mpr.pane_for(projection) else {
                 continue;
             };
-            let key = FrameKey::Mpr {
-                generation: mpr.view.key.generation,
-                series: mpr.view.key.series,
-                plane: projection.kind(),
-                index: pane.index,
+            let Some(key) = mpr.frame_key_for(projection) else {
+                continue;
             };
             let fixed = measurements.get(key).to_vec();
             let active = active_tool

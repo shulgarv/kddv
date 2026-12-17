@@ -236,6 +236,14 @@ fn quantize(value: f64, scale: f64) -> i64 {
 }
 
 impl PlaneGeometryKey {
+    pub fn kind(&self) -> PlaneKind {
+        self.kind
+    }
+
+    pub fn is_interpolated(&self) -> bool {
+        self.interpolated
+    }
+
     pub fn from_plane(plane: &ObliquePlane) -> Self {
         Self {
             kind: plane.kind,
