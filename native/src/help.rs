@@ -399,7 +399,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         section: SECTION_GENERAL,
         action: "Скрывать курсор после 1 с бездействия над областью просмотра",
         keys: "F12: Интерфейс",
-        keywords: "курсор указатель скрывать бездействие таймер интерфейс f12 cursor hide idle",
+        keywords: "курсор указатель скрывать скрыть бездействие таймер интерфейс f12 cursor hide idle",
     },
     HelpEntry {
         section: SECTION_GENERAL,
