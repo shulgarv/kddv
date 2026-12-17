@@ -2089,24 +2089,24 @@ mod tests {
     fn batch_keeps_studies_separate_with_same_day_and_numbers() {
         let temp = TempDir::new("batch-studies");
         let archive = temp.0.join("studies.zip");
-        let mut a1 = spec("a1", 0.0, 1024);
-        a1.study = "study.1".into();
-        a1.series = "series.shared".into();
+        let mut a1 = spec("101", 0.0, 1024);
+        a1.study = "1.2.826.0.1.3680043.10.543.20.1".into();
+        a1.series = "1.2.826.0.1.3680043.10.543.20.1.1".into();
         a1.series_number = 1;
         a1.study_date = Some("20240115".into());
-        let mut a2 = spec("a2", 1.0, 1025);
-        a2.study = "study.1".into();
-        a2.series = "series.shared".into();
+        let mut a2 = spec("102", 1.0, 1025);
+        a2.study = "1.2.826.0.1.3680043.10.543.20.1".into();
+        a2.series = "1.2.826.0.1.3680043.10.543.20.1.1".into();
         a2.series_number = 1;
         a2.study_date = Some("20240115".into());
-        let mut b1 = spec("b1", 0.0, 1026);
-        b1.study = "study.2".into();
-        b1.series = "series.shared".into();
+        let mut b1 = spec("201", 0.0, 1026);
+        b1.study = "1.2.826.0.1.3680043.10.543.20.2".into();
+        b1.series = "1.2.826.0.1.3680043.10.543.20.1.1".into();
         b1.series_number = 1;
         b1.study_date = Some("20240115".into());
-        let mut c1 = spec("c1", 0.0, 1027);
-        c1.study = "study.3".into();
-        c1.series = "series.other".into();
+        let mut c1 = spec("301", 0.0, 1027);
+        c1.study = "1.2.826.0.1.3680043.10.543.20.3".into();
+        c1.series = "1.2.826.0.1.3680043.10.543.20.3.1".into();
         c1.series_number = 1;
         c1.study_date = Some("20240220".into());
         write_zip(
@@ -2129,7 +2129,11 @@ mod tests {
             .collect();
         assert_eq!(
             studies,
-            vec![("study.1", 2), ("study.2", 1), ("study.3", 1)]
+            vec![
+                ("1.2.826.0.1.3680043.10.543.20.1", 2),
+                ("1.2.826.0.1.3680043.10.543.20.2", 1),
+                ("1.2.826.0.1.3680043.10.543.20.3", 1),
+            ]
         );
         assert_eq!(
             catalog.series[0].study_date,
@@ -2150,22 +2154,16 @@ mod tests {
                 .map(|frame| frame.sop_instance_uid.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "1.2.826.0.1.3680043.10.543.9.1.a1",
-                "1.2.826.0.1.3680043.10.543.9.1.a2",
+                "1.2.826.0.1.3680043.10.543.9.1.101",
+                "1.2.826.0.1.3680043.10.543.9.1.102",
             ]
         );
-        assert_eq!(
-            catalog.series[1].frames[0]
-                .sop_instance_uid
-                .ends_with(".b1"),
-            true
-        );
-        assert_eq!(
-            catalog.series[2].frames[0]
-                .sop_instance_uid
-                .ends_with(".c1"),
-            true
-        );
+        assert!(catalog.series[1].frames[0]
+            .sop_instance_uid
+            .ends_with(".201"));
+        assert!(catalog.series[2].frames[0]
+            .sop_instance_uid
+            .ends_with(".301"));
     }
 
     #[test]
@@ -2174,7 +2172,7 @@ mod tests {
         let valid = temp.0.join("valid.zip");
         write_zip(
             &valid,
-            &[ZipInput::new("ct.dcm", &spec("ok", 0.0, 24).build())],
+            &[ZipInput::new("ct.dcm", &spec("9", 0.0, 24).build())],
         );
         let bad = temp.0.join("bad.zip");
         std::fs::write(&bad, b"not ZIP").unwrap();
@@ -2219,14 +2217,14 @@ mod tests {
         let temp = TempDir::new("batch-progress");
         let folder = temp.0.join("folder");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("ct.dcm"), spec("p1", 0.0, 24).build()).unwrap();
+        std::fs::write(folder.join("ct.dcm"), spec("41", 0.0, 24).build()).unwrap();
         std::fs::write(folder.join("notes.txt"), b"ignored").unwrap();
         let archive = temp.0.join("more.zip");
         write_zip(
             &archive,
             &[
-                ZipInput::new("p2.dcm", &spec("p2", 1.0, 24).build()),
-                ZipInput::deflate("p3.dcm", &spec("p3", 2.0, 24).build()),
+                ZipInput::new("p2.dcm", &spec("42", 1.0, 24).build()),
+                ZipInput::deflate("p3.dcm", &spec("43", 2.0, 24).build()),
                 ZipInput::new("readme.txt", b"ignored in zip"),
             ],
         );
@@ -2251,8 +2249,8 @@ mod tests {
         ));
         let snapshot = progress.snapshot();
         assert_eq!(snapshot.generation, 9);
-        assert_eq!(snapshot.total, Some(5));
-        assert_eq!(snapshot.done, 5);
+        assert_eq!(snapshot.total, Some(4));
+        assert_eq!(snapshot.done, 4);
         assert!(notifications.load(Ordering::Relaxed) > 0);
 
         let cancel = CancelFlag::new();
