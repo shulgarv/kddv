@@ -126,6 +126,12 @@ impl Series {
 pub struct Catalog {
     pub series: Vec<Series>,
     pub skipped: usize,
+    /// Number of distinct sources requested for this catalog. Single-path
+    /// opens report one; direct unit-test builders may leave it zero.
+    pub sources_total: usize,
+    /// Sources that could not be opened at all. Partial failures keep all
+    /// usable series and expose the failed source count separately.
+    pub sources_failed: usize,
 }
 
 impl Catalog {
@@ -135,6 +141,10 @@ impl Catalog {
 
     pub fn frame_count(&self) -> usize {
         self.series.iter().map(|series| series.frames.len()).sum()
+    }
+
+    pub fn has_partial_failure(&self) -> bool {
+        self.sources_failed > 0 && self.sources_failed < self.sources_total
     }
 }
 
@@ -244,7 +254,10 @@ pub(crate) fn build_catalog_with_sources(
     mut candidates: Vec<(PathBuf, FrameSource, HeaderMeta)>,
     mut skipped: usize,
 ) -> Catalog {
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    // Source key first keeps duplicate resolution and frame order stable
+    // across folders and archives regardless of discovery order, while the
+    // path tie-breaker preserves the historical single-source ordering.
+    candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut groups: BTreeMap<(String, String), Vec<(PathBuf, FrameSource, HeaderMeta)>> =
         BTreeMap::new();
@@ -410,6 +423,8 @@ pub(crate) fn build_catalog_with_sources(
     Catalog {
         series: series_list,
         skipped,
+        sources_total: 0,
+        sources_failed: 0,
     }
 }
 
@@ -458,7 +473,7 @@ fn walk_entries_cancellable(
     true
 }
 
-fn collect_files_with(
+pub(crate) fn collect_files_with(
     root: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<PathBuf>>, LoadError> {
@@ -572,7 +587,7 @@ where
         return Ok(None);
     };
     on_total(files.len());
-    index_candidates_with_cancellable(
+    let catalog = index_candidates_with_cancellable(
         &files,
         |path| {
             let header = dicom::load_header(path);
@@ -580,7 +595,11 @@ where
             header.map(|header| (path.clone(), FrameSource::File(path.clone()), header))
         },
         &cancelled,
-    )
+    )?;
+    Ok(catalog.map(|mut catalog| {
+        catalog.sources_total = 1;
+        catalog
+    }))
 }
 
 /// Recursively index regular files in a directory without following symlinks.

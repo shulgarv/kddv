@@ -70,6 +70,8 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
             })
             .collect(),
         skipped: 0,
+        sources_total: 1,
+        sources_failed: 0,
     };
     KddvApp {
         state: ViewState::Directory(DirectoryView {

@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::cancel::CancelFlag;
-use crate::dicom::{self, LoadError};
+use crate::dicom::{self, HeaderMeta, LoadError};
 use crate::frame::Image;
 use crate::loader::lit_count;
 use crate::pool::{JobFn, LatestPool};
 use crate::series::{self, Catalog};
+use crate::source::{FrameSource, SourceBudget, ZipEntryRef, MAX_BATCH_SOURCES};
 
 /// Result of opening a CLI/picker path, classified outside the UI thread.
 #[derive(Debug)]
@@ -181,9 +182,197 @@ fn open_path_with_progress(
     OpenResult::Ready(result)
 }
 
+enum BatchItem {
+    File {
+        path: PathBuf,
+        /// A source that is one ordinary file: if its header fails, the source
+        /// itself counts as failed rather than just a skipped frame.
+        single_file: bool,
+    },
+    Zip(ZipEntryRef),
+}
+
+impl BatchItem {
+    fn read_header(&self) -> Result<(PathBuf, FrameSource, HeaderMeta), LoadError> {
+        match self {
+            BatchItem::File { path, .. } => dicom::load_header(path)
+                .map(|header| (path.clone(), FrameSource::File(path.clone()), header)),
+            BatchItem::Zip(entry) => crate::zip::read_header_entry(entry)
+                .map(|header| (entry.name.clone(), FrameSource::Zip(entry.clone()), header)),
+        }
+    }
+
+    fn is_single_file(&self) -> bool {
+        matches!(
+            self,
+            BatchItem::File {
+                single_file: true,
+                ..
+            }
+        )
+    }
+}
+
+fn record_source_error(
+    failed_sources: &mut usize,
+    first_error: &mut Option<LoadError>,
+    error: LoadError,
+) {
+    *failed_sources += 1;
+    if first_error.is_none() {
+        *first_error = Some(error);
+    }
+}
+
+/// Open several files, folders or ZIP archives into one catalog. Sources are
+/// sorted and deduplicated first, all headers are merged before one grouping
+/// and sorting pass, and aggregate work is bounded by a shared budget.
+pub fn open_sources(paths: &[PathBuf], cancel: &CancelFlag) -> OpenResult {
+    let progress = OpenProgress::new();
+    progress.reset(0);
+    open_sources_with_progress(paths, 0, &progress, &|| {}, cancel)
+}
+
+pub(crate) fn open_sources_with_progress(
+    paths: &[PathBuf],
+    generation: u64,
+    progress: &OpenProgress,
+    notify: &dyn Fn(),
+    cancel: &CancelFlag,
+) -> OpenResult {
+    if cancel.is_cancelled() {
+        return OpenResult::Cancelled;
+    }
+    let mut sources: Vec<PathBuf> = paths.to_vec();
+    sources.sort();
+    sources.dedup();
+    if sources.len() > MAX_BATCH_SOURCES {
+        return OpenResult::Ready(LoadedTarget::Directory(Err(LoadError::TooLarge)));
+    }
+    let source_count = sources.len();
+    let mut budget = SourceBudget::new();
+    let mut items: Vec<BatchItem> = Vec::new();
+    let mut failed_sources = 0usize;
+    let mut first_error: Option<LoadError> = None;
+
+    for source in &sources {
+        if cancel.is_cancelled() {
+            return OpenResult::Cancelled;
+        }
+        let metadata = match std::fs::metadata(source) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                record_source_error(&mut failed_sources, &mut first_error, LoadError::Io);
+                continue;
+            }
+        };
+        if metadata.is_file() {
+            if is_zip_path(source) {
+                let snapshot = budget.state();
+                match crate::zip::collect_archive_entries_with_budget(source, cancel, &mut budget) {
+                    Ok(Some(entries)) => {
+                        for entry in entries {
+                            items.push(BatchItem::Zip(entry));
+                        }
+                    }
+                    Ok(None) => return OpenResult::Cancelled,
+                    Err(error) => {
+                        budget.restore(snapshot);
+                        record_source_error(&mut failed_sources, &mut first_error, error);
+                    }
+                }
+            } else {
+                if !budget.try_reserve(1, metadata.len()) {
+                    record_source_error(&mut failed_sources, &mut first_error, LoadError::TooLarge);
+                    continue;
+                }
+                items.push(BatchItem::File {
+                    path: source.clone(),
+                    single_file: true,
+                });
+            }
+        } else if metadata.is_dir() {
+            match series::collect_files_with(source, &|| cancel.is_cancelled()) {
+                Ok(Some(files)) => {
+                    let total_bytes = files.iter().try_fold(0u64, |total, file| {
+                        let len = std::fs::metadata(file).map(|meta| meta.len()).unwrap_or(0);
+                        total.checked_add(len)
+                    });
+                    let Some(total_bytes) = total_bytes else {
+                        record_source_error(
+                            &mut failed_sources,
+                            &mut first_error,
+                            LoadError::TooLarge,
+                        );
+                        continue;
+                    };
+                    if !budget.try_reserve(files.len(), total_bytes) {
+                        record_source_error(
+                            &mut failed_sources,
+                            &mut first_error,
+                            LoadError::TooLarge,
+                        );
+                        continue;
+                    }
+                    for file in files {
+                        items.push(BatchItem::File {
+                            path: file,
+                            single_file: false,
+                        });
+                    }
+                }
+                Ok(None) => return OpenResult::Cancelled,
+                Err(error) => record_source_error(&mut failed_sources, &mut first_error, error),
+            }
+        } else {
+            record_source_error(&mut failed_sources, &mut first_error, LoadError::Io);
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return OpenResult::Cancelled;
+    }
+    if progress.set_total(generation, items.len()) {
+        notify();
+    }
+    let mut candidates = Vec::new();
+    let mut skipped = 0usize;
+    for item in &items {
+        if cancel.is_cancelled() {
+            return OpenResult::Cancelled;
+        }
+        let result = item.read_header();
+        if progress.advance(generation) {
+            notify();
+        }
+        match result {
+            Ok(candidate) => candidates.push(candidate),
+            Err(error) => {
+                skipped += 1;
+                if item.is_single_file() {
+                    record_source_error(&mut failed_sources, &mut first_error, error);
+                }
+            }
+        }
+    }
+    if cancel.is_cancelled() {
+        return OpenResult::Cancelled;
+    }
+    let mut catalog = series::build_catalog_with_sources(candidates, skipped);
+    catalog.sources_total = source_count;
+    catalog.sources_failed = failed_sources;
+    if catalog.is_empty() && source_count > 0 && failed_sources == source_count {
+        return OpenResult::Ready(LoadedTarget::Directory(Err(
+            first_error.unwrap_or(LoadError::Io)
+        )));
+    }
+    OpenResult::Ready(LoadedTarget::Directory(Ok(catalog)))
+}
+
 struct OpenRequest {
     generation: u64,
-    path: PathBuf,
+    paths: Vec<PathBuf>,
+    batch: bool,
 }
 
 /// Persistent bounded pool for opening studies. Repeated F5/open requests
@@ -198,8 +387,15 @@ impl OpenPool {
         Self::spawn_with_prefix(
             "kddv-open",
             wake,
-            |path, generation, progress, notify, cancel| {
-                open_path_with_progress(path, generation, progress, notify, cancel)
+            |paths, batch, generation, progress, notify, cancel| {
+                if batch {
+                    open_sources_with_progress(paths, generation, progress, notify, cancel)
+                } else {
+                    let Some(path) = paths.first() else {
+                        return OpenResult::Ready(LoadedTarget::Failed(LoadError::Io));
+                    };
+                    open_path_with_progress(path, generation, progress, notify, cancel)
+                }
             },
         )
     }
@@ -207,7 +403,7 @@ impl OpenPool {
     fn spawn_with_prefix(
         prefix: &str,
         wake: impl Fn() + Send + Sync + 'static,
-        opener: impl Fn(&Path, u64, &OpenProgress, &dyn Fn(), &CancelFlag) -> OpenResult
+        opener: impl Fn(&[PathBuf], bool, u64, &OpenProgress, &dyn Fn(), &CancelFlag) -> OpenResult
             + Send
             + Sync
             + 'static,
@@ -219,7 +415,8 @@ impl OpenPool {
         let job: JobFn<OpenRequest, LoadedTarget> = Arc::new(move |request, cancel| {
             let notify = || job_wake();
             match opener(
-                &request.path,
+                &request.paths,
+                request.batch,
                 request.generation,
                 &job_progress,
                 &notify,
@@ -235,8 +432,27 @@ impl OpenPool {
 
     pub fn submit(&self, generation: u64, path: PathBuf) {
         self.progress.reset(generation);
-        self.pool
-            .submit(generation, OpenRequest { generation, path });
+        self.pool.submit(
+            generation,
+            OpenRequest {
+                generation,
+                paths: vec![path],
+                batch: false,
+            },
+        );
+    }
+
+    /// Submit a whole source set in one job and one generation.
+    pub fn submit_many(&self, generation: u64, paths: Vec<PathBuf>) {
+        self.progress.reset(generation);
+        self.pool.submit(
+            generation,
+            OpenRequest {
+                generation,
+                paths,
+                batch: true,
+            },
+        );
     }
 
     pub fn reset(&self, generation: u64) {
@@ -292,7 +508,8 @@ mod tests {
             let pool = OpenPool::spawn_with_prefix(
                 "kddv-stub-open",
                 || {},
-                move |path, _generation, _progress, _notify, cancel| {
+                move |paths, _batch, _generation, _progress, _notify, cancel| {
+                    let path = paths.first().map(PathBuf::as_path).unwrap_or(Path::new(""));
                     if path == Path::new("A") {
                         if let Some(sender) = opened.started.lock().unwrap().as_ref() {
                             let _ = sender.send(());
@@ -375,7 +592,8 @@ mod tests {
         let pool = OpenPool::spawn_with_prefix(
             "kddv-stub-progress",
             || {},
-            move |path, generation, progress, _notify, cancel| {
+            move |paths, _batch, generation, progress, _notify, cancel| {
+                let path = paths.first().map(PathBuf::as_path).unwrap_or(Path::new(""));
                 if path == Path::new("A") {
                     progress.set_total(generation, 10);
                     progress.advance(generation);
@@ -551,5 +769,76 @@ mod tests {
             _ => panic!("unexpected single file result"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_batch_result_and_progress_cannot_replace_new_generation() {
+        struct Gate {
+            started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Mutex<bool>,
+            condvar: Condvar,
+        }
+        let gate = Arc::new(Gate {
+            started: Mutex::new(None),
+            release: Mutex::new(false),
+            condvar: Condvar::new(),
+        });
+        let opened = Arc::clone(&gate);
+        let pool = OpenPool::spawn_with_prefix(
+            "kddv-stub-batch",
+            || {},
+            move |paths, batch, generation, progress, _notify, cancel| {
+                assert!(batch, "submit_many must use the batch path");
+                if paths.iter().any(|path| path == Path::new("old")) {
+                    progress.set_total(generation, 7);
+                    progress.advance(generation);
+                    if let Some(sender) = opened.started.lock().unwrap().as_ref() {
+                        let _ = sender.send(());
+                    }
+                    let mut release = opened.release.lock().unwrap();
+                    while !*release && !cancel.is_cancelled() {
+                        release = opened.condvar.wait(release).unwrap();
+                    }
+                    drop(release);
+                    progress.set_total(generation, 99);
+                    progress.advance(generation);
+                    OpenResult::Ready(LoadedTarget::Directory(Ok(Catalog::default())))
+                } else {
+                    progress.set_total(generation, 2);
+                    progress.advance(generation);
+                    OpenResult::Ready(LoadedTarget::Directory(Ok(Catalog::default())))
+                }
+            },
+        )
+        .expect("spawn open pool");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        *gate.started.lock().unwrap() = Some(started_tx);
+        pool.submit_many(1, vec![PathBuf::from("old"), PathBuf::from("old2")]);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+
+        pool.submit_many(2, vec![PathBuf::from("new")]);
+        let mut result = None;
+        wait_for(|| {
+            if let Some(outcome) = pool.take_result() {
+                result = Some(outcome);
+                true
+            } else {
+                false
+            }
+        });
+        let result = result.unwrap();
+        assert_eq!(result.generation, 2);
+        assert!(matches!(result.target, LoadedTarget::Directory(Ok(_))));
+        let after_new = pool.progress();
+        assert_eq!(after_new.generation, 2);
+        assert_eq!(after_new.total, Some(2));
+        assert_eq!(after_new.done, 1);
+
+        *gate.release.lock().unwrap() = true;
+        gate.condvar.notify_all();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(pool.progress(), after_new);
+        assert!(pool.take_result().is_none());
     }
 }

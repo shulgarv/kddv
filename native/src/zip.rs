@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, HeaderMeta, LoadError, MAX_FILE_BYTES};
 use crate::series::{self, Catalog};
-use crate::source::{FrameSource, ZipEntryRef, ZipMethod};
+use crate::source::{FrameSource, SourceBudget, ZipEntryRef, ZipMethod};
 
 pub const MAX_ENTRIES: usize = 100_000;
 pub const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
@@ -351,6 +351,15 @@ fn parse_archive_with_cancel<R: Read + Seek>(
     archive: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<ZipEntryRef>>, LoadError> {
+    parse_archive_with_budget(reader, archive, cancelled, None)
+}
+
+fn parse_archive_with_budget<R: Read + Seek>(
+    reader: &mut R,
+    archive: &Path,
+    cancelled: &dyn Fn() -> bool,
+    mut budget: Option<&mut SourceBudget>,
+) -> Result<Option<Vec<ZipEntryRef>>, LoadError> {
     if cancelled() {
         return Ok(None);
     }
@@ -368,6 +377,11 @@ fn parse_archive_with_cancel<R: Read + Seek>(
     }
 
     let entry_count = usize::try_from(eocd.entries_total).map_err(|_| LoadError::TooLarge)?;
+    if let Some(accounting) = budget.as_deref_mut() {
+        if !accounting.try_reserve(entry_count, 0) {
+            return Err(LoadError::TooLarge);
+        }
+    }
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut pos = eocd.cd_offset;
     let mut total_uncompressed = 0u64;
@@ -469,6 +483,11 @@ fn parse_archive_with_cancel<R: Read + Seek>(
             .ok_or(LoadError::TooLarge)?;
         if total_uncompressed > MAX_TOTAL_BYTES {
             return Err(LoadError::TooLarge);
+        }
+        if let Some(accounting) = budget.as_deref_mut() {
+            if !accounting.try_reserve(0, uncompressed_size) {
+                return Err(LoadError::TooLarge);
+            }
         }
         candidates.push(Candidate {
             index,
@@ -720,6 +739,26 @@ pub(crate) fn read_header_entry_from<R: Read + Seek>(
     Ok((header, entry_reader.produced()))
 }
 
+/// Parse an archive's central directory for a batch open, charging entries
+/// and candidate sizes to the shared budget. The caller restores the budget
+/// snapshot when this source fails.
+pub(crate) fn collect_archive_entries_with_budget(
+    root: &Path,
+    cancel: &CancelFlag,
+    budget: &mut SourceBudget,
+) -> Result<Option<Vec<ZipEntryRef>>, LoadError> {
+    let cancelled = || cancel.is_cancelled();
+    if cancelled() {
+        return Ok(None);
+    }
+    let metadata = std::fs::metadata(root).map_err(|_| LoadError::Io)?;
+    if !metadata.is_file() {
+        return Err(LoadError::Io);
+    }
+    let mut file = File::open(root).map_err(|_| LoadError::Io)?;
+    parse_archive_with_budget(&mut file, root, &cancelled, Some(budget))
+}
+
 pub(crate) fn read_header_entry(entry: &ZipEntryRef) -> Result<HeaderMeta, LoadError> {
     let mut file = File::open(&entry.archive).map_err(|_| LoadError::Io)?;
     let metadata = file.metadata().map_err(|_| LoadError::Io)?;
@@ -847,7 +886,7 @@ where
     if cancelled() {
         return Ok(None);
     }
-    let Some(catalog) = series::index_candidates_with_cancellable(
+    let Some(mut catalog) = series::index_candidates_with_cancellable(
         &entries,
         |entry| {
             let header = read_header_entry(entry);
@@ -862,6 +901,7 @@ where
     if cancelled() {
         return Ok(None);
     }
+    catalog.sources_total = 1;
     Ok(Some(catalog))
 }
 
@@ -874,6 +914,9 @@ pub fn index_archive(root: &Path) -> Result<Catalog, LoadError> {
 mod tests {
     use super::*;
     use crate::frame::Image;
+    use crate::open::{
+        open_sources, open_sources_with_progress, LoadedTarget, OpenProgress, OpenResult,
+    };
     use crate::session::{DecodeResponse, Position, ResponseOutcome, Session};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1952,6 +1995,300 @@ mod tests {
             assert_eq!(archive.skipped, expected_skipped, "{name}");
             let image = dicom::load_source(&archive.series[0].frames[0].source).unwrap();
             assert_eq!(image.hu()[0], -1000.0);
+        }
+    }
+
+    fn spec(sop: &str, z: f64, first_pixel: u16) -> DicomSpec {
+        let mut value = DicomSpec::new(sop, z);
+        value.first_pixel = first_pixel;
+        value
+    }
+
+    fn write_zip(path: &Path, inputs: &[ZipInput]) {
+        std::fs::write(path, build_zip(inputs)).expect("write batch zip");
+    }
+
+    fn open_catalog(paths: &[PathBuf]) -> Catalog {
+        let cancel = CancelFlag::new();
+        match open_sources(paths, &cancel) {
+            OpenResult::Ready(LoadedTarget::Directory(Ok(catalog))) => catalog,
+            OpenResult::Ready(LoadedTarget::Directory(Err(error))) => {
+                panic!("batch open failed: {error:?}")
+            }
+            OpenResult::Ready(other) => panic!("unexpected batch target: {other:?}"),
+            OpenResult::Cancelled => panic!("unexpected cancellation"),
+        }
+    }
+
+    #[test]
+    fn batch_merges_folder_and_zip_with_overlap_split_and_repeat() {
+        let temp = TempDir::new("batch-split");
+        let folder = temp.0.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = spec("1", 1.0, 1124);
+        let second = spec("2", 2.0, 2124);
+        let third = spec("3", 3.0, 3124);
+        std::fs::write(folder.join("ct-1.dcm"), first.build()).unwrap();
+        std::fs::write(folder.join("ct-2.dcm"), second.build()).unwrap();
+        let zip_path = temp.0.join("second.zip");
+        let mut duplicate = spec("2", 2.0, 2224);
+        duplicate.series_description = Some("Duplicate copy".into());
+        write_zip(
+            &zip_path,
+            &[
+                ZipInput::deflate("ct-2.dcm", &duplicate.build()),
+                ZipInput::deflate("ct-3.dcm", &third.build()),
+                ZipInput::new("notes.txt", b"ignored"),
+            ],
+        );
+
+        let catalog = open_catalog(&[zip_path.clone(), folder.clone()]);
+        assert_eq!(catalog.sources_total, 2);
+        assert_eq!(catalog.sources_failed, 0);
+        assert!(!catalog.has_partial_failure());
+        assert_eq!(catalog.series.len(), 1);
+        assert_eq!(catalog.skipped, 1, "overlapping SOP must be kept once");
+        let series = &catalog.series[0];
+        let sops: Vec<&str> = series
+            .frames
+            .iter()
+            .map(|frame| frame.sop_instance_uid.as_str())
+            .collect();
+        assert_eq!(
+            sops,
+            vec![
+                "1.2.826.0.1.3680043.10.543.9.1.1",
+                "1.2.826.0.1.3680043.10.543.9.1.2",
+                "1.2.826.0.1.3680043.10.543.9.1.3",
+            ]
+        );
+        assert!(matches!(series.frames[0].source, FrameSource::File(_)));
+        assert!(matches!(series.frames[1].source, FrameSource::File(_)));
+        assert!(matches!(series.frames[2].source, FrameSource::Zip(_)));
+        let h0 = dicom::load_source(&series.frames[0].source).unwrap();
+        let h1 = dicom::load_source(&series.frames[1].source).unwrap();
+        let h2 = dicom::load_source(&series.frames[2].source).unwrap();
+        assert_eq!(h0.hu()[0], 100.0);
+        assert_eq!(h1.hu()[0], 1100.0);
+        assert_eq!(h2.hu()[0], 2100.0);
+
+        let reversed = open_catalog(&[folder.clone(), zip_path]);
+        assert_eq!(
+            catalog, reversed,
+            "source order must not change the catalog"
+        );
+
+        let repeated = open_catalog(&[folder.clone(), folder]);
+        assert_eq!(repeated.sources_total, 1);
+        assert_eq!(repeated.series.len(), 1);
+        assert_eq!(repeated.frame_count(), 2);
+        assert_eq!(repeated.skipped, 0);
+    }
+
+    #[test]
+    fn batch_keeps_studies_separate_with_same_day_and_numbers() {
+        let temp = TempDir::new("batch-studies");
+        let archive = temp.0.join("studies.zip");
+        let mut a1 = spec("a1", 0.0, 1024);
+        a1.study = "study.1".into();
+        a1.series = "series.shared".into();
+        a1.series_number = 1;
+        a1.study_date = Some("20240115".into());
+        let mut a2 = spec("a2", 1.0, 1025);
+        a2.study = "study.1".into();
+        a2.series = "series.shared".into();
+        a2.series_number = 1;
+        a2.study_date = Some("20240115".into());
+        let mut b1 = spec("b1", 0.0, 1026);
+        b1.study = "study.2".into();
+        b1.series = "series.shared".into();
+        b1.series_number = 1;
+        b1.study_date = Some("20240115".into());
+        let mut c1 = spec("c1", 0.0, 1027);
+        c1.study = "study.3".into();
+        c1.series = "series.other".into();
+        c1.series_number = 1;
+        c1.study_date = Some("20240220".into());
+        write_zip(
+            &archive,
+            &[
+                ZipInput::new("a2.dcm", &a2.build()),
+                ZipInput::new("b1.dcm", &b1.build()),
+                ZipInput::new("a1.dcm", &a1.build()),
+                ZipInput::new("c1.dcm", &c1.build()),
+            ],
+        );
+
+        let catalog = open_catalog(&[archive]);
+        assert_eq!(catalog.sources_total, 1);
+        assert_eq!(catalog.series.len(), 3);
+        let studies: Vec<(&str, usize)> = catalog
+            .series
+            .iter()
+            .map(|series| (series.study_instance_uid.as_str(), series.image_count()))
+            .collect();
+        assert_eq!(
+            studies,
+            vec![("study.1", 2), ("study.2", 1), ("study.3", 1)]
+        );
+        assert_eq!(
+            catalog.series[0].study_date,
+            series::StudyDate::Date("20240115".into())
+        );
+        assert_eq!(
+            catalog.series[1].study_date,
+            series::StudyDate::Date("20240115".into())
+        );
+        assert_eq!(
+            catalog.series[2].study_date,
+            series::StudyDate::Date("20240220".into())
+        );
+        assert_eq!(
+            catalog.series[0]
+                .frames
+                .iter()
+                .map(|frame| frame.sop_instance_uid.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "1.2.826.0.1.3680043.10.543.9.1.a1",
+                "1.2.826.0.1.3680043.10.543.9.1.a2",
+            ]
+        );
+        assert_eq!(
+            catalog.series[1].frames[0]
+                .sop_instance_uid
+                .ends_with(".b1"),
+            true
+        );
+        assert_eq!(
+            catalog.series[2].frames[0]
+                .sop_instance_uid
+                .ends_with(".c1"),
+            true
+        );
+    }
+
+    #[test]
+    fn batch_reports_partial_failure_and_rejects_all_failed_or_empty_sets() {
+        let temp = TempDir::new("batch-failures");
+        let valid = temp.0.join("valid.zip");
+        write_zip(
+            &valid,
+            &[ZipInput::new("ct.dcm", &spec("ok", 0.0, 24).build())],
+        );
+        let bad = temp.0.join("bad.zip");
+        std::fs::write(&bad, b"not ZIP").unwrap();
+        let missing = temp.0.join("missing.zip");
+
+        let catalog = open_catalog(&[valid.clone(), bad.clone(), missing.clone()]);
+        assert_eq!(catalog.sources_total, 3);
+        assert_eq!(catalog.sources_failed, 2);
+        assert!(catalog.has_partial_failure());
+        assert_eq!(catalog.series.len(), 1);
+        assert_eq!(catalog.frame_count(), 1);
+        let image = dicom::load_source(&catalog.series[0].frames[0].source).unwrap();
+        assert_eq!(image.hu()[0], -1000.0);
+
+        let cancel = CancelFlag::new();
+        match open_sources(&[bad.clone(), missing.clone()], &cancel) {
+            OpenResult::Ready(LoadedTarget::Directory(Err(error))) => {
+                assert_eq!(error, LoadError::Corrupt);
+            }
+            _ => panic!("all failed sources must return a clear error"),
+        }
+
+        let plain = temp.0.join("plain.dcm");
+        std::fs::write(&plain, b"not DICOM").unwrap();
+        match open_sources(&[bad, plain], &cancel) {
+            OpenResult::Ready(LoadedTarget::Directory(Err(error))) => {
+                assert_eq!(error, LoadError::Corrupt);
+            }
+            _ => panic!("an unreadable single-file source must fail clearly"),
+        }
+
+        let empty = temp.0.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let catalog = open_catalog(&[empty]);
+        assert!(catalog.is_empty());
+        assert_eq!(catalog.sources_total, 1);
+        assert_eq!(catalog.sources_failed, 0);
+    }
+
+    #[test]
+    fn batch_progress_and_cancellation_cover_the_whole_set() {
+        let temp = TempDir::new("batch-progress");
+        let folder = temp.0.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("ct.dcm"), spec("p1", 0.0, 24).build()).unwrap();
+        std::fs::write(folder.join("notes.txt"), b"ignored").unwrap();
+        let archive = temp.0.join("more.zip");
+        write_zip(
+            &archive,
+            &[
+                ZipInput::new("p2.dcm", &spec("p2", 1.0, 24).build()),
+                ZipInput::deflate("p3.dcm", &spec("p3", 2.0, 24).build()),
+                ZipInput::new("readme.txt", b"ignored in zip"),
+            ],
+        );
+        let paths = [folder.clone(), archive.clone()];
+
+        let cancel = CancelFlag::new();
+        let progress = OpenProgress::new();
+        progress.reset(9);
+        let notifications = AtomicUsize::new(0);
+        let result = open_sources_with_progress(
+            &paths,
+            9,
+            &progress,
+            &|| {
+                notifications.fetch_add(1, Ordering::Relaxed);
+            },
+            &cancel,
+        );
+        assert!(matches!(
+            result,
+            OpenResult::Ready(LoadedTarget::Directory(Ok(_)))
+        ));
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.generation, 9);
+        assert_eq!(snapshot.total, Some(5));
+        assert_eq!(snapshot.done, 5);
+        assert!(notifications.load(Ordering::Relaxed) > 0);
+
+        let cancel = CancelFlag::new();
+        let progress = OpenProgress::new();
+        progress.reset(3);
+        let result = open_sources_with_progress(
+            &paths,
+            3,
+            &progress,
+            &|| {
+                if progress.snapshot().done >= 1 {
+                    cancel.cancel();
+                }
+            },
+            &cancel,
+        );
+        assert!(matches!(result, OpenResult::Cancelled));
+        assert_eq!(progress.snapshot().done, 1);
+
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
+        assert!(matches!(
+            open_sources(&paths, &cancelled),
+            OpenResult::Cancelled
+        ));
+    }
+
+    #[test]
+    fn batch_rejects_too_many_sources() {
+        let cancel = CancelFlag::new();
+        let paths: Vec<PathBuf> = (0..=crate::source::MAX_BATCH_SOURCES)
+            .map(|index| PathBuf::from(format!("/not/here/{index}")))
+            .collect();
+        match open_sources(&paths, &cancel) {
+            OpenResult::Ready(LoadedTarget::Directory(Err(LoadError::TooLarge))) => {}
+            _ => panic!("source count limit must reject the batch"),
         }
     }
 }

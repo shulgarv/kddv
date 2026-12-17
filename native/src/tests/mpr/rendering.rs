@@ -291,6 +291,8 @@ fn n11i_ui_sampled_shifted_variable_series_tab_m_mask_im_and_restore() {
     let catalog = Catalog {
         series: vec![series],
         skipped: 0,
+        sources_total: 1,
+        sources_failed: 0,
     };
     let mut session = kddv_native::session::Session::new(catalog);
     let req = session.sync().expect("initial request");

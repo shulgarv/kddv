@@ -448,6 +448,8 @@ mod tests {
                 },
             ],
             skipped: 2,
+            sources_total: 1,
+            sources_failed: 0,
         }
     }
 
@@ -979,6 +981,8 @@ mod tests {
                 ..Series::default()
             }],
             skipped: 0,
+            sources_total: 1,
+            sources_failed: 0,
         });
         assert!(!session.navigate_slice_boundary(false));
         assert!(!session.navigate_slice_boundary(true));

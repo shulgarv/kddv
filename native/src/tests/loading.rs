@@ -29,6 +29,8 @@ fn loading_mark_only_appears_while_waiting_for_first_frame() {
             ..Series::default()
         }],
         skipped: 0,
+        sources_total: 1,
+        sources_failed: 0,
     };
     let image = kddv_native::frame::Image::new(1, 1, [1.0, 1.0], vec![0.0]).unwrap();
     for result in [Ok(image), Err(LoadError::Corrupt)] {

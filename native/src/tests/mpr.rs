@@ -58,6 +58,8 @@ fn app_with_mpr_series(
     let catalog = Catalog {
         series: series_list,
         skipped: 0,
+        sources_total: 1,
+        sources_failed: 0,
     };
     let img0 = synthetic_series_image(&catalog, synthetic, 0);
     let shown_image = synthetic_series_image(&catalog, synthetic, shown_slice);
