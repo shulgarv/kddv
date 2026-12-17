@@ -164,6 +164,8 @@ fn f2_opens_in_allowed_states_ignores_repeat_and_not_loading() {
     app.state = ViewState::Error {
         message: LoadError::Io.message(),
         skipped: None,
+        sources_total: 0,
+        sources_failed: 0,
     };
     assert!(!app.can_open_windows());
     let early = app.process_early_input(&f2, ms(9), &ctx);
@@ -1239,6 +1241,8 @@ fn w_drag_works_on_synthetic_and_single_file_and_not_in_picker_loading_or_error(
         ViewState::Error {
             message: LoadError::Io.message(),
             skipped: None,
+            sources_total: 0,
+            sources_failed: 0,
         },
     ] {
         app.state = state;

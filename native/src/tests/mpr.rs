@@ -107,6 +107,8 @@ fn app_with_mpr_series(
         session,
         shown: Some(LoadedView { frame, texture }),
         skipped: 0,
+        sources_total: 1,
+        sources_failed: 0,
     });
     app.view_geometry = Some(ViewGeometry {
         area: egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0)),

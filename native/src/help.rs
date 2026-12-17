@@ -26,9 +26,27 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_PICKER,
-        action: "Открыть выбранный файл, ZIP или папку",
+        action: "Открыть выбранный объект или отмеченный набор одной заявкой",
         keys: "Enter",
-        keywords: "выбор файл zip архив папка открыть enter activate",
+        keywords: "выбор файл zip архив папка открыть enter activate набор отмеченные несколько",
+    },
+    HelpEntry {
+        section: SECTION_PICKER,
+        action: "Отметить или снять отметку выбранного источника",
+        keys: "Space",
+        keywords: "выбор отметка отметить снять набор несколько пробел space mark",
+    },
+    HelpEntry {
+        section: SECTION_PICKER,
+        action: "Войти в выбранную папку, сохраняя отметки из разных каталогов",
+        keys: "Ctrl+Enter",
+        keywords: "выбор папка войти открыть enter ctrl+enter сохранить отметки несколько каталогов",
+    },
+    HelpEntry {
+        section: SECTION_PICKER,
+        action: "Снять все отметки",
+        keys: "Delete",
+        keywords: "выбор отметка отметки снять очистить все delete набор",
     },
     HelpEntry {
         section: SECTION_PICKER,
@@ -50,9 +68,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_PICKER,
-        action: "Клик по строке; двойной клик открывает",
+        action: "Клик по строке; Ctrl+клик переключает отметку; двойной клик открывает или входит в папку",
         keys: "Мышь",
-        keywords: "мышь выбор файл папка click клик двойной double mouse",
+        keywords: "мышь выбор файл папка click клик ctrl+клик отметить отметка двойной double mouse",
     },
     // Серии и срезы
     HelpEntry {
@@ -753,6 +771,33 @@ mod tests {
                 "{query:?}"
             );
         }
+        for query in ["отметка", "отметить", "набор", "Space", "пробел"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Отметить или снять отметку")),
+                "{query:?}"
+            );
+        }
+        for query in ["Ctrl+Enter", "войти в папку", "сохраняя отметки"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Войти в выбранную папку")),
+                "{query:?}"
+            );
+        }
+        for query in ["снять все", "снять отметки", "очистить"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Снять все отметки")),
+                "{query:?}"
+            );
+        }
+        assert!(actions("Ctrl+клик")
+            .iter()
+            .any(|action| action.contains("Ctrl+клик переключает отметку")));
         assert!(actions("ЛКМ")
             .iter()
             .any(|action| action.contains("перетаскиванием ЛКМ")));

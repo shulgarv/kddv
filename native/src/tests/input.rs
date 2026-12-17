@@ -378,6 +378,223 @@ fn mpr_rotation_keys_physical_r_and_shift_r_reset_parse_once() {
 }
 
 #[test]
+fn picker_mark_clear_and_directory_keys() {
+    let events = [
+        press(egui::Key::Space, Some(egui::Key::Space)),
+        press(egui::Key::Delete, Some(egui::Key::Delete)),
+        key_event(
+            egui::Key::Enter,
+            Some(egui::Key::Enter),
+            true,
+            egui::Modifiers::CTRL,
+        ),
+    ];
+    assert_eq!(
+        picker_inputs_from_events(&events),
+        vec![
+            PickerInput::ToggleMark,
+            PickerInput::ClearMarks,
+            PickerInput::EnterDirectory,
+        ]
+    );
+    assert!(picker_inputs_from_events(&[repeat_key_event(
+        egui::Key::Space,
+        Some(egui::Key::Space)
+    )])
+    .is_empty());
+    for modifiers in [
+        egui::Modifiers::SHIFT,
+        egui::Modifiers::ALT,
+        egui::Modifiers::CTRL,
+    ] {
+        let enter = [key_event(
+            egui::Key::Enter,
+            Some(egui::Key::Enter),
+            true,
+            modifiers,
+        )];
+        let expected = if modifiers == egui::Modifiers::CTRL {
+            vec![PickerInput::EnterDirectory]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(picker_inputs_from_events(&enter), expected);
+        let space = [key_event(
+            egui::Key::Space,
+            Some(egui::Key::Space),
+            true,
+            modifiers,
+        )];
+        assert!(picker_inputs_from_events(&space).is_empty());
+    }
+    // Shift+Enter and Ctrl+Shift+Enter are not directory entry.
+    let modified_enter = [key_event(
+        egui::Key::Enter,
+        Some(egui::Key::Enter),
+        true,
+        egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+    )];
+    assert!(picker_inputs_from_events(&modified_enter).is_empty());
+}
+
+#[test]
+fn picker_marks_keyboard_mouse_change_folder_double_click_and_reopen() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("picker-marks");
+    let file = dir.path().join("a.dcm");
+    let sub = dir.path().join("sub");
+    std::fs::write(&file, b"not a dicom, only a listing entry").unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    let entries = vec![
+        kddv_native::picker::Entry {
+            name: "a.dcm".into(),
+            path: file.clone(),
+            kind: kddv_native::picker::EntryKind::File,
+        },
+        kddv_native::picker::Entry {
+            name: "sub".into(),
+            path: sub.clone(),
+            kind: kddv_native::picker::EntryKind::Directory,
+        },
+    ];
+    let setup = |entries: &[kddv_native::picker::Entry]| {
+        let mut app = directory_app(1);
+        app.state = ViewState::Picker;
+        app.picker = PickerModel::new(dir.path().clone());
+        let id = app.picker.request(dir.path().clone());
+        assert!(app.picker.apply_result(id, Ok(entries.to_vec())));
+        app.open_pool = OpenPool::spawn(|| {});
+        app
+    };
+    let expected = vec![file.clone(), sub.clone()];
+
+    let mut keyboard = setup(&entries);
+    keyboard.camera.reset_fit(120.0, 80.0);
+    let camera_before = keyboard.camera;
+    let early = keyboard.process_early_input(
+        &[press(egui::Key::Space, Some(egui::Key::Space))],
+        ms(0),
+        &ctx,
+    );
+    assert!(!early.blocking);
+    assert_eq!(
+        keyboard.camera, camera_before,
+        "picker Space must not reset camera"
+    );
+    assert_eq!(keyboard.picker.selected(), Some(0));
+    assert_eq!(keyboard.picker.marked_paths(), vec![file.clone()]);
+    keyboard.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(1), &ctx);
+    keyboard.process_early_input(
+        &[press(egui::Key::Space, Some(egui::Key::Space))],
+        ms(2),
+        &ctx,
+    );
+    assert_eq!(keyboard.picker.marked_paths(), expected);
+
+    let mut mouse = setup(&entries);
+    mouse.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
+    mouse.apply_ui_action(UiAction::PickerToggleMark(1), &ctx);
+    assert_eq!(mouse.picker.marked_paths(), keyboard.picker.marked_paths());
+    assert_eq!(
+        mouse.picker.selected(),
+        Some(0),
+        "Ctrl+click toggling keeps focus independent"
+    );
+
+    // Both input methods clear the same set without moving focus.
+    let selected_before = keyboard.picker.selected();
+    keyboard.process_early_input(
+        &[press(egui::Key::Delete, Some(egui::Key::Delete))],
+        ms(3),
+        &ctx,
+    );
+    assert!(!keyboard.picker.has_marks());
+    assert_eq!(keyboard.picker.selected(), selected_before);
+    mouse.apply_ui_action(UiAction::PickerInput(PickerInput::ClearMarks), &ctx);
+    assert!(!mouse.picker.has_marks());
+    assert_eq!(mouse.picker.selected(), Some(0));
+
+    // Changing folders and double-clicking a folder keep marks from all
+    // visited directories; explicit Ctrl+Enter does the same.
+    let mut changing = setup(&entries);
+    changing.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
+    changing.apply_ui_action(UiAction::PickerToggleMark(1), &ctx);
+    changing.apply_ui_action(UiAction::PickerActivate(1), &ctx);
+    assert_eq!(changing.picker.current_path(), sub.as_path());
+    assert_eq!(changing.picker.marked_paths(), expected);
+    let mut explicit = setup(&entries);
+    explicit.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
+    explicit.apply_ui_action(UiAction::PickerToggleMark(1), &ctx);
+    explicit.picker.select(1);
+    let ctrl_enter = key_event(
+        egui::Key::Enter,
+        Some(egui::Key::Enter),
+        true,
+        egui::Modifiers::CTRL,
+    );
+    explicit.process_early_input(&[ctrl_enter], ms(4), &ctx);
+    assert_eq!(explicit.picker.current_path(), sub.as_path());
+    assert_eq!(explicit.picker.marked_paths(), expected);
+    explicit.process_early_input(
+        &[press(egui::Key::Backspace, Some(egui::Key::Backspace))],
+        ms(5),
+        &ctx,
+    );
+    assert_eq!(explicit.picker.current_path(), dir.path());
+    assert_eq!(explicit.picker.marked_paths(), expected);
+
+    // Enter opens the marked set once even if several events arrive together;
+    // the trailing Space belongs to the next mode only after loading ends.
+    let mut opening = setup(&entries);
+    opening.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
+    opening.apply_ui_action(UiAction::PickerToggleMark(1), &ctx);
+    opening.camera.reset_fit(120.0, 80.0);
+    let camera_before = opening.camera;
+    let generation_before = opening.generation;
+    let enter = press(egui::Key::Enter, Some(egui::Key::Enter));
+    let space = press(egui::Key::Space, Some(egui::Key::Space));
+    let early = opening.process_early_input(&[enter.clone(), enter, space], ms(5), &ctx);
+    assert!(!early.blocking);
+    assert!(matches!(opening.state, ViewState::Loading));
+    assert_eq!(opening.generation, generation_before + 1);
+    assert!(!opening.picker.has_marks());
+    assert_eq!(
+        opening.camera, camera_before,
+        "Enter must not leak Space to viewer"
+    );
+
+    // F5 cancels the set open and a new marked set can be opened again.
+    opening.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(6), &ctx);
+    assert!(matches!(opening.state, ViewState::Picker));
+    assert_eq!(opening.generation, generation_before + 2);
+    assert!(!opening.picker.has_marks());
+    opening.picker.select(0);
+    opening.apply_ui_action(UiAction::PickerInput(PickerInput::ToggleMark), &ctx);
+    assert!(opening.picker.has_marks());
+    opening.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(7),
+        &ctx,
+    );
+    assert!(matches!(opening.state, ViewState::Loading));
+    assert_eq!(opening.generation, generation_before + 3);
+    assert!(!opening.picker.has_marks());
+
+    // Double-click on a file keeps the normal single-open path and clears
+    // hidden marks; double-click on a folder enters it preserving marks.
+    let mut double_file = setup(&entries);
+    double_file.apply_ui_action(UiAction::PickerToggleMark(1), &ctx);
+    double_file.apply_ui_action(UiAction::PickerActivate(0), &ctx);
+    assert!(matches!(double_file.state, ViewState::Loading));
+    assert!(!double_file.picker.has_marks());
+    let mut double_folder = setup(&entries);
+    double_folder.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
+    double_folder.apply_ui_action(UiAction::PickerActivate(1), &ctx);
+    assert_eq!(double_folder.picker.current_path(), sub.as_path());
+    assert_eq!(double_folder.picker.marked_paths(), vec![file]);
+}
+
+#[test]
 fn picker_keys_map_to_navigation_and_actions() {
     let events = [
         press(egui::Key::J, Some(egui::Key::J)),

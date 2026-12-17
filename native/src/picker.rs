@@ -1,6 +1,7 @@
 //! Built-in file/folder picker model and asynchronous directory listing,
 //! independent of egui.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -125,6 +126,9 @@ pub struct PickerModel {
     current: PathBuf,
     entries: Vec<Entry>,
     selected: Option<usize>,
+    /// Marked sources keyed by full path, so list refreshes and directory
+    /// changes never move a mark to another row with the same name.
+    marked: BTreeSet<PathBuf>,
     error: Option<&'static str>,
     last_good: Option<PathBuf>,
     pending: Option<PendingRequest>,
@@ -138,6 +142,7 @@ impl PickerModel {
             current: start,
             entries: Vec::new(),
             selected: None,
+            marked: BTreeSet::new(),
             error: None,
             last_good: None,
             pending: None,
@@ -160,6 +165,57 @@ impl PickerModel {
 
     pub fn selected_entry(&self) -> Option<&Entry> {
         self.selected.and_then(|index| self.entries.get(index))
+    }
+
+    pub fn is_marked(&self, path: &Path) -> bool {
+        self.marked.contains(path)
+    }
+
+    pub fn has_marks(&self) -> bool {
+        !self.marked.is_empty()
+    }
+
+    pub fn marked_count(&self) -> usize {
+        self.marked.len()
+    }
+
+    /// Marked sources in deterministic path order, independent of the order
+    /// in which they were toggled or listed.
+    pub fn marked_paths(&self) -> Vec<PathBuf> {
+        self.marked.iter().cloned().collect()
+    }
+
+    /// Toggle a mark without changing focus. Returns true when the mark state
+    /// changed (an existing path is unmarked, a new path is marked).
+    pub fn toggle_mark(&mut self, path: &Path) -> bool {
+        if !self.marked.remove(path) {
+            self.marked.insert(path.to_path_buf());
+        }
+        true
+    }
+
+    /// Toggle the focused entry's mark while keeping the selection in place.
+    pub fn toggle_mark_selected(&mut self) -> bool {
+        let Some(path) = self.selected_entry().map(|entry| entry.path.clone()) else {
+            return false;
+        };
+        self.toggle_mark(&path)
+    }
+
+    pub fn clear_marks(&mut self) -> bool {
+        if self.marked.is_empty() {
+            return false;
+        }
+        self.marked.clear();
+        true
+    }
+
+    /// Take the marked sources and clear the selection so an open action never
+    /// leaves hidden marks behind.
+    pub fn take_marked(&mut self) -> Vec<PathBuf> {
+        let paths: Vec<PathBuf> = self.marked.iter().cloned().collect();
+        self.marked.clear();
+        paths
     }
 
     pub fn error_message(&self) -> Option<&'static str> {
@@ -274,6 +330,11 @@ impl PickerModel {
     pub fn selected_file(&self) -> Option<PathBuf> {
         let entry = self.selected_entry()?;
         (entry.kind == EntryKind::File).then(|| entry.path.clone())
+    }
+
+    pub fn selected_directory(&self) -> Option<PathBuf> {
+        let entry = self.selected_entry()?;
+        (entry.kind == EntryKind::Directory).then(|| entry.path.clone())
     }
 
     pub fn current_folder(&self) -> PathBuf {
@@ -518,6 +579,107 @@ mod tests {
         ));
         assert_eq!(picker.selected(), Some(1));
         assert_eq!(picker.selected_entry().unwrap().display_name(), "b");
+    }
+
+    #[test]
+    fn marks_are_independent_of_focus_refresh_and_directory_changes() {
+        let mut picker = PickerModel::new(PathBuf::from("/data"));
+        let id = picker.request(PathBuf::from("/data"));
+        assert!(picker.apply_result(
+            id,
+            Ok(vec![
+                entry("alpha", EntryKind::Directory),
+                entry("a.dcm", EntryKind::File),
+                entry("same.dcm", EntryKind::File),
+            ])
+        ));
+        assert_eq!(picker.selected(), Some(0));
+        assert!(!picker.has_marks());
+        assert!(picker.toggle_mark_selected());
+        assert!(picker.is_marked(Path::new("/data/alpha")));
+        assert_eq!(picker.selected(), Some(0), "marking must not move focus");
+        assert_eq!(picker.marked_count(), 1);
+
+        // Focus can move independently; Ctrl+click style toggles another path
+        // without changing the focused row.
+        picker.select(2);
+        assert!(picker.toggle_mark(Path::new("/data/same.dcm")));
+        assert_eq!(picker.selected(), Some(2));
+        assert_eq!(
+            picker.marked_paths(),
+            vec![
+                PathBuf::from("/data/alpha"),
+                PathBuf::from("/data/same.dcm"),
+            ]
+        );
+
+        // Refresh with a reordering and a different entry having the same name
+        // keeps marks on full paths, not indices or names.
+        let id = picker.request(PathBuf::from("/data"));
+        assert!(picker.apply_result(
+            id,
+            Ok(vec![
+                entry("new.dcm", EntryKind::File),
+                entry("same.dcm", EntryKind::File),
+            ])
+        ));
+        assert!(picker.is_marked(Path::new("/data/alpha")));
+        assert!(picker.is_marked(Path::new("/data/same.dcm")));
+        assert!(!picker.is_marked(Path::new("/data/new.dcm")));
+
+        // Entering another folder preserves marks from both directories.
+        let id = picker.request(PathBuf::from("/other"));
+        assert!(picker.apply_result(id, Ok(vec![entry("third.dcm", EntryKind::File)])));
+        assert!(picker.toggle_mark(Path::new("/other/third.dcm")));
+        assert_eq!(picker.marked_count(), 3);
+        assert_eq!(
+            picker.marked_paths(),
+            vec![
+                PathBuf::from("/data/alpha"),
+                PathBuf::from("/data/same.dcm"),
+                PathBuf::from("/other/third.dcm"),
+            ]
+        );
+
+        // Toggling the same source twice removes it and never doubles it.
+        assert!(picker.toggle_mark(Path::new("/data/alpha")));
+        assert!(!picker.is_marked(Path::new("/data/alpha")));
+        assert_eq!(picker.marked_count(), 2);
+        let taken = picker.take_marked();
+        assert_eq!(
+            taken,
+            vec![
+                PathBuf::from("/data/same.dcm"),
+                PathBuf::from("/other/third.dcm"),
+            ]
+        );
+        assert!(!picker.has_marks());
+        assert!(!picker.clear_marks());
+    }
+
+    #[test]
+    fn marks_ignore_empty_focus_and_respect_selected_directory() {
+        let mut picker = PickerModel::new(PathBuf::from("/data"));
+        let id = picker.request(PathBuf::from("/data"));
+        assert!(picker.apply_result(id, Ok(Vec::new())));
+        assert!(!picker.toggle_mark_selected());
+        assert!(!picker.has_marks());
+        assert_eq!(picker.selected_directory(), None);
+
+        let id = picker.request(PathBuf::from("/data"));
+        assert!(picker.apply_result(
+            id,
+            Ok(vec![
+                entry("alpha", EntryKind::Directory),
+                entry("a.dcm", EntryKind::File),
+            ])
+        ));
+        assert_eq!(
+            picker.selected_directory(),
+            Some(PathBuf::from("/data/alpha"))
+        );
+        picker.select(1);
+        assert_eq!(picker.selected_directory(), None);
     }
 
     #[test]

@@ -277,6 +277,8 @@ struct DirectoryView {
     session: Session,
     shown: Option<LoadedView>,
     skipped: usize,
+    sources_total: usize,
+    sources_failed: usize,
 }
 
 /// Last drawn image viewport; input uses it before the next draw.
@@ -384,6 +386,8 @@ enum ViewState {
     Error {
         message: &'static str,
         skipped: Option<usize>,
+        sources_total: usize,
+        sources_failed: usize,
     },
 }
 
@@ -394,6 +398,9 @@ enum PickerInput {
     Up,
     OpenFile,
     OpenFolder,
+    ToggleMark,
+    ClearMarks,
+    EnterDirectory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -402,6 +409,7 @@ enum UiAction {
     PickerInput(PickerInput),
     PickerSelect(usize),
     PickerActivate(usize),
+    PickerToggleMark(usize),
     PickerBack,
 }
 
@@ -764,6 +772,8 @@ impl KddvApp {
                 app.state = ViewState::Error {
                     message,
                     skipped: None,
+                    sources_total: 0,
+                    sources_failed: 0,
                 };
             }
         }
@@ -1554,7 +1564,7 @@ impl KddvApp {
         ctx.request_repaint();
     }
 
-    fn open_study(&mut self, path: PathBuf) {
+    fn begin_study_open(&mut self) -> u64 {
         let now = self.animation_clock.elapsed();
         self.reset_mpr();
         self.reset_scroll_abort(now);
@@ -1569,17 +1579,58 @@ impl KddvApp {
         if let Some(worker) = &self.decode_worker {
             worker.reset(generation);
         }
+        generation
+    }
+
+    fn start_loading(&mut self) {
+        self.loader_visual = Some(LoadingVisual::new(
+            self.animation_clock.elapsed().as_secs_f64(),
+        ));
+        self.state = ViewState::Loading;
+    }
+
+    fn open_study(&mut self, path: PathBuf) {
+        self.picker.clear_marks();
+        let generation = self.begin_study_open();
         if let Some(pool) = &self.open_pool {
             pool.submit(generation, path);
-            self.loader_visual = Some(LoadingVisual::new(
-                self.animation_clock.elapsed().as_secs_f64(),
-            ));
-            self.state = ViewState::Loading;
+            self.start_loading();
         } else {
             self.state = ViewState::Error {
                 message: LoadError::Io.message(),
                 skipped: None,
+                sources_total: 0,
+                sources_failed: 0,
             };
+        }
+    }
+
+    /// Open all marked sources as one batch/request of the current generation.
+    /// Taking the marks clears them before the request so an open action never
+    /// leaves hidden marks behind.
+    fn open_selected_sources(&mut self) {
+        let paths = self.picker.take_marked();
+        if paths.is_empty() {
+            return;
+        }
+        let generation = self.begin_study_open();
+        if let Some(pool) = &self.open_pool {
+            pool.submit_many(generation, paths);
+            self.start_loading();
+        } else {
+            self.state = ViewState::Error {
+                message: LoadError::Io.message(),
+                skipped: None,
+                sources_total: 0,
+                sources_failed: 0,
+            };
+        }
+    }
+
+    fn activate_picker_entry(&mut self, activate: PickerActivate) {
+        match activate {
+            PickerActivate::OpenFile(path) => self.open_study(path),
+            PickerActivate::EnterDirectory(path) => self.request_picker_directory(path),
         }
     }
 
@@ -1591,11 +1642,10 @@ impl KddvApp {
                 }
             }
             PickerInput::Activate => {
-                if let Some(activate) = self.picker.activate_selected() {
-                    match activate {
-                        PickerActivate::OpenFile(path) => self.open_study(path),
-                        PickerActivate::EnterDirectory(path) => self.request_picker_directory(path),
-                    }
+                if self.picker.has_marks() {
+                    self.open_selected_sources();
+                } else if let Some(activate) = self.picker.activate_selected() {
+                    self.activate_picker_entry(activate);
                 }
             }
             PickerInput::Up => {
@@ -1611,6 +1661,17 @@ impl KddvApp {
             PickerInput::OpenFolder => {
                 let folder = self.picker.current_folder();
                 self.open_study(folder);
+            }
+            PickerInput::ToggleMark => {
+                self.picker.toggle_mark_selected();
+            }
+            PickerInput::ClearMarks => {
+                self.picker.clear_marks();
+            }
+            PickerInput::EnterDirectory => {
+                if let Some(path) = self.picker.selected_directory() {
+                    self.request_picker_directory(path);
+                }
             }
         }
     }
@@ -1635,7 +1696,21 @@ impl KddvApp {
             UiAction::PickerActivate(index) => {
                 if matches!(self.state, ViewState::Picker) {
                     self.picker.select(index);
-                    self.apply_picker_input(PickerInput::Activate);
+                    if let Some(activate) = self.picker.activate_selected() {
+                        self.activate_picker_entry(activate);
+                    }
+                }
+            }
+            UiAction::PickerToggleMark(index) => {
+                if matches!(self.state, ViewState::Picker) {
+                    if let Some(path) = self
+                        .picker
+                        .entries()
+                        .get(index)
+                        .map(|entry| entry.path.clone())
+                    {
+                        self.picker.toggle_mark(&path);
+                    }
                 }
             }
             UiAction::PickerBack => {
@@ -2776,6 +2851,8 @@ impl KddvApp {
                     self.state = ViewState::Error {
                         message: "Image exceeds GPU texture size limit",
                         skipped: None,
+                        sources_total: 0,
+                        sources_failed: 0,
                     };
                 } else {
                     let width = image.display_width();
@@ -2793,22 +2870,30 @@ impl KddvApp {
                 self.state = ViewState::Error {
                     message: error.message(),
                     skipped: None,
+                    sources_total: 0,
+                    sources_failed: 0,
                 };
             }
             LoadedTarget::Directory(Err(error)) => {
                 self.state = ViewState::Error {
                     message: error.message(),
                     skipped: None,
+                    sources_total: 0,
+                    sources_failed: 0,
                 };
             }
             LoadedTarget::Directory(Ok(catalog)) => {
+                let skipped = catalog.skipped;
+                let sources_total = catalog.sources_total;
+                let sources_failed = catalog.sources_failed;
                 if catalog.is_empty() {
                     self.state = ViewState::Error {
                         message: NO_SERIES_MESSAGE,
-                        skipped: Some(catalog.skipped),
+                        skipped: Some(skipped),
+                        sources_total,
+                        sources_failed,
                     };
                 } else {
-                    let skipped = catalog.skipped;
                     let session = Session::with_generation(catalog, self.generation);
                     if self.decode_worker.is_some() {
                         self.camera_key = None;
@@ -2816,6 +2901,8 @@ impl KddvApp {
                             session,
                             shown: None,
                             skipped,
+                            sources_total,
+                            sources_failed,
                         });
                         let now = self.animation_clock.elapsed();
                         self.sync_directory_now(now, None);
@@ -2823,6 +2910,8 @@ impl KddvApp {
                         self.state = ViewState::Error {
                             message: LoadError::Io.message(),
                             skipped: Some(skipped),
+                            sources_total,
+                            sources_failed,
                         };
                     }
                 }
@@ -3870,14 +3959,20 @@ fn change_study_button(ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
     }
 }
 
+fn source_failure_notice(failed: usize, total: usize) -> Option<String> {
+    (failed > 0).then(|| format!("Не удалось открыть источников: {failed} из {total}"))
+}
+
 fn draw_picker(
     ui: &mut egui::Ui,
     picker: &PickerModel,
     scroll_to_selection: bool,
     actions: &mut Vec<UiAction>,
 ) {
+    let marked = picker.marked_count();
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Выбор исследования").strong());
+        ui.label(format!("Отмечено: {marked}"));
         if picker.is_loading() {
             ui.label("Загрузка...");
         }
@@ -3888,7 +3983,7 @@ fn draw_picker(
     });
     ui.label(
         egui::RichText::new(
-            "↑/↓ или J/K — выбор · Enter — открыть · Backspace — наверх · 1 — файл/ZIP · 2 — текущая папка · Esc — выход",
+            "↑/↓ или J/K — выбор · Space — отметить · Ctrl+клик — отметить · Enter — открыть выбранное/набор · Ctrl+Enter — войти в папку · Delete — снять все · Backspace — наверх · 1 — файл/ZIP · 2 — текущая папка · Esc — выход",
         )
         .small()
         .weak(),
@@ -3922,6 +4017,30 @@ fn draw_picker(
         if ui.button("Открыть папку (2)").clicked() {
             actions.push(UiAction::PickerInput(PickerInput::OpenFolder));
         }
+        if ui
+            .add_enabled(
+                picker.selected_directory().is_some(),
+                egui::Button::new("Войти в папку (Ctrl+Enter)"),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::PickerInput(PickerInput::EnterDirectory));
+        }
+        if ui
+            .add_enabled(
+                marked > 0,
+                egui::Button::new(format!("Открыть выбранные ({marked}) (Enter)")),
+            )
+            .clicked()
+        {
+            actions.push(UiAction::PickerInput(PickerInput::Activate));
+        }
+        if ui
+            .add_enabled(marked > 0, egui::Button::new("Снять все (Delete)"))
+            .clicked()
+        {
+            actions.push(UiAction::PickerInput(PickerInput::ClearMarks));
+        }
     });
     ui.separator();
 
@@ -3939,8 +4058,9 @@ fn draw_picker(
     let spacing = ui.spacing().item_spacing.y;
     let row_with_spacing = row_height + spacing;
     let selected = picker.selected();
-    let mut clicked: Option<usize> = None;
-    let mut double_clicked: Option<usize> = None;
+    let ctrl_down = ui.input(|input| ctrl_modifier(input.modifiers));
+    let mut clicked: Option<(usize, bool)> = None;
+    let mut double_clicked: Option<(usize, bool)> = None;
     egui::ScrollArea::vertical()
         .id_salt("kddv-picker-list")
         .auto_shrink([false, false])
@@ -3960,6 +4080,7 @@ fn draw_picker(
             }
             for index in range {
                 let entry = &entries[index];
+                let is_marked = picker.is_marked(&entry.path);
                 let width = ui.available_width();
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::click());
@@ -3967,6 +4088,8 @@ fn draw_picker(
                 if ui.is_rect_visible(rect) {
                     let bg = if is_selected {
                         PICKER_BUTTON_BG
+                    } else if is_marked {
+                        egui::Color32::from_rgb(24, 38, 32)
                     } else if response.hovered() {
                         egui::Color32::from_rgb(30, 32, 38)
                     } else {
@@ -3975,9 +4098,38 @@ fn draw_picker(
                     if bg != egui::Color32::TRANSPARENT {
                         ui.painter().rect_filled(rect, 2.0, bg);
                     }
+                    let mark_center = rect.left_center() + egui::vec2(10.0, 0.0);
+                    let mark_rect =
+                        egui::Rect::from_center_size(mark_center, egui::vec2(11.0, 11.0));
+                    if is_marked {
+                        ui.painter().rect_filled(mark_rect, 1.5, LOADER_PRIMARY);
+                        let check_stroke =
+                            egui::Stroke::new(1.6, egui::Color32::from_rgb(13, 24, 20));
+                        ui.painter().line_segment(
+                            [
+                                mark_center + egui::vec2(-3.0, 0.0),
+                                mark_center + egui::vec2(-1.0, 2.5),
+                            ],
+                            check_stroke,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                mark_center + egui::vec2(-1.0, 2.5),
+                                mark_center + egui::vec2(3.5, -2.5),
+                            ],
+                            check_stroke,
+                        );
+                    } else {
+                        ui.painter().rect_stroke(
+                            mark_rect,
+                            1.5,
+                            egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     // Draw the folder chevron independently of font coverage.
                     if entry.kind == picker::EntryKind::Directory {
-                        let center = rect.left_center() + egui::vec2(11.0, 0.0);
+                        let center = rect.left_center() + egui::vec2(27.0, 0.0);
                         let tip = center + egui::vec2(2.0, 0.0);
                         let stroke = egui::Stroke::new(1.5, egui::Color32::from_gray(170));
                         for y in [-3.5, 3.5] {
@@ -3990,7 +4142,7 @@ fn draw_picker(
                         picker::EntryKind::File => egui::Color32::from_rgb(178, 182, 192),
                     };
                     ui.painter().text(
-                        rect.left_center() + egui::vec2(22.0, 0.0),
+                        rect.left_center() + egui::vec2(37.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         entry.display_name(),
                         egui::TextStyle::Body.resolve(ui.style()),
@@ -3998,16 +4150,24 @@ fn draw_picker(
                     );
                 }
                 if response.double_clicked() {
-                    double_clicked = Some(index);
+                    double_clicked = Some((index, ctrl_down));
                 } else if response.clicked() {
-                    clicked = Some(index);
+                    clicked = Some((index, ctrl_down));
                 }
             }
         });
-    if let Some(index) = double_clicked {
-        actions.push(UiAction::PickerActivate(index));
-    } else if let Some(index) = clicked {
-        actions.push(UiAction::PickerSelect(index));
+    if let Some((index, ctrl)) = double_clicked {
+        if ctrl {
+            actions.push(UiAction::PickerToggleMark(index));
+        } else {
+            actions.push(UiAction::PickerActivate(index));
+        }
+    } else if let Some((index, ctrl)) = clicked {
+        if ctrl {
+            actions.push(UiAction::PickerToggleMark(index));
+        } else {
+            actions.push(UiAction::PickerSelect(index));
+        }
     }
 }
 
@@ -4283,27 +4443,38 @@ fn picker_inputs_from_events(events: &[egui::Event]) -> Vec<PickerInput> {
             key,
             physical_key,
             pressed,
+            repeat,
             modifiers,
-            ..
         } = event
         else {
             continue;
         };
-        if !*pressed || modifiers.any() {
+        if !*pressed || *repeat {
             continue;
         }
         let effective_key = physical_key.or(Some(*key));
         let Some(effective_key) = effective_key else {
             continue;
         };
-        let input = match effective_key {
-            egui::Key::J | egui::Key::ArrowDown => Some(PickerInput::Move(1)),
-            egui::Key::K | egui::Key::ArrowUp => Some(PickerInput::Move(-1)),
-            egui::Key::Enter => Some(PickerInput::Activate),
-            egui::Key::Backspace => Some(PickerInput::Up),
-            egui::Key::Num1 => Some(PickerInput::OpenFile),
-            egui::Key::Num2 => Some(PickerInput::OpenFolder),
-            _ => None,
+        let no_modifiers = *modifiers == egui::Modifiers::NONE;
+        let ctrl_only =
+            ctrl_modifier(*modifiers) && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd;
+        let input = if no_modifiers {
+            match effective_key {
+                egui::Key::J | egui::Key::ArrowDown => Some(PickerInput::Move(1)),
+                egui::Key::K | egui::Key::ArrowUp => Some(PickerInput::Move(-1)),
+                egui::Key::Enter => Some(PickerInput::Activate),
+                egui::Key::Backspace => Some(PickerInput::Up),
+                egui::Key::Num1 => Some(PickerInput::OpenFile),
+                egui::Key::Num2 => Some(PickerInput::OpenFolder),
+                egui::Key::Space => Some(PickerInput::ToggleMark),
+                egui::Key::Delete => Some(PickerInput::ClearMarks),
+                _ => None,
+            }
+        } else if ctrl_only && effective_key == egui::Key::Enter {
+            Some(PickerInput::EnterDirectory)
+        } else {
+            None
         };
         if let Some(input) = input {
             inputs.push(input);
@@ -4416,6 +4587,11 @@ impl eframe::App for KddvApp {
                     }
                 }
                 ViewState::Directory(directory) => {
+                    if let Some(notice) =
+                        source_failure_notice(directory.sources_failed, directory.sources_total)
+                    {
+                        ui.label(egui::RichText::new(notice).color(SETTINGS_ERROR_COLOR));
+                    }
                     if let Some(mpr) = mpr_ref {
                         if mpr.layout.is_triptych() {
                             if self.show_info {
@@ -4492,12 +4668,21 @@ impl eframe::App for KddvApp {
                     }
                 }
                 ViewState::Loading => draw_pending(ui, &mut ui_actions),
-                ViewState::Error { message, skipped } => {
+                ViewState::Error {
+                    message,
+                    skipped,
+                    sources_total,
+                    sources_failed,
+                } => {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Ошибка").strong());
                         ui.label(*message);
                         if let Some(skipped) = skipped {
                             ui.label(format!("Пропущено: {skipped}"));
+                        }
+                        if let Some(notice) = source_failure_notice(*sources_failed, *sources_total)
+                        {
+                            ui.label(egui::RichText::new(notice).color(SETTINGS_ERROR_COLOR));
                         }
                         change_study_button(ui, &mut ui_actions);
                     });

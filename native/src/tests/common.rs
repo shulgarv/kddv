@@ -78,6 +78,8 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
             session: Session::new(catalog),
             shown: None,
             skipped: 0,
+            sources_total: 1,
+            sources_failed: 0,
         }),
         picker: PickerModel::new(PathBuf::from("/tmp")),
         picker_fallback: None,

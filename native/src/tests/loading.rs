@@ -15,6 +15,8 @@ fn loading_mark_only_appears_while_waiting_for_first_frame() {
     let error = ViewState::Error {
         message: LoadError::Io.message(),
         skipped: None,
+        sources_total: 0,
+        sources_failed: 0,
     };
     assert!(active_loader(&error, &mut visual).is_none());
 
@@ -39,6 +41,8 @@ fn loading_mark_only_appears_while_waiting_for_first_frame() {
             session: Session::new(catalog.clone()),
             shown: None,
             skipped: 0,
+            sources_total: 1,
+            sources_failed: 0,
         });
         assert!(active_loader(&state, &mut visual).is_some());
         let ViewState::Directory(directory) = &mut state else {
@@ -706,4 +710,85 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
     assert!(pending.pointer_gesture.is_none());
     assert_eq!(requested_position(&pending).series, 1);
     assert_eq!(requested_position(&pending).slice, 0);
+}
+
+#[test]
+fn batch_catalog_partial_failure_notice_and_multi_series_navigation() {
+    use kddv_native::series::{Catalog, FrameRef, Series};
+
+    let ctx = egui::Context::default();
+    let mut app = directory_app(1);
+    app.decode_worker = DecodeWorker::spawn(ctx.clone());
+    let catalog = Catalog {
+        series: vec![
+            Series {
+                study_instance_uid: "study.1".into(),
+                series_instance_uid: "series.1".into(),
+                series_number: Some(1),
+                frames: vec![
+                    FrameRef::file("s1-0.dcm", "sop.s1.0", 0.0),
+                    FrameRef::file("s1-1.dcm", "sop.s1.1", 1.0),
+                ],
+                ..Series::default()
+            },
+            Series {
+                study_instance_uid: "study.2".into(),
+                series_instance_uid: "series.2".into(),
+                series_number: Some(2),
+                frames: vec![FrameRef::file("s2-0.dcm", "sop.s2.0", 0.0)],
+                ..Series::default()
+            },
+        ],
+        skipped: 3,
+        sources_total: 4,
+        sources_failed: 1,
+    };
+    app.apply_loaded_target(&ctx, LoadedTarget::Directory(Ok(catalog)));
+    match &app.state {
+        ViewState::Directory(directory) => {
+            assert_eq!(directory.sources_total, 4);
+            assert_eq!(directory.sources_failed, 1);
+            assert_eq!(directory.skipped, 3);
+            assert_eq!(directory.session.series_count(), 2);
+        }
+        _ => panic!("batch catalog must keep usable series in directory view"),
+    }
+    assert!(app.mpr.is_none(), "batch open must not start MPR");
+    assert_eq!(
+        source_failure_notice(1, 4).as_deref(),
+        Some("Не удалось открыть источников: 1 из 4")
+    );
+    assert_eq!(source_failure_notice(0, 4), None);
+
+    let shift_period = [key_event(
+        egui::Key::Period,
+        Some(egui::Key::Period),
+        true,
+        egui::Modifiers::SHIFT,
+    )];
+    let early = app.process_early_input(&shift_period, ms(1), &ctx);
+    assert!(!early.blocking);
+    assert_eq!(requested_position(&app).series, 1);
+
+    let empty = Catalog {
+        series: Vec::new(),
+        skipped: 2,
+        sources_total: 3,
+        sources_failed: 1,
+    };
+    app.apply_loaded_target(&ctx, LoadedTarget::Directory(Ok(empty)));
+    match &app.state {
+        ViewState::Error {
+            message,
+            skipped,
+            sources_total,
+            sources_failed,
+        } => {
+            assert_eq!(*message, NO_SERIES_MESSAGE);
+            assert_eq!(*skipped, Some(2));
+            assert_eq!(*sources_total, 3);
+            assert_eq!(*sources_failed, 1);
+        }
+        _ => panic!("empty batch with partial failure must keep source counters"),
+    }
 }

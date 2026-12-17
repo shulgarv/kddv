@@ -157,6 +157,8 @@ fn settings_modal_opens_only_in_picker_or_viewer_not_loading_or_error() {
     app.state = ViewState::Error {
         message: LoadError::Io.message(),
         skipped: None,
+        sources_total: 0,
+        sources_failed: 0,
     };
     assert!(!app.can_open_scroll_settings());
     app.state = ViewState::Picker;
@@ -790,6 +792,8 @@ fn help_opens_in_allowed_states_and_not_while_loading() {
     app.state = ViewState::Error {
         message: LoadError::Io.message(),
         skipped: None,
+        sources_total: 0,
+        sources_failed: 0,
     };
     assert!(app.can_open_help());
     let early = app.process_early_input(&f1, ms(5), &ctx);
