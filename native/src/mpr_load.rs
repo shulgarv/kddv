@@ -1439,13 +1439,20 @@ mod tests {
 
     #[test]
     fn cancel_a_then_b_uses_latest_bounded_request_and_ignores_a() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let loader = MprLoader::spawn_with_reader(
-            "kddv-test-mpr-ab",
-            || {},
-            counting_reader([3, 3, 2], Arc::clone(&reads), usize::MAX),
-        )
-        .unwrap();
+        let reads_a = Arc::new(AtomicUsize::new(0));
+        let reads_b = Arc::new(AtomicUsize::new(0));
+        let started_a = Arc::clone(&reads_a);
+        let read_next = counting_reader([3, 3, 2], Arc::clone(&reads_b), usize::MAX);
+        let reader: FrameReader = Arc::new(move |frame, cancel| {
+            // Hold A in flight: two consecutive submits alone can let A finish first.
+            if frame.sop_instance_uid.starts_with("A.") {
+                started_a.fetch_add(1, AtomicOrdering::SeqCst);
+                wait_for(|| cancel.is_cancelled());
+                return Ok(synthetic_image([3, 3, 2], 0));
+            }
+            read_next(frame, cancel)
+        });
+        let loader = MprLoader::spawn_with_reader("kddv-test-mpr-ab", || {}, reader).unwrap();
         let key_a = MprSeriesKey {
             generation: 1,
             series: 0,
@@ -1455,13 +1462,14 @@ mod tests {
             series: 1,
         };
         loader.submit(key_a, test_series("A", [3, 3, 2]));
+        wait_for(|| reads_a.load(AtomicOrdering::SeqCst) == 1);
         let request_b = loader.submit(key_b, test_series("B", [3, 3, 2]));
         let outcome = outcome_timeout(&loader);
         assert_eq!(outcome.key, key_b);
         assert_eq!(outcome.request_id, request_b);
         assert!(outcome.result.is_ok());
-        assert_eq!(reads.load(AtomicOrdering::SeqCst), 2);
-        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(reads_a.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(reads_b.load(AtomicOrdering::SeqCst), 2);
         assert!(loader.take_result().is_none());
         assert!(!loader.has_cached_volume(key_a));
         assert!(loader.has_cached_volume(key_b));
