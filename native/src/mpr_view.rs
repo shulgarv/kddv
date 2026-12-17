@@ -981,13 +981,11 @@ mod tests {
     }
     fn oriented_volume(dimensions: [usize; 3], orientation: [f64; 6]) -> Arc<MprVolume> {
         let normal = crate::series::normal_from_orientation(orientation).unwrap();
+        let spacing_mm = [0.6, 0.8, 1.25];
         let positions: Vec<[f64; 3]> = (0..dimensions[2])
             .map(|z| {
-                [
-                    normal[0] * z as f64,
-                    normal[1] * z as f64,
-                    normal[2] * z as f64,
-                ]
+                let z_mm = z as f64 * spacing_mm[2];
+                [normal[0] * z_mm, normal[1] * z_mm, normal[2] * z_mm]
             })
             .collect();
         let geometry = VolumeGeometry {
@@ -995,7 +993,7 @@ mod tests {
             axis_x: [orientation[0], orientation[1], orientation[2]],
             axis_y: [orientation[3], orientation[4], orientation[5]],
             axis_z: normal,
-            spacing_mm: [0.6, 0.8, 1.25],
+            spacing_mm,
             dimensions,
             source_orientation: orientation,
             source_positions: positions,
