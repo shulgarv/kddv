@@ -2017,7 +2017,16 @@ mod tests {
         let set_paths = [folder_path, zip_path];
         let set = match open_sources(&set_paths, &cancel) {
             OpenResult::Ready(LoadedTarget::Directory(Ok(catalog))) => catalog,
-            other => panic!("unexpected two-source result: {other:?}"),
+            OpenResult::Ready(LoadedTarget::Directory(Err(error))) => {
+                panic!("two-source open failed: {error:?}")
+            }
+            OpenResult::Ready(LoadedTarget::File(_)) => {
+                panic!("two-source open returned a file")
+            }
+            OpenResult::Ready(LoadedTarget::Failed(_)) => {
+                panic!("two-source open failed")
+            }
+            OpenResult::Cancelled => panic!("two-source open cancelled"),
         };
         assert_eq!(set.sources_total, 2);
         assert_eq!(set.sources_failed, 0);
