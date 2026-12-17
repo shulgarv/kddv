@@ -269,6 +269,7 @@ impl MprUi {
             let slot_index = projection.index();
             let index = self.view.plane_index(projection);
             let expected_key = self.plane_keys[slot_index];
+            #[cfg(test)]
             let mut uploaded = false;
             {
                 let Some(pane) = self.panes[slot_index].as_mut() else {
@@ -301,7 +302,10 @@ impl MprUi {
                         ));
                     }
                     pane.texture_dirty = false;
-                    uploaded = true;
+                    #[cfg(test)]
+                    {
+                        uploaded = true;
+                    }
                 }
             }
             #[cfg(test)]
@@ -1103,8 +1107,8 @@ fn mpr_crosshair_overlay(
     }
     if let Some(lines) = mpr.view.intersection_pixel_lines(projection) {
         return Some(CrosshairOverlay {
-            center: lines[0].point,
-            directions: [lines[0].direction, lines[1].direction],
+            center: lines[0].1.point,
+            directions: [lines[0].1.direction, lines[1].1.direction],
         });
     }
     let center = match &pane.plane {
