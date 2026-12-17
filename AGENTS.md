@@ -76,14 +76,13 @@ for (const [i, r] of results.entries()) {
 
 ## Проверки и публикация
 
-На Raspberry Pi **не компилируй Rust**. Пиши код и тесты, проверяй их статически.
-Не запускай здесь `cargo check/test/build/run/clippy`,
-`rust-analyzer`, сборку через Nix или скрипты, которые компилируют проект.
-Это правило действует и для команд из карточек и старых инструкций.
-
-В KDDV `.pi-lens.json` отключает Rust LSP и Clippy. На Pi для отключения
-фоновых тестов нужен `"tests": { "enabled": false }` в `~/.pi-lens/config.json`
-или запуск `pi --no-tests`: проектный файл этот переключатель не поддерживает.
+На Raspberry Pi **не компилируй Rust**, даже по карточкам: ни `cargo check/test/build/run/clippy`,
+ни через Nix или скрипты. Rust LSP — только `rust-lite` через pi-lens
+(`.pi-lens.json`: без checkOnSave, build scripts, proc macros и Clippy).
+После правок Rust проверяй изменённые файлы через `lens_diagnostics`
+(`source=lsp`, `scope=paths`, `concurrency=1`). Диагностика неполная.
+Фоновые тесты отключай через `"tests": { "enabled": false }` в `~/.pi-lens/config.json`
+или `pi --no-tests`: проектный файл этот переключатель не поддерживает.
 
 Из корня для Native: `cargo fmt --manifest-path native/Cargo.toml --check`;
 для всех правок — `git diff --check` и ревью diff, включая новые файлы

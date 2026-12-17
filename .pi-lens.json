@@ -8,7 +8,26 @@
     "result",
     "result-*"
   ],
-  "lsp": { "disabledServers": ["rust"] },
+  "lsp": {
+    "disabledServers": ["rust"],
+    "servers": {
+      "rust-lite": {
+        "name": "rust-analyzer (KDDV lite)",
+        "command": ["rust-analyzer"],
+        "extensions": [".rs"],
+        "rootMarkers": ["Cargo.toml"],
+        "env": { "CARGO_NET_OFFLINE": "true" },
+        "initializationOptions": {
+          "checkOnSave": false,
+          "cargo": { "buildScripts": { "enable": false } },
+          "procMacro": { "enable": false },
+          "cachePriming": { "enable": false },
+          "numThreads": 1,
+          "lru": { "capacity": 64 }
+        }
+      }
+    }
+  },
   "dispatch": { "disabledRunners": ["rust-clippy"] },
   "format": {
     "enabled": false
