@@ -130,11 +130,14 @@ XDG_CONFIG_HOME="$profile" nix run .#kddv-native -- "$fixtures/inferior.zip"
 - Прокрутка: `nix run .#kddv-native -- --scroll-trace "$fixtures/two-series"`.
   Сравните удержание с ускорителем A и без, реверс и отпускание. Различайте
   шаги, подготовленные кадры, задержки и заменённые запросы.
-- MPR: изолированные пробы 512×512×341 без внешних файлов. Первая измеряет
-  обработку пакета движений ЛКМ с подготовкой кадра и считает сборки/загрузки,
-  вторая — выборку каждой из трёх плоскостей без UI.
+- MPR: изолированные пробы без внешних файлов. N11a/N11b/N11e/N11k —
+  512×512×341; N12a — 341 и 554 по одному объёму: одна и три панели, `C`,
+  этапы геометрии/выборки/W-C/текстур, оверлей и CPU-отрисовка egui. GPU,
+  дисплей и задержка реального ввода не измеряются.
 
 ```sh
+nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
+  n11k_large_rotation_hold_timing -- --ignored --nocapture
 nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
   n11a_large_synthetic_batch_builds_and_timing -- --ignored --nocapture
 nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
@@ -142,17 +145,16 @@ nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
 nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
   n11e_large_storage_and_plane_sampling_timing -- --ignored --nocapture
 nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
-  n11k_large_rotation_hold_timing -- --ignored --nocapture
+  n12a_large_ -- --ignored --nocapture --test-threads=1
 ```
 
 Для каждой серии — 5 прогревочных и 100 зачётных измерений в мкс.
 Медиана — среднее двух центральных, p95 — 95-е значение по возрастанию.
-N11e дополнительно выводит байты хранилища HU. Сравнивайте ревизии
-с одинаковой методикой; старые пробы с 5 и 16 выборками неравноценны.
-
-Последняя проба измеряет кадры удержания `R`+`L` в release и
-печатает медиану и p95 времени обновления вместе со сборками панелей; она не
-подменяет интерактивный замер временем одной выборки.
+N11e печатает байты хранилища HU; N12a — строки `N12A_LARGE`, сводка
+`full` их сохраняет. Сравнивайте ревизии с одинаковой методикой; старые
+пробы с 5 и 16 выборками неравноценны. Время шага не подменяет
+интерактивный замер и FPS; искусственный график N11k/N12a не моделирует
+задержку реального ввода.
 
 Приводите фактические результаты по каждому пути отдельно. Если прогон
 невозможен, укажите причину и воспроизводимый сценарий, а не ожидаемые числа.

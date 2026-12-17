@@ -46,11 +46,11 @@ class Check(unittest.TestCase):
     def test_full_summary_and_failure(self):
         with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as stub, \
                 patch("builtins.print") as output:
-            result = subprocess.CompletedProcess([], 0, stdout="noise\nN11A_LARGE ok\ntest result: ok")
+            result = subprocess.CompletedProcess([], 0, stdout="noise\nN11A_LARGE ok\nN12A_LARGE ok\ntest result: ok")
             stub.return_value = result
             run("full", Path(tmp))
             self.assertEqual([c.args[0] for c in output.call_args_list],
-                             ["N11A_LARGE ok", "test result: ok"])
+                             ["N11A_LARGE ok", "N12A_LARGE ok", "test result: ok"])
             result.returncode = 1
             result.stdout = "panic detail"
             (Path(tmp) / "retry").mkdir()

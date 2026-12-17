@@ -49,7 +49,7 @@ def run(mode, root):
         print(result.stdout, file=sys.stderr)
         result.check_returncode()
     for line in result.stdout.splitlines():
-        if line.startswith(("N11", "test result:")):
+        if line.startswith(("N11", "N12", "test result:")):
             print(line)
 
 

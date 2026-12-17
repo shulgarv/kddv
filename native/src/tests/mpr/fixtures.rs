@@ -14,7 +14,16 @@ impl Synthetic {
     }
 
     pub(super) fn large() -> Self {
-        Self::anisotropic([512, 512, 341])
+        Self::large_with_slices(341)
+    }
+
+    /// N12a rotation probes: one dense 512×512×{slices} volume, never two at once.
+    pub(super) fn large_with_slices(slices: usize) -> Self {
+        Self::anisotropic([512, 512, slices])
+    }
+
+    pub(super) fn large_554() -> Self {
+        Self::large_with_slices(554)
     }
 
     pub(super) fn standard(dimensions: [usize; 3], spacing: [f64; 3]) -> Self {
