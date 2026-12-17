@@ -1779,6 +1779,142 @@ mod tests {
         assert_eq!(initial, reset);
     }
 
+    const ROUNDED_OBLIQUE_IOP: [f64; 6] =
+        [0.999391, -0.034369, 0.00606, 0.034899, 0.984208, -0.173542];
+
+    fn rounded_iop_frames(
+        depths: &[f64],
+        step_mm: f64,
+        lateral_per_depth: [f64; 3],
+    ) -> Vec<FrameRef> {
+        let (_, _, normal) = crate::series::frame_axes(ROUNDED_OBLIQUE_IOP).expect("axes");
+        depths
+            .iter()
+            .enumerate()
+            .map(|(index, &depth)| {
+                let axis = |slot: usize| normal[slot] * depth + lateral_per_depth[slot] * depth;
+                FrameRef {
+                    path: PathBuf::from(format!("oblique{index}.dcm")),
+                    source: FrameSource::File(PathBuf::from(format!("oblique{index}.dcm"))),
+                    sop_instance_uid: format!("sop.oblique{index}"),
+                    instance_number: Some(index as i64 + 1),
+                    projection_mm: depth,
+                    position: [axis(0), axis(1), axis(2)],
+                    orientation: ROUNDED_OBLIQUE_IOP,
+                    pixel_spacing: [step_mm, step_mm],
+                    rows: 3,
+                    columns: 4,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rounded_double_oblique_iop_opens_all_mpr_planes() {
+        let raw_cosines = [
+            [
+                ROUNDED_OBLIQUE_IOP[0],
+                ROUNDED_OBLIQUE_IOP[1],
+                ROUNDED_OBLIQUE_IOP[2],
+            ],
+            [
+                ROUNDED_OBLIQUE_IOP[3],
+                ROUNDED_OBLIQUE_IOP[4],
+                ROUNDED_OBLIQUE_IOP[5],
+            ],
+        ];
+        assert!(dot(raw_cosines[0], raw_cosines[1]).abs() > AXIS_TOLERANCE);
+        let depths = [0.0_f64, 1.5, 3.0, 4.5];
+        let series = Series {
+            study_instance_uid: "study".into(),
+            series_instance_uid: "series".into(),
+            series_number: Some(1),
+            frames: rounded_iop_frames(&depths, 1.0, [0.0; 3]),
+        };
+        let geometry = VolumeGeometry::from_series(&series).expect("geometry");
+        assert!(dot(geometry.axis_x, geometry.axis_y).abs() <= 1e-15);
+        let mut hu = Vec::with_capacity(4 * 3 * 4);
+        for slice in 0..4 {
+            for row in 0..3 {
+                for column in 0..4 {
+                    hu.push(100.0 * column as f64 - 10.0 * row as f64 + 7.0 * slice as f64 + 0.25);
+                }
+            }
+        }
+        let volume = Arc::new(MprVolume::new(geometry, hu).expect("volume"));
+        let mut orientation = MprOrientation::from_volume(&volume).expect("orientation");
+        assert_orthonormal(&orientation);
+        let point = center_point(&volume);
+        for kind in KINDS {
+            let plane = orientation.plane(&volume, point, kind).expect("base plane");
+            assert!(matches!(
+                plane.path,
+                PlanePath::SourceFrame(_) | PlanePath::SeriesPlane { .. }
+            ));
+        }
+        assert!(orientation.rotate(PlaneKind::Axial, 25.0));
+        let rotated = orientation
+            .plane(&volume, point, PlaneKind::Sagittal)
+            .expect("rotated plane");
+        assert!(matches!(rotated.path, PlanePath::Sampled));
+        let cancel = CancelFlag::new();
+        let image = rotated
+            .sample_image(&volume, &cancel)
+            .expect("sampled image");
+        assert!(image.coverage().is_some_and(|mask| mask.valid_count() > 0));
+    }
+
+    #[test]
+    fn rounded_double_oblique_sampled_stack_opens_all_mpr_planes() {
+        let depths = [0.0_f64, 1.5, 3.0, 4.5];
+        let (_, row_axis, _) = crate::series::frame_axes(ROUNDED_OBLIQUE_IOP).expect("axes");
+        let lateral = [row_axis[0] * 0.25, row_axis[1] * 0.25, row_axis[2] * 0.25];
+        let series = Series {
+            study_instance_uid: "study".into(),
+            series_instance_uid: "series".into(),
+            series_number: Some(1),
+            frames: rounded_iop_frames(&depths, 1.0, lateral),
+        };
+        let stack = SliceStack::from_series(&series).expect("stack");
+        assert_eq!(
+            stack.class,
+            crate::slice_geometry::SliceStackClass::RegularLateralShift
+        );
+        let sampled = crate::mpr::SampledGeometry::from_stack(stack).expect("sampled");
+        let mut builder = HuStoreBuilder::new([4, 3, 4]).expect("store");
+        for slice in 0..4 {
+            let mut values = Vec::with_capacity(12);
+            for row in 0..3 {
+                for column in 0..4 {
+                    values.push(
+                        100.0 * column as f64 - 10.0 * row as f64 + 7.0 * slice as f64 + 0.25,
+                    );
+                }
+            }
+            builder.push_frame(&values).expect("frame");
+        }
+        let volume =
+            Arc::new(MprVolume::from_sampled_store(sampled, builder.finish()).expect("volume"));
+        let orientation = MprOrientation::from_volume(&volume).expect("orientation");
+        assert_orthonormal(&orientation);
+        let point = volume
+            .sampled_geometry()
+            .and_then(|sampled| {
+                sampled
+                    .stack()
+                    .frames
+                    .first()
+                    .and_then(|frame| frame.pixel_to_patient(1.0, 1.0))
+            })
+            .expect("point");
+        let cancel = CancelFlag::new();
+        for kind in KINDS {
+            let plane = orientation.plane(&volume, point, kind).expect("plane");
+            let image = plane.sample_image(&volume, &cancel).expect("image");
+            assert!(image.columns() > 0 && image.rows() > 0);
+        }
+    }
+
     #[test]
     fn sampled_shifted_series_keeps_mask_and_direct_axial_frame() {
         let depths = [0.0_f64, 1.0, 3.0, 5.0];

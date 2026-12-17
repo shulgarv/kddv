@@ -11,7 +11,7 @@
 use crate::cancel::CancelFlag;
 use crate::frame::{CoverageMask, Image};
 use crate::hu_store::{HuFormat, HuStore, HuStoreBuilder};
-use crate::series::{normal_from_orientation, Series};
+use crate::series::{frame_axes, Series};
 use crate::slice_geometry::{SlicePlane, SliceStack, SliceStackClass, MAX_SLICE_GAP_MM};
 
 pub use crate::slice_geometry::{
@@ -97,10 +97,7 @@ fn orientation_vectors(orientation: [f64; 6]) -> Option<([f64; 3], [f64; 3], [f6
     if !orientation.iter().all(|value| value.is_finite()) {
         return None;
     }
-    let x = [orientation[0], orientation[1], orientation[2]];
-    let y = [orientation[3], orientation[4], orientation[5]];
-    let normal = normal_from_orientation(orientation)?;
-    Some((x, y, normal))
+    frame_axes(orientation)
 }
 
 fn axis_tilt_deg(axis: [f64; 3]) -> f64 {

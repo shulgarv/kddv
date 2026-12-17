@@ -8,7 +8,7 @@
 //! through the old orthogonal volume builder.
 
 use crate::mpr::MprError;
-use crate::series::{normal_from_orientation, FrameRef, Series};
+use crate::series::{frame_axes, FrameRef, Series};
 
 /// Unit length and orthogonality tolerance for IOP direction cosines.
 pub const ORIENTATION_TOLERANCE: f64 = crate::series::ORIENTATION_TOLERANCE;
@@ -48,26 +48,12 @@ fn finite3(a: [f64; 3]) -> bool {
     a.iter().all(|value| value.is_finite())
 }
 
-fn normalize(a: [f64; 3]) -> Option<[f64; 3]> {
-    if !finite3(a) {
-        return None;
-    }
-    let length = norm(a);
-    if !length.is_finite() || !(length > 0.0) {
-        return None;
-    }
-    Some([a[0] / length, a[1] / length, a[2] / length])
-}
-
-/// Unit column/row directions and unit normal of one frame's IOP.
+/// Orthonormal column/row directions and normal of one frame's IOP.
 fn frame_vectors(orientation: [f64; 6]) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
     if !orientation.iter().all(|value| value.is_finite()) {
         return None;
     }
-    let normal = normal_from_orientation(orientation)?;
-    let column = normalize([orientation[0], orientation[1], orientation[2]])?;
-    let row = normalize([orientation[3], orientation[4], orientation[5]])?;
-    Some((column, row, normal))
+    frame_axes(orientation)
 }
 
 fn orientations_compatible(a: [f64; 6], b: [f64; 6]) -> bool {

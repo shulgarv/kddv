@@ -134,6 +134,42 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn unit(vector: [f64; 3]) -> Option<[f64; 3]> {
+    let length = dot(vector, vector).sqrt();
+    if !length.is_finite() || !(length > 0.0) {
+        return None;
+    }
+    Some([vector[0] / length, vector[1] / length, vector[2] / length])
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Orthonormal image-plane axes from DICOM IOP: unit column direction
+/// (increasing column index), row direction orthogonalized against it, and
+/// normal `column x row`. IOP is validated by `normal_from_orientation`;
+/// Gram-Schmidt only resolves rounding-level non-orthogonality allowed by
+/// `ORIENTATION_TOLERANCE`, so MPR, slice positions and sampling share one
+/// exact right-handed triad instead of slightly non-orthogonal raw cosines.
+pub fn frame_axes(orientation: [f64; 6]) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    normal_from_orientation(orientation)?;
+    let column = unit([orientation[0], orientation[1], orientation[2]])?;
+    let raw_row = unit([orientation[3], orientation[4], orientation[5]])?;
+    let along = dot(raw_row, column);
+    let row = unit([
+        raw_row[0] - column[0] * along,
+        raw_row[1] - column[1] * along,
+        raw_row[2] - column[2] * along,
+    ])?;
+    let normal = unit(cross(column, row))?;
+    Some((column, row, normal))
+}
+
 fn orientations_compatible(a: [f64; 6], b: [f64; 6]) -> bool {
     a.iter()
         .zip(b.iter())
@@ -537,6 +573,26 @@ mod tests {
         assert!((inferior[0] - 0.6).abs() < 1e-12);
         assert!(inferior[1].abs() < 1e-12);
         assert!((inferior[2] + 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn frame_axes_orthonormalizes_accepted_iop_rounding() {
+        let orientation = [0.999391, -0.034369, 0.00606, 0.034899, 0.984208, -0.173542];
+        let raw_column = [orientation[0], orientation[1], orientation[2]];
+        let raw_row = [orientation[3], orientation[4], orientation[5]];
+        assert!(dot(raw_column, raw_row).abs() > 1e-7);
+        let expected_normal = normal_from_orientation(orientation).expect("valid IOP");
+        let (column, row, normal) = frame_axes(orientation).expect("axes");
+        for axis in [column, row, normal] {
+            assert!((dot(axis, axis).sqrt() - 1.0).abs() < 1e-15);
+        }
+        assert!(dot(column, row).abs() < 1e-15);
+        assert!(dot(column, normal).abs() < 1e-15);
+        assert!(dot(row, normal).abs() < 1e-15);
+        assert!(dot(cross(column, row), normal) > 1.0 - 1e-15);
+        for axis in 0..3 {
+            assert!((normal[axis] - expected_normal[axis]).abs() < 1e-12);
+        }
     }
 
     #[test]
