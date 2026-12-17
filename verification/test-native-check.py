@@ -50,6 +50,13 @@ class Check(unittest.TestCase):
             stub.return_value = result
             run("full", Path(tmp))
             self.assertEqual([c.args[0] for c in output.call_args_list],
+                             ["test result: ok",
+                              "Benchmark lines omitted: 2 (use full --details for timings)"])
+            output.reset_mock()
+            detailed = Path(tmp) / "detailed"
+            detailed.mkdir()
+            run("full", detailed, details=True)
+            self.assertEqual([c.args[0] for c in output.call_args_list],
                              ["N11A_LARGE ok", "N12A_LARGE ok", "test result: ok"])
             result.returncode = 1
             result.stdout = "panic detail"

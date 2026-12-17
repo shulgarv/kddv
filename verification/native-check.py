@@ -9,7 +9,7 @@ from pathlib import Path
 MANIFEST = ["--manifest-path", "native/Cargo.toml"]
 
 
-def run(mode, root):
+def run(mode, root, *, details=False):
     env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"))
     for number in ("03", "04", "07"):
         env.pop(f"KDDV_N{number}_FIXTURES", None)
@@ -48,9 +48,17 @@ def run(mode, root):
     if result.returncode:
         print(result.stdout, file=sys.stderr)
         result.check_returncode()
+    hidden = 0
     for line in result.stdout.splitlines():
-        if line.startswith(("N11", "N12", "test result:")):
+        if line.startswith("test result:"):
             print(line)
+        elif line.startswith(("N11", "N12")):
+            if details:
+                print(line)
+            else:
+                hidden += 1
+    if hidden:
+        print(f"Benchmark lines omitted: {hidden} (use full --details for timings)")
 
 
 def revision():
@@ -63,7 +71,11 @@ def revision():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("quick", "full", "bench", "manual"))
-    mode = parser.parse_args().mode
+    parser.add_argument("--details", action="store_true", help="include benchmark lines in full")
+    args = parser.parse_args()
+    mode = args.mode
+    if args.details and mode != "full":
+        parser.error("--details requires full")
     if not any(line in ('ID=nixos', 'ID="nixos"')
                for line in Path('/etc/os-release').read_text().splitlines()):
         raise SystemExit("Run on the NixOS laptop only")
@@ -71,7 +83,7 @@ def main():
     print(f"Native {mode} {sha}", flush=True)
     try:
         with tempfile.TemporaryDirectory(prefix="kddv-check-") as tmp:
-            run(mode, Path(tmp))
+            run(mode, Path(tmp), details=args.details)
     except subprocess.CalledProcessError as error:
         print(f"Native {mode} FAILED {sha}", file=sys.stderr)
         return error.returncode
