@@ -18,6 +18,8 @@
   IPP/IOP, PixelSpacing, размеры; сдвиг и переменный шаг допустимы в 2D.
   Необязательные StudyDate, SliceThickness (не геометрия), очищенное
   SeriesDescription или резервное ProtocolName сводятся на серию.
+  При неизвестной или составной кодировке допустим только печатный ASCII
+  без разделителя значений; последовательности переключения алфавита не угадываем.
 - `series_list.rs`: группы и выбор по UID; `series_list_ui.rs`: меню.
   `thumbnail.rs`: средний кадр с учётом PixelSpacing, только навигация.
   `pool.rs`: LatestPool для кадра, BoundedPool для видимых миниатюр

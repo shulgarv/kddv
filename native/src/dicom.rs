@@ -541,7 +541,7 @@ fn parse_slice_thickness(text: &str) -> Option<f64> {
 }
 
 /// Whether the declared SpecificCharacterSet is one this reader decodes
-/// reliably. Unknown or multi-valued declarations leave description empty.
+/// reliably for text outside the basic printable ASCII repertoire.
 fn character_set_supported(obj: &DefaultDicomObject) -> bool {
     let Some(element) = obj.get(TAG_SPECIFIC_CHARACTER_SET) else {
         return true;
@@ -620,14 +620,17 @@ fn optional_slice_thickness_mm(obj: &DefaultDicomObject) -> Option<f64> {
 }
 
 fn optional_display_text(obj: &DefaultDicomObject, tag: Tag) -> Option<String> {
-    if !character_set_supported(obj) {
-        return None;
-    }
     let element = obj.get(tag)?;
     let text = element.value().to_str().ok()?;
     // A backslash separates multiple values or marks bytes the codec could
     // not map; neither is a reliable single description.
-    if text.contains('\\') {
+    if text.contains('\\') || text.contains('\x1b') {
+        return None;
+    }
+    // A dataset may declare several alphabets for other attributes while
+    // this particular label uses only the default printable repertoire.
+    let plain_ascii = text.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+    if !plain_ascii && !character_set_supported(obj) {
         return None;
     }
     let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -1578,14 +1581,17 @@ mod tests {
         unknown.specific_character_set = Some("ISO_IR 999".to_string());
         unknown.series_description = Some(b"Chest".to_vec());
         let header = parse_header_ok(&unknown);
-        assert_eq!(header.series_description, None);
+        assert_eq!(header.series_description.as_deref(), Some("Chest"));
         assert_eq!(header.study_date.as_deref(), Some("20240115"));
         assert!(parse_bytes(&unknown.build()).is_ok());
 
         let mut multi = TestDicom::valid();
         multi.specific_character_set = Some("ISO_IR 100\\ISO_IR 192".to_string());
         multi.series_description = Some(b"Chest".to_vec());
-        assert_eq!(parse_header_ok(&multi).series_description, None);
+        assert_eq!(
+            parse_header_ok(&multi).series_description.as_deref(),
+            Some("Chest")
+        );
         assert!(parse_bytes(&multi.build()).is_ok());
 
         let mut invalid_utf8 = TestDicom::valid();
@@ -1594,6 +1600,25 @@ mod tests {
         assert_eq!(parse_header_ok(&invalid_utf8).series_description, None);
         assert!(parse_bytes(&invalid_utf8.build()).is_ok());
         assert_eq!(parse_valid(&invalid_utf8).hu()[0], -1000.0);
+    }
+
+    #[test]
+    fn ascii_labels_do_not_require_a_single_dataset_character_set() {
+        for charset in ["ISO 2022 IR 6\\ISO 2022 IR 144", "ISO_IR 999"] {
+            let mut dicom = TestDicom::valid();
+            dicom.specific_character_set = Some(charset.into());
+            dicom.series_description = Some(b"Test A 2,0".to_vec());
+            dicom.protocol_name = Some(b"Test protocol".to_vec());
+            let bytes = dicom.build();
+            let header = parse_header_reader(bytes.as_slice()).unwrap();
+            assert_eq!(header.series_description.as_deref(), Some("Test A 2,0"));
+            assert_eq!(header.protocol_name.as_deref(), Some("Test protocol"));
+
+            for invalid in [b"A\x1b-B".as_slice(), b"A\\B", b"A\xffB"] {
+                dicom.series_description = Some(invalid.to_vec());
+                assert_eq!(parse_header_ok(&dicom).series_description, None);
+            }
+        }
     }
 
     #[test]
