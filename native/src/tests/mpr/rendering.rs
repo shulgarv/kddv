@@ -275,6 +275,7 @@ fn n11i_ui_sampled_shifted_variable_series_tab_m_mask_im_and_restore() {
         series_instance_uid: "series".into(),
         series_number: Some(1),
         frames: frames.clone(),
+        ..Series::default()
     };
     let reader: FrameReader = Arc::new(move |frame: &FrameRef, _cancel: &CancelFlag| {
         let z = frame

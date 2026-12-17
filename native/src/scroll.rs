@@ -1088,6 +1088,7 @@ mod tests {
                         )
                     })
                     .collect(),
+                ..Series::default()
             }],
             skipped: 0,
         }

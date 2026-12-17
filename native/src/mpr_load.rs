@@ -797,6 +797,7 @@ mod tests {
             series_instance_uid: format!("series-{prefix}"),
             series_number: Some(1),
             frames,
+            ..Series::default()
         }
     }
 
@@ -856,6 +857,7 @@ mod tests {
             series_instance_uid: format!("series-{prefix}"),
             series_number: Some(1),
             frames,
+            ..Series::default()
         }
     }
 
@@ -1041,6 +1043,7 @@ mod tests {
                     columns: usize::MAX / 2,
                 })
                 .collect(),
+            ..Series::default()
         };
         loader.submit_with_budget(
             MprSeriesKey {

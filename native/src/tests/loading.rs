@@ -26,6 +26,7 @@ fn loading_mark_only_appears_while_waiting_for_first_frame() {
             frames: (0..2)
                 .map(|i| FrameRef::file(format!("frame-{i}.dcm"), format!("sop.{i}"), f64::from(i)))
                 .collect(),
+            ..Series::default()
         }],
         skipped: 0,
     };

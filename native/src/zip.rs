@@ -964,6 +964,9 @@ mod tests {
         sop: String,
         z: f64,
         series_number: i64,
+        study_date: Option<String>,
+        series_description: Option<String>,
+        slice_thickness: Option<String>,
         rows: u16,
         columns: u16,
         orientation: [&'static str; 6],
@@ -978,6 +981,9 @@ mod tests {
                 sop: format!("1.2.826.0.1.3680043.10.543.9.1.{sop}"),
                 z,
                 series_number: 1,
+                study_date: Some("20240115".into()),
+                series_description: Some("Chest CT".into()),
+                slice_thickness: Some("5".into()),
                 rows: 2,
                 columns: 2,
                 orientation: ["1", "0", "0", "0", "1", "0"],
@@ -1003,7 +1009,16 @@ mod tests {
             let mut dataset = Vec::new();
             dataset.extend(text_elem(0x0008, 0x0016, b"UI", CT_IMAGE_STORAGE, 0));
             dataset.extend(text_elem(0x0008, 0x0018, b"UI", &self.sop, 0));
+            if let Some(date) = &self.study_date {
+                dataset.extend(text_elem(0x0008, 0x0020, b"DA", date, b' '));
+            }
             dataset.extend(text_elem(0x0008, 0x0060, b"CS", "CT", b' '));
+            if let Some(description) = &self.series_description {
+                dataset.extend(text_elem(0x0008, 0x103E, b"LO", description, b' '));
+            }
+            if let Some(thickness) = &self.slice_thickness {
+                dataset.extend(text_elem(0x0018, 0x0050, b"DS", thickness, b' '));
+            }
             dataset.extend(text_elem(0x0020, 0x000D, b"UI", &self.study, 0));
             dataset.extend(text_elem(0x0020, 0x000E, b"UI", &self.series, 0));
             dataset.extend(text_elem(
@@ -1665,11 +1680,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("b")).unwrap();
         let mut f1 = DicomSpec::new("1", 2.0);
         f1.series = "1.2.826.0.1.3680043.10.543.9.1".into();
+        f1.series_description = Some("Arterial".into());
+        f1.slice_thickness = Some("1".into());
         let mut f2 = DicomSpec::new("2", 1.0);
         f2.series = f1.series.clone();
+        f2.study_date = Some("20240116".into());
+        f2.series_description = Some("Arterial".into());
+        f2.slice_thickness = Some("2".into());
         let mut other_series = DicomSpec::new("3", 0.0);
         other_series.series = "1.2.826.0.1.3680043.10.543.9.2".into();
         other_series.series_number = 2;
+        other_series.study_date = None;
+        other_series.series_description = None;
+        other_series.slice_thickness = None;
         let mut incompatible = DicomSpec::new("4", 3.0);
         incompatible.series = "1.2.826.0.1.3680043.10.543.9.3".into();
         incompatible.rows = 3;
@@ -1711,6 +1734,10 @@ mod tests {
         for (a, b) in archive.series.iter().zip(folder.series.iter()) {
             assert_eq!(a.series_instance_uid, b.series_instance_uid);
             assert_eq!(a.series_number, b.series_number);
+            assert_eq!(a.study_date, b.study_date);
+            assert_eq!(a.series_description, b.series_description);
+            assert_eq!(a.slice_thickness, b.slice_thickness);
+            assert_eq!(a.image_count(), b.image_count());
             let a_sops: Vec<_> = a.frames.iter().map(|f| &f.sop_instance_uid).collect();
             let b_sops: Vec<_> = b.frames.iter().map(|f| &f.sop_instance_uid).collect();
             assert_eq!(a_sops, b_sops);
@@ -1723,6 +1750,16 @@ mod tests {
                 assert_eq!(image.hu()[0], -1000.0);
             }
         }
+        let varied = &folder.series[0];
+        assert_eq!(varied.study_date, series::StudyDate::Conflicting);
+        assert_eq!(varied.series_description.as_deref(), Some("Arterial"));
+        assert_eq!(varied.slice_thickness, series::SliceThickness::Varying);
+        assert_eq!(varied.image_count(), 2);
+        let missing = &folder.series[1];
+        assert_eq!(missing.study_date, series::StudyDate::Missing);
+        assert_eq!(missing.series_description, None);
+        assert_eq!(missing.slice_thickness, series::SliceThickness::Missing);
+        assert_eq!(missing.image_count(), 1);
     }
 
     #[test]
@@ -1806,6 +1843,18 @@ mod tests {
         let catalog = index_archive(&temp.0).unwrap();
         assert_eq!(catalog.series.len(), 1);
         assert_eq!(catalog.frame_count(), 1);
+        assert_eq!(
+            catalog.series[0].study_date,
+            series::StudyDate::Date("20240115".to_string())
+        );
+        assert_eq!(
+            catalog.series[0].series_description.as_deref(),
+            Some("Chest CT")
+        );
+        assert_eq!(
+            catalog.series[0].slice_thickness,
+            series::SliceThickness::Uniform(5.0)
+        );
         let mut session = Session::new(catalog);
         let request = session.sync().unwrap();
         let result = dicom::load_source(&request.source);

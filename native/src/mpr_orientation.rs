@@ -1842,6 +1842,7 @@ mod tests {
             series_instance_uid: "series".into(),
             series_number: Some(1),
             frames: rounded_iop_frames(&depths, 1.0, [0.0; 3]),
+            ..Series::default()
         };
         let geometry = VolumeGeometry::from_series(&series).expect("geometry");
         assert!(dot(geometry.axis_x, geometry.axis_y).abs() <= 1e-15);
@@ -1886,6 +1887,7 @@ mod tests {
             series_instance_uid: "series".into(),
             series_number: Some(1),
             frames: rounded_iop_frames(&depths, 1.0, lateral),
+            ..Series::default()
         };
         let stack = SliceStack::from_series(&series).expect("stack");
         assert_eq!(
@@ -1951,6 +1953,7 @@ mod tests {
             series_instance_uid: "series".into(),
             series_number: Some(1),
             frames: frames.clone(),
+            ..Series::default()
         };
         let stack = SliceStack::from_series(&series).expect("stack");
         let sampled = crate::mpr::SampledGeometry::from_stack(stack).expect("sampled");

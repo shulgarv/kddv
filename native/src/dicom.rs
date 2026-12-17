@@ -16,13 +16,19 @@ use crate::source::FrameSource;
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound for pixels in the decoded frame.
 pub const MAX_PIXELS: usize = 16_000_000;
+/// Upper bound for SeriesDescription characters kept as a display hint.
+pub const MAX_SERIES_DESCRIPTION_CHARS: usize = 64;
 
 const CT_IMAGE_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.2";
 const EXPLICIT_VR_LITTLE_ENDIAN_UID: &str = "1.2.840.10008.1.2.1";
 
+const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
 const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
+const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
+const TAG_SLICE_THICKNESS: Tag = Tag(0x0018, 0x0050);
 const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
 const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
 const TAG_SERIES_NUMBER: Tag = Tag(0x0020, 0x0011);
@@ -83,6 +89,12 @@ pub struct HeaderMeta {
     pub series_instance_uid: String,
     pub frame_of_reference_uid: Option<String>,
     pub series_number: Option<i64>,
+    /// StudyDate (0008,0020) in YYYYMMDD form; display hint, not an identifier.
+    pub study_date: Option<String>,
+    /// Bounded, sanitized SeriesDescription (0008,103E) display hint.
+    pub series_description: Option<String>,
+    /// SliceThickness (0018,0050) in millimetres; never used for geometry.
+    pub slice_thickness_mm: Option<f64>,
     pub instance_number: Option<i64>,
     pub rows: usize,
     pub columns: usize,
@@ -492,6 +504,140 @@ fn optional_instance_number(obj: &DefaultDicomObject) -> Option<i64> {
     parse_instance_number(&value)
 }
 
+fn parse_study_date(text: &str) -> Option<String> {
+    let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if trimmed.len() != 8 || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let year = trimmed[0..4].parse::<u32>().ok()?;
+    let month = trimmed[4..6].parse::<u32>().ok()?;
+    let day = trimmed[6..8].parse::<u32>().ok()?;
+    if year == 0 || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_slice_thickness(text: &str) -> Option<f64> {
+    let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return None;
+    }
+    let value = trimmed.parse::<f64>().ok()?;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+/// Whether the declared SpecificCharacterSet is one this reader decodes
+/// reliably. Unknown or multi-valued declarations leave description empty.
+fn character_set_supported(obj: &DefaultDicomObject) -> bool {
+    let Some(element) = obj.get(TAG_SPECIFIC_CHARACTER_SET) else {
+        return true;
+    };
+    let Ok(text) = element.value().to_str() else {
+        return false;
+    };
+    let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains('\\') {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "Default"
+            | "ISO_IR_6"
+            | "ISO_IR 6"
+            | "ISO 2022 IR 6"
+            | "ISO_IR_13"
+            | "ISO_IR 13"
+            | "ISO 2022 IR 13"
+            | "ISO_IR_87"
+            | "ISO_IR 87"
+            | "ISO 2022 IR 87"
+            | "ISO_IR_100"
+            | "ISO_IR 100"
+            | "ISO 2022 IR 100"
+            | "ISO_IR_101"
+            | "ISO_IR 101"
+            | "ISO 2022 IR 101"
+            | "ISO_IR_109"
+            | "ISO_IR 109"
+            | "ISO 2022 IR 109"
+            | "ISO_IR_110"
+            | "ISO_IR 110"
+            | "ISO 2022 IR 110"
+            | "ISO_IR_126"
+            | "ISO_IR 126"
+            | "ISO 2022 IR 126"
+            | "ISO_IR_127"
+            | "ISO_IR 127"
+            | "ISO 2022 IR 127"
+            | "ISO_IR_138"
+            | "ISO_IR 138"
+            | "ISO 2022 IR 138"
+            | "ISO_IR_144"
+            | "ISO_IR 144"
+            | "ISO 2022 IR 144"
+            | "ISO_IR_149"
+            | "ISO_IR 149"
+            | "ISO 2022 IR 149"
+            | "ISO_IR_166"
+            | "ISO_IR 166"
+            | "ISO 2022 IR 166"
+            | "ISO_IR_192"
+            | "ISO_IR 192"
+            | "GB18030"
+            | "GBK"
+            | "GB2312"
+            | "ISO 2022 IR 58"
+    )
+}
+
+fn optional_study_date(obj: &DefaultDicomObject) -> Option<String> {
+    let element = obj.get(TAG_STUDY_DATE)?;
+    let text = element.value().to_str().ok()?;
+    parse_study_date(&text)
+}
+
+fn optional_slice_thickness_mm(obj: &DefaultDicomObject) -> Option<f64> {
+    let element = obj.get(TAG_SLICE_THICKNESS)?;
+    let text = element.value().to_str().ok()?;
+    parse_slice_thickness(&text)
+}
+
+fn optional_series_description(obj: &DefaultDicomObject) -> Option<String> {
+    if !character_set_supported(obj) {
+        return None;
+    }
+    let element = obj.get(TAG_SERIES_DESCRIPTION)?;
+    let text = element.value().to_str().ok()?;
+    // A backslash separates multiple values or marks bytes the codec could
+    // not map; neither is a reliable single description.
+    if text.contains('\\') {
+        return None;
+    }
+    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped: String = trimmed.chars().take(MAX_SERIES_DESCRIPTION_CHARS).collect();
+    let capped = capped.trim_end();
+    (!capped.is_empty()).then(|| capped.to_string())
+}
+
 fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadError> {
     let common = validate_common(obj)?;
     let sop_instance_uid = required_uid(obj, TAG_SOP_INSTANCE_UID)?;
@@ -508,6 +654,9 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
         None => None,
     };
     let instance_number = optional_instance_number(obj);
+    let study_date = optional_study_date(obj);
+    let series_description = optional_series_description(obj);
+    let slice_thickness_mm = optional_slice_thickness_mm(obj);
 
     let position_values = required_position(obj, TAG_IMAGE_POSITION_PATIENT, 3)?;
     let orientation_values = required_position(obj, TAG_IMAGE_ORIENTATION_PATIENT, 6)?;
@@ -527,6 +676,9 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
         series_instance_uid,
         frame_of_reference_uid,
         series_number,
+        study_date,
+        series_description,
+        slice_thickness_mm,
         instance_number,
         rows: common.rows,
         columns: common.columns,
@@ -671,6 +823,10 @@ mod tests {
         study_instance_uid: String,
         series_instance_uid: String,
         series_number: Option<String>,
+        study_date: Option<String>,
+        series_description: Option<Vec<u8>>,
+        specific_character_set: Option<String>,
+        slice_thickness: Option<String>,
         instance_number: Option<String>,
         position: String,
         orientation: String,
@@ -702,6 +858,10 @@ mod tests {
                 study_instance_uid: "1.2.826.0.1.3680043.10.543.9".to_string(),
                 series_instance_uid: "1.2.826.0.1.3680043.10.543.9.1".to_string(),
                 series_number: Some("1".to_string()),
+                study_date: Some("20240115".to_string()),
+                series_description: Some(b"Chest CT".to_vec()),
+                specific_character_set: None,
+                slice_thickness: Some("5".to_string()),
                 instance_number: Some("1".to_string()),
                 position: "0\\0\\0".to_string(),
                 orientation: "1\\0\\0\\0\\1\\0".to_string(),
@@ -742,6 +902,12 @@ mod tests {
 
         fn dataset_bytes(&self) -> Vec<u8> {
             let mut elements: Vec<((u16, u16), Vec<u8>)> = Vec::new();
+            if let Some(charset) = &self.specific_character_set {
+                elements.push((
+                    (0x0008, 0x0005),
+                    elem_text((0x0008, 0x0005), b"CS", charset.as_bytes(), b' '),
+                ));
+            }
             elements.push((
                 (0x0008, 0x0016),
                 elem_ui((0x0008, 0x0016), self.sop_class.as_bytes()),
@@ -750,10 +916,28 @@ mod tests {
                 (0x0008, 0x0018),
                 elem_ui((0x0008, 0x0018), self.sop_instance_uid.as_bytes()),
             ));
+            if let Some(date) = &self.study_date {
+                elements.push((
+                    (0x0008, 0x0020),
+                    elem_text((0x0008, 0x0020), b"DA", date.as_bytes(), b' '),
+                ));
+            }
             elements.push((
                 (0x0008, 0x0060),
                 elem_text((0x0008, 0x0060), b"CS", self.modality.as_bytes(), b' '),
             ));
+            if let Some(description) = &self.series_description {
+                elements.push((
+                    (0x0008, 0x103E),
+                    elem_text((0x0008, 0x103E), b"LO", description, b' '),
+                ));
+            }
+            if let Some(thickness) = &self.slice_thickness {
+                elements.push((
+                    (0x0018, 0x0050),
+                    elem_text((0x0018, 0x0050), b"DS", thickness.as_bytes(), b' '),
+                ));
+            }
             elements.push((
                 (0x0020, 0x000D),
                 elem_ui((0x0020, 0x000D), self.study_instance_uid.as_bytes()),
@@ -1214,6 +1398,9 @@ mod tests {
         assert_eq!(header.study_instance_uid, dicom.study_instance_uid);
         assert_eq!(header.series_instance_uid, dicom.series_instance_uid);
         assert_eq!(header.series_number, Some(7));
+        assert_eq!(header.study_date.as_deref(), Some("20240115"));
+        assert_eq!(header.series_description.as_deref(), Some("Chest CT"));
+        assert_eq!(header.slice_thickness_mm, Some(5.0));
         assert_eq!(header.rows, 2);
         assert_eq!(header.columns, 2);
         assert_eq!(header.pixel_spacing, [1.0, 1.0]);
@@ -1300,6 +1487,127 @@ mod tests {
         }
         assert_eq!(load_header(&path), Err(LoadError::TooLarge));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn metadata_optional_fields_are_empty_without_rejecting_frame() {
+        let mut dicom = TestDicom::valid();
+        dicom.study_date = None;
+        dicom.series_description = None;
+        dicom.slice_thickness = None;
+        let header = parse_header_ok(&dicom);
+        assert_eq!(header.study_date, None);
+        assert_eq!(header.series_description, None);
+        assert_eq!(header.slice_thickness_mm, None);
+        assert_eq!(parse_valid(&dicom).hu(), &[-1000.0, 40.0, 500.0, 1024.0]);
+    }
+
+    #[test]
+    fn study_date_and_slice_thickness_accept_only_valid_values() {
+        for (raw, expected) in [
+            ("20240115", Some("20240115")),
+            (" 20240229 ", Some("20240229")),
+            ("", None),
+            ("20230229", None),
+            ("20241301", None),
+            ("20240000", None),
+            ("2024-01-15", None),
+            ("not-a-date", None),
+            ("202401150", None),
+            ("00000101", None),
+        ] {
+            let mut dicom = TestDicom::valid();
+            dicom.study_date = Some(raw.to_string());
+            assert_eq!(parse_header_ok(&dicom).study_date.as_deref(), expected);
+            assert!(parse_bytes(&dicom.build()).is_ok());
+        }
+
+        for (raw, expected) in [
+            ("0.5", Some(0.5)),
+            ("5", Some(5.0)),
+            (" 2.5 ", Some(2.5)),
+            ("1e0", Some(1.0)),
+            ("0", None),
+            ("-2", None),
+            ("NaN", None),
+            ("inf", None),
+            ("1\\2", None),
+            ("", None),
+            ("abc", None),
+        ] {
+            let mut dicom = TestDicom::valid();
+            dicom.slice_thickness = Some(raw.to_string());
+            assert_eq!(parse_header_ok(&dicom).slice_thickness_mm, expected);
+            assert!(parse_bytes(&dicom.build()).is_ok());
+        }
+    }
+
+    #[test]
+    fn series_description_respects_character_set_and_invalid_encoding() {
+        let mut utf8 = TestDicom::valid();
+        utf8.specific_character_set = Some("ISO_IR 192".to_string());
+        utf8.series_description = Some("Грудь".as_bytes().to_vec());
+        let header = parse_header_ok(&utf8);
+        assert_eq!(header.series_description.as_deref(), Some("Грудь"));
+        assert_eq!(header.study_date.as_deref(), Some("20240115"));
+        assert_eq!(header.slice_thickness_mm, Some(5.0));
+        assert!(parse_bytes(&utf8.build()).is_ok());
+
+        let mut latin = TestDicom::valid();
+        latin.specific_character_set = Some("ISO_IR 100".to_string());
+        latin.series_description = Some(b"K\xf6ln".to_vec());
+        assert_eq!(
+            parse_header_ok(&latin).series_description.as_deref(),
+            Some("Köln")
+        );
+
+        let mut unknown = TestDicom::valid();
+        unknown.specific_character_set = Some("ISO_IR 999".to_string());
+        unknown.series_description = Some(b"Chest".to_vec());
+        let header = parse_header_ok(&unknown);
+        assert_eq!(header.series_description, None);
+        assert_eq!(header.study_date.as_deref(), Some("20240115"));
+        assert!(parse_bytes(&unknown.build()).is_ok());
+
+        let mut multi = TestDicom::valid();
+        multi.specific_character_set = Some("ISO_IR 100\\ISO_IR 192".to_string());
+        multi.series_description = Some(b"Chest".to_vec());
+        assert_eq!(parse_header_ok(&multi).series_description, None);
+        assert!(parse_bytes(&multi.build()).is_ok());
+
+        let mut invalid_utf8 = TestDicom::valid();
+        invalid_utf8.specific_character_set = Some("ISO_IR 192".to_string());
+        invalid_utf8.series_description = Some(b"Chest\xff".to_vec());
+        assert_eq!(parse_header_ok(&invalid_utf8).series_description, None);
+        assert!(parse_bytes(&invalid_utf8.build()).is_ok());
+        assert_eq!(parse_valid(&invalid_utf8).hu()[0], -1000.0);
+    }
+
+    #[test]
+    fn series_description_sanitizes_controls_and_caps_length() {
+        let mut control = TestDicom::valid();
+        control.series_description = Some(b"  Chest\x07\n CT\t ".to_vec());
+        assert_eq!(
+            parse_header_ok(&control).series_description.as_deref(),
+            Some("Chest CT")
+        );
+
+        let mut whitespace = TestDicom::valid();
+        whitespace.series_description = Some(b" \t\n ".to_vec());
+        assert_eq!(parse_header_ok(&whitespace).series_description, None);
+
+        let mut multi_value = TestDicom::valid();
+        multi_value.series_description = Some(b"Arterial\\Venous".to_vec());
+        assert_eq!(parse_header_ok(&multi_value).series_description, None);
+
+        let mut long = TestDicom::valid();
+        long.specific_character_set = Some("ISO_IR 192".to_string());
+        long.series_description = Some("Ж".repeat(100).into_bytes());
+        let description = parse_header_ok(&long)
+            .series_description
+            .expect("capped description");
+        assert_eq!(description.chars().count(), MAX_SERIES_DESCRIPTION_CHARS);
+        assert!(description.chars().all(|c| c == 'Ж'));
     }
 
     #[test]

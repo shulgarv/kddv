@@ -72,13 +72,51 @@ impl FrameRef {
     }
 }
 
+/// StudyDate (0008,0020) summary across the final series frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StudyDate {
+    /// No final frame declared a valid date.
+    #[default]
+    Missing,
+    /// Valid frame dates agree on this YYYYMMDD value.
+    Date(String),
+    /// Frames declared different valid dates; no date is guessed.
+    Conflicting,
+}
+
+/// SliceThickness (0018,0050) summary across the final series frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SliceThickness {
+    /// No final frame declared a valid positive thickness.
+    #[default]
+    Missing,
+    /// Every final frame declared the same positive thickness in millimetres.
+    Uniform(f64),
+    /// Frames disagree or only some frames declared a thickness.
+    Varying,
+}
+
 /// One compatible series with frames ordered along its slice normal.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Series {
     pub study_instance_uid: String,
     pub series_instance_uid: String,
     pub series_number: Option<i64>,
+    /// StudyDate summary; a display hint and never part of the series identity.
+    pub study_date: StudyDate,
+    /// Bounded sanitized SeriesDescription hint, stored once per series.
+    pub series_description: Option<String>,
+    /// SliceThickness summary for display only. Never used for geometry,
+    /// slice ordering or MPR.
+    pub slice_thickness: SliceThickness,
     pub frames: Vec<FrameRef>,
+}
+
+impl Series {
+    /// Number of images in the final series after duplicate and geometry filtering.
+    pub fn image_count(&self) -> usize {
+        self.frames.len()
+    }
 }
 
 /// Result of indexing a directory. `skipped` counts files not represented by
@@ -280,6 +318,56 @@ pub(crate) fn build_catalog_with_sources(
                 .then_with(|| a.3.sop_instance_uid.cmp(&b.3.sop_instance_uid))
         });
 
+        let total_frames = projected.len();
+        let mut date: Option<&str> = None;
+        let mut conflicting_date = false;
+        let mut thickness_first: Option<f64> = None;
+        let mut thickness_equal = true;
+        let mut thickness_count = 0usize;
+        let mut descriptions: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, _, _, header) in &projected {
+            if let Some(value) = header.study_date.as_deref() {
+                match date {
+                    None => date = Some(value),
+                    Some(existing) if existing != value => conflicting_date = true,
+                    Some(_) => {}
+                }
+            }
+            if let Some(value) = header.slice_thickness_mm {
+                thickness_count += 1;
+                match thickness_first {
+                    None => thickness_first = Some(value),
+                    Some(first) if first != value => thickness_equal = false,
+                    Some(_) => {}
+                }
+            }
+            if let Some(value) = header.series_description.as_deref() {
+                *descriptions.entry(value).or_insert(0) += 1;
+            }
+        }
+        let study_date = if conflicting_date {
+            StudyDate::Conflicting
+        } else {
+            match date {
+                Some(value) => StudyDate::Date(value.to_string()),
+                None => StudyDate::Missing,
+            }
+        };
+        let slice_thickness = match thickness_first {
+            None => SliceThickness::Missing,
+            Some(first) if thickness_count == total_frames && thickness_equal => {
+                SliceThickness::Uniform(first)
+            }
+            Some(_) => SliceThickness::Varying,
+        };
+        let mut best_description: Option<(&str, usize)> = None;
+        for (value, count) in descriptions {
+            if best_description.map_or(true, |(_, best_count)| count > best_count) {
+                best_description = Some((value, count));
+            }
+        }
+        let series_description = best_description.map(|(value, _)| value.to_string());
+
         let frames = projected
             .into_iter()
             .map(|(projection, path, source, header)| FrameRef {
@@ -300,6 +388,9 @@ pub(crate) fn build_catalog_with_sources(
             study_instance_uid: study_uid,
             series_instance_uid: series_uid,
             series_number,
+            study_date,
+            series_description,
+            slice_thickness,
             frames,
         });
     }
@@ -541,6 +632,9 @@ mod tests {
             series_instance_uid: "series.1".to_string(),
             frame_of_reference_uid: Some("for.1".to_string()),
             series_number: Some(1),
+            study_date: None,
+            series_description: None,
+            slice_thickness_mm: None,
             instance_number: None,
             rows: 2,
             columns: 2,
@@ -1301,5 +1395,162 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(7), Some(7), None]
         );
+    }
+
+    #[test]
+    fn series_metadata_summarizes_uniform_fields_once_per_series() {
+        let mut first = header("sop.a", [0.0, 0.0, 0.0]);
+        first.study_date = Some("20240115".to_string());
+        first.series_description = Some("Arterial".to_string());
+        first.slice_thickness_mm = Some(1.0);
+        let mut second = header("sop.b", [0.0, 0.0, 1.0]);
+        second.study_date = Some("20240115".to_string());
+        second.series_description = Some("Arterial".to_string());
+        second.slice_thickness_mm = Some(1.0);
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("b.dcm"), second),
+                (PathBuf::from("a.dcm"), first),
+            ],
+            0,
+        );
+        assert_eq!(catalog.skipped, 0);
+        let series = &catalog.series[0];
+        assert_eq!(series.study_date, StudyDate::Date("20240115".to_string()));
+        assert_eq!(series.series_description.as_deref(), Some("Arterial"));
+        assert_eq!(series.slice_thickness, SliceThickness::Uniform(1.0));
+        assert_eq!(series.image_count(), 2);
+        assert_eq!(catalog.frame_count(), 2);
+    }
+
+    #[test]
+    fn series_metadata_distinguishes_missing_varying_and_conflicting() {
+        let catalog = build_catalog(
+            vec![
+                candidate("sop.a", [0.0, 0.0, 0.0]),
+                candidate("sop.b", [0.0, 0.0, 1.0]),
+            ],
+            0,
+        );
+        let series = &catalog.series[0];
+        assert_eq!(series.study_date, StudyDate::Missing);
+        assert_eq!(series.series_description, None);
+        assert_eq!(series.slice_thickness, SliceThickness::Missing);
+
+        let mut partial_a = header("sop.a", [0.0, 0.0, 0.0]);
+        partial_a.slice_thickness_mm = Some(1.0);
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("a.dcm"), partial_a),
+                (PathBuf::from("b.dcm"), header("sop.b", [0.0, 0.0, 1.0])),
+            ],
+            0,
+        );
+        assert_eq!(catalog.series[0].slice_thickness, SliceThickness::Varying);
+
+        let mut thick_a = header("sop.a", [0.0, 0.0, 0.0]);
+        thick_a.slice_thickness_mm = Some(1.0);
+        thick_a.study_date = Some("20240115".to_string());
+        let mut thick_b = header("sop.b", [0.0, 0.0, 1.0]);
+        thick_b.slice_thickness_mm = Some(2.0);
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("a.dcm"), thick_a),
+                (PathBuf::from("b.dcm"), thick_b),
+            ],
+            0,
+        );
+        assert_eq!(catalog.series[0].slice_thickness, SliceThickness::Varying);
+        assert_eq!(
+            catalog.series[0].study_date,
+            StudyDate::Date("20240115".to_string())
+        );
+
+        let mut conflicting_a = header("sop.a", [0.0, 0.0, 0.0]);
+        conflicting_a.study_date = Some("20240115".to_string());
+        let mut conflicting_b = header("sop.b", [0.0, 0.0, 1.0]);
+        conflicting_b.study_date = Some("20240116".to_string());
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("a.dcm"), conflicting_a),
+                (PathBuf::from("b.dcm"), conflicting_b),
+            ],
+            0,
+        );
+        assert_eq!(catalog.series[0].study_date, StudyDate::Conflicting);
+    }
+
+    #[test]
+    fn series_metadata_uses_final_frames_and_image_count_after_filtering() {
+        let mut kept = header("dup", [0.0, 0.0, 0.0]);
+        kept.study_date = Some("20240115".to_string());
+        kept.series_description = Some("Keep".to_string());
+        kept.slice_thickness_mm = Some(1.0);
+        let mut duplicate = header("dup", [0.0, 0.0, 0.0]);
+        duplicate.study_date = Some("20240202".to_string());
+        duplicate.series_description = Some("Drop".to_string());
+        duplicate.slice_thickness_mm = Some(2.0);
+        let mut other = header("other", [0.0, 0.0, 1.0]);
+        other.study_date = Some("20240115".to_string());
+        other.series_description = Some("Keep".to_string());
+        other.slice_thickness_mm = Some(1.0);
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("b.dcm"), duplicate),
+                (PathBuf::from("a.dcm"), kept),
+                (PathBuf::from("c.dcm"), other),
+            ],
+            0,
+        );
+        assert_eq!(catalog.skipped, 1);
+        let series = &catalog.series[0];
+        assert_eq!(series.frames.len(), 2);
+        assert_eq!(series.image_count(), 2);
+        assert_eq!(series.study_date, StudyDate::Date("20240115".to_string()));
+        assert_eq!(series.series_description.as_deref(), Some("Keep"));
+        assert_eq!(series.slice_thickness, SliceThickness::Uniform(1.0));
+    }
+
+    #[test]
+    fn series_description_chooses_deterministic_hint_independent_of_order() {
+        let make = |sop: &str, z: f64, description: &str| {
+            let mut h = header(sop, [0.0, 0.0, z]);
+            h.series_description = Some(description.to_string());
+            (PathBuf::from(format!("{sop}.dcm")), h)
+        };
+        let majority = build_catalog(
+            vec![
+                make("c", 2.0, "Venous"),
+                make("a", 0.0, "Arterial"),
+                make("b", 1.0, "Venous"),
+            ],
+            0,
+        );
+        assert_eq!(
+            majority.series[0].series_description.as_deref(),
+            Some("Venous")
+        );
+        let tie = build_catalog(vec![make("a", 0.0, "Alpha"), make("b", 1.0, "Zeta")], 0);
+        assert_eq!(tie.series[0].series_description.as_deref(), Some("Alpha"));
+    }
+
+    #[test]
+    fn slice_thickness_does_not_define_slice_order_or_geometry() {
+        let mut thin = header("thin", [0.0, 0.0, 5.0]);
+        thin.slice_thickness_mm = Some(0.5);
+        let mut thick = header("thick", [0.0, 0.0, 2.0]);
+        thick.slice_thickness_mm = Some(10.0);
+        let mut middle = header("middle", [0.0, 0.0, 3.0]);
+        middle.slice_thickness_mm = Some(5.0);
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("a.dcm"), thin),
+                (PathBuf::from("b.dcm"), thick),
+                (PathBuf::from("c.dcm"), middle),
+            ],
+            0,
+        );
+        assert_eq!(order(&catalog, 0), vec!["thick", "middle", "thin"]);
+        assert_eq!(catalog.series[0].slice_thickness, SliceThickness::Varying);
     }
 }

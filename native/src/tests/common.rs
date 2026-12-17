@@ -66,6 +66,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
                         )
                     })
                     .collect(),
+                ..Series::default()
             })
             .collect(),
         skipped: 0,

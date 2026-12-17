@@ -550,6 +550,7 @@ mod tests {
             series_instance_uid: "series".to_string(),
             series_number: Some(1),
             frames,
+            ..Series::default()
         }
     }
 

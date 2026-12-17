@@ -1132,6 +1132,7 @@ mod tests {
             series_instance_uid: "series".into(),
             series_number: Some(1),
             frames: frames.clone(),
+            ..Series::default()
         };
         let stack = SliceStack::from_series(&series).expect("sampled stack");
         let sampled = SampledGeometry::from_stack(stack).expect("sampled geometry");

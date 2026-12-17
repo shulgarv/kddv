@@ -96,6 +96,7 @@ impl Synthetic {
             series_instance_uid: "series".into(),
             series_number: Some(1),
             frames: self.frames(reverse_instance),
+            ..Series::default()
         }
     }
 

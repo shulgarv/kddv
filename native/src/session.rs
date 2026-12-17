@@ -437,12 +437,14 @@ mod tests {
                     series_instance_uid: "series.1".to_string(),
                     series_number: Some(1),
                     frames: vec![frame("s0f0"), frame("s0f1"), frame("s0f2")],
+                    ..Series::default()
                 },
                 Series {
                     study_instance_uid: "study.1".to_string(),
                     series_instance_uid: "series.2".to_string(),
                     series_number: Some(2),
                     frames: vec![frame("s1f0"), frame("s1f1")],
+                    ..Series::default()
                 },
             ],
             skipped: 2,
@@ -974,6 +976,7 @@ mod tests {
                 series_instance_uid: "series.1".to_string(),
                 series_number: Some(1),
                 frames: vec![frame("only")],
+                ..Series::default()
             }],
             skipped: 0,
         });
