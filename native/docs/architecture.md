@@ -140,5 +140,5 @@
 Чистая логика проверяется в самих модулях. Тесты бинарника:
 `tests/common.rs` — заготовки, `tests/input.rs` и `tests/gestures.rs` — ввод,
 `tests/loading.rs` — открытие, `tests/measurements.rs` — измерения,
-`tests/mpr.rs` — панели, счётчики сборок и восстановление 2D.
+`tests/mpr.rs` и `tests/mpr/` — сценарии MPR и фантомы.
 Внешние фикстуры и пробы времени — [проверки](testing.md).
