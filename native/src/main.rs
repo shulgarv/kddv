@@ -866,6 +866,9 @@ impl KddvApp {
     }
 
     fn active_tool_on_shown_frame(&self) -> bool {
+        if self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique()) {
+            return false;
+        }
         self.active_tool
             .as_ref()
             .is_some_and(|tool| Some(tool.key) == self.current_frame_key())
@@ -1046,9 +1049,10 @@ impl KddvApp {
         match action {
             GestureAction::Zoom(direction) => self.zoom_camera(direction, steps),
             GestureAction::Pan(dx, dy) => self.pan_camera(dx, dy, steps),
-            GestureAction::Slice(_) | GestureAction::Tool(..) | GestureAction::MovePoint(..) => {
-                false
-            }
+            GestureAction::Slice(_)
+            | GestureAction::Tool(..)
+            | GestureAction::MovePoint(..)
+            | GestureAction::Rotate(_) => false,
         }
     }
 
@@ -1706,6 +1710,56 @@ impl KddvApp {
             self.pointer_gesture = None;
             return false;
         };
+        if self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique()) {
+            // Oblique drag uses the active panel's local normal in physical
+            // coordinates: the nearest base-plane index can stay unchanged
+            // even when the common point really moved.
+            let threshold = slice_drag_threshold(f64::from(geometry.area.height()), slice_count);
+            let (steps, rest) = if !dy.is_finite() || slice_count == 0 {
+                (0, 0.0)
+            } else {
+                accumulate_slice_drag(remainder, dy, threshold)
+            };
+            let mut new_remainder = rest;
+            let mut changed = false;
+            if steps != 0 {
+                let before = self
+                    .mpr
+                    .as_ref()
+                    .map(|mpr| mpr.view.point_patient())
+                    .unwrap_or([0.0; 3]);
+                let moved_any = self.mpr_scroll(steps, 1);
+                let after = self
+                    .mpr
+                    .as_ref()
+                    .map(|mpr| mpr.view.point_patient())
+                    .unwrap_or(before);
+                if !moved_any || after == before {
+                    new_remainder = 0.0;
+                } else {
+                    changed = true;
+                    if let Some(ranges) = self
+                        .mpr
+                        .as_ref()
+                        .and_then(|mpr| mpr.view.active_movement_ranges())
+                    {
+                        let at_boundary = if steps > 0 {
+                            ranges.normal.1 <= 1e-9
+                        } else {
+                            ranges.normal.0 >= -1e-9
+                        };
+                        if at_boundary {
+                            new_remainder = 0.0;
+                        }
+                    }
+                }
+            }
+            self.pointer_gesture = Some(PointerGesture::Scroll {
+                last_y: pointer_y,
+                remainder: new_remainder,
+            });
+            return changed;
+        }
         if self.mpr.is_some() {
             let mut steps = 0;
             let at_first = current_slice == 0;
@@ -1894,6 +1948,7 @@ impl KddvApp {
                         && !ctrl
                         && !blocked
                         && !shift
+                        && !self.gestures.r_held()
                         && self.active_tool.is_none()
                         && !self.gestures.tool_mode()
                         && !self.gestures.z_held()
@@ -1973,6 +2028,13 @@ impl KddvApp {
                                     self.gestures.clear_active();
                                 }
                             }
+                            GestureAction::Rotate(direction) => {
+                                if self.mpr_rotate(direction, step.steps) {
+                                    changed = true;
+                                } else {
+                                    self.gestures.clear_active();
+                                }
+                            }
                             action => {
                                 if !self.has_viewer_image()
                                     || !self.apply_camera_action(action, step.steps)
@@ -1998,6 +2060,22 @@ impl KddvApp {
                         self.scroll_trace.begin_hold(now);
                     } else if was_slice && !self.gestures.is_slice_active() {
                         self.scroll_trace.end_hold(now, true);
+                    }
+                }
+                ViewerEvent::ResetMprOrientation => {
+                    self.gg_prefix = None;
+                    if self.mpr.is_some() {
+                        let reset = self.mpr_reset_orientation();
+                        let was_slice = self.gestures.is_slice_active();
+                        self.reset_gestures();
+                        if was_slice {
+                            self.scroll_trace.end_hold(now, false);
+                        }
+                        if reset {
+                            self.flush_mpr_target();
+                            changed = true;
+                            owner = None;
+                        }
                     }
                 }
                 ViewerEvent::FocusLost => {
@@ -2563,7 +2641,7 @@ impl KddvApp {
                     return None;
                 }
             }
-            GestureAction::MovePoint(..) => {
+            GestureAction::MovePoint(..) | GestureAction::Rotate(..) => {
                 if self.mpr.is_none() {
                     self.gestures.reset();
                     return None;
@@ -2621,6 +2699,13 @@ impl KddvApp {
             }
             GestureAction::MovePoint(dx, dy) => {
                 if !self.mpr_move_plane(dx, dy, step.steps) {
+                    self.gestures.clear_active();
+                    return None;
+                }
+                self.gestures.next_due().map(|due| due.saturating_sub(now))
+            }
+            GestureAction::Rotate(direction) => {
+                if !self.mpr_rotate(direction, step.steps) {
                     self.gestures.clear_active();
                     return None;
                 }
@@ -2897,6 +2982,14 @@ struct ImageDraw {
     geometry: Option<ViewGeometry>,
 }
 
+/// Crosshair lines in continuous image pixel coordinates: the common point and
+/// the two actual plane-intersection directions (not necessarily axis-aligned).
+#[derive(Clone, Copy, Debug)]
+struct CrosshairOverlay {
+    center: [f64; 2],
+    directions: [[f64; 2]; 2],
+}
+
 fn draw_image(
     ui: &mut egui::Ui,
     view: &LoadedView,
@@ -2944,7 +3037,7 @@ fn draw_frame_image_in_area(
     show_zoom_frame: bool,
     overlay: &ToolOverlay,
     area: egui::Rect,
-    crosshair_pixel: Option<[f64; 2]>,
+    crosshair: Option<CrosshairOverlay>,
 ) -> ImageDraw {
     let image = frame_state.image();
     let width = image.display_width();
@@ -3011,8 +3104,8 @@ fn draw_frame_image_in_area(
         let panel_clip = area.intersect(ui.clip_rect());
         let label_painter = ui.painter().with_clip_rect(panel_clip);
         let spacing = image.pixel_spacing();
-        if let Some(pixel) = crosshair_pixel {
-            let physical = measure::pixel_to_physical(pixel, spacing);
+        if let Some(crosshair) = crosshair {
+            let physical = measure::pixel_to_physical(crosshair.center, spacing);
             if let Some(local) = camera.viewport_point_of(
                 physical,
                 f64::from(area.width()),
@@ -3021,13 +3114,30 @@ fn draw_frame_image_in_area(
                 height,
             ) {
                 let center = egui::pos2(area.min.x + local[0] as f32, area.min.y + local[1] as f32);
-                if let Some(segments) = crosshair_segments(image_clip, center, 6.0) {
-                    let stroke = egui::Stroke::new(
-                        1.0,
-                        egui::Color32::from_rgba_unmultiplied(235, 245, 255, 155),
-                    );
-                    for [a, b] in segments {
-                        painter.line_segment([a, b], stroke);
+                if image_clip.contains(center) {
+                    if let Some(scale) = camera.scale(
+                        f64::from(area.width()),
+                        f64::from(area.height()),
+                        width,
+                        height,
+                    ) {
+                        let stroke = egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(235, 245, 255, 155),
+                        );
+                        for direction in crosshair.directions {
+                            let screen = egui::vec2(
+                                (direction[0] * spacing[1] * scale) as f32,
+                                (direction[1] * spacing[0] * scale) as f32,
+                            );
+                            if let Some(segments) =
+                                crosshair_line_segments(image_clip, center, screen, 6.0)
+                            {
+                                for [a, b] in segments {
+                                    painter.line_segment([a, b], stroke);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3962,6 +4072,7 @@ enum ViewerEvent {
         blocked: bool,
     },
     FocusLost,
+    ResetMprOrientation,
     Series(i32),
     WheelSlice(i32),
     GKey {
@@ -3984,6 +4095,7 @@ fn viewer_key_from_key(key: egui::Key) -> Option<ViewerKey> {
         egui::Key::ArrowUp => Some(ViewerKey::ArrowUp),
         egui::Key::H => Some(ViewerKey::H),
         egui::Key::L => Some(ViewerKey::L),
+        egui::Key::R => Some(ViewerKey::R),
         egui::Key::Z => Some(ViewerKey::Z),
         egui::Key::A => Some(ViewerKey::A),
         egui::Key::Plus | egui::Key::Equals => Some(ViewerKey::ZoomIn),
@@ -4070,6 +4182,14 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                         blocked: blocked_modifiers(*modifiers),
                     });
                     continue;
+                }
+                if *pressed && !*repeat && effective_key == Some(egui::Key::R) {
+                    let ctrl = ctrl_modifier(*modifiers);
+                    let blocked = blocked_modifiers(*modifiers);
+                    if modifiers.shift && !ctrl && !blocked {
+                        parsed.push(ViewerEvent::ResetMprOrientation);
+                        continue;
+                    }
                 }
                 if *pressed && !*repeat {
                     let ctrl = ctrl_modifier(*modifiers);

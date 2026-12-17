@@ -1,8 +1,8 @@
-//! Keyboard and modifier gestures for the 2D viewer: slice scrolling, held-Z
-//! zoom and Ctrl pan. Timing and repeat scheduling are shared with
-//! `scroll::HoldMachine`; this layer only maps keys and modes to actions.
-//! Physical A is the repeat accelerator; real Shift is only used to keep
-//! Shift+H/J/K/L free and is never passed to the timer as acceleration.
+//! Keyboard and modifier gestures for the 2D/MPR viewer: slice scrolling,
+//! held-Z zoom, Ctrl pan and held-R MPR rotation. Timing and repeat scheduling
+//! are shared with `scroll::HoldMachine`; this layer only maps keys and modes
+//! to actions. Physical A is the repeat accelerator; real Shift is only used
+//! to keep Shift+H/J/K/L free and is never passed to the timer as acceleration.
 
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ pub enum ViewerKey {
     ArrowUp,
     H,
     L,
+    R,
     Z,
     A,
     ZoomIn,
@@ -37,6 +38,9 @@ pub enum GestureAction {
     Tool(ViewerKey, bool),
     /// MPR in-plane common-point step: (column/right, row/down) in voxels.
     MovePoint(i32, i32),
+    /// MPR rotation around the active plane normal: +1 is clockwise on the
+    /// active image (L), -1 is counter-clockwise (H), one degree per step.
+    Rotate(i32),
 }
 
 /// Input to the pure gesture controller. System key repeats are filtered by
@@ -70,6 +74,8 @@ pub struct GestureStep {
 pub struct GestureController {
     machine: HoldMachine<ViewerKey, GestureAction>,
     z_held: bool,
+    r_held: bool,
+    shift_held: bool,
     ctrl_held: bool,
     blocked: bool,
     a_held: bool,
@@ -89,6 +95,8 @@ impl GestureController {
         Self {
             machine: HoldMachine::new(timing),
             z_held: false,
+            r_held: false,
+            shift_held: false,
             ctrl_held: false,
             blocked: false,
             a_held: false,
@@ -166,6 +174,10 @@ impl GestureController {
         self.z_held
     }
 
+    pub fn r_held(&self) -> bool {
+        self.r_held
+    }
+
     pub fn accelerated(&self) -> bool {
         self.a_held
     }
@@ -184,18 +196,31 @@ impl GestureController {
     pub fn reset(&mut self) {
         self.machine.reset();
         self.z_held = false;
+        self.r_held = false;
+        self.shift_held = false;
         self.ctrl_held = false;
         self.blocked = false;
         self.a_held = false;
     }
 
-    fn sync_modifiers(&mut self, ctrl: bool, blocked: bool, now: Duration) {
+    fn sync_modifiers(&mut self, shift: bool, ctrl: bool, blocked: bool, now: Duration) {
         let mode_changed = ctrl != self.ctrl_held || blocked != self.blocked;
+        let shift_changed = shift != self.shift_held;
         self.ctrl_held = ctrl;
         self.blocked = blocked;
+        self.shift_held = shift;
         if mode_changed {
             // A mode switch invalidates the old gesture so releasing the
             // modifier or its key cannot produce a stray slice step.
+            self.machine.clear_gesture();
+        } else if shift_changed
+            && matches!(
+                self.machine.active_action(),
+                Some(GestureAction::MovePoint(..)) | Some(GestureAction::Tool(..))
+            )
+        {
+            // Releasing Shift (or changing it mid-hold) ends a gesture whose
+            // meaning depends on the modifier, without an extra step.
             self.machine.clear_gesture();
         }
         self.machine.modifiers(self.a_held, self.blocked, now);
@@ -209,7 +234,7 @@ impl GestureController {
                 ctrl,
                 blocked,
             } => {
-                self.sync_modifiers(ctrl, blocked, now);
+                self.sync_modifiers(shift, ctrl, blocked, now);
                 if key == ViewerKey::A {
                     // Physical A is the accelerator, not a gesture itself.
                     // It works with Ctrl, Z, an active hold or in any press
@@ -226,6 +251,16 @@ impl GestureController {
                     }
                     if !self.z_held {
                         self.z_held = true;
+                        self.machine.clear_gesture();
+                    }
+                    return None;
+                }
+                if key == ViewerKey::R {
+                    if self.ctrl_held || self.blocked {
+                        return None;
+                    }
+                    if !self.r_held {
+                        self.r_held = true;
                         self.machine.clear_gesture();
                     }
                     return None;
@@ -265,7 +300,11 @@ impl GestureController {
                         ViewerKey::K | ViewerKey::ArrowUp | ViewerKey::ZoomOut => {
                             Some(GestureAction::Zoom(-1))
                         }
-                        ViewerKey::H | ViewerKey::L | ViewerKey::Z | ViewerKey::A => None,
+                        ViewerKey::H
+                        | ViewerKey::L
+                        | ViewerKey::R
+                        | ViewerKey::Z
+                        | ViewerKey::A => None,
                     }
                 } else if self.tool_mode {
                     match key {
@@ -281,21 +320,41 @@ impl GestureController {
                         | ViewerKey::L
                         | ViewerKey::ZoomIn
                         | ViewerKey::ZoomOut => Some(GestureAction::Tool(key, shift)),
-                        ViewerKey::Z | ViewerKey::A | ViewerKey::ArrowUp | ViewerKey::ArrowDown => {
-                            None
-                        }
+                        ViewerKey::R
+                        | ViewerKey::Z
+                        | ViewerKey::A
+                        | ViewerKey::ArrowUp
+                        | ViewerKey::ArrowDown => None,
                     }
                 } else if self.mpr_plane_mode {
-                    match key {
-                        ViewerKey::H if shift => Some(GestureAction::MovePoint(-1, 0)),
-                        ViewerKey::J if shift => Some(GestureAction::MovePoint(0, 1)),
-                        ViewerKey::K if shift => Some(GestureAction::MovePoint(0, -1)),
-                        ViewerKey::L if shift => Some(GestureAction::MovePoint(1, 0)),
-                        ViewerKey::J | ViewerKey::ArrowUp => Some(GestureAction::Slice(-1)),
-                        ViewerKey::K | ViewerKey::ArrowDown => Some(GestureAction::Slice(1)),
-                        ViewerKey::ZoomIn => Some(GestureAction::Zoom(1)),
-                        ViewerKey::ZoomOut => Some(GestureAction::Zoom(-1)),
-                        ViewerKey::H | ViewerKey::L | ViewerKey::Z | ViewerKey::A => None,
+                    if self.r_held {
+                        match key {
+                            // H is counter-clockwise, L is clockwise on the
+                            // active image; A accelerates the hold as usual.
+                            ViewerKey::H => Some(GestureAction::Rotate(-1)),
+                            ViewerKey::L => Some(GestureAction::Rotate(1)),
+                            ViewerKey::J | ViewerKey::ArrowUp => Some(GestureAction::Slice(-1)),
+                            ViewerKey::K | ViewerKey::ArrowDown => Some(GestureAction::Slice(1)),
+                            ViewerKey::ZoomIn => Some(GestureAction::Zoom(1)),
+                            ViewerKey::ZoomOut => Some(GestureAction::Zoom(-1)),
+                            ViewerKey::R | ViewerKey::Z | ViewerKey::A => None,
+                        }
+                    } else {
+                        match key {
+                            ViewerKey::H if shift => Some(GestureAction::MovePoint(-1, 0)),
+                            ViewerKey::J if shift => Some(GestureAction::MovePoint(0, 1)),
+                            ViewerKey::K if shift => Some(GestureAction::MovePoint(0, -1)),
+                            ViewerKey::L if shift => Some(GestureAction::MovePoint(1, 0)),
+                            ViewerKey::J | ViewerKey::ArrowUp => Some(GestureAction::Slice(-1)),
+                            ViewerKey::K | ViewerKey::ArrowDown => Some(GestureAction::Slice(1)),
+                            ViewerKey::ZoomIn => Some(GestureAction::Zoom(1)),
+                            ViewerKey::ZoomOut => Some(GestureAction::Zoom(-1)),
+                            ViewerKey::H
+                            | ViewerKey::L
+                            | ViewerKey::R
+                            | ViewerKey::Z
+                            | ViewerKey::A => None,
+                        }
                     }
                 } else {
                     match key {
@@ -304,7 +363,11 @@ impl GestureController {
                         ViewerKey::K | ViewerKey::ArrowDown => Some(GestureAction::Slice(1)),
                         ViewerKey::ZoomIn => Some(GestureAction::Zoom(1)),
                         ViewerKey::ZoomOut => Some(GestureAction::Zoom(-1)),
-                        ViewerKey::H | ViewerKey::L | ViewerKey::Z | ViewerKey::A => None,
+                        ViewerKey::H
+                        | ViewerKey::L
+                        | ViewerKey::R
+                        | ViewerKey::Z
+                        | ViewerKey::A => None,
                     }
                 };
                 let action = action?;
@@ -323,13 +386,22 @@ impl GestureController {
                         self.z_held = false;
                         self.machine.clear_gesture();
                     }
+                } else if key == ViewerKey::R {
+                    if self.r_held {
+                        self.r_held = false;
+                        self.machine.clear_gesture();
+                    }
                 } else {
                     self.machine.release(key, now);
                 }
                 None
             }
-            GestureInput::Modifiers { ctrl, blocked, .. } => {
-                self.sync_modifiers(ctrl, blocked, now);
+            GestureInput::Modifiers {
+                shift,
+                ctrl,
+                blocked,
+            } => {
+                self.sync_modifiers(shift, ctrl, blocked, now);
                 None
             }
             GestureInput::FocusLost | GestureInput::Reset => {
@@ -841,5 +913,128 @@ mod tests {
         // controller itself has no held keys left to resume.
         controller.handle(GestureInput::Release(ViewerKey::J), ms(4));
         assert!(!controller.is_active());
+    }
+
+    #[test]
+    fn mpr_r_rotates_with_hl_reverses_accelerates_and_releases_cleanly() {
+        let mut controller = GestureController::default();
+        controller.set_mpr_plane_mode(true);
+        assert_eq!(press(&mut controller, ViewerKey::R, ms(0)), None);
+        assert!(controller.r_held());
+        assert_eq!(
+            press(&mut controller, ViewerKey::H, ms(1)),
+            Some(GestureAction::Rotate(-1))
+        );
+        assert_eq!(
+            press(&mut controller, ViewerKey::L, ms(2)),
+            Some(GestureAction::Rotate(1))
+        );
+        assert_eq!(press(&mut controller, ViewerKey::L, ms(3)), None);
+        controller.handle(GestureInput::Release(ViewerKey::L), ms(4));
+        assert_eq!(controller.active_key(), Some(ViewerKey::H));
+        assert_eq!(controller.active_action(), Some(GestureAction::Rotate(-1)));
+        assert!(controller.poll(ms(18)).is_none());
+        assert_eq!(
+            controller.poll(ms(19)).map(|step| step.action),
+            Some(GestureAction::Rotate(-1))
+        );
+        // Releasing the R modifier ends the hold without an extra step;
+        // later releases of the direction key do nothing.
+        controller.handle(GestureInput::Release(ViewerKey::R), ms(20));
+        assert!(!controller.r_held());
+        assert!(!controller.is_active());
+        assert!(controller.poll(ms(100)).is_none());
+        controller.handle(GestureInput::Release(ViewerKey::H), ms(21));
+        assert!(!controller.is_active());
+
+        // A accelerates in either press order and rebases without a jump.
+        let mut accel = GestureController::default();
+        accel.set_mpr_plane_mode(true);
+        assert_eq!(press(&mut accel, ViewerKey::R, ms(0)), None);
+        assert_eq!(
+            press(&mut accel, ViewerKey::L, ms(1)),
+            Some(GestureAction::Rotate(1))
+        );
+        assert_eq!(press(&mut accel, ViewerKey::A, ms(2)), None);
+        assert!(accel.poll(ms(9)).is_none());
+        assert_eq!(
+            accel.poll(ms(10)).map(|step| step.action),
+            Some(GestureAction::Rotate(1))
+        );
+        // Release direction first, then R, then the old key: no stray step.
+        assert_eq!(
+            press(&mut accel, ViewerKey::H, ms(11)),
+            Some(GestureAction::Rotate(-1))
+        );
+        accel.handle(GestureInput::Release(ViewerKey::L), ms(12));
+        assert_eq!(accel.active_key(), Some(ViewerKey::H));
+        accel.handle(GestureInput::Release(ViewerKey::R), ms(13));
+        assert!(!accel.is_active());
+        accel.handle(GestureInput::Release(ViewerKey::H), ms(14));
+        assert!(accel.poll(ms(100)).is_none());
+
+        // Releasing Shift ends an MPR in-plane move without another step.
+        let mut mover = GestureController::default();
+        mover.set_mpr_plane_mode(true);
+        let step = mover.handle(
+            GestureInput::Press {
+                key: ViewerKey::H,
+                shift: true,
+                ctrl: false,
+                blocked: false,
+            },
+            ms(0),
+        );
+        assert_eq!(
+            step.map(|step| step.action),
+            Some(GestureAction::MovePoint(-1, 0))
+        );
+        mover.handle(
+            GestureInput::Modifiers {
+                shift: false,
+                ctrl: false,
+                blocked: false,
+            },
+            ms(1),
+        );
+        assert!(!mover.is_active());
+        assert!(mover.poll(ms(100)).is_none());
+        mover.handle(GestureInput::Release(ViewerKey::H), ms(2));
+        assert!(!mover.is_active());
+
+        // Measurement tool keeps H/L; Ctrl pan wins over R rotation.
+        let mut tool = GestureController::default();
+        tool.set_mpr_plane_mode(true);
+        tool.set_tool_mode(true);
+        assert_eq!(press(&mut tool, ViewerKey::R, ms(0)), None);
+        assert_eq!(
+            press(&mut tool, ViewerKey::L, ms(1)),
+            Some(GestureAction::Tool(ViewerKey::L, false))
+        );
+        let mut ctrl = GestureController::default();
+        ctrl.set_mpr_plane_mode(true);
+        assert_eq!(press(&mut ctrl, ViewerKey::R, ms(0)), None);
+        let step = ctrl.handle(
+            GestureInput::Press {
+                key: ViewerKey::L,
+                shift: false,
+                ctrl: true,
+                blocked: false,
+            },
+            ms(1),
+        );
+        assert_eq!(step.map(|step| step.action), Some(GestureAction::Pan(1, 0)));
+
+        // Focus loss clears the held R state and cannot resume rotation.
+        let mut lost = GestureController::default();
+        lost.set_mpr_plane_mode(true);
+        press(&mut lost, ViewerKey::R, ms(0));
+        press(&mut lost, ViewerKey::L, ms(1));
+        lost.handle(GestureInput::FocusLost, ms(2));
+        assert!(!lost.r_held());
+        assert!(!lost.is_active());
+        lost.handle(GestureInput::Release(ViewerKey::L), ms(3));
+        lost.handle(GestureInput::Release(ViewerKey::R), ms(4));
+        assert!(lost.poll(ms(100)).is_none());
     }
 }

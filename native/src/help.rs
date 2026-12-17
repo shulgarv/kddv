@@ -131,7 +131,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         section: SECTION_SERIES,
         action: "Выбрать соседнюю панель MPR (H — левее, L — правее)",
         keys: "H / L",
-        keywords: "mpr панели выбор соседняя панель h l фокус активная панель",
+        keywords: "mpr панели выбор соседняя панель h l фокус активная панель вне удержания r",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -144,6 +144,18 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         action: "MPR: сдвинуть общую точку в плоскости активной панели (Shift+H/J/K/L)",
         keys: "Shift+H / Shift+J / Shift+K / Shift+L",
         keywords: "mpr точка сдвиг воксель плоскость активная панель shift+h shift+j shift+k shift+l удержание a",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "MPR: повернуть плоскости вокруг нормали активной панели (H — против часовой, L — по часовой), шаг 1°; A ускоряет удержание",
+        keys: "R + H / R + L",
+        keywords: "mpr поворот вращение наклон косая плоскость r h l повернуть плоскости против по часовой стрелке a удержание",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "MPR: сбросить поворот к базису серии (однократно)",
+        keys: "Shift+R",
+        keywords: "mpr сброс поворота ориентация базис серии shift+r reset наклон",
     },
     // Масштаб и перемещение
     HelpEntry {
@@ -649,6 +661,29 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("сдвинуть общую точку")),
+                "{query:?}"
+            );
+        }
+        for query in [
+            "R + H",
+            "поворот MPR",
+            "вращение",
+            "наклон",
+            "косая плоскость",
+        ] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("повернуть плоскости")),
+                "{query:?}"
+            );
+        }
+        for query in ["Shift+R", "сброс поворота", "базис серии", "ориентация MPR"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("сбросить поворот")),
                 "{query:?}"
             );
         }

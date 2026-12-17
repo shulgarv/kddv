@@ -82,6 +82,10 @@ XDG_CONFIG_HOME="$profile" nix run .#kddv-native -- "$fixtures/inferior.zip"
   Пройдите `Tab` трижды → `M` → `H/L` → `C` → сдвиг точки → `M` → исходный
   срез и `Im` → `F5`. На `mpr-inferior` для срезов 1 и 64 ожидаются
   `Im 64` и `Im 1`. Проверьте отмену подготовки и смену серии.
+- Вращение MPR: в одной и трёх панелях удерживайте `R`+`H`/`L`, `A`,
+  реверс и отпускание в разном порядке; проверьте `Shift+R`, `C` при скрытых
+  линиях, `D`-шкалу, `Tab`/`M` без сброса угла, двойной наклон из двух
+  панелей, подписи угла, `Исх. срез`/`Im` и скрытие измерений на косом срезе.
 - Бюджет MPR: при отказе проверьте стадию и сообщение «нужно не менее … МиБ,
   бюджет … МиБ»; остаётся 2D. Повторите после `F5` и в другой серии, затем
   верните первую — при том же доступном бюджете результат и `Im` должны
@@ -111,7 +115,13 @@ nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
   n11a_large_synthetic_batch_builds_and_timing -- --ignored --nocapture
 nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
   n11b_large_plane_sampling_timing -- --ignored --nocapture
+nix develop -c cargo test --release --locked --manifest-path native/Cargo.toml \
+  n11k_large_rotation_hold_timing -- --ignored --nocapture
 ```
+
+Последняя проба измеряет несколько кадров удержания `R`+`L` в release и
+печатает медиану и p95 времени обновления вместе со сборками панелей; она не
+подменяет интерактивный замер временем одной выборки.
 
 Приводите фактические результаты по каждому пути отдельно. Если прогон
 невозможен, укажите причину и воспроизводимый сценарий, а не ожидаемые числа.

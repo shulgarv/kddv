@@ -328,6 +328,56 @@ fn rapid_sequence_is_kept_in_event_order() {
 }
 
 #[test]
+fn mpr_rotation_keys_physical_r_and_shift_r_reset_parse_once() {
+    assert_eq!(
+        parsed_viewer_events(&[press(egui::Key::L, Some(egui::Key::R))]),
+        vec![ViewerEvent::Press {
+            key: ViewerKey::R,
+            shift: false,
+            ctrl: false,
+            blocked: false,
+        }]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[release_key(egui::Key::R)]),
+        vec![ViewerEvent::Release(ViewerKey::R)]
+    );
+    assert_eq!(
+        parsed_viewer_events(&[key_event(
+            egui::Key::R,
+            Some(egui::Key::R),
+            true,
+            egui::Modifiers::SHIFT,
+        )]),
+        vec![ViewerEvent::ResetMprOrientation]
+    );
+    // A system repeat of Shift+R is ignored and does not reset twice.
+    let repeat = [egui::Event::Key {
+        key: egui::Key::R,
+        physical_key: Some(egui::Key::R),
+        pressed: true,
+        repeat: true,
+        modifiers: egui::Modifiers::SHIFT,
+    }];
+    assert!(parsed_viewer_events(&repeat).is_empty());
+    // Ctrl+Shift+R is not the reset command and never stays free.
+    assert_eq!(
+        parsed_viewer_events(&[key_event(
+            egui::Key::R,
+            Some(egui::Key::R),
+            true,
+            egui::Modifiers::SHIFT | egui::Modifiers::CTRL,
+        )]),
+        vec![ViewerEvent::Press {
+            key: ViewerKey::R,
+            shift: true,
+            ctrl: true,
+            blocked: false,
+        }]
+    );
+}
+
+#[test]
 fn picker_keys_map_to_navigation_and_actions() {
     let events = [
         press(egui::Key::J, Some(egui::Key::J)),

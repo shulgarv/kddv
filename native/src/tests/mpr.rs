@@ -3405,3 +3405,753 @@ fn n11i_ui_sampled_shifted_variable_series_tab_m_mask_im_and_restore() {
         }
     }
 }
+
+fn n11k_info_source(info: &str) -> String {
+    let position = info
+        .find("Исх. срез")
+        .unwrap_or_else(|| panic!("info has no source label: {info}"));
+    info[position..].to_string()
+}
+
+fn n11k_assert_image_bits_equal(actual: &frame::Image, expected: &frame::Image) {
+    assert_eq!(actual.columns(), expected.columns());
+    assert_eq!(actual.rows(), expected.rows());
+    assert_eq!(actual.pixel_spacing(), expected.pixel_spacing());
+    assert_eq!(actual.hu().len(), expected.hu().len());
+    for (a, b) in actual.hu().iter().zip(expected.hu().iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+}
+
+fn n11k_tilt_deg(app: &KddvApp, projection: MprProjection) -> f64 {
+    app.mpr
+        .as_ref()
+        .expect("mpr")
+        .view
+        .oblique_plane(projection)
+        .expect("plane")
+        .tilt_from_base_deg
+}
+
+#[test]
+fn n11k_rotation_keys_repeat_reverse_accel_modal_focus_and_reset() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([8, 6, 6], [0.6, 0.8, 1.25]);
+    let mut app = n11a_app(&ctx, "kddv-test-n11k-keys", &synthetic, 2, true);
+    let active = app.mpr.as_ref().unwrap().view.active_projection();
+    assert_eq!(active, MprProjection::Sagittal);
+    let point = app.mpr.as_ref().unwrap().view.point_patient();
+    let active_key = app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .oblique_plane(active)
+        .unwrap()
+        .identity();
+    let ids = mpr_texture_ids(&app);
+    let cameras = app.mpr.as_ref().unwrap().cameras;
+    let active_camera = app.camera;
+    let info_before = app.current_info_prefix().unwrap();
+    let source_before = n11k_info_source(&info_before);
+
+    n11a_reset_counts(&mut app);
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(0),
+        &ctx,
+    );
+    assert!(app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_eq!(app.mpr.as_ref().unwrap().view.active_projection(), active);
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(
+        app.mpr
+            .as_ref()
+            .unwrap()
+            .view
+            .oblique_plane(active)
+            .unwrap()
+            .identity(),
+        active_key
+    );
+    assert_eq!(app.mpr.as_ref().unwrap().cameras, cameras);
+    assert_eq!(app.camera, active_camera);
+    assert_eq!(app.mpr.as_ref().unwrap().plane_builds, [1, 0, 1]);
+    app.ensure_mpr_textures(&ctx);
+    assert_eq!(mpr_texture_ids(&app)[active.index()], ids[active.index()]);
+    assert_eq!(app.mpr.as_ref().unwrap().texture_loads[active.index()], 0);
+    assert!(n11k_info_source(&app.current_info_prefix().unwrap()) == source_before);
+    let label_axial = app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .projection_label(MprProjection::Axial);
+    assert!(label_axial.contains("косая 1.0°"), "{label_axial}");
+    assert!(label_axial.contains("интерп."), "{label_axial}");
+    assert!(!app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .projection_label(active)
+        .contains("косая"));
+
+    // Pressing H while R and L are held reverses immediately and returns to
+    // the base basis; plain H must not switch the active MPR panel.
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
+    assert_eq!(app.mpr.as_ref().unwrap().view.active_projection(), active);
+    assert!(!app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_eq!(app.gestures.active_key(), Some(ViewerKey::H));
+    app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+    assert_eq!(app.gestures.active_key(), Some(ViewerKey::L));
+    app.process_early_input(&[release_key(egui::Key::L)], ms(3), &ctx);
+    assert!(!app.gestures.is_active());
+    app.process_early_input(&[release_key(egui::Key::R)], ms(4), &ctx);
+    assert!(!app.gestures.r_held());
+    assert!(app.auto_scroll_step(ms(100)).is_none());
+
+    // Hold repeats, A acceleration in-place and releasing A rebase cleanly.
+    n11a_reset_counts(&mut app);
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(10),
+        &ctx,
+    );
+    assert!((n11k_tilt_deg(&app, MprProjection::Axial) - 1.0).abs() < 1e-6);
+    assert_eq!(app.auto_scroll_step(ms(24)), Some(ms(1)));
+    assert_eq!(app.auto_scroll_step(ms(25)), Some(ms(15)));
+    assert!((n11k_tilt_deg(&app, MprProjection::Axial) - 2.0).abs() < 1e-6);
+    app.process_early_input(&[press(egui::Key::A, Some(egui::Key::A))], ms(26), &ctx);
+    assert!(app.gestures.accelerated());
+    assert_eq!(app.auto_scroll_step(ms(33)), Some(ms(1)));
+    assert_eq!(app.auto_scroll_step(ms(34)), Some(ms(8)));
+    assert!((n11k_tilt_deg(&app, MprProjection::Axial) - 3.0).abs() < 1e-6);
+    app.process_early_input(&[release_key(egui::Key::A)], ms(35), &ctx);
+    assert!(!app.gestures.accelerated());
+    assert_eq!(app.auto_scroll_step(ms(49)), Some(ms(1)));
+    assert_eq!(app.auto_scroll_step(ms(50)), Some(ms(15)));
+    assert!((n11k_tilt_deg(&app, MprProjection::Axial) - 4.0).abs() < 1e-6);
+
+    // Focus loss ends the gesture; late releases cannot add another step.
+    app.process_early_input(&[egui::Event::WindowFocused(false)], ms(51), &ctx);
+    assert!(!app.gestures.is_active());
+    assert!(!app.gestures.r_held());
+    assert!(app.auto_scroll_step(ms(200)).is_none());
+    let tilt_after_focus = n11k_tilt_deg(&app, MprProjection::Axial);
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::R)],
+        ms(52),
+        &ctx,
+    );
+    assert!((n11k_tilt_deg(&app, MprProjection::Axial) - tilt_after_focus).abs() < 1e-9);
+
+    // Modals swallow R/H/L; closing and releasing them does not rotate.
+    app.process_early_input(&[press(egui::Key::F12, Some(egui::Key::F12))], ms(60), &ctx);
+    assert!(app.settings_modal.is_some());
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(61),
+        &ctx,
+    );
+    assert!(!app.gestures.r_held());
+    assert!((n11k_tilt_deg(&app, MprProjection::Axial) - tilt_after_focus).abs() < 1e-9);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(62),
+        &ctx,
+    );
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::R)],
+        ms(63),
+        &ctx,
+    );
+    assert!((n11k_tilt_deg(&app, MprProjection::Axial) - tilt_after_focus).abs() < 1e-9);
+
+    // Shift+R resets the orientation once and does not leave a hold behind.
+    app.process_early_input(
+        &[key_event(
+            egui::Key::R,
+            Some(egui::Key::R),
+            true,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(70),
+        &ctx,
+    );
+    assert!(!app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(app.mpr.as_ref().unwrap().view.active_projection(), active);
+    assert!(n11k_tilt_deg(&app, MprProjection::Axial).abs() < 1e-9);
+    assert!(!app.gestures.r_held());
+    app.process_early_input(&[release_key(egui::Key::R)], ms(71), &ctx);
+    assert!(app.auto_scroll_step(ms(300)).is_none());
+    assert!(n11k_info_source(&app.current_info_prefix().unwrap()) == source_before);
+}
+
+#[test]
+fn n11k_triptych_and_single_share_rotated_hu_lines_labels_and_local_moves() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([8, 6, 6], [0.6, 0.8, 1.25]);
+    let mut trip = n11a_app(&ctx, "kddv-test-n11k-trip", &synthetic, 2, true);
+    let mut single = n11a_app(&ctx, "kddv-test-n11k-single", &synthetic, 2, false);
+    let active = MprProjection::Sagittal;
+    assert_eq!(trip.mpr.as_ref().unwrap().view.active_projection(), active);
+    assert_eq!(
+        single.mpr.as_ref().unwrap().view.active_projection(),
+        active
+    );
+    let point = trip.mpr.as_ref().unwrap().view.point_patient();
+    assert_eq!(single.mpr.as_ref().unwrap().view.point_patient(), point);
+    let source_before = n11k_info_source(&trip.current_info_prefix().unwrap());
+    let active_key = trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .oblique_plane(active)
+        .unwrap()
+        .identity();
+    let cameras_before = trip.mpr.as_ref().unwrap().cameras;
+    let single_camera_before = single.camera;
+
+    n11a_reset_counts(&mut trip);
+    n11a_reset_counts(&mut single);
+    assert!(trip.mpr_rotate(1, 10));
+    assert!(single.mpr_rotate(1, 10));
+    trip.flush_mpr_target();
+    single.flush_mpr_target();
+    trip.ensure_mpr_textures(&ctx);
+    assert_eq!(trip.mpr.as_ref().unwrap().plane_builds, [1, 0, 1]);
+    assert_eq!(single.mpr.as_ref().unwrap().plane_builds, [0, 0, 0]);
+    assert_eq!(trip.mpr.as_ref().unwrap().cameras, cameras_before);
+    assert_eq!(single.camera, single_camera_before);
+    assert_eq!(trip.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(single.mpr.as_ref().unwrap().view.point_patient(), point);
+    assert_eq!(
+        trip.mpr
+            .as_ref()
+            .unwrap()
+            .view
+            .oblique_plane(active)
+            .unwrap()
+            .identity(),
+        active_key
+    );
+    assert!(n11k_info_source(&trip.current_info_prefix().unwrap()).contains(&source_before));
+
+    let label_axial = trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .projection_label(MprProjection::Axial);
+    assert!(label_axial.contains("косая 10.0°"), "{label_axial}");
+    assert!(label_axial.contains("интерп."), "{label_axial}");
+    let label_active = trip.mpr.as_ref().unwrap().view.projection_label(active);
+    assert!(!label_active.contains("косая"), "{label_active}");
+
+    let trip_active_image = trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .active_pane()
+        .unwrap()
+        .frame
+        .image()
+        .clone();
+    let single_active_image = single
+        .mpr
+        .as_ref()
+        .unwrap()
+        .active_pane()
+        .unwrap()
+        .frame
+        .image()
+        .clone();
+    n11k_assert_image_bits_equal(&trip_active_image, &single_active_image);
+    for projection in MprProjection::ALL {
+        assert_eq!(
+            trip.mpr
+                .as_ref()
+                .unwrap()
+                .view
+                .intersection_pixel_lines(projection),
+            single
+                .mpr
+                .as_ref()
+                .unwrap()
+                .view
+                .intersection_pixel_lines(projection),
+            "{projection:?}"
+        );
+        if projection != active {
+            let expected = trip
+                .mpr
+                .as_ref()
+                .unwrap()
+                .view
+                .oblique_plane_image(projection, &CancelFlag::new())
+                .unwrap();
+            let pane = trip.mpr.as_ref().unwrap().pane_for(projection).unwrap();
+            n11k_assert_image_bits_equal(pane.frame.image(), &expected);
+        }
+    }
+
+    // Tab and M change the view without resetting the orientation.
+    let keys_before = MprProjection::ALL.map(|projection| {
+        trip.mpr
+            .as_ref()
+            .unwrap()
+            .view
+            .oblique_plane(projection)
+            .unwrap()
+            .identity()
+    });
+    press_tab(&mut trip, &ctx, 10);
+    assert_eq!(
+        trip.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Coronal
+    );
+    assert_eq!(
+        MprProjection::ALL.map(|projection| {
+            trip.mpr
+                .as_ref()
+                .unwrap()
+                .view
+                .oblique_plane(projection)
+                .unwrap()
+                .identity()
+        }),
+        keys_before
+    );
+    trip.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(11), &ctx);
+    assert!(!trip.mpr.as_ref().unwrap().layout.is_triptych());
+    trip.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(12), &ctx);
+    assert!(trip.mpr.as_ref().unwrap().layout.is_triptych());
+
+    // Sequential rotation from a second panel makes a double oblique and
+    // only rebuilds the two planes that actually changed.
+    trip.mpr_activate_panel(MprProjection::Axial);
+    assert_eq!(
+        trip.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    let axial_key_before = trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .oblique_plane(MprProjection::Axial)
+        .unwrap()
+        .identity();
+    let sagittal_key_before = trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .oblique_plane(MprProjection::Sagittal)
+        .unwrap()
+        .identity();
+    let cameras_before_second = trip.mpr.as_ref().unwrap().cameras;
+    n11a_reset_counts(&mut trip);
+    assert!(trip.mpr_rotate(1, 20));
+    trip.flush_mpr_target();
+    trip.ensure_mpr_textures(&ctx);
+    assert_eq!(trip.mpr.as_ref().unwrap().plane_builds, [0, 1, 1]);
+    assert_eq!(trip.mpr.as_ref().unwrap().cameras, cameras_before_second);
+    assert_eq!(
+        trip.mpr
+            .as_ref()
+            .unwrap()
+            .view
+            .oblique_plane(MprProjection::Axial)
+            .unwrap()
+            .identity(),
+        axial_key_before
+    );
+    assert_ne!(
+        trip.mpr
+            .as_ref()
+            .unwrap()
+            .view
+            .oblique_plane(MprProjection::Sagittal)
+            .unwrap()
+            .identity(),
+        sagittal_key_before
+    );
+    assert!(trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .projection_label(MprProjection::Axial)
+        .contains("косая"));
+    assert!(trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .projection_label(MprProjection::Sagittal)
+        .contains("косая"));
+    assert_eq!(
+        n11k_info_source(&trip.current_info_prefix().unwrap()),
+        source_before
+    );
+
+    // Zoom, Space, J/K, wheel and LMB drag all work in the panel's local
+    // physical basis without changing the orientation.
+    let (_, active_geometry, _) = render_triptych(&ctx, &mut trip, egui::vec2(900.0, 720.0));
+    trip.view_geometry = Some(active_geometry.expect("active panel geometry"));
+    let orientation_before_ops = trip.mpr.as_ref().unwrap().view.orientation().cloned();
+    assert!(trip.zoom_camera(1, 2));
+    let fit = Camera::fit(
+        trip.mpr
+            .as_ref()
+            .unwrap()
+            .active_pane()
+            .unwrap()
+            .frame
+            .image()
+            .display_width(),
+        trip.mpr
+            .as_ref()
+            .unwrap()
+            .active_pane()
+            .unwrap()
+            .frame
+            .image()
+            .display_height(),
+    );
+    trip.process_early_input(
+        &[press(egui::Key::Space, Some(egui::Key::Space))],
+        ms(40),
+        &ctx,
+    );
+    assert_eq!(trip.camera, fit);
+    let local = trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .oblique_plane(MprProjection::Axial)
+        .unwrap();
+    let point_before_wheel = trip.mpr.as_ref().unwrap().view.point_patient();
+    trip.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(41), &ctx);
+    let point_after_wheel = trip.mpr.as_ref().unwrap().view.point_patient();
+    let delta_wheel = [
+        point_after_wheel[0] - point_before_wheel[0],
+        point_after_wheel[1] - point_before_wheel[1],
+        point_after_wheel[2] - point_before_wheel[2],
+    ];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    assert!(dot(delta_wheel, local.normal) > 1e-9);
+    assert!(dot(delta_wheel, local.column_dir).abs() < 1e-9);
+    assert!(dot(delta_wheel, local.row_dir).abs() < 1e-9);
+    // J returns along the same local normal.
+    trip.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(42), &ctx);
+    trip.process_early_input(&[release_key(egui::Key::J)], ms(43), &ctx);
+    let point_after_j = trip.mpr.as_ref().unwrap().view.point_patient();
+    let delta_j = [
+        point_after_j[0] - point_after_wheel[0],
+        point_after_j[1] - point_after_wheel[1],
+        point_after_j[2] - point_after_wheel[2],
+    ];
+    assert!(dot(delta_j, local.normal) < -1e-9);
+    assert!(dot(delta_j, local.column_dir).abs() < 1e-9);
+    assert!(dot(delta_j, local.row_dir).abs() < 1e-9);
+
+    let geometry = trip.view_geometry.expect("geometry");
+    let start = geometry.area.center();
+    let slice_count = trip
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .plane_dimension(MprProjection::Axial);
+    let threshold = slice_drag_threshold(f64::from(geometry.area.height()), slice_count) as f32;
+    let end = start + egui::vec2(0.0, threshold + 2.0);
+    let point_before_drag = trip.mpr.as_ref().unwrap().view.point_patient();
+    trip.process_pointer_events(
+        &[
+            pointer_moved(start),
+            pointer_button(start, egui::PointerButton::Primary, true),
+            pointer_moved(end),
+            pointer_button(end, egui::PointerButton::Primary, false),
+        ],
+        ms(44),
+    );
+    trip.flush_mpr_target();
+    let point_after_drag = trip.mpr.as_ref().unwrap().view.point_patient();
+    let delta_drag = [
+        point_after_drag[0] - point_before_drag[0],
+        point_after_drag[1] - point_before_drag[1],
+        point_after_drag[2] - point_before_drag[2],
+    ];
+    assert!(dot(delta_drag, local.normal) > 1e-9);
+    assert!(dot(delta_drag, local.column_dir).abs() < 1e-9);
+    assert!(dot(delta_drag, local.row_dir).abs() < 1e-9);
+    assert_eq!(
+        trip.mpr.as_ref().unwrap().view.orientation().cloned(),
+        orientation_before_ops
+    );
+}
+
+#[test]
+fn n11k_measurements_are_hidden_on_oblique_and_d_tool_keeps_priority() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([8, 6, 6], [0.6, 0.8, 1.25]);
+    let mut app = n11a_app(&ctx, "kddv-test-n11k-measure", &synthetic, 2, false);
+    let active = app.mpr.as_ref().unwrap().view.active_projection();
+    let before_image = app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .active_pane()
+        .unwrap()
+        .frame
+        .image()
+        .clone();
+    let before_source = n11k_info_source(&app.current_info_prefix().unwrap());
+    let lines_before = app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .intersection_pixel_lines(active)
+        .expect("base lines");
+    let shift_d = key_event(
+        egui::Key::D,
+        Some(egui::Key::D),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_d], ms(0), &ctx);
+    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(3),
+        &ctx,
+    );
+    let key = app.current_frame_key().expect("mpr key");
+    assert_eq!(app.measurements.get(key).len(), 1);
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+
+    n11a_reset_counts(&mut app);
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(10),
+        &ctx,
+    );
+    assert!(app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_eq!(app.mpr.as_ref().unwrap().plane_builds, [0, 0, 0]);
+    assert_eq!(app.mpr.as_ref().unwrap().view.active_projection(), active);
+    let lines_after = app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .view
+        .intersection_pixel_lines(active)
+        .expect("rotated lines");
+    assert_ne!(lines_before, lines_after);
+    let rotated_image = app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .active_pane()
+        .unwrap()
+        .frame
+        .image()
+        .clone();
+    n11k_assert_image_bits_equal(&rotated_image, &before_image);
+    assert_eq!(
+        n11k_info_source(&app.current_info_prefix().unwrap()),
+        before_source
+    );
+    // Incompatible annotations are hidden, a new tool cannot start, and
+    // Delete cannot remove the stored measurement while oblique.
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+    app.process_early_input(
+        &[key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(11),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    app.process_early_input(
+        &[press(egui::Key::Delete, Some(egui::Key::Delete))],
+        ms(12),
+        &ctx,
+    );
+    assert_eq!(app.measurements.get(key).len(), 1);
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::R)],
+        ms(13),
+        &ctx,
+    );
+
+    // Reset restores the exact base plane and shows the fixed measurement.
+    app.process_early_input(
+        &[key_event(
+            egui::Key::R,
+            Some(egui::Key::R),
+            true,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(14),
+        &ctx,
+    );
+    assert!(!app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_eq!(app.measurements.get(key).len(), 1);
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    let restored_image = app
+        .mpr
+        .as_ref()
+        .unwrap()
+        .active_pane()
+        .unwrap()
+        .frame
+        .image()
+        .clone();
+    n11k_assert_image_bits_equal(&restored_image, &before_image);
+    assert_eq!(
+        n11k_info_source(&app.current_info_prefix().unwrap()),
+        before_source
+    );
+
+    // The D cross ruler keeps H/L and Shift+H/L even while R is held; the
+    // rotated MPR orientation never changes from D's scale rotation.
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(20), &ctx);
+    let cross_before = active_cross(&app);
+    let point_before = app.mpr.as_ref().unwrap().view.point_patient();
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            key_event(
+                egui::Key::H,
+                Some(egui::Key::H),
+                true,
+                egui::Modifiers::SHIFT,
+            ),
+        ],
+        ms(21),
+        &ctx,
+    );
+    assert!(!app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point_before);
+    assert!(active_cross(&app).angle_deg != cross_before.angle_deg);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(22), &ctx);
+    app.process_early_input(&[release_key(egui::Key::R)], ms(23), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(24),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    assert_eq!(app.measurements.get(key).len(), 1);
+}
+
+#[test]
+#[ignore]
+fn n11k_large_rotation_hold_timing() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([512, 512, 341], [0.6, 0.8, 1.25]);
+    let mut app = n11a_app(&ctx, "kddv-test-n11k-large-hold", &synthetic, 170, true);
+    let active = app.mpr.as_ref().unwrap().view.active_projection();
+    let active_texture = mpr_texture_ids(&app)[active.index()];
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(0),
+        &ctx,
+    );
+    app.flush_mpr_target();
+    app.ensure_mpr_textures(&ctx);
+    let mut samples = Vec::new();
+    for sample in 1..=16u64 {
+        n11a_reset_counts(&mut app);
+        let now = ms(15 * sample);
+        let started = std::time::Instant::now();
+        let due = app.auto_scroll_step(now);
+        assert!(due.is_some(), "rotation hold stopped at sample {sample}");
+        app.flush_mpr_target();
+        app.ensure_mpr_textures(&ctx);
+        samples.push(started.elapsed().as_micros());
+        let mpr = app.mpr.as_ref().unwrap();
+        assert_eq!(
+            mpr.plane_builds[active.index()],
+            0,
+            "active pane must stay cached at sample {sample}"
+        );
+        assert!(MprProjection::ALL
+            .iter()
+            .any(|projection| *projection != active && mpr.plane_builds[projection.index()] > 0));
+        assert_eq!(mpr_texture_ids(&app)[active.index()], active_texture);
+    }
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::R)],
+        ms(400),
+        &ctx,
+    );
+    let mut sorted = samples.clone();
+    sorted.sort_unstable();
+    let median = sorted[sorted.len() / 2];
+    let p95 = sorted[(sorted.len() - 1) * 95 / 100];
+    println!(
+        "N11K_LARGE samples_us={samples:?} sorted_us={sorted:?} median_us={median} p95_us={p95} active={active:?}"
+    );
+}
+
+#[test]
+fn n11k_crosshair_line_segments_keep_rotated_direction_clip_and_gap() {
+    let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 80.0));
+    let center = egui::pos2(50.0, 40.0);
+    let segments = crosshair_line_segments(clip, center, egui::vec2(1.0, 1.0), 6.0)
+        .expect("diagonal segments");
+    assert_eq!(segments.len(), 2);
+    for [a, b] in &segments {
+        assert!(clip.contains(*a) && clip.contains(*b));
+        let delta = *b - *a;
+        assert!(delta.x.abs() > 1.0 && delta.y.abs() > 1.0);
+        assert!((delta.x.abs() - delta.y.abs()).abs() < 1e-3);
+        // Gap around the center keeps both segments away from it.
+        assert!(a.distance(center) >= 5.99 || b.distance(center) >= 5.99);
+    }
+    assert!(!segments
+        .iter()
+        .any(|[a, b]| a.x.floor() == 50.0 && b.x.floor() == 50.0));
+    // An axis-aligned direction clips to the left/right arms.
+    let horizontal =
+        crosshair_line_segments(clip, center, egui::vec2(1.0, 0.0), 6.0).expect("horizontal");
+    assert_eq!(horizontal.len(), 2);
+    assert!(horizontal.iter().any(|[a, b]| {
+        (a.x - 0.0).abs() < 1e-3 && (b.x - 44.0).abs() < 1e-3 && (a.y - 40.0).abs() < 1e-3
+    }));
+    assert!(horizontal.iter().any(|[a, b]| {
+        (a.x - 56.0).abs() < 1e-3 && (b.x - 100.0).abs() < 1e-3 && (b.y - 40.0).abs() < 1e-3
+    }));
+    assert!(
+        crosshair_line_segments(clip, egui::pos2(-5.0, 40.0), egui::vec2(1.0, 0.0), 6.0).is_none()
+    );
+    assert!(crosshair_line_segments(clip, center, egui::vec2(0.0, 0.0), 6.0).is_none());
+    assert!(crosshair_line_segments(clip, center, egui::vec2(f32::NAN, 1.0), 6.0).is_none());
+}

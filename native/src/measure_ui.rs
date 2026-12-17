@@ -624,6 +624,12 @@ impl KddvApp {
     /// by frame and exact geometry, so a repaint or W/C change with unchanged
     /// geometry never walks pixel centers again.
     pub(super) fn prepare_tool_overlay(&mut self) -> ToolOverlay {
+        if self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique()) {
+            // Until N11l annotations are bound to real plane geometry; while
+            // tilted, hide them safely without deleting fixed measurements.
+            self.ellipse_cache.clear();
+            return ToolOverlay::default();
+        }
         let Some(frame_key) = self.current_frame_key() else {
             self.ellipse_cache.clear();
             return ToolOverlay::default();
@@ -700,6 +706,9 @@ impl KddvApp {
     }
 
     pub(super) fn start_tool(&mut self, kind: ToolKind, now: Duration) -> bool {
+        if self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique()) {
+            return false;
+        }
         let Some((key, spacing, columns, rows)) = self.current_image_meta() else {
             return false;
         };
@@ -817,7 +826,8 @@ impl KddvApp {
     }
 
     pub(super) fn delete_last_measurement(&mut self) -> bool {
-        if self.active_tool.is_some() {
+        if self.active_tool.is_some() || self.mpr.as_ref().is_some_and(|mpr| mpr.view.is_oblique())
+        {
             return false;
         }
         let Some(key) = self.current_frame_key() else {
@@ -972,7 +982,11 @@ impl KddvApp {
                     self.zoom_camera(direction, steps)
                 }
             }
-            ViewerKey::Z | ViewerKey::A | ViewerKey::ArrowUp | ViewerKey::ArrowDown => false,
+            ViewerKey::R
+            | ViewerKey::Z
+            | ViewerKey::A
+            | ViewerKey::ArrowUp
+            | ViewerKey::ArrowDown => false,
         }
     }
 

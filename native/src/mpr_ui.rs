@@ -4,6 +4,7 @@
 
 use super::*;
 use kddv_native::mpr::PlaneKind;
+use kddv_native::mpr_orientation::{ObliquePlane, PlaneGeometryKey};
 use kddv_native::mpr_view::{adjacent_projection, MprLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,19 +20,34 @@ pub(super) struct MprPane {
     pub(super) index: usize,
     #[allow(dead_code)]
     pub(super) geometry: kddv_native::mpr::PlaneGeometry,
+    /// Physical oblique/direct plane actually sampled for this pane. Legacy
+    /// direct construction in tests may leave it empty.
+    pub(super) plane: Option<ObliquePlane>,
+    /// Quantized real geometry identity used instead of a bare plane index.
+    pub(super) geometry_key: Option<PlaneGeometryKey>,
     pub(super) frame: FrameState,
     pub(super) texture: Option<egui::TextureHandle>,
     pub(super) texture_dirty: bool,
 }
 
+pub(super) struct MprSyncFailure {
+    pub(super) message: String,
+    pub(super) preserved: bool,
+}
+
 pub(super) struct MprUi {
     pub(super) view: MprView,
     pub(super) panes: [Option<MprPane>; 3],
+    pub(super) plane_keys: [Option<PlaneGeometryKey>; 3],
     pub(super) cameras: [Camera; 3],
     pub(super) layout: MprLayout,
     pub(super) panel_geometries: [Option<ViewGeometry>; 3],
     pub(super) pointer_panel: Option<MprProjection>,
     pub(super) crosshair_visible: bool,
+    /// Last fully prepared view: on a failed oblique resample the view rolls
+    /// back to this state and the old panes stay visible.
+    last_valid_view: MprView,
+    valid_state: bool,
     #[cfg(test)]
     pub(super) plane_builds: [u64; 3],
     #[cfg(test)]
@@ -63,6 +79,32 @@ impl MprPane {
             projection,
             index,
             geometry,
+            plane: None,
+            geometry_key: None,
+            frame: FrameState::from_image_with_window(image, slot, values),
+            texture: previous_texture,
+            texture_dirty: true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_plane(
+        projection: MprProjection,
+        index: usize,
+        geometry: kddv_native::mpr::PlaneGeometry,
+        plane: ObliquePlane,
+        image: frame::Image,
+        slot: WindowSlot,
+        values: WindowValues,
+        previous_texture: Option<egui::TextureHandle>,
+    ) -> Self {
+        let geometry_key = Some(plane.identity());
+        Self {
+            projection,
+            index,
+            geometry,
+            plane: Some(plane),
+            geometry_key,
             frame: FrameState::from_image_with_window(image, slot, values),
             texture: previous_texture,
             texture_dirty: true,
@@ -88,14 +130,18 @@ impl MprUi {
                 cameras[projection.index()] = Camera::fit(width, height);
             }
         }
+        let last_valid_view = view.clone();
         Self {
             view,
             panes: [None, None, None],
+            plane_keys: [None; 3],
             cameras,
             layout: initial_layout,
             panel_geometries: [None, None, None],
             pointer_panel: None,
             crosshair_visible: false,
+            last_valid_view,
+            valid_state: false,
             #[cfg(test)]
             plane_builds: [0; 3],
             #[cfg(test)]
@@ -110,10 +156,19 @@ impl MprUi {
         }
     }
 
+    fn pane_matches(&self, projection: MprProjection, pane: &MprPane) -> bool {
+        if pane.projection != projection {
+            return false;
+        }
+        match pane.geometry_key {
+            Some(key) => self.plane_keys[projection.index()] == Some(key),
+            None => pane.index == self.view.plane_index(projection),
+        }
+    }
+
     pub(super) fn pane_for(&self, projection: MprProjection) -> Option<&MprPane> {
         let pane = self.panes[projection.index()].as_ref()?;
-        (pane.projection == projection && pane.index == self.view.plane_index(projection))
-            .then_some(pane)
+        self.pane_matches(projection, pane).then_some(pane)
     }
 
     pub(super) fn active_projection(&self) -> MprProjection {
@@ -124,56 +179,84 @@ impl MprUi {
         self.pane_for(self.active_projection())
     }
 
+    fn sync_failure(&mut self, message: String) -> MprSyncFailure {
+        let preserved = self.valid_state;
+        if preserved {
+            self.view = self.last_valid_view.clone();
+        }
+        MprSyncFailure { message, preserved }
+    }
+
+    /// Bring visible panes to the last requested MPR state. The update is
+    /// transactional: if any plane cannot be built, no pane changes and a
+    /// previously valid view is rolled back to its last consistent geometry.
     pub(super) fn sync_frames(
         &mut self,
         slot: WindowSlot,
         values: WindowValues,
-    ) -> Result<(), String> {
+    ) -> Result<(), MprSyncFailure> {
+        let mut updated_keys = self.plane_keys;
+        let mut updates: Vec<(usize, MprPane)> = Vec::new();
         for projection in self.visible_projections() {
-            let index = self.view.plane_index(projection);
-            let needs = match &self.panes[projection.index()] {
-                Some(pane) => pane.projection != projection || pane.index != index,
+            let slot_index = projection.index();
+            let plane = match self.view.oblique_plane(projection) {
+                Ok(plane) => plane,
+                Err(error) => {
+                    return Err(self.sync_failure(format!("Плоскость MPR: {}", error.message())))
+                }
+            };
+            let key = plane.identity();
+            updated_keys[slot_index] = Some(key);
+            let needs = match &self.panes[slot_index] {
+                Some(pane) => pane.projection != projection || pane.geometry_key != Some(key),
                 None => true,
             };
             if !needs {
                 continue;
             }
-            let geometry = self
-                .view
-                .plane_geometry(projection)
-                .ok_or_else(|| "Плоскость MPR вне объёма".to_string())?;
+            let index = self.view.plane_index(projection);
+            let Some(geometry) = self.view.plane_geometry(projection) else {
+                return Err(self.sync_failure("Плоскость MPR вне объёма".to_string()));
+            };
             let cancel = kddv_native::cancel::CancelFlag::new();
-            let image = self
-                .view
-                .volume
-                .plane_image(projection.kind(), index, &cancel)
-                .map_err(|error| format!("Плоскость MPR: {}", error.message()))?
-                .ok_or_else(|| "Не удалось получить плоскость MPR".to_string())?;
-            let previous_texture = self.panes[projection.index()].as_ref().and_then(|old| {
+            let image = match self.view.sample_oblique_plane(&plane, &cancel) {
+                Ok(image) => image,
+                Err(error) => {
+                    return Err(self.sync_failure(format!("Плоскость MPR: {}", error.message())))
+                }
+            };
+            let previous_texture = self.panes[slot_index].as_ref().and_then(|old| {
                 if old.projection == projection
-                    && old.frame.image().columns() == geometry.columns
-                    && old.frame.image().rows() == geometry.rows
+                    && old.frame.image().columns() == image.columns()
+                    && old.frame.image().rows() == image.rows()
                 {
                     old.texture.clone()
                 } else {
                     None
                 }
             });
-            let frame = MprPane::from_image(
+            let frame = MprPane::from_plane(
                 projection,
                 index,
                 geometry,
+                plane,
                 image,
                 slot,
                 values,
                 previous_texture,
             );
+            updates.push((slot_index, frame));
+        }
+        for (slot_index, frame) in updates {
             #[cfg(test)]
             {
-                self.plane_builds[projection.index()] += 1;
+                self.plane_builds[slot_index] += 1;
             }
-            self.panes[projection.index()] = Some(frame);
+            self.panes[slot_index] = Some(frame);
         }
+        self.plane_keys = updated_keys;
+        self.last_valid_view = self.view.clone();
+        self.valid_state = true;
         Ok(())
     }
 
@@ -183,13 +266,20 @@ impl MprUi {
         max_texture_side: usize,
     ) -> Result<(), &'static str> {
         for projection in self.visible_projections() {
+            let slot_index = projection.index();
             let index = self.view.plane_index(projection);
+            let expected_key = self.plane_keys[slot_index];
             let mut uploaded = false;
             {
-                let Some(pane) = self.panes[projection.index()].as_mut() else {
+                let Some(pane) = self.panes[slot_index].as_mut() else {
                     return Err("Плоскость MPR не подготовлена");
                 };
-                if pane.projection != projection || pane.index != index {
+                let matches = pane.projection == projection
+                    && match pane.geometry_key {
+                        Some(key) => expected_key == Some(key),
+                        None => pane.index == index,
+                    };
+                if !matches {
                     return Err("Плоскость MPR не соответствует точке");
                 }
                 if pane.texture.is_none() || pane.texture_dirty {
@@ -403,8 +493,13 @@ impl KddvApp {
             mpr.cameras[active.index()] = self.camera;
             result = Some(mpr.sync_frames(slot, values));
         }
-        if let Some(Err(message)) = result {
-            self.fail_mpr_to_2d(message);
+        if let Some(Err(failure)) = result {
+            if failure.preserved {
+                self.mpr_notice = Some(failure.message);
+                self.gestures.cancel_holds();
+            } else {
+                self.fail_mpr_to_2d(failure.message);
+            }
         }
     }
 
@@ -780,6 +875,12 @@ impl KddvApp {
         let Some(mpr) = mpr.as_ref() else {
             return result;
         };
+        if mpr.view.is_oblique() {
+            // Hide incompatible per-index annotations on oblique panels until
+            // N11l binds them to real plane geometry; fixed data stays stored.
+            ellipse_cache.clear();
+            return result;
+        }
         let mut visible_keys = Vec::new();
         let mut required_all = Vec::new();
         for projection in MprProjection::ALL {
@@ -843,6 +944,29 @@ impl KddvApp {
         self.reset_gestures();
         self.mpr_notice = None;
         self.flush_mpr_target();
+    }
+
+    /// Rotate around the active plane normal: positive direction is clockwise
+    /// on the active image (L), negative is counter-clockwise (H), one degree
+    /// per step. Rebuilds are deferred to the next frame flush.
+    pub(super) fn mpr_rotate(&mut self, direction: i32, steps: u32) -> bool {
+        if direction == 0 || steps == 0 {
+            return false;
+        }
+        let Some(mpr) = self.mpr.as_mut() else {
+            return false;
+        };
+        let angle = f64::from(direction) * f64::from(steps);
+        mpr.view.rotate_active(angle)
+    }
+
+    /// Reset the orientation to the exact series basis (snapping the common
+    /// point along the active base normal as defined by N11j).
+    pub(super) fn mpr_reset_orientation(&mut self) -> bool {
+        let Some(mpr) = self.mpr.as_mut() else {
+            return false;
+        };
+        mpr.view.reset_orientation()
     }
 
     pub(super) fn mpr_move_plane(&mut self, column_delta: i32, row_delta: i32, steps: u32) -> bool {
@@ -944,8 +1068,8 @@ impl KddvApp {
         );
         let slot = self.window_slot;
         let values = self.current_window_values();
-        if let Err(message) = mpr.sync_frames(slot, values) {
-            self.mpr_notice = Some(message);
+        if let Err(failure) = mpr.sync_frames(slot, values) {
+            self.mpr_notice = Some(failure.message);
             return;
         }
         self.camera = mpr.cameras[mpr.active_projection().index()];
@@ -969,6 +1093,30 @@ impl KddvApp {
     }
 }
 
+fn mpr_crosshair_overlay(
+    mpr: &MprUi,
+    pane: &MprPane,
+    projection: MprProjection,
+) -> Option<CrosshairOverlay> {
+    if !mpr.crosshair_visible {
+        return None;
+    }
+    if let Some(lines) = mpr.view.intersection_pixel_lines(projection) {
+        return Some(CrosshairOverlay {
+            center: lines[0].point,
+            directions: [lines[0].direction, lines[1].direction],
+        });
+    }
+    let center = match &pane.plane {
+        Some(plane) => plane.patient_to_pixel(mpr.view.point_patient()),
+        None => pane.geometry.patient_to_pixel(mpr.view.point_patient()),
+    };
+    Some(CrosshairOverlay {
+        center,
+        directions: [[1.0, 0.0], [0.0, 1.0]],
+    })
+}
+
 pub(super) fn draw_mpr_pane(
     ui: &mut egui::Ui,
     mpr: &MprUi,
@@ -984,9 +1132,7 @@ pub(super) fn draw_mpr_pane(
     };
     let available = ui.available_size();
     let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-    let crosshair = mpr
-        .crosshair_visible
-        .then(|| pane.geometry.patient_to_pixel(mpr.view.point_patient()));
+    let crosshair = mpr_crosshair_overlay(mpr, pane, mpr.active_projection());
     let texture = pane
         .texture
         .as_ref()
@@ -1014,7 +1160,7 @@ fn draw_mpr_panel(
     overlay: &ToolOverlay,
     area: egui::Rect,
     active: bool,
-    crosshair_pixel: Option<[f64; 2]>,
+    crosshair: Option<CrosshairOverlay>,
 ) -> ImageDraw {
     let texture = pane
         .texture
@@ -1029,7 +1175,7 @@ fn draw_mpr_panel(
         show_zoom_frame,
         overlay,
         area,
-        crosshair_pixel,
+        crosshair,
     );
     let panel_painter = ui.painter().with_clip_rect(area);
     let border = if active {
@@ -1091,9 +1237,7 @@ pub(super) fn draw_mpr_triptych(
             continue;
         };
         let label = mpr.view.projection_label(projection);
-        let crosshair = mpr
-            .crosshair_visible
-            .then(|| pane.geometry.patient_to_pixel(mpr.view.point_patient()));
+        let crosshair = mpr_crosshair_overlay(mpr, pane, projection);
         let drawn = draw_mpr_panel(
             ui,
             pane,
@@ -1114,9 +1258,99 @@ pub(super) fn draw_mpr_triptych(
     (showed, geometries, active_geometry)
 }
 
-/// Screen segments for the MPR crosshair: two thin orthogonal lines through
-/// `center` with a small gap around it, clipped to `clip`. Returns `None` when
-/// the common point is outside the visible image/panel (no fake edge center).
+/// Clip one infinite straight crosshair line through `center` to `clip`
+/// with a symmetric gap around the common point. `direction` is in screen
+/// points; rows point down, so rotated oblique intersections keep their true
+/// screen angle. Returns `None` when the center or direction is invalid or
+/// outside the visible panel.
+pub(super) fn crosshair_line_segments(
+    clip: egui::Rect,
+    center: egui::Pos2,
+    direction: egui::Vec2,
+    gap: f32,
+) -> Option<Vec<[egui::Pos2; 2]>> {
+    if !center.x.is_finite()
+        || !center.y.is_finite()
+        || !direction.x.is_finite()
+        || !direction.y.is_finite()
+        || !gap.is_finite()
+        || gap < 0.0
+        || clip.width() <= 0.0
+        || clip.height() <= 0.0
+        || !clip.contains(center)
+    {
+        return None;
+    }
+    let length = direction.x.hypot(direction.y);
+    if !length.is_finite() || length <= 0.0 {
+        return None;
+    }
+    let dir = egui::vec2(direction.x / length, direction.y / length);
+    let mut t_min = f32::NEG_INFINITY;
+    let mut t_max = f32::INFINITY;
+    for (component, origin, low, high) in [
+        (dir.x, center.x, clip.min.x, clip.max.x),
+        (dir.y, center.y, clip.min.y, clip.max.y),
+    ] {
+        if component.abs() <= f32::EPSILON {
+            if origin < low || origin > high {
+                return None;
+            }
+            continue;
+        }
+        let first = (low - origin) / component;
+        let second = (high - origin) / component;
+        let (near, far) = if first <= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        t_min = t_min.max(near);
+        t_max = t_max.min(far);
+    }
+    if !t_min.is_finite() || !t_max.is_finite() || t_max <= t_min {
+        return None;
+    }
+    let clamp = |point: egui::Pos2| {
+        egui::pos2(
+            point.x.clamp(clip.min.x, clip.max.x),
+            point.y.clamp(clip.min.y, clip.max.y),
+        )
+    };
+    let mut segments = Vec::with_capacity(2);
+    if t_min < -gap {
+        let end = (-gap).min(t_max);
+        if end > t_min {
+            segments.push([
+                clamp(egui::pos2(
+                    center.x + t_min * dir.x,
+                    center.y + t_min * dir.y,
+                )),
+                clamp(egui::pos2(center.x + end * dir.x, center.y + end * dir.y)),
+            ]);
+        }
+    }
+    if t_max > gap {
+        let start = gap.max(t_min);
+        if t_max > start {
+            segments.push([
+                clamp(egui::pos2(
+                    center.x + start * dir.x,
+                    center.y + start * dir.y,
+                )),
+                clamp(egui::pos2(
+                    center.x + t_max * dir.x,
+                    center.y + t_max * dir.y,
+                )),
+            ]);
+        }
+    }
+    Some(segments)
+}
+
+/// Screen segments for the orthogonal MPR crosshair: two thin axis-aligned
+/// lines through `center` with a small gap around it, clipped to `clip`.
+/// Returns `None` when the common point is outside the visible panel.
 pub(super) fn crosshair_segments(
     clip: egui::Rect,
     center: egui::Pos2,

@@ -563,21 +563,32 @@ impl MprView {
 
     pub fn projection_label(&self, projection: MprProjection) -> String {
         let index = self.plane_index(projection);
-        let interpolated = self
-            .volume
-            .plane_geometry(projection.kind(), index)
-            .is_some_and(|geometry| geometry.interpolated);
-        let base = format!(
+        let mut label = format!(
             "{} {}/{}",
             projection.name(),
             index + 1,
             self.plane_dimension(projection)
         );
-        if interpolated {
-            format!("{base} · интерп.")
-        } else {
-            base
+        match self.oblique_plane(projection) {
+            Ok(plane) => {
+                if plane.tilt_from_base_deg > 1e-6 {
+                    label.push_str(&format!(" · косая {:.1}°", plane.tilt_from_base_deg));
+                }
+                if plane.interpolated {
+                    label.push_str(" · интерп.");
+                }
+            }
+            Err(_) => {
+                let interpolated = self
+                    .volume
+                    .plane_geometry(projection.kind(), index)
+                    .is_some_and(|geometry| geometry.interpolated);
+                if interpolated {
+                    label.push_str(" · интерп.");
+                }
+            }
         }
+        label
     }
 
     pub fn active_projection_label(&self) -> String {
