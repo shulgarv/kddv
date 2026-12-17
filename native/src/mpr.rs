@@ -1231,14 +1231,14 @@ impl<'a> StackSampler<'a> {
         frames
             .try_reserve_exact(slices)
             .map_err(|_| SampleError::AllocationFailed)?;
-        let mut previous_depth = None;
+        let mut previous_depth: Option<f64> = None;
         for plane in &stack.frames {
             if plane.columns != columns || plane.rows != rows {
                 return Err(SampleError::Geometry);
             }
             let transform = FrameTransform::new(plane).ok_or(SampleError::Geometry)?;
             if let Some(previous) = previous_depth {
-                let gap = transform.depth_mm - previous;
+                let gap: f64 = transform.depth_mm - previous;
                 if !gap.is_finite() || gap <= POSITION_TOLERANCE_MM || gap > MAX_SLICE_GAP_MM {
                     return Err(SampleError::Geometry);
                 }
