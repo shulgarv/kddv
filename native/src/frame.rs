@@ -1097,7 +1097,8 @@ mod tests {
         let wrong = CoverageMask::from_validity(3, |index| index == 0).expect("wrong mask");
         assert!(image.clone().with_coverage(wrong).is_none());
 
-        let partial = CoverageMask::from_validity(4, |index| index != 1).expect("partial");
+        let partial =
+            CoverageMask::from_validity(4, |index| index == 0 || index == 3).expect("partial");
         let masked = image.with_coverage(partial.clone()).expect("valid mask");
         assert_eq!(masked.coverage(), Some(&partial));
         assert_eq!(masked.hu_at(0, 0), Some(0.0));
