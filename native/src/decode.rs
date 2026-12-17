@@ -1488,6 +1488,17 @@ mod tests {
             assert!(name.starts_with('p'));
             release.send(Action::Ok(image(1.0))).unwrap();
         }
+        // Wait until all four p results are published before submitting q.
+        // Otherwise a fast submit can overwrite the current address of the
+        // last p request and correctly discard its late result.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while dispatcher.result_len() < 4 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "four p results published"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         for place in PlaceId::ALL {
             assert!(matches!(
                 dispatcher.submit(
