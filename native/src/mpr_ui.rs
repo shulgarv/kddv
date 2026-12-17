@@ -4,6 +4,7 @@
 
 use super::*;
 use kddv_native::mpr::PlaneKind;
+use kddv_native::mpr_load::{BudgetStage, MprLoadError};
 use kddv_native::mpr_orientation::{ObliquePlane, PlaneGeometryKey};
 use kddv_native::mpr_view::{adjacent_projection, MprLayout};
 
@@ -47,6 +48,8 @@ pub(super) struct MprUi {
     /// Last fully prepared view: on a failed oblique resample the view rolls
     /// back to this state and the old panes stay visible.
     last_valid_view: MprView,
+    last_valid_layout: MprLayout,
+    pub(super) budget_bytes: usize,
     valid_state: bool,
     #[cfg(test)]
     pub(super) plane_builds: [u64; 3],
@@ -120,6 +123,7 @@ impl MprUi {
         center_pixel: [f64; 2],
         initial_projection: MprProjection,
         initial_layout: MprLayout,
+        budget_bytes: usize,
     ) -> Self {
         let mut view = MprView::from_source_pixel(volume, key, source_slice, center_pixel);
         view.set_active_projection(initial_projection);
@@ -141,6 +145,8 @@ impl MprUi {
             pointer_panel: None,
             crosshair_visible: false,
             last_valid_view,
+            last_valid_layout: initial_layout,
+            budget_bytes,
             valid_state: false,
             #[cfg(test)]
             plane_builds: [0; 3],
@@ -205,6 +211,7 @@ impl MprUi {
         let preserved = self.valid_state;
         if preserved {
             self.view = self.last_valid_view.clone();
+            self.layout = self.last_valid_layout;
         }
         MprSyncFailure { message, preserved }
     }
@@ -218,7 +225,15 @@ impl MprUi {
         values: WindowValues,
     ) -> Result<(), MprSyncFailure> {
         let mut updated_keys = self.plane_keys;
-        let mut updates: Vec<(usize, MprPane)> = Vec::new();
+        // Old panes (even hidden ones) stay alive until the entire batch commits.
+        let mut peak = self
+            .panes
+            .iter()
+            .flatten()
+            .try_fold(self.view.volume.bytes_used(), |sum, pane| {
+                sum.checked_add(pane.frame.image().bytes_used())
+            });
+        let mut planned = Vec::new();
         for projection in self.visible_projections() {
             let slot_index = projection.index();
             let plane = match self.view.oblique_plane(projection) {
@@ -236,6 +251,23 @@ impl MprUi {
             if !needs {
                 continue;
             }
+            peak = peak.and_then(|sum| sum.checked_add(plane.sample_bytes()?));
+            planned.push((projection, plane));
+        }
+        let Some(required_bytes) = peak else {
+            return Err(self.sync_failure(MprLoadError::Overflow.message()));
+        };
+        if required_bytes > self.budget_bytes {
+            let error = MprLoadError::BudgetExceeded {
+                stage: BudgetStage::PlaneUpdate,
+                required_bytes,
+                budget_bytes: self.budget_bytes,
+            };
+            return Err(self.sync_failure(error.message()));
+        }
+        let mut updates = Vec::with_capacity(planned.len());
+        for (projection, plane) in planned {
+            let slot_index = projection.index();
             let index = self.view.plane_index(projection);
             let Some(geometry) = self.view.plane_geometry(projection) else {
                 return Err(self.sync_failure("Плоскость MPR вне объёма".to_string()));
@@ -278,6 +310,7 @@ impl MprUi {
         }
         self.plane_keys = updated_keys;
         self.last_valid_view = self.view.clone();
+        self.last_valid_layout = self.layout;
         self.valid_state = true;
         Ok(())
     }
@@ -1085,6 +1118,7 @@ impl KddvApp {
             center,
             pending.initial_projection,
             pending.initial_layout,
+            outcome.budget_bytes,
         );
         let slot = self.window_slot;
         let values = self.current_window_values();

@@ -45,10 +45,17 @@ pub struct MprSeriesKey {
 pub enum BudgetStage {
     /// Lower-bound check before any frame is read.
     Planning,
+    PlaneUpdate,
     /// Check before reading the next frame buffer.
-    BeforeRead { slice: usize, slices: usize },
+    BeforeRead {
+        slice: usize,
+        slices: usize,
+    },
     /// Check before allocating compact storage for the next frame.
-    Allocation { slice: usize, slices: usize },
+    Allocation {
+        slice: usize,
+        slices: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +91,7 @@ impl MprLoadError {
                 budget_bytes,
             } => {
                 let stage = match stage {
+                    BudgetStage::PlaneUpdate => "обновление плоскостей".to_string(),
                     BudgetStage::Planning => "планирование, нижняя оценка".to_string(),
                     BudgetStage::BeforeRead { slice, slices } => {
                         format!("чтение среза {slice} из {slices}")
@@ -367,6 +375,7 @@ impl MprProgress {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MprOutcome {
+    pub budget_bytes: usize,
     pub key: MprSeriesKey,
     pub request_id: u64,
     pub result: Result<Arc<MprVolume>, MprLoadError>,
@@ -382,6 +391,7 @@ struct MprRequest {
 
 #[derive(Clone, Debug)]
 struct MprBuildResult {
+    budget_bytes: usize,
     key: MprSeriesKey,
     request_id: u64,
     result: Result<Arc<MprVolume>, MprLoadError>,
@@ -459,6 +469,7 @@ impl MprLoader {
                 return Some(MprBuildResult {
                     key,
                     request_id,
+                    budget_bytes: request.budget_bytes,
                     result: Ok(volume),
                 });
             }
@@ -493,6 +504,7 @@ impl MprLoader {
             job_progress.finish(key, request_id, phase);
             (job_wake)();
             Some(MprBuildResult {
+                budget_bytes: request.budget_bytes,
                 key,
                 request_id,
                 result,
@@ -562,6 +574,7 @@ impl MprLoader {
             return None;
         }
         Some(MprOutcome {
+            budget_bytes: result.budget_bytes,
             key: result.key,
             request_id: result.request_id,
             result: result.result,

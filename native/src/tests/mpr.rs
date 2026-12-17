@@ -3462,6 +3462,47 @@ fn n11k_tilt_deg(app: &KddvApp, projection: MprProjection) -> f64 {
 }
 
 #[test]
+fn rotation_budget_counts_both_replacements_before_committing() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::standard([8, 6, 6], [0.6, 0.8, 1.25]);
+    let mut app = n11a_app(&ctx, "kddv-test-rotation-budget", &synthetic, 2, true);
+    let slot = app.window_slot;
+    let values = app.current_window_values();
+    let mpr = app.mpr.as_mut().unwrap();
+    let before = mpr.plane_keys;
+    let resident = mpr.view.volume.bytes_used()
+        + mpr
+            .panes
+            .iter()
+            .flatten()
+            .map(|p| p.frame.image().bytes_used())
+            .sum::<usize>();
+    assert!(mpr.view.rotate_active(37.0));
+    let rotated = mpr.view.clone();
+    let replacements: Vec<_> = MprProjection::ALL
+        .into_iter()
+        .filter(|&p| p != rotated.active_projection())
+        .map(|p| rotated.oblique_plane(p).unwrap().sample_bytes().unwrap())
+        .collect();
+    let peak = resident + replacements.iter().sum::<usize>();
+    mpr.budget_bytes = peak - 1;
+    let failure = mpr.sync_frames(slot, values).unwrap_err();
+    assert!(failure.preserved && failure.message.contains("обновление плоскостей"));
+    assert_eq!(mpr.plane_keys, before);
+    assert_eq!(mpr.plane_builds, [0; 3]);
+    for p in MprProjection::ALL {
+        assert_eq!(
+            Some(mpr.view.oblique_plane(p).unwrap().identity()),
+            before[p.index()]
+        );
+    }
+    mpr.view = rotated;
+    mpr.budget_bytes = peak;
+    assert!(mpr.sync_frames(slot, values).is_ok());
+    assert_eq!(mpr.plane_builds.iter().sum::<u64>(), 2);
+}
+
+#[test]
 fn n11k_rotation_keys_repeat_reverse_accel_modal_focus_and_reset() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::standard([8, 6, 6], [0.6, 0.8, 1.25]);
