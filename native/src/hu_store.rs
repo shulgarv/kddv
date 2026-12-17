@@ -190,6 +190,16 @@ impl FrameData {
     }
 }
 
+/// Borrowed view of one stored frame's exact values for hot sampling loops.
+/// Matching once and indexing the typed slice avoids per-neighbour format
+/// dispatch and slice-index arithmetic.
+#[derive(Clone, Copy)]
+pub(crate) enum FrameValues<'a> {
+    I16(&'a [i16]),
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
 /// Streaming builder: one source frame is compressed at a time, so a full
 /// `f64` volume is never allocated before compaction.
 pub struct HuStoreBuilder {
@@ -340,10 +350,18 @@ impl HuStore {
         if x >= columns || y >= rows || z >= slices {
             return None;
         }
-        let slice_size = columns.checked_mul(rows)?;
         let local = y.checked_mul(columns)?.checked_add(x)?;
-        let linear = z.checked_mul(slice_size)?.checked_add(local)?;
-        self.hu_at_linear(linear)
+        self.frames.get(z)?.get(local)
+    }
+
+    /// Borrow one stored frame in its exact encoding. The caller expands each
+    /// value through the typed slice without repeated frame dispatch.
+    pub(crate) fn frame_values(&self, slice: usize) -> Option<FrameValues<'_>> {
+        self.frames.get(slice).map(|frame| match frame {
+            FrameData::I16(values) => FrameValues::I16(values),
+            FrameData::F32(values) => FrameValues::F32(values),
+            FrameData::F64(values) => FrameValues::F64(values),
+        })
     }
 
     /// Copy one whole frame expanded to `f64`.

@@ -1823,14 +1823,14 @@ impl SampledPlane {
 #[derive(Clone, Copy, Debug)]
 struct FrameTransform {
     columns: usize,
-    rows: usize,
-    column_spacing_mm: f64,
-    row_spacing_mm: f64,
+    max_column: f64,
+    max_row: f64,
+    tol_column: f64,
+    tol_row: f64,
     inv_column: [f64; 3],
     inv_row: [f64; 3],
     column_offset: f64,
     row_offset: f64,
-    depth_mm: f64,
 }
 
 impl FrameTransform {
@@ -1872,16 +1872,21 @@ impl FrameTransform {
         if !column_offset.is_finite() || !row_offset.is_finite() {
             return None;
         }
+        // Tolerances and node bounds only depend on the frame spacing and
+        // size; precomputing the same expressions once per frame avoids two
+        // divisions and size conversions inside every pixel's frame lookup.
+        let tol_column = (SAMPLE_EXACT_TOLERANCE_MM / column_spacing_mm).min(1e-3);
+        let tol_row = (SAMPLE_EXACT_TOLERANCE_MM / row_spacing_mm).min(1e-3);
         Some(Self {
             columns: plane.columns,
-            rows: plane.rows,
-            column_spacing_mm,
-            row_spacing_mm,
+            max_column: (plane.columns - 1) as f64,
+            max_row: (plane.rows - 1) as f64,
+            tol_column,
+            tol_row,
             inv_column,
             inv_row,
             column_offset,
             row_offset,
-            depth_mm: plane.depth_mm,
         })
     }
 
@@ -1920,6 +1925,61 @@ struct PlaneTransform {
     frames: Vec<PlaneFrameTransform>,
 }
 
+trait SampleValue: Copy {
+    fn to_f64(self) -> f64;
+}
+
+impl SampleValue for i16 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl SampleValue for f32 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl SampleValue for f64 {
+    #[inline]
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+
+#[inline]
+fn sample_values<T: SampleValue>(
+    values: &[T],
+    columns: usize,
+    top: usize,
+    column_fraction: Option<f64>,
+    row_fraction: Option<f64>,
+) -> Option<f64> {
+    let top_left = values[top].to_f64();
+    match (column_fraction, row_fraction) {
+        (None, None) => Some(top_left),
+        (Some(wx), None) => {
+            let top_right = values[top + 1].to_f64();
+            Some(top_left + (top_right - top_left) * wx)
+        }
+        (None, Some(wy)) => {
+            let bottom_left = values[top + columns].to_f64();
+            Some(top_left + (bottom_left - top_left) * wy)
+        }
+        (Some(wx), Some(wy)) => {
+            let top_right = values[top + 1].to_f64();
+            let bottom_left = values[top + columns].to_f64();
+            let bottom_right = values[top + columns + 1].to_f64();
+            let top_value = top_left + (top_right - top_left) * wx;
+            let bottom_value = bottom_left + (bottom_right - bottom_left) * wx;
+            Some(top_value + (bottom_value - top_value) * wy)
+        }
+    }
+}
+
 fn snap_axis(value: f64, max_index: f64, tolerance: f64) -> (usize, Option<f64>) {
     let nearest = value.round();
     if (value - nearest).abs() <= tolerance {
@@ -1932,8 +1992,9 @@ fn snap_axis(value: f64, max_index: f64, tolerance: f64) -> (usize, Option<f64>)
 
 /// Precomputed patient-LPS sampler over the validated N11g stack and compact
 /// N11e store. Construction precomputes each frame's inverse plane transform;
-/// plane sampling additionally precomputes its constant affine mapping and
-/// uses binary depth bracketing, never a linear frame scan per pixel. The
+/// plane sampling additionally precomputes its constant affine mapping, reuses
+/// the monotone depth bracket along a row and reads typed frame slices without
+/// per-neighbour linear-index division or a linear frame scan per pixel. The
 /// sampler borrows the store and does not create a second full volume.
 ///
 /// Depth is measured in millimetres along `SliceStack::normal` from the stack
@@ -1949,6 +2010,7 @@ pub struct StackSampler<'a> {
     stack: &'a SliceStack,
     store: &'a HuStore,
     frames: Vec<FrameTransform>,
+    depths: Vec<f64>,
     normal: [f64; 3],
     normal_origin: f64,
 }
@@ -1981,25 +2043,32 @@ impl<'a> StackSampler<'a> {
         frames
             .try_reserve_exact(slices)
             .map_err(|_| SampleError::AllocationFailed)?;
+        let mut depths = Vec::new();
+        depths
+            .try_reserve_exact(slices)
+            .map_err(|_| SampleError::AllocationFailed)?;
         let mut previous_depth: Option<f64> = None;
         for plane in &stack.frames {
             if plane.columns != columns || plane.rows != rows {
                 return Err(SampleError::Geometry);
             }
             let transform = FrameTransform::new(plane).ok_or(SampleError::Geometry)?;
+            let depth = plane.depth_mm;
             if let Some(previous) = previous_depth {
-                let gap: f64 = transform.depth_mm - previous;
+                let gap: f64 = depth - previous;
                 if !gap.is_finite() || gap <= POSITION_TOLERANCE_MM || gap > MAX_SLICE_GAP_MM {
                     return Err(SampleError::Geometry);
                 }
             }
-            previous_depth = Some(transform.depth_mm);
+            previous_depth = Some(depth);
             frames.push(transform);
+            depths.push(depth);
         }
         Ok(Self {
             stack,
             store,
             frames,
+            depths,
             normal: stack.normal,
             normal_origin,
         })
@@ -2009,29 +2078,11 @@ impl<'a> StackSampler<'a> {
         self.stack.frames.len()
     }
 
-    fn bracket_depth(&self, depth: f64) -> Option<DepthBracket> {
-        if !depth.is_finite() {
-            return None;
-        }
-        let frames = &self.frames;
-        let first = frames.first()?.depth_mm;
-        let last = frames.last()?.depth_mm;
-        if depth < first - SAMPLE_EXACT_TOLERANCE_MM || depth > last + SAMPLE_EXACT_TOLERANCE_MM {
-            return None;
-        }
-        if frames.len() == 1 || depth <= first + SAMPLE_EXACT_TOLERANCE_MM {
-            return Some(DepthBracket::Exact(0));
-        }
-        if depth >= last - SAMPLE_EXACT_TOLERANCE_MM {
-            return Some(DepthBracket::Exact(frames.len() - 1));
-        }
-        let upper = frames.partition_point(|frame| frame.depth_mm < depth);
-        if upper >= frames.len() {
-            return None;
-        }
+    fn bracket_from_upper(&self, upper: usize, depth: f64) -> Option<DepthBracket> {
+        let depths = &self.depths;
         let lower = upper.checked_sub(1)?;
-        let lower_depth = frames[lower].depth_mm;
-        let upper_depth = frames[upper].depth_mm;
+        let lower_depth = depths[lower];
+        let upper_depth = depths[upper];
         if depth - lower_depth <= SAMPLE_EXACT_TOLERANCE_MM {
             return Some(DepthBracket::Exact(lower));
         }
@@ -2053,48 +2104,141 @@ impl<'a> StackSampler<'a> {
         })
     }
 
+    fn bracket_depth(&self, depth: f64) -> Option<DepthBracket> {
+        if !depth.is_finite() {
+            return None;
+        }
+        let depths = &self.depths;
+        let first = *depths.first()?;
+        let last = *depths.last()?;
+        if depth < first - SAMPLE_EXACT_TOLERANCE_MM || depth > last + SAMPLE_EXACT_TOLERANCE_MM {
+            return None;
+        }
+        if depths.len() == 1 || depth <= first + SAMPLE_EXACT_TOLERANCE_MM {
+            return Some(DepthBracket::Exact(0));
+        }
+        if depth >= last - SAMPLE_EXACT_TOLERANCE_MM {
+            return Some(DepthBracket::Exact(depths.len() - 1));
+        }
+        let upper = depths.partition_point(|&frame_depth| frame_depth < depth);
+        if upper >= depths.len() {
+            return None;
+        }
+        self.bracket_from_upper(upper, depth)
+    }
+
+    /// Same bracket as `bracket_depth`, but reuses the previous column's
+    /// partition point while depth moves monotonically along a row. Early
+    /// range exits and exact-node tests are unchanged; the search never keeps
+    /// accumulated coordinates, only the frame index bracket.
+    fn bracket_depth_with_cursor(
+        &self,
+        depth: f64,
+        cursor: &mut usize,
+        forward: bool,
+    ) -> Option<DepthBracket> {
+        if !depth.is_finite() {
+            return None;
+        }
+        let depths = &self.depths;
+        let first = *depths.first()?;
+        let last = *depths.last()?;
+        if depth < first - SAMPLE_EXACT_TOLERANCE_MM || depth > last + SAMPLE_EXACT_TOLERANCE_MM {
+            return None;
+        }
+        if depths.len() == 1 || depth <= first + SAMPLE_EXACT_TOLERANCE_MM {
+            return Some(DepthBracket::Exact(0));
+        }
+        if depth >= last - SAMPLE_EXACT_TOLERANCE_MM {
+            return Some(DepthBracket::Exact(depths.len() - 1));
+        }
+        let mut upper = (*cursor).clamp(1, depths.len() - 1);
+        if forward {
+            while upper < depths.len() && depths[upper] < depth {
+                upper += 1;
+            }
+        } else {
+            while upper > 0 && depths[upper - 1] >= depth {
+                upper -= 1;
+            }
+        }
+        if upper >= depths.len() {
+            return None;
+        }
+        *cursor = upper;
+        self.bracket_from_upper(upper, depth)
+    }
+
     fn sample_frame(&self, frame_index: usize, coordinates: [f64; 2]) -> Option<f64> {
         let frame = self.frames.get(frame_index)?;
         let [column, row] = coordinates;
         if !column.is_finite() || !row.is_finite() {
             return None;
         }
-        let tol_column = (SAMPLE_EXACT_TOLERANCE_MM / frame.column_spacing_mm).min(1e-3);
-        let tol_row = (SAMPLE_EXACT_TOLERANCE_MM / frame.row_spacing_mm).min(1e-3);
-        let max_column = (frame.columns - 1) as f64;
-        let max_row = (frame.rows - 1) as f64;
-        if column < -tol_column
-            || column > max_column + tol_column
-            || row < -tol_row
-            || row > max_row + tol_row
+        if column < -frame.tol_column
+            || column > frame.max_column + frame.tol_column
+            || row < -frame.tol_row
+            || row > frame.max_row + frame.tol_row
         {
             return None;
         }
-        let column = column.clamp(0.0, max_column);
-        let row = row.clamp(0.0, max_row);
-        let (column_index, column_fraction) = snap_axis(column, max_column, tol_column);
-        let (row_index, row_fraction) = snap_axis(row, max_row, tol_row);
-        let get = |x: usize, y: usize| self.store.hu_at_index([x, y, frame_index]);
-        match (column_fraction, row_fraction) {
-            (None, None) => get(column_index, row_index),
-            (Some(wx), None) => {
-                let left = get(column_index, row_index)?;
-                let right = get(column_index + 1, row_index)?;
-                Some(left + (right - left) * wx)
+        let column = column.clamp(0.0, frame.max_column);
+        let row = row.clamp(0.0, frame.max_row);
+        let (column_index, column_fraction) = snap_axis(column, frame.max_column, frame.tol_column);
+        let (row_index, row_fraction) = snap_axis(row, frame.max_row, frame.tol_row);
+        let top = row_index
+            .checked_mul(frame.columns)?
+            .checked_add(column_index)?;
+        let values = self.store.frame_values(frame_index)?;
+        match values {
+            crate::hu_store::FrameValues::I16(slice) => {
+                sample_values(slice, frame.columns, top, column_fraction, row_fraction)
             }
-            (None, Some(wy)) => {
-                let top = get(column_index, row_index)?;
-                let bottom = get(column_index, row_index + 1)?;
-                Some(top + (bottom - top) * wy)
+            crate::hu_store::FrameValues::F32(slice) => {
+                sample_values(slice, frame.columns, top, column_fraction, row_fraction)
             }
-            (Some(wx), Some(wy)) => {
-                let top_left = get(column_index, row_index)?;
-                let top_right = get(column_index + 1, row_index)?;
-                let bottom_left = get(column_index, row_index + 1)?;
-                let bottom_right = get(column_index + 1, row_index + 1)?;
-                let top = top_left + (top_right - top_left) * wx;
-                let bottom = bottom_left + (bottom_right - bottom_left) * wx;
-                Some(top + (bottom - top) * wy)
+            crate::hu_store::FrameValues::F64(slice) => {
+                sample_values(slice, frame.columns, top, column_fraction, row_fraction)
+            }
+        }
+    }
+
+    #[inline]
+    fn plane_coordinates(map: &PlaneFrameTransform, column_f: f64, row_f: f64) -> Option<[f64; 2]> {
+        let column_coord = map.base_column
+            + map.plane_column_step_column * column_f
+            + map.plane_row_step_column * row_f;
+        let row_coord =
+            map.base_row + map.plane_column_step_row * column_f + map.plane_row_step_row * row_f;
+        (column_coord.is_finite() && row_coord.is_finite()).then_some([column_coord, row_coord])
+    }
+
+    #[inline]
+    fn sample_plane_point(
+        &self,
+        transform: &PlaneTransform,
+        bracket: DepthBracket,
+        column_f: f64,
+        row_f: f64,
+    ) -> Option<f64> {
+        match bracket {
+            DepthBracket::Exact(index) => {
+                let map = transform.frames.get(index)?;
+                let point = Self::plane_coordinates(map, column_f, row_f)?;
+                self.sample_frame(index, point)
+            }
+            DepthBracket::Between {
+                lower,
+                upper,
+                upper_weight,
+            } => {
+                let lower_map = transform.frames.get(lower)?;
+                let lower_point = Self::plane_coordinates(lower_map, column_f, row_f)?;
+                let lower_value = self.sample_frame(lower, lower_point)?;
+                let upper_map = transform.frames.get(upper)?;
+                let upper_point = Self::plane_coordinates(upper_map, column_f, row_f)?;
+                let upper_value = self.sample_frame(upper, upper_point)?;
+                Some(lower_value + (upper_value - lower_value) * upper_weight)
             }
         }
     }
@@ -2226,6 +2370,12 @@ impl<'a> StackSampler<'a> {
         // Invalid slots are not HU; the mask is authoritative. NaN only poisons
         // accidental direct reads and is never a coverage marker.
         values.resize(pixels, f64::NAN);
+        let forward = transform.depth_column_step >= 0.0;
+        let initial_cursor = if forward {
+            1usize.min(self.depths.len().saturating_sub(1))
+        } else {
+            self.depths.len().saturating_sub(1)
+        };
         for row in 0..spec.rows {
             if cancel.is_cancelled() {
                 return Err(SampleError::Cancelled);
@@ -2233,26 +2383,18 @@ impl<'a> StackSampler<'a> {
             let row_f = row as f64;
             let depth_row = transform.depth_base + transform.depth_row_step * row_f;
             let row_base_index = row.checked_mul(spec.columns).ok_or(SampleError::Overflow)?;
+            let mut cursor = initial_cursor;
             for column in 0..spec.columns {
                 if (column & CANCEL_CHECK_MASK) == 0 && cancel.is_cancelled() {
                     return Err(SampleError::Cancelled);
                 }
                 let column_f = column as f64;
                 let depth = depth_row + transform.depth_column_step * column_f;
-                let Some(bracket) = self.bracket_depth(depth) else {
+                let Some(bracket) = self.bracket_depth_with_cursor(depth, &mut cursor, forward)
+                else {
                     continue;
                 };
-                let sampled = self.sample_bracket(bracket, |frame_index| {
-                    let map = transform.frames.get(frame_index)?;
-                    let column_coord = map.base_column
-                        + map.plane_column_step_column * column_f
-                        + map.plane_row_step_column * row_f;
-                    let row_coord = map.base_row
-                        + map.plane_column_step_row * column_f
-                        + map.plane_row_step_row * row_f;
-                    (column_coord.is_finite() && row_coord.is_finite())
-                        .then_some([column_coord, row_coord])
-                });
+                let sampled = self.sample_plane_point(&transform, bracket, column_f, row_f);
                 if let Some(value) = sampled {
                     let index = row_base_index + column;
                     values[index] = value;
@@ -4197,5 +4339,325 @@ mod tests {
         );
         assert!(first.mask.invalid_count() > 0);
         assert!(volume.plane_pixels(PlaneKind::Sagittal, 0).is_none());
+    }
+
+    fn n12b_add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    }
+
+    fn n12b_sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+
+    fn n12b_rotated_basis(
+        axes: ([f64; 3], [f64; 3], [f64; 3]),
+        first_deg: f64,
+        second_deg: f64,
+    ) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let (column, row, normal) = axes;
+        let (sin_a, cos_a) = first_deg.to_radians().sin_cos();
+        let row_tilted = n12b_add3(scale3(row, cos_a), scale3(normal, sin_a));
+        let normal_tilted = n12b_add3(scale3(row, -sin_a), scale3(normal, cos_a));
+        let (sin_b, cos_b) = second_deg.to_radians().sin_cos();
+        let column_tilted = n12b_add3(scale3(column, cos_b), scale3(normal_tilted, -sin_b));
+        let normal_double = n12b_add3(scale3(column, sin_b), scale3(normal_tilted, cos_b));
+        (
+            normalize3(column_tilted).expect("tilted column"),
+            normalize3(row_tilted).expect("tilted row"),
+            normalize3(normal_double).expect("tilted normal"),
+        )
+    }
+
+    fn n12b_check_plane(
+        store: &HuStore,
+        sampler: &StackSampler,
+        spec: &PlaneSampleSpec,
+        coeff: [f64; 3],
+        base: f64,
+        exact_frame: Option<usize>,
+    ) {
+        let cancel = CancelFlag::new();
+        let plane = sampler
+            .sample_plane(spec, &cancel)
+            .unwrap_or_else(|error| panic!("plane failed: {error:?}"));
+        assert_eq!(plane.len(), spec.columns * spec.rows);
+        let window = crate::LinearWindow::new(400.0, 40.0).unwrap();
+        let image = plane.clone().into_image().expect("plane image");
+        let rendered = image.render(window);
+        assert_eq!(rendered.len(), plane.len());
+        let mut valid = 0usize;
+        let mut invalid = 0usize;
+        for row in 0..spec.rows {
+            for column in 0..spec.columns {
+                let index = row * spec.columns + column;
+                let patient = plane_point(spec, column, row);
+                let reference = sampler.sample_patient(patient);
+                assert_eq!(
+                    plane.mask.is_valid(index),
+                    reference.is_some(),
+                    "coverage mismatch at {column}/{row}"
+                );
+                let analytic = affine_hu(patient, coeff, base);
+                match reference {
+                    Some(reference_value) => {
+                        valid += 1;
+                        let actual = plane.hu_at(column, row).expect("valid HU");
+                        assert!(
+                            (actual - analytic).abs() <= 1e-7,
+                            "analytic HU mismatch at {column}/{row}: {actual} vs {analytic}"
+                        );
+                        assert!(
+                            (actual - reference_value).abs() <= 1e-7,
+                            "point/plane HU mismatch at {column}/{row}: {actual} vs {reference_value}"
+                        );
+                        if let Some(frame_index) = exact_frame {
+                            let stored = store
+                                .hu_at_index([column, row, frame_index])
+                                .expect("stored node");
+                            assert_eq!(
+                                actual.to_bits(),
+                                stored.to_bits(),
+                                "exact node bits at {column}/{row}/{frame_index}"
+                            );
+                        }
+                        assert_eq!(
+                            image.hu_at(column, row).map(f64::to_bits),
+                            Some(actual.to_bits())
+                        );
+                        assert_eq!(rendered[index], window.gray(actual));
+                    }
+                    None => {
+                        invalid += 1;
+                        assert_eq!(plane.hu_at(column, row), None);
+                        assert_eq!(image.hu_at(column, row), None);
+                        assert_eq!(rendered[index], 0);
+                    }
+                }
+            }
+        }
+        assert_eq!(plane.mask.valid_count(), valid);
+        assert_eq!(plane.mask.invalid_count(), invalid);
+        if invalid == 0 {
+            assert!(image.coverage().is_none());
+        } else {
+            assert!(image.coverage().is_some());
+        }
+    }
+
+    #[test]
+    fn n12b_plane_sampling_zero_orthogonal_double_tilt_and_reversed_match_reference() {
+        let coeff = [0.75_f64, -0.5, 0.125];
+        let base = 17.25_f64;
+        for orientation in [
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+        ] {
+            let frames = variable_shifted_frames(orientation);
+            let (stack, store) = stack_with_linear_store(frames, coeff, base);
+            let sampler = StackSampler::new(&stack, &store).expect("sampler");
+            let column = stack.axis_column;
+            let row = stack.axis_row;
+            let normal = stack.normal;
+
+            let frame = &stack.frames[0];
+            let zero_spec = PlaneSampleSpec {
+                origin: frame.position,
+                column_dir: frame.column_dir,
+                row_dir: frame.row_dir,
+                column_step_mm: frame.column_spacing_mm(),
+                row_step_mm: frame.row_spacing_mm(),
+                columns: frame.columns,
+                rows: frame.rows,
+            };
+            n12b_check_plane(&store, &sampler, &zero_spec, coeff, base, Some(0));
+
+            let plus_origin = stack.origin;
+            let plus_spec = PlaneSampleSpec {
+                origin: plus_origin,
+                column_dir: normal,
+                row_dir: row,
+                column_step_mm: 0.8,
+                row_step_mm: 0.7,
+                columns: 8,
+                rows: 4,
+            };
+            n12b_check_plane(&store, &sampler, &plus_spec, coeff, base, None);
+
+            let minus_origin = n12b_add3(
+                n12b_add3(stack.origin, scale3(normal, 4.8)),
+                scale3(row, 0.7),
+            );
+            let minus_spec = PlaneSampleSpec {
+                origin: minus_origin,
+                column_dir: scale3(normal, -1.0),
+                row_dir: row,
+                column_step_mm: 0.8,
+                row_step_mm: 0.7,
+                columns: 8,
+                rows: 4,
+            };
+            n12b_check_plane(&store, &sampler, &minus_spec, coeff, base, None);
+
+            let (tilt_column, tilt_row, _tilt_normal) =
+                n12b_rotated_basis((column, row, normal), 23.0, -31.0);
+            let center = n12b_add3(
+                n12b_add3(
+                    n12b_add3(stack.origin, scale3(normal, 2.5)),
+                    scale3(column, 1.35),
+                ),
+                scale3(row, 0.7),
+            );
+            let tilt_origin = n12b_sub3(
+                n12b_sub3(center, scale3(tilt_column, 2.4)),
+                scale3(tilt_row, 1.5),
+            );
+            let tilt_spec = PlaneSampleSpec {
+                origin: tilt_origin,
+                column_dir: tilt_column,
+                row_dir: tilt_row,
+                column_step_mm: 0.6,
+                row_step_mm: 0.5,
+                columns: 9,
+                rows: 7,
+            };
+            n12b_check_plane(&store, &sampler, &tilt_spec, coeff, base, None);
+        }
+    }
+
+    #[test]
+    fn n12b_plane_sampling_preserves_negative_zero_nodes_cancel_and_budget() {
+        let frames = variable_shifted_frames([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let stack = SliceStack::from_frames(&frames).expect("stack");
+        let columns = stack.frames[0].columns;
+        let rows = stack.frames[0].rows;
+        let mut builder = HuStoreBuilder::new([columns, rows, stack.len()]).unwrap();
+        for z in 0..stack.len() {
+            let mut values = Vec::with_capacity(columns * rows);
+            for y in 0..rows {
+                for x in 0..columns {
+                    values.push((z * 100 + y * 10 + x) as f64 + 0.5);
+                }
+            }
+            if z == 1 {
+                values[columns + 1] = -0.0;
+            }
+            builder.push_frame(&values).unwrap();
+        }
+        let store = builder.finish();
+        let sampler = StackSampler::new(&stack, &store).expect("sampler");
+        let frame = &stack.frames[1];
+        let spec = PlaneSampleSpec {
+            origin: frame.position,
+            column_dir: frame.column_dir,
+            row_dir: frame.row_dir,
+            column_step_mm: frame.column_spacing_mm(),
+            row_step_mm: frame.row_spacing_mm(),
+            columns,
+            rows,
+        };
+        let cancel = CancelFlag::new();
+        let plane = sampler.sample_plane(&spec, &cancel).expect("source plane");
+        assert!(plane.mask.all_valid());
+        for y in 0..rows {
+            for x in 0..columns {
+                let expected = store.hu_at_index([x, y, 1]).expect("stored node");
+                let actual = plane.hu_at(x, y).expect("plane node");
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "node bit mismatch at {x}/{y}"
+                );
+            }
+        }
+        assert_eq!(
+            plane.hu_at(1, 1).expect("negative zero node").to_bits(),
+            (-0.0_f64).to_bits()
+        );
+
+        // A plane shifted within the exact-node tolerance still snaps to the
+        // same coincident source nodes without changing any bits.
+        let pixel_tolerance = (SAMPLE_EXACT_TOLERANCE_MM / frame.column_spacing_mm()).min(1e-3);
+        let offset_mm = 0.25 * pixel_tolerance * frame.column_spacing_mm();
+        let mut near_spec = spec;
+        for axis in 0..3 {
+            near_spec.origin[axis] += frame.column_dir[axis] * offset_mm;
+        }
+        let near = sampler
+            .sample_plane(&near_spec, &cancel)
+            .expect("near plane");
+        assert!(near.mask.all_valid());
+        for y in 0..rows {
+            for x in 0..columns {
+                assert_eq!(
+                    near.hu_at(x, y).map(f64::to_bits),
+                    plane.hu_at(x, y).map(f64::to_bits),
+                    "near node changed at {x}/{y}"
+                );
+            }
+        }
+
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
+        assert_eq!(
+            sampler.sample_plane(&spec, &cancelled).unwrap_err(),
+            SampleError::Cancelled
+        );
+        assert_eq!(plane_sample_bytes(usize::MAX, 2), None);
+        let mut too_large = spec;
+        too_large.columns = MPR_MAX_PLANE_PIXELS + 1;
+        too_large.rows = 1;
+        assert_eq!(
+            sampler.sample_plane(&too_large, &cancel).unwrap_err(),
+            SampleError::PlaneTooLarge
+        );
+    }
+
+    #[test]
+    fn n12b_reset_restores_base_plane_direct_bits() {
+        use crate::mpr_load::MprSeriesKey;
+        use crate::mpr_view::{MprProjection, MprView};
+        use std::sync::Arc;
+        let (volume, _value) = synthetic_volume(
+            [6, 5, 4],
+            [0.6_f64, 0.8, 1.25],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        );
+        let volume = Arc::new(volume);
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let mut view = MprView::from_voxel(Arc::clone(&volume), key, [2, 2, 2]);
+        let cancel = CancelFlag::new();
+        for projection in MprProjection::ALL {
+            view.set_active_projection(projection);
+            assert!(view.rotate_active(27.0));
+            let plane = view.oblique_plane(projection).expect("oblique plane");
+            let image = view
+                .sample_oblique_plane(&plane, &cancel)
+                .expect("oblique image");
+            assert!(!image.hu().is_empty());
+            assert!(view.reset_orientation());
+            assert!(!view.is_oblique());
+            for check in MprProjection::ALL {
+                let base_plane = view.oblique_plane(check).expect("base plane");
+                let image = view
+                    .sample_oblique_plane(&base_plane, &cancel)
+                    .expect("base image");
+                let index = view.plane_index(check);
+                let expected = volume
+                    .plane_pixels(check.kind(), index)
+                    .expect("direct pixels");
+                assert_eq!(image.hu().len(), expected.len());
+                for (actual, expected) in image.hu().iter().zip(expected.iter()) {
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "{projection:?} reset {check:?}"
+                    );
+                }
+            }
+        }
     }
 }
