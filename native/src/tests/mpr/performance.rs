@@ -159,8 +159,11 @@ fn n12a_active_pane_size(app: &KddvApp, active: MprProjection) -> (usize, usize)
     let mpr = app.mpr.as_ref().expect("mpr");
     let pane = mpr.pane_for(active).expect("active pane");
     let image = pane.frame.image();
-    assert_eq!(image.columns(), pane.geometry.columns);
-    assert_eq!(image.rows(), pane.geometry.rows);
+    // `pane.geometry` is the base orthogonal plane; the actual image grid of
+    // an oblique plane lives in `pane.plane`, which is also what N11 uses.
+    let plane = pane.plane.as_ref().expect("pane plane");
+    assert_eq!(image.columns(), plane.columns);
+    assert_eq!(image.rows(), plane.rows);
     (image.columns(), image.rows())
 }
 
@@ -484,7 +487,7 @@ fn run_n12a_probe(slices: usize) {
                         active_pane
                             .texture
                             .as_ref()
-                            .is_some_and(|texture| !active_pane.texture_dirty),
+                            .is_some_and(|_| !active_pane.texture_dirty),
                         "active texture dirty at sample {sample}"
                     );
                     for projection in MprProjection::ALL {
@@ -494,8 +497,9 @@ fn run_n12a_probe(slices: usize) {
                         }
                         let pane = mpr.pane_for(projection).expect("rebuilt pane");
                         let image = pane.frame.image();
-                        assert_eq!(image.columns(), pane.geometry.columns);
-                        assert_eq!(image.rows(), pane.geometry.rows);
+                        let plane = pane.plane.as_ref().expect("rebuilt pane plane");
+                        assert_eq!(image.columns(), plane.columns);
+                        assert_eq!(image.rows(), plane.rows);
                         let dims = [image.columns(), image.rows()];
                         for axis in 0..2 {
                             dim_min[index][axis] = dim_min[index][axis].min(dims[axis]);
