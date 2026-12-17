@@ -1616,6 +1616,7 @@ fn n11d_space_is_blocked_in_modals_and_picker() {
 
     // Picker navigation owns its own keys; Space does not reach the viewer.
     app.state = ViewState::Picker;
+    app.set_camera(moved);
     let early = app.process_early_input(&space, ms(6), &ctx);
     assert!(!early.blocking);
     assert_eq!(app.camera(), moved);
