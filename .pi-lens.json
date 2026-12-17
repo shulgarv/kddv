@@ -2,10 +2,20 @@
   "ignore": [
     "www/**",
     "compatibility/vendor/**",
-    "backups/**"
+    "backups/**",
+    "**/target/**",
+    ".pi/**",
+    "result",
+    "result-*"
   ],
   "format": {
     "enabled": false
+  },
+  "autofix": {
+    "enabled": false
+  },
+  "actionableWarnings": {
+    "autoFix": { "enabled": false }
   },
   "rules": {
     "unchecked-throwing-call-python": {
