@@ -957,6 +957,9 @@ impl PairMprView {
             }
         }
         for index in 0..2 {
+            if planned.out_of_coverage[index] {
+                continue;
+            }
             let dims = if let Some(item) = by_index[index].as_ref() {
                 (item.image.columns(), item.image.rows())
             } else if planned.reuse[index] {
