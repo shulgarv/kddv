@@ -114,7 +114,6 @@ fn n16c_reference_pair_publishes_both_dates_and_reuses_cache() {
     let newer_weak = Arc::downgrade(&newer);
     drop(older);
     drop(newer);
-    drop(outcome);
     // The cache owns both finished volumes until replaced or cleared.
     assert!(older_weak.upgrade().is_some());
     assert!(newer_weak.upgrade().is_some());
@@ -279,13 +278,14 @@ fn n16c_pair_load_failure_and_success_keep_original_sync_link_unchanged() {
         .expect("pair address");
     session.begin(failed_address);
     let outcome = wait_pair(&loader);
-    assert_eq!(outcome.address, failed_address);
+    let outcome_address = outcome.address;
+    assert_eq!(outcome_address, failed_address);
     let error = outcome.result.expect_err("zero budget must refuse both");
     assert_eq!(error.place, PlaceId::ONE);
     assert!(matches!(error.error, MprLoadError::BudgetExceeded { .. }));
     assert_eq!(
         session.accept(
-            &outcome.address,
+            &outcome_address,
             live_places(&workspace),
             Err((error.place, error.message()))
         ),

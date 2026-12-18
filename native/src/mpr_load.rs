@@ -370,9 +370,11 @@ impl MprProgress {
 
     fn advance(&self, key: MprSeriesKey, request_id: u64, done: usize) -> bool {
         let mut state = self.state.lock().expect("mpr progress lock");
+        if state.pair.is_some() {
+            return false;
+        }
         let snapshot = &mut state.snapshot;
-        if state.pair.is_some()
-            || snapshot.generation != key.generation
+        if snapshot.generation != key.generation
             || snapshot.series != key.series
             || snapshot.request_id != request_id
             || snapshot.phase != MprLoadPhase::Loading
@@ -410,9 +412,11 @@ impl MprProgress {
 
     fn finish(&self, key: MprSeriesKey, request_id: u64, phase: MprLoadPhase) {
         let mut state = self.state.lock().expect("mpr progress lock");
+        if state.pair.is_some() {
+            return;
+        }
         let snapshot = &mut state.snapshot;
-        if state.pair.is_some()
-            || snapshot.generation != key.generation
+        if snapshot.generation != key.generation
             || snapshot.series != key.series
             || snapshot.request_id != request_id
             || snapshot.phase != MprLoadPhase::Loading
@@ -1372,7 +1376,7 @@ fn build_prepared_volume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::Image;
+    use crate::frame::{CoverageMask, Image};
     use crate::memory::{MemorySnapshot, MemorySource, FALLBACK_BUDGET_BYTES};
     use crate::source::FrameSource;
     use std::path::PathBuf;
