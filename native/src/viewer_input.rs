@@ -1119,7 +1119,26 @@ impl KddvApp {
                             geometry = self.active_view_geometry();
                         }
                     }
-                    let Some(geometry) = geometry else {
+                    let Some(geometry) = geometry.or_else(|| {
+                        // Only the height is needed to scroll on an empty pane.
+                        // Never expose the neighbour's pixels to tools or W/C.
+                        if *button != egui::PointerButton::Primary || self.active_tool.is_some() {
+                            return None;
+                        }
+                        let pair = self.pair.as_ref()?;
+                        if pair.correction.is_some() {
+                            return None;
+                        }
+                        let mut other =
+                            pair.ui.panel_geometries.iter().flatten().next().copied()?;
+                        let dx = if pair.ui.view.place_index(pair.active_place())? == 0 {
+                            -other.area.width()
+                        } else {
+                            other.area.width()
+                        };
+                        other.area = other.area.translate(egui::vec2(dx, 0.0));
+                        Some(other)
+                    }) else {
                         self.pointer_gesture = None;
                         continue;
                     };
@@ -1478,7 +1497,23 @@ impl KddvApp {
                     let Some(gesture) = self.pointer_gesture else {
                         continue;
                     };
-                    let Some(geometry) = geometry else {
+                    let Some(geometry) = geometry.or_else(|| {
+                        if !matches!(
+                            gesture,
+                            PointerGesture::Scroll { .. }
+                                | PointerGesture::PairCorrectionScroll { .. }
+                        ) {
+                            return None;
+                        }
+                        self.pair
+                            .as_ref()?
+                            .ui
+                            .panel_geometries
+                            .iter()
+                            .flatten()
+                            .next()
+                            .copied()
+                    }) else {
                         self.pointer_gesture = None;
                         continue;
                     };

@@ -458,10 +458,16 @@ impl PairMprController {
                 normal[1] * distance,
                 normal[2] * distance,
             ];
-            candidate
-                .step_from(origin, step)
-                .map_err(PairViewError::Model)?;
-            last_covered = self.updated_last_covered(&candidate, last_covered);
+            let mut next = candidate.clone();
+            next.step_from(origin, step).map_err(PairViewError::Model)?;
+            if let Some(covered) = self.updated_last_covered(&next, None) {
+                last_covered = Some(covered);
+            } else if self.place_covered(&candidate, origin) {
+                // Stop even a batched drag at the last visible plane. An
+                // already uncovered pair (manual correction) can still return.
+                break;
+            }
+            candidate = next;
         }
         let changed = self.commit_candidate(candidate)?;
         self.last_covered_place = last_covered;

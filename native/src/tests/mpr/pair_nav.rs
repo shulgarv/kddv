@@ -775,22 +775,19 @@ fn n16e_both_out_of_coverage_keeps_path_through_last_covered_position() {
     let (older, newer) = load_reference_volumes(&pair);
     let dates = pair_dates(&pair, older, newer);
     let mut controller = controller_at(&pair, dates.clone(), "anchor");
-    let mut last_covered = points(&controller);
-    for _ in 0..20 {
-        if controller.place_in_coverage(PlaceId::ONE) || controller.place_in_coverage(PlaceId::TWO)
-        {
-            last_covered = points(&controller);
-        }
-        controller.scroll(1, 1);
-        controller
-            .flush()
-            .expect("forward until both leave coverage");
-        if !controller.place_in_coverage(PlaceId::ONE)
-            && !controller.place_in_coverage(PlaceId::TWO)
-        {
-            break;
-        }
-    }
+    controller.scroll(1, 100);
+    assert!(controller.flush().expect("stop at high edge"));
+    let last_covered = points(&controller);
+    let last = controller.last_covered_place().unwrap();
+    assert!(controller.place_in_coverage(last));
+    controller.scroll(1, 100);
+    assert!(!controller.flush().expect("no overshoot"));
+    assert_eq!(points(&controller), last_covered);
+    // An explicit point displacement can still leave both dates outside.
+    // Move both by one axial step of the last covered reference stack.
+    let mut outside = controller.model().point_patient(last).unwrap();
+    outside[2] += if last == PlaceId::ONE { 1.25 } else { 2.0 };
+    controller.select_point(last, outside).unwrap();
     assert!(!controller.place_in_coverage(PlaceId::ONE));
     assert!(!controller.place_in_coverage(PlaceId::TWO));
     assert!(controller
@@ -827,15 +824,7 @@ fn n16e_both_out_of_coverage_keeps_path_through_last_covered_position() {
 
     // Reach both outside coverage again and use the first-edge jump as a
     // path back through the last covered position.
-    for _ in 0..20 {
-        if !controller.place_in_coverage(PlaceId::ONE)
-            && !controller.place_in_coverage(PlaceId::TWO)
-        {
-            break;
-        }
-        controller.scroll(1, 1);
-        controller.flush().expect("forward again");
-    }
+    controller.select_point(last, outside).unwrap();
     assert!(!controller.place_in_coverage(PlaceId::ONE));
     assert!(!controller.place_in_coverage(PlaceId::TWO));
     assert!(controller.jump_boundary(false).expect("first edge jump"));
@@ -846,13 +835,15 @@ fn n16e_both_out_of_coverage_keeps_path_through_last_covered_position() {
 
     // Low-side both out: the last-edge jump returns through coverage.
     let mut low = controller_at(&pair, dates, "anchor");
-    for _ in 0..20 {
-        low.scroll(-1, 1);
-        low.flush().expect("backward until both leave coverage");
-        if !low.place_in_coverage(PlaceId::ONE) && !low.place_in_coverage(PlaceId::TWO) {
-            break;
-        }
-    }
+    low.scroll(-1, 100);
+    assert!(low.flush().expect("stop at low edge"));
+    let first = low.last_covered_place().unwrap();
+    assert!(low.place_in_coverage(first));
+    low.scroll(-1, 1);
+    assert!(!low.flush().expect("stay at low edge"));
+    let mut outside = low.model().point_patient(first).unwrap();
+    outside[2] -= if first == PlaceId::ONE { 1.25 } else { 2.0 };
+    low.select_point(first, outside).unwrap();
     assert!(!low.place_in_coverage(PlaceId::ONE));
     assert!(!low.place_in_coverage(PlaceId::TWO));
     assert!(low.jump_boundary(true).expect("last edge jump"));

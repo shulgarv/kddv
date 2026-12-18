@@ -1777,6 +1777,24 @@ fn n16g_pair_mouse_bursts_sample_once_per_direction() {
     assert_eq!(builds(&app), before.map(|n| n + 1));
     assert_eq!(points(&app), after_two);
     assert_eq!(app.pair.as_ref().unwrap().pending_steps(), 0);
+
+    // Empty first pane must neither hide the second hit area nor end a drag.
+    let pair = app.pair.as_mut().unwrap();
+    pair.correct_depth(PlaceId::ONE, 100).unwrap();
+    let (panes, _, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    assert!(panes[0].is_none());
+    let other = panes[1].unwrap().area.center();
+    assert_eq!(app.pair_date_at(other), Some(PlaceId::TWO));
+    let before = points(&app);
+    drag_pointer(
+        &mut app,
+        &ctx,
+        start,
+        start + egui::vec2(0.0, 1.25 * step),
+        egui::PointerButton::Primary,
+        &mut now,
+    );
+    assert_ne!(points(&app)[1], before[1]);
 }
 
 #[test]

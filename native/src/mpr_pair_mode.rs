@@ -699,8 +699,7 @@ impl KddvApp {
             return None;
         }
         for (index, geometry) in pair.ui.panel_geometries.iter().enumerate() {
-            let geometry = (*geometry)?;
-            if geometry.area.contains(pos) {
+            if geometry.is_some_and(|geometry| geometry.area.contains(pos)) {
                 return pair.ui.view.places().get(index).copied();
             }
         }
