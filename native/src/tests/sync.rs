@@ -80,7 +80,7 @@ const EXPECTED_SERIES: [ExpectedSeries; 4] = [
         rows: 20,
         columns: 16,
         first_position: [9.0, -25.5, -2.5],
-        landmark_frame: 3,
+        landmark_frame: 2,
         landmark_pixel: (4, 14),
     },
 ];
