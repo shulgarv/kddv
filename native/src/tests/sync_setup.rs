@@ -13,7 +13,6 @@ use kddv_native::sync_setup::SetupError;
 use kddv_native::view_route::{PointerAction, PointerRegionKind};
 use kddv_native::workspace::{Layout, PlaceId, Workspace};
 use std::path::PathBuf;
-use std::time::Duration;
 
 #[derive(Clone, Copy)]
 struct AnchorSpec {
@@ -158,7 +157,9 @@ fn image_for_frame(catalog: &Catalog, series_index: usize, slice: usize) -> fram
 fn setup_app(catalog: &Catalog, places: &[PlaceId], layout: Layout, active: PlaceId) -> KddvApp {
     let mut app = directory_app_with_series(&[1]);
     let mut workspace = Workspace::new(app.generation, catalog.clone());
-    assert!(workspace.set_layout(layout));
+    if layout != Layout::Single {
+        assert!(workspace.set_layout(layout));
+    }
     for &place in places {
         assert!(workspace.assign_series(place, place.index()));
     }
@@ -588,7 +589,6 @@ fn n15d_two_and_four_places_apply_anchors_and_match_n15a_mm() {
 
 #[test]
 fn n15d_readiness_and_cyclic_order_skip_empty_places() {
-    let ctx = egui::Context::default();
     let catalog = n15a_catalog();
     let mut now = 1u64;
 
@@ -1083,7 +1083,6 @@ fn n15d_f5_and_generation_change_destroy_draft_without_restore() {
         .workspace
         .reset_generation(next_generation, catalog.clone());
     app.process_early_input(&[], ms(now), &ctx);
-    now += 1;
     assert!(app.sync_setup.is_none());
     let ViewState::Directory(directory) = &app.state else {
         panic!("not directory");
