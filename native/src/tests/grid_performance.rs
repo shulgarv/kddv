@@ -95,7 +95,11 @@ fn probe_app(ctx: &egui::Context, layout: Layout) -> KddvApp {
     for place in PlaceId::ALL {
         assert!(workspace.assign_series(place, place.index()));
     }
-    assert!(workspace.set_layout(layout));
+    if layout != Layout::Single {
+        assert!(workspace.set_layout(layout));
+    } else {
+        assert_eq!(workspace.layout(), Layout::Single);
+    }
     if let ViewState::Directory(directory) = &mut app.state {
         directory.workspace = workspace;
         directory.shown = None;

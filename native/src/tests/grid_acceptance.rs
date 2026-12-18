@@ -34,13 +34,6 @@ impl FixtureSource {
             Self::Zip => root.join("two-dates-grid.zip"),
         }
     }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Folder => "two-dates-grid",
-            Self::Zip => "two-dates-grid.zip",
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -504,10 +497,10 @@ fn assign_series(
     now: &mut u64,
 ) {
     let target = SeriesKey::new(&catalog.series[series_index]);
-    focus_place(app, ctx, route, place, now);
-    assert_eq!(active_place(app), place);
     match route {
         AcceptanceRoute::Keyboard => {
+            focus_place(app, ctx, route, place, now);
+            assert_eq!(active_place(app), place);
             tap_key(app, ctx, egui::Key::S, now);
             assert!(app.series_list_modal.is_some());
             for _ in 0..catalog.series.len() {
