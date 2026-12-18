@@ -1799,6 +1799,8 @@ impl KddvApp {
             .is_some_and(|position| position.slice == 0 || position.slice + 1 >= slice_count)
     }
 
+    /// Slice drag shares the threshold and accumulation helper with the pair
+    /// drag, but requested-target and boundary remainder rules stay per mode.
     fn apply_slice_drag_move(
         &mut self,
         pointer_y: f64,

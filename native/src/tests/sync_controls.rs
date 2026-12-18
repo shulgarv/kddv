@@ -2749,3 +2749,56 @@ fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
     assert!(matches!(fresh.state, ViewState::Picker));
     assert!(fresh.pair.is_none());
 }
+
+#[test]
+fn n17g_pair_navigation_move_dispatch_is_preserved() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let initial = [specs[0].anchor_slice, specs[1].anchor_slice, 0, 0];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    install_link(&mut app, &ctx, &catalog, places, 5.0, &mut now);
+    app.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    assert!(app.pair.is_some());
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    let active = app.pair.as_ref().unwrap().active_place();
+    let before = app
+        .pair
+        .as_ref()
+        .unwrap()
+        .model()
+        .point_patient(active)
+        .unwrap();
+    app.process_early_input(
+        &[
+            key_event(
+                egui::Key::L,
+                Some(egui::Key::L),
+                true,
+                egui::Modifiers::SHIFT,
+            ),
+            release_key(egui::Key::L),
+        ],
+        ms(now),
+        &ctx,
+    );
+    now += 1;
+    let after = app
+        .pair
+        .as_ref()
+        .unwrap()
+        .model()
+        .point_patient(active)
+        .unwrap();
+    assert_ne!(after, before);
+    assert!(app.pair.is_some());
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(!app.pair_correction_active());
+}

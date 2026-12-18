@@ -909,3 +909,50 @@ fn n11d_space_fits_only_active_triptych_camera_and_keeps_it_after_focus_change()
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point);
     assert_eq!(app.current_info_prefix().unwrap(), info);
 }
+
+#[test]
+fn n17g_single_navigation_move_and_boundary_hold_are_preserved() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([6, 5, 5]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17g4-single", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 2, loader);
+    enter_mpr(&mut app, &ctx);
+    press_tab(&mut app, &ctx, 1);
+    press_tab(&mut app, &ctx, 2);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    let start = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    let camera_before = app.camera();
+    app.process_early_input(
+        &[key_event(
+            egui::Key::L,
+            Some(egui::Key::L),
+            true,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(3),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::L)], ms(4), &ctx);
+    let moved = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    assert_eq!(moved, [start[0] + 1, start[1], start[2]]);
+    assert_eq!(app.camera(), camera_before);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+
+    // Wheel to the last plane, then a refused step clears the hold instead of
+    // leaving an auto-scroll timer alive.
+    for step in 0..10 {
+        app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(10 + step), &ctx);
+    }
+    assert_eq!(app.mpr.as_ref().unwrap().view.nearest_voxel()[2], 4);
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(30), &ctx);
+    assert!(!app.gestures.is_active());
+    app.process_early_input(&[release_key(egui::Key::K)], ms(31), &ctx);
+    assert_eq!(app.mpr.as_ref().unwrap().view.nearest_voxel()[2], 4);
+}

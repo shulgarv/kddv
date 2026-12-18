@@ -304,6 +304,62 @@ impl KddvApp {
         EarlyInput::none()
     }
 
+    /// Stop the active slice hold after a refused step. Shared by auto
+    /// scrolling and explicit keys; returns the delay (none).
+    fn stop_slice_hold(&mut self, now: Duration) -> Option<Duration> {
+        let was_slice = self.gestures.is_slice_active();
+        self.gestures.clear_active();
+        if was_slice {
+            self.scroll_trace.end_hold(now, true);
+        }
+        None
+    }
+
+    fn stop_active_slice_hold(&mut self, now: Duration) {
+        if self.gestures.is_active() {
+            let _ = self.stop_slice_hold(now);
+        }
+    }
+
+    /// Dispatch slice scrolling to the active MPR mode. Only the selection
+    /// and hold rule are shared; pair and single models keep their own steps,
+    /// coverage and edge semantics.
+    fn active_mpr_scroll(&mut self, direction: i32, steps: u32) -> Option<bool> {
+        if self.pair.is_some() {
+            Some(self.pair_scroll(direction, steps))
+        } else if self.mpr.is_some() {
+            Some(self.mpr_scroll(direction, steps))
+        } else {
+            None
+        }
+    }
+
+    fn active_mpr_move_plane(&mut self, dx: i32, dy: i32, steps: u32) -> bool {
+        if self.pair.is_some() {
+            self.pair_move_plane(dx, dy, steps)
+        } else {
+            self.mpr_move_plane(dx, dy, steps)
+        }
+    }
+
+    fn active_mpr_rotate(&mut self, direction: i32, steps: u32) -> bool {
+        if self.pair.is_some() {
+            self.pair_rotate(direction, steps)
+        } else {
+            self.mpr_rotate(direction, steps)
+        }
+    }
+
+    fn active_mpr_jump_boundary(&mut self, last: bool) -> Option<bool> {
+        if self.pair.is_some() {
+            Some(self.pair_jump_boundary(last))
+        } else if self.mpr.is_some() {
+            Some(self.mpr_jump_boundary(last))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn apply_slice_step(&mut self, direction: i32, steps: u32) -> (bool, Option<u64>) {
         let delta = direction.saturating_mul(steps as i32);
         let moved = self.navigate_slice_requested(delta);
@@ -379,12 +435,7 @@ impl KddvApp {
                 if let Some(place) = self.sync_correction_place() {
                     let delta = direction.saturating_mul(step.steps as i32);
                     if self.adjust_correction_depth(place, delta) == 0 {
-                        let was_slice = self.gestures.is_slice_active();
-                        self.gestures.clear_active();
-                        if was_slice {
-                            self.scroll_trace.end_hold(now, true);
-                        }
-                        return None;
+                        return self.stop_slice_hold(now);
                     }
                     self.sync_directory_now(now, None);
                     let loading = match &self.state {
@@ -404,34 +455,13 @@ impl KddvApp {
                     let moved =
                         self.pair_correct_depth(place, direction.saturating_mul(step.steps as i32));
                     if !moved {
-                        let was_slice = self.gestures.is_slice_active();
-                        self.gestures.clear_active();
-                        if was_slice {
-                            self.scroll_trace.end_hold(now, true);
-                        }
-                        return None;
+                        return self.stop_slice_hold(now);
                     }
                     return self.gestures.next_due().map(|due| due.saturating_sub(now));
                 }
-                if self.pair.is_some() {
-                    if !self.pair_scroll(direction, step.steps) {
-                        let was_slice = self.gestures.is_slice_active();
-                        self.gestures.clear_active();
-                        if was_slice {
-                            self.scroll_trace.end_hold(now, true);
-                        }
-                        return None;
-                    }
-                    return self.gestures.next_due().map(|due| due.saturating_sub(now));
-                }
-                if self.mpr.is_some() {
-                    if !self.mpr_scroll(direction, step.steps) {
-                        let was_slice = self.gestures.is_slice_active();
-                        self.gestures.clear_active();
-                        if was_slice {
-                            self.scroll_trace.end_hold(now, true);
-                        }
-                        return None;
+                if let Some(moved) = self.active_mpr_scroll(direction, step.steps) {
+                    if !moved {
+                        return self.stop_slice_hold(now);
                     }
                     return self.gestures.next_due().map(|due| due.saturating_sub(now));
                 }
@@ -440,12 +470,7 @@ impl KddvApp {
                     .is_some_and(|tool| tool.kind == ToolKind::CrossRuler);
                 let (moved, step_owner) = self.apply_slice_step(direction, step.steps);
                 if !moved {
-                    let was_slice = self.gestures.is_slice_active();
-                    self.gestures.clear_active();
-                    if was_slice {
-                        self.scroll_trace.end_hold(now, true);
-                    }
-                    return None;
+                    return self.stop_slice_hold(now);
                 }
                 if cross_tool {
                     self.preserve_cross_scroll = true;
@@ -469,24 +494,14 @@ impl KddvApp {
                 self.gestures.next_due().map(|due| due.saturating_sub(now))
             }
             GestureAction::MovePoint(dx, dy) => {
-                let moved = if self.pair.is_some() {
-                    self.pair_move_plane(dx, dy, step.steps)
-                } else {
-                    self.mpr_move_plane(dx, dy, step.steps)
-                };
-                if !moved {
+                if !self.active_mpr_move_plane(dx, dy, step.steps) {
                     self.gestures.clear_active();
                     return None;
                 }
                 self.gestures.next_due().map(|due| due.saturating_sub(now))
             }
             GestureAction::Rotate(direction) => {
-                let rotated = if self.pair.is_some() {
-                    self.pair_rotate(direction, step.steps)
-                } else {
-                    self.mpr_rotate(direction, step.steps)
-                };
-                if !rotated {
+                if !self.active_mpr_rotate(direction, step.steps) {
                     self.gestures.clear_active();
                     return None;
                 }
@@ -648,12 +663,8 @@ impl KddvApp {
                                     let delta = direction.saturating_mul(step.steps as i32);
                                     if self.adjust_correction_depth(place, delta) != 0 {
                                         changed = true;
-                                    } else if self.gestures.is_active() {
-                                        let was = self.gestures.is_slice_active();
-                                        self.gestures.clear_active();
-                                        if was {
-                                            self.scroll_trace.end_hold(now, true);
-                                        }
+                                    } else {
+                                        self.stop_active_slice_hold(now);
                                     }
                                 } else if let Some(place) = self
                                     .sync_alt_held
@@ -663,32 +674,16 @@ impl KddvApp {
                                     let delta = direction.saturating_mul(step.steps as i32);
                                     if self.pair_correct_depth(place, delta) {
                                         changed = true;
-                                    } else if self.gestures.is_active() {
-                                        let was = self.gestures.is_slice_active();
-                                        self.gestures.clear_active();
-                                        if was {
-                                            self.scroll_trace.end_hold(now, true);
-                                        }
+                                    } else {
+                                        self.stop_active_slice_hold(now);
                                     }
-                                } else if self.pair.is_some() {
-                                    if self.pair_scroll(direction, step.steps) {
+                                } else if let Some(moved) =
+                                    self.active_mpr_scroll(direction, step.steps)
+                                {
+                                    if moved {
                                         changed = true;
-                                    } else if self.gestures.is_active() {
-                                        let was = self.gestures.is_slice_active();
-                                        self.gestures.clear_active();
-                                        if was {
-                                            self.scroll_trace.end_hold(now, true);
-                                        }
-                                    }
-                                } else if self.mpr.is_some() {
-                                    if self.mpr_scroll(direction, step.steps) {
-                                        changed = true;
-                                    } else if self.gestures.is_active() {
-                                        let was = self.gestures.is_slice_active();
-                                        self.gestures.clear_active();
-                                        if was {
-                                            self.scroll_trace.end_hold(now, true);
-                                        }
+                                    } else {
+                                        self.stop_active_slice_hold(now);
                                     }
                                 } else if directory_view {
                                     let cross_tool = self
@@ -702,15 +697,11 @@ impl KddvApp {
                                         }
                                         changed = true;
                                         owner = step_owner.or(owner);
-                                    } else if self.gestures.is_active() {
+                                    } else {
                                         // Boundary: stop the repeat instead of
                                         // spinning a repaint timer that can never
                                         // move the target.
-                                        let was = self.gestures.is_slice_active();
-                                        self.gestures.clear_active();
-                                        if was {
-                                            self.scroll_trace.end_hold(now, true);
-                                        }
+                                        self.stop_active_slice_hold(now);
                                     }
                                 } else if self.gestures.is_active() {
                                     // Slice keys do nothing in a single frame
@@ -728,24 +719,14 @@ impl KddvApp {
                                 }
                             }
                             GestureAction::MovePoint(dx, dy) => {
-                                let moved = if self.pair.is_some() {
-                                    self.pair_move_plane(dx, dy, step.steps)
-                                } else {
-                                    self.mpr_move_plane(dx, dy, step.steps)
-                                };
-                                if moved {
+                                if self.active_mpr_move_plane(dx, dy, step.steps) {
                                     changed = true;
                                 } else {
                                     self.gestures.clear_active();
                                 }
                             }
                             GestureAction::Rotate(direction) => {
-                                let rotated = if self.pair.is_some() {
-                                    self.pair_rotate(direction, step.steps)
-                                } else {
-                                    self.mpr_rotate(direction, step.steps)
-                                };
-                                if rotated {
+                                if self.active_mpr_rotate(direction, step.steps) {
                                     changed = true;
                                 } else {
                                     self.gestures.clear_active();
@@ -780,26 +761,21 @@ impl KddvApp {
                 }
                 ViewerEvent::ResetMprOrientation => {
                     self.gg_prefix = None;
-                    if self.mpr.is_some() {
-                        let reset = self.mpr_reset_orientation();
+                    if self.mpr.is_some() || self.pair.is_some() {
+                        let reset = if self.mpr.is_some() {
+                            self.mpr_reset_orientation()
+                        } else {
+                            self.reset_pair_correction_rotation()
+                        };
                         let was_slice = self.gestures.is_slice_active();
                         self.reset_gestures();
                         if was_slice {
                             self.scroll_trace.end_hold(now, false);
                         }
                         if reset {
-                            self.flush_mpr_target();
-                            changed = true;
-                            owner = None;
-                        }
-                    } else if self.pair.is_some() {
-                        let reset = self.reset_pair_correction_rotation();
-                        let was_slice = self.gestures.is_slice_active();
-                        self.reset_gestures();
-                        if was_slice {
-                            self.scroll_trace.end_hold(now, false);
-                        }
-                        if reset {
+                            if self.mpr.is_some() {
+                                self.flush_mpr_target();
+                            }
                             changed = true;
                             owner = None;
                         }
@@ -978,12 +954,9 @@ impl KddvApp {
                         self.gg_prefix = Some(now);
                         continue;
                     }
-                    let jumped = if self.mpr.is_some() {
-                        self.mpr_jump_boundary(!shift)
-                    } else if self.pair.is_some() {
-                        self.pair_jump_boundary(!shift)
-                    } else {
-                        self.jump_to_slice_boundary(!shift, now)
+                    let jumped = match self.active_mpr_jump_boundary(!shift) {
+                        Some(jumped) => jumped,
+                        None => self.jump_to_slice_boundary(!shift, now),
                     };
                     if jumped {
                         if self.mpr.is_none() && self.pair.is_none() && self.active_tool.is_some() {
