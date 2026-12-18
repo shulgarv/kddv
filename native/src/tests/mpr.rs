@@ -8,6 +8,7 @@ mod measurements;
 mod navigation;
 mod pair_budget;
 mod pair_model;
+mod pair_nav;
 mod pair_reference;
 mod pair_view;
 mod performance;

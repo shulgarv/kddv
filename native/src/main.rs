@@ -53,6 +53,10 @@ use mpr_ui::*;
 mod mpr_pair_ui;
 use mpr_pair_ui::*;
 
+#[allow(dead_code)]
+mod mpr_pair_nav;
+use mpr_pair_nav::*;
+
 mod picker_ui;
 use picker_ui::draw_picker;
 

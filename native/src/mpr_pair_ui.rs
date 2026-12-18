@@ -13,8 +13,9 @@ use kddv_native::measure::FrameKey;
 use kddv_native::mpr::{PlaneGeometry, SampleError};
 use kddv_native::mpr_load::{BudgetStage, MprLoadError, MprSeriesKey};
 use kddv_native::mpr_orientation::{ObliquePlane, PlaneGeometryKey};
-use kddv_native::mpr_pair::PairMpr;
+use kddv_native::mpr_pair::{PairError, PairMpr};
 use kddv_native::mpr_view::{MprProjection, MprView};
+use kddv_native::sync::SyncError;
 use kddv_native::workspace::PlaceId;
 use std::sync::Arc;
 
@@ -130,6 +131,8 @@ pub(super) enum PairViewError {
         budget_bytes: usize,
     },
     Overflow,
+    Model(PairError),
+    Sync(SyncError),
 }
 
 impl PairViewError {
@@ -164,6 +167,8 @@ impl PairViewError {
             }
             .message(),
             Self::Overflow => MprLoadError::Overflow.message(),
+            Self::Model(error) => error.message().to_string(),
+            Self::Sync(error) => error.message().to_string(),
         }
     }
 }
@@ -447,6 +452,14 @@ impl PairMprView {
         self.budget_bytes
     }
 
+    pub(super) fn window_slot(&self) -> WindowSlot {
+        self.window_slot
+    }
+
+    pub(super) fn window_values(&self) -> WindowValues {
+        self.window_values
+    }
+
     /// Controlled bytes of both volumes plus every currently shown pane.
     pub(super) fn current_peak_bytes(&self) -> Option<usize> {
         let mut total = 0usize;
@@ -575,6 +588,7 @@ pub(super) struct PairMprUi {
     pub(super) cameras: [Camera; 2],
     pub(super) panel_geometries: [Option<ViewGeometry>; 2],
     textures: [Option<egui::TextureHandle>; 2],
+    crosshair_visible: bool,
     uploaded_key: [Option<PlaneGeometryKey>; 2],
     texture_projection: [Option<MprProjection>; 2],
     texture_dims: [(usize, usize); 2],
@@ -599,6 +613,7 @@ impl PairMprUi {
             cameras: [Camera::default(); 2],
             panel_geometries: [None, None],
             textures: [None, None],
+            crosshair_visible: false,
             uploaded_key: [None, None],
             texture_projection: [None, None],
             texture_dims: [(0, 0); 2],
@@ -734,6 +749,40 @@ impl PairMprUi {
         self.view.labels()
     }
 
+    pub(super) fn set_crosshair_visible(&mut self, visible: bool) -> bool {
+        if self.crosshair_visible == visible {
+            return false;
+        }
+        self.crosshair_visible = visible;
+        true
+    }
+
+    pub(super) fn crosshair_visible(&self) -> bool {
+        self.crosshair_visible
+    }
+
+    /// Crosshair of one date at the exact physical target of its shown plane.
+    /// A hidden crosshair never changes the target itself.
+    pub(super) fn crosshair_overlay(&self, index: usize) -> Option<CrosshairOverlay> {
+        if !self.crosshair_visible {
+            return None;
+        }
+        let place = *self.view.places().get(index)?;
+        let PairPaneState::Ready(pane) = self.view.pane_at(index)? else {
+            return None;
+        };
+        let view = self.view.view_for(place)?;
+        let center = pane.plane.patient_to_pixel(view.point_patient());
+        if !center.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let directions = view
+            .intersection_pixel_lines(pane.projection)
+            .map(|lines| [lines[0].1.direction, lines[1].1.direction])
+            .unwrap_or([[1.0, 0.0], [0.0, 1.0]]);
+        Some(CrosshairOverlay { center, directions })
+    }
+
     pub(super) fn draw(
         &self,
         ui: &mut egui::Ui,
@@ -753,6 +802,7 @@ impl PairMprUi {
             let mut empty = true;
             if let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) {
                 empty = false;
+                let crosshair = self.crosshair_overlay(index);
                 let drawn = draw_frame_image_in_area(
                     ui,
                     &pane.frame,
@@ -761,7 +811,7 @@ impl PairMprUi {
                     show_zoom_frame,
                     &overlays[index],
                     rect,
-                    None,
+                    crosshair,
                 );
                 geometries[index] = drawn.geometry;
                 showed |= drawn.showed;

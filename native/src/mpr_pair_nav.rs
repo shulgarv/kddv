@@ -1,0 +1,515 @@
+//! Coordinated navigation controller of the linked MPR pair (N16e).
+//!
+//! The controller owns the N16b physical model beside the N16d display. Tab
+//! projection cycling, common scrolling/jumps from the active covering place
+//! (otherwise the neighbour), point selection, per-place corrections, shared
+//! physical scale/pan/W-C and the crosshair toggle are routed here. User input
+//! is not wired until N16g; fast navigation is accumulated and planes are
+//! prepared once on `flush`.
+
+use super::*;
+use kddv_native::mpr_orientation::MprOrientation;
+use kddv_native::mpr_pair::{PairError, PairMpr};
+use kddv_native::mpr_view::MprProjection;
+use kddv_native::sync::SyncError;
+use kddv_native::sync_view::SyncView;
+use kddv_native::workspace::PlaceId;
+
+fn finite2(value: [f64; 2]) -> bool {
+    value[0].is_finite() && value[1].is_finite()
+}
+
+fn finite3(value: [f64; 3]) -> bool {
+    value.iter().all(|component| component.is_finite())
+}
+
+/// Pure navigation controller of a linked pair MPR. Both `model` (working
+/// target of pending steps) and `committed` (last successfully shown view)
+/// exist so a refused preparation rolls back to the last agreed state.
+pub(super) struct PairMprController {
+    model: PairMpr,
+    committed: PairMpr,
+    pub(super) ui: PairMprUi,
+    view: SyncView,
+    pan_mm: [f64; 2],
+    pending_steps: i64,
+    last_covered_place: Option<PlaceId>,
+}
+
+impl PairMprController {
+    pub(super) fn new(
+        model: PairMpr,
+        dates: [PairViewDate; 2],
+        active_place: PlaceId,
+        approximate_link: bool,
+        budget_bytes: usize,
+    ) -> Result<Self, PairViewError> {
+        let ui = PairMprUi::new(&model, dates, active_place, approximate_link, budget_bytes)?;
+        let view = SyncView::new(1.0).map_err(PairViewError::Sync)?;
+        let mut controller = Self {
+            committed: model.clone(),
+            model,
+            ui,
+            view,
+            pan_mm: [0.0; 2],
+            pending_steps: 0,
+            last_covered_place: None,
+        };
+        let active = controller.ui.view.active_place();
+        let covered = if controller.place_covered(&controller.model, active) {
+            Some(active)
+        } else {
+            controller
+                .other_place_of(&controller.model, active)
+                .filter(|other| controller.place_covered(&controller.model, *other))
+        };
+        controller.last_covered_place = covered;
+        controller.refresh_cameras();
+        Ok(controller)
+    }
+
+    pub(super) fn model(&self) -> &PairMpr {
+        &self.model
+    }
+
+    pub(super) fn committed_model(&self) -> &PairMpr {
+        &self.committed
+    }
+
+    pub(super) fn projection(&self) -> MprProjection {
+        self.model.projection()
+    }
+
+    pub(super) fn active_place(&self) -> PlaceId {
+        self.ui.view.active_place()
+    }
+
+    pub(super) fn pending_steps(&self) -> i64 {
+        self.pending_steps
+    }
+
+    pub(super) fn last_covered_place(&self) -> Option<PlaceId> {
+        self.last_covered_place
+    }
+
+    fn other_place_of(&self, model: &PairMpr, place: PlaceId) -> Option<PlaceId> {
+        let places = model.places();
+        if places[0] == place {
+            Some(places[1])
+        } else if places[1] == place {
+            Some(places[0])
+        } else {
+            None
+        }
+    }
+
+    fn place_covered(&self, model: &PairMpr, place: PlaceId) -> bool {
+        let Some(point) = model.point_patient(place) else {
+            return false;
+        };
+        let Some(view) = self.ui.view.view_for(place) else {
+            return false;
+        };
+        view.volume.sample_patient(point).is_some()
+    }
+
+    pub(super) fn place_in_coverage(&self, place: PlaceId) -> bool {
+        self.place_covered(&self.model, place)
+    }
+
+    fn updated_last_covered(&self, model: &PairMpr, previous: Option<PlaceId>) -> Option<PlaceId> {
+        let active = self.ui.view.active_place();
+        if self.place_covered(model, active) {
+            Some(active)
+        } else if let Some(other) = self.other_place_of(model, active) {
+            if self.place_covered(model, other) {
+                Some(other)
+            } else {
+                previous
+            }
+        } else {
+            previous
+        }
+    }
+
+    fn refresh_last_covered(&mut self) {
+        let next = self.updated_last_covered(&self.model, self.last_covered_place);
+        self.last_covered_place = next;
+    }
+
+    /// Navigation originates at the active place while it covers the target,
+    /// otherwise at the neighbour. When both are outside coverage the last
+    /// covered place is retained as the way back through the last covered
+    /// position.
+    fn navigation_place(&self, model: &PairMpr, last_covered: Option<PlaceId>) -> Option<PlaceId> {
+        let active = self.ui.view.active_place();
+        if self.place_covered(model, active) {
+            return Some(active);
+        }
+        if let Some(other) = self.other_place_of(model, active) {
+            if self.place_covered(model, other) {
+                return Some(other);
+            }
+        }
+        let places = model.places();
+        last_covered
+            .filter(|place| places.contains(place))
+            .or_else(|| places.contains(&active).then_some(active))
+    }
+
+    fn step_length(&self, model: &PairMpr, place: PlaceId) -> Option<f64> {
+        let normal = model.basis(place)?.normal;
+        let view = self.ui.view.view_for(place)?;
+        MprOrientation::physical_step(view.volume.as_ref(), normal)
+    }
+
+    fn target_camera(&self, index: usize) -> Option<Camera> {
+        let place = *self.ui.view.places().get(index)?;
+        let PairPaneState::Ready(pane) = self.ui.view.pane_at(index)? else {
+            return None;
+        };
+        let point = self.model.point_patient(place)?;
+        let pixel = pane.plane.patient_to_pixel(point);
+        if !finite2(pixel) {
+            return None;
+        }
+        let spacing = pane.image().pixel_spacing();
+        let physical = measure::pixel_to_physical(pixel, spacing);
+        let center = [physical[0] + self.pan_mm[0], physical[1] + self.pan_mm[1]];
+        let image = pane.image();
+        Camera::physical(
+            center,
+            self.view.points_per_mm(),
+            image.display_width(),
+            image.display_height(),
+        )
+    }
+
+    fn refresh_cameras(&mut self) {
+        let cameras = [self.target_camera(0), self.target_camera(1)];
+        for (index, camera) in cameras.into_iter().enumerate() {
+            if let Some(camera) = camera {
+                self.ui.cameras[index] = camera;
+            }
+        }
+    }
+
+    fn commit_candidate(&mut self, candidate: PairMpr) -> Result<bool, PairViewError> {
+        if candidate == self.committed {
+            self.model = candidate;
+            return Ok(false);
+        }
+        match self.ui.apply_model(&candidate) {
+            Ok(_) => {
+                self.model = candidate;
+                self.committed = self.model.clone();
+                self.refresh_cameras();
+                self.refresh_last_covered();
+                Ok(true)
+            }
+            Err(error) => {
+                self.model = self.committed.clone();
+                Err(error)
+            }
+        }
+    }
+
+    /// Queue physical steps along the current projection normal. No plane is
+    /// sampled and no pane is prepared until `flush`.
+    pub(super) fn scroll(&mut self, delta: i32, steps: u32) -> bool {
+        if delta == 0 || steps == 0 {
+            return false;
+        }
+        let amount = i64::from(delta).saturating_mul(i64::from(steps));
+        self.pending_steps = self.pending_steps.saturating_add(amount);
+        true
+    }
+
+    /// Apply all accumulated steps to the model one by one (so a leader
+    /// switch or a return from outside coverage follows the same rules as
+    /// individual commands), then prepare both panes once.
+    pub(super) fn flush(&mut self) -> Result<bool, PairViewError> {
+        if self.pending_steps == 0 {
+            return Ok(false);
+        }
+        let pending = std::mem::take(&mut self.pending_steps);
+        let sign = if pending > 0 { 1.0 } else { -1.0 };
+        let mut candidate = self.model.clone();
+        let mut last_covered = self.last_covered_place;
+        for _ in 0..pending.unsigned_abs() {
+            let Some(origin) = self.navigation_place(&candidate, last_covered) else {
+                return Err(PairViewError::Model(PairError::UnknownPlace));
+            };
+            let Some(normal) = candidate.basis(origin).map(|basis| basis.normal) else {
+                return Err(PairViewError::Model(PairError::UnknownPlace));
+            };
+            let Some(step_mm) = self.step_length(&candidate, origin) else {
+                return Err(PairViewError::Geometry(origin));
+            };
+            let distance = sign * step_mm;
+            let step = [
+                normal[0] * distance,
+                normal[1] * distance,
+                normal[2] * distance,
+            ];
+            candidate
+                .step_from(origin, step)
+                .map_err(PairViewError::Model)?;
+            last_covered = self.updated_last_covered(&candidate, last_covered);
+        }
+        let changed = self.commit_candidate(candidate)?;
+        self.last_covered_place = last_covered;
+        Ok(changed)
+    }
+
+    pub(super) fn cycle_projection(&mut self) -> Result<MprProjection, PairViewError> {
+        self.flush()?;
+        let mut candidate = self.model.clone();
+        let next = candidate.cycle_projection();
+        self.commit_candidate(candidate)?;
+        Ok(next)
+    }
+
+    pub(super) fn set_active_place(&mut self, place: PlaceId) -> Result<bool, PairViewError> {
+        self.flush()?;
+        if self.ui.view.active_place() == place {
+            return Ok(false);
+        }
+        let mut candidate = self.model.clone();
+        candidate.set_leader(place).map_err(PairViewError::Model)?;
+        let model_changed = self.commit_candidate(candidate)?;
+        let active_changed = self.ui.view.set_active_place(place);
+        Ok(model_changed || active_changed)
+    }
+
+    /// Jump to the first/last physical coverage edge of the navigation place.
+    /// The exact in-plane target stays unrounded; the other date follows with
+    /// the same local displacement components.
+    pub(super) fn jump_boundary(&mut self, last: bool) -> Result<bool, PairViewError> {
+        self.flush()?;
+        let origin = self
+            .navigation_place(&self.model, self.last_covered_place)
+            .ok_or(PairViewError::Model(PairError::UnknownPlace))?;
+        let point = self
+            .model
+            .point_patient(origin)
+            .ok_or(PairViewError::Model(PairError::UnknownPlace))?;
+        let normal = self
+            .model
+            .basis(origin)
+            .map(|basis| basis.normal)
+            .ok_or(PairViewError::Model(PairError::UnknownPlace))?;
+        let volume = self
+            .ui
+            .view
+            .view_for(origin)
+            .ok_or(PairViewError::Geometry(origin))?
+            .volume
+            .clone();
+        let Some((lower, upper)) = MprOrientation::movement_range(&volume, point, normal) else {
+            return Ok(false);
+        };
+        let distance = if last { upper } else { lower };
+        if !distance.is_finite() || distance.abs() <= 1e-12 {
+            return Ok(false);
+        }
+        let step = [
+            normal[0] * distance,
+            normal[1] * distance,
+            normal[2] * distance,
+        ];
+        let mut candidate = self.model.clone();
+        candidate
+            .step_from(origin, step)
+            .map_err(PairViewError::Model)?;
+        self.commit_candidate(candidate)
+    }
+
+    /// Select a physical point in one date and lead both dates there through
+    /// the shared local displacement. Dates are never subtracted from each
+    /// other.
+    pub(super) fn select_point(
+        &mut self,
+        place: PlaceId,
+        point_patient: [f64; 3],
+    ) -> Result<bool, PairViewError> {
+        self.flush()?;
+        if !finite3(point_patient) {
+            return Err(PairViewError::Model(PairError::NonFinite));
+        }
+        let current = self
+            .model
+            .point_patient(place)
+            .ok_or(PairViewError::Model(PairError::UnknownPlace))?;
+        let delta = [
+            point_patient[0] - current[0],
+            point_patient[1] - current[1],
+            point_patient[2] - current[2],
+        ];
+        if delta.iter().all(|value| *value == 0.0) {
+            return Ok(false);
+        }
+        let mut candidate = self.model.clone();
+        candidate
+            .step_from(place, delta)
+            .map_err(PairViewError::Model)?;
+        self.commit_candidate(candidate)
+    }
+
+    /// Correct only one date by a displacement in its active projection basis
+    /// `[column, row, normal]` millimetres, like the N15 per-place correction.
+    pub(super) fn correct_basis_mm(
+        &mut self,
+        place: PlaceId,
+        delta_basis_mm: [f64; 3],
+    ) -> Result<bool, PairViewError> {
+        self.flush()?;
+        if !finite3(delta_basis_mm) {
+            return Err(PairViewError::Model(PairError::NonFinite));
+        }
+        if delta_basis_mm.iter().all(|value| *value == 0.0) {
+            return Ok(false);
+        }
+        let mut candidate = self.model.clone();
+        candidate
+            .correct_basis(place, delta_basis_mm)
+            .map_err(PairViewError::Model)?;
+        self.commit_candidate(candidate)
+    }
+
+    pub(super) fn correct_depth(
+        &mut self,
+        place: PlaceId,
+        delta_steps: i32,
+    ) -> Result<bool, PairViewError> {
+        if delta_steps == 0 {
+            return Ok(false);
+        }
+        self.flush()?;
+        let Some(step_mm) = self.step_length(&self.model, place) else {
+            return Err(PairViewError::Geometry(place));
+        };
+        self.correct_basis_mm(place, [0.0, 0.0, f64::from(delta_steps) * step_mm])
+    }
+
+    pub(super) fn correct_shift_mm(
+        &mut self,
+        place: PlaceId,
+        column_mm: f64,
+        row_mm: f64,
+    ) -> Result<bool, PairViewError> {
+        self.correct_basis_mm(place, [column_mm, row_mm, 0.0])
+    }
+
+    pub(super) fn correct_shift_by_points(
+        &mut self,
+        place: PlaceId,
+        dx_points: f64,
+        dy_points: f64,
+    ) -> Result<bool, PairViewError> {
+        if !dx_points.is_finite() || !dy_points.is_finite() {
+            return Err(PairViewError::Model(PairError::NonFinite));
+        }
+        let scale = self.view.points_per_mm();
+        self.correct_basis_mm(place, [-dx_points / scale, -dy_points / scale, 0.0])
+    }
+
+    pub(super) fn view_scale(&self) -> SyncView {
+        self.view
+    }
+
+    pub(super) fn pan_mm(&self) -> [f64; 2] {
+        self.pan_mm
+    }
+
+    pub(super) fn set_view_scale(&mut self, view: SyncView) -> bool {
+        if self.view == view {
+            return false;
+        }
+        self.view = view;
+        self.refresh_cameras();
+        true
+    }
+
+    pub(super) fn zoom_by_factor(&mut self, factor: f64) -> Result<bool, PairViewError> {
+        let next = self.view.scaled_by(factor).map_err(PairViewError::Sync)?;
+        Ok(self.set_view_scale(next))
+    }
+
+    pub(super) fn pan_by_points(
+        &mut self,
+        dx_points: f64,
+        dy_points: f64,
+    ) -> Result<bool, PairViewError> {
+        if !dx_points.is_finite() || !dy_points.is_finite() {
+            return Err(PairViewError::Sync(SyncError::NonFinite));
+        }
+        let scale = self.view.points_per_mm();
+        let next = [
+            self.pan_mm[0] - dx_points / scale,
+            self.pan_mm[1] - dy_points / scale,
+        ];
+        if !finite2(next) {
+            return Err(PairViewError::Sync(SyncError::NonFinite));
+        }
+        if next == self.pan_mm {
+            return Ok(false);
+        }
+        self.pan_mm = next;
+        self.refresh_cameras();
+        Ok(true)
+    }
+
+    /// Fit the active covered date (or the first ready one) into a viewport
+    /// with one common physical scale and clear the common pan.
+    pub(super) fn reset_view(&mut self, viewport_width: f64, viewport_height: f64) -> bool {
+        let active = self.ui.view.active_place();
+        let mut fit = None;
+        for place in [active, PlaceId::ONE, PlaceId::TWO] {
+            let Some(index) = self.ui.view.place_index(place) else {
+                continue;
+            };
+            let Some(PairPaneState::Ready(pane)) = self.ui.view.pane_at(index) else {
+                continue;
+            };
+            let image = pane.image();
+            if let Some(next) = SyncView::fit(
+                viewport_width,
+                viewport_height,
+                image.display_width(),
+                image.display_height(),
+            ) {
+                fit = Some(next);
+                break;
+            }
+        }
+        let Some(next) = fit else {
+            return false;
+        };
+        let changed = next != self.view || self.pan_mm != [0.0, 0.0];
+        self.view = next;
+        self.pan_mm = [0.0, 0.0];
+        self.refresh_cameras();
+        changed
+    }
+
+    pub(super) fn apply_window(&mut self, slot: WindowSlot, values: WindowValues) -> [bool; 2] {
+        self.ui.apply_window(slot, values)
+    }
+
+    pub(super) fn window_slot(&self) -> WindowSlot {
+        self.ui.view.window_slot()
+    }
+
+    pub(super) fn window_values(&self) -> WindowValues {
+        self.ui.view.window_values()
+    }
+
+    pub(super) fn set_crosshair_visible(&mut self, visible: bool) -> bool {
+        self.ui.set_crosshair_visible(visible)
+    }
+
+    pub(super) fn crosshair_visible(&self) -> bool {
+        self.ui.crosshair_visible()
+    }
+}

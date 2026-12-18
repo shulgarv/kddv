@@ -92,10 +92,11 @@
    `mpr_orientation.rs` (N11j) — повороты и косые сечения:
    [контракт](mpr-oblique.md). `gesture.rs`/`main.rs`: `R`+`H/L`
    (1°, `A` ускоряет), `Shift+R` и приоритет над `H/L` панелей.
-   `mpr_pair.rs` (N16b): точки, базисы, опоры мест, общий шаг в мм и поправка
-   без повтора. `mpr_pair_ui.rs` (N16d): две даты, бюджет (размеры,
+   `mpr_pair.rs` (N16b): точки, базисы, опоры, шаг в мм и поправка без повтора. `mpr_pair_ui.rs` (N16d): две даты, бюджет (размеры,
    проекция, наклон), отказ хранит вид, вне покрытия без
-   пикселей/HU/ключей; `measure_ui.rs` проверяет ключ показанной плоскости.
+   пикселей/HU/ключей; `measure_ui.rs` сверяет ключ.
+   `mpr_pair_nav.rs` (N16e): Tab, шаг/края, поправка, масштаб/сдвиг/W-C,
+   перекрестье, `flush`.
    `mpr_ui.rs` хранит камеры, состояние и владельца временного MPR:
    `Tab`/`M` запоминают место, раскладку и раскрытие, `V`/`2D` возвращают
    контекст, смена серии идёт владельцу без соседей. Отмена/отказ/поздний
@@ -133,7 +134,7 @@
 `tests/common.rs` — заготовки, `tests/input.rs` и `tests/gestures.rs` — ввод,
 `tests/loading.rs` — открытие, `tests/measurements.rs` — измерения,
 `tests/series_list.rs` — список серий, `tests/thumbnails.rs` — миниатюры,
-`tests/mpr.rs` и `tests/mpr/` — сценарии MPR и фантомы; `tests/mpr/pair_reference.rs` —
-эталон пары N16a, `tests/mpr/pair_model.rs` — N16b. Связь — `tests/sync*.rs`,
+`tests/mpr.rs` и `tests/mpr/` — MPR и фантомы; `tests/mpr/pair_*.rs` —
+N16a–e. Связь — `tests/sync*.rs`,
 сквозные маршруты — `tests/sync/acceptance.rs`.
 Внешние фикстуры и пробы времени — [проверки](testing.md).

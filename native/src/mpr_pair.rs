@@ -543,6 +543,43 @@ impl PairMpr {
         Ok(())
     }
 
+    /// Correct one place by a displacement along its current projection
+    /// basis axes `[column, row, normal]` in millimetres. The correction is
+    /// converted through the place's own stack axes, so only this date moves
+    /// and the other date stays exactly in place.
+    pub fn correct_basis(
+        &mut self,
+        place: PlaceId,
+        delta_basis_mm: [f64; 3],
+    ) -> Result<(), PairError> {
+        if !finite3(delta_basis_mm) {
+            return Err(PairError::NonFinite);
+        }
+        let index = self.index_of(place)?;
+        let basis = self.places[index].basis(self.projection);
+        let source = &self.places[index].stack;
+        let delta_patient = [
+            basis.column[0] * delta_basis_mm[0]
+                + basis.row[0] * delta_basis_mm[1]
+                + basis.normal[0] * delta_basis_mm[2],
+            basis.column[1] * delta_basis_mm[0]
+                + basis.row[1] * delta_basis_mm[1]
+                + basis.normal[1] * delta_basis_mm[2],
+            basis.column[2] * delta_basis_mm[0]
+                + basis.row[2] * delta_basis_mm[1]
+                + basis.normal[2] * delta_basis_mm[2],
+        ];
+        if !finite3(delta_patient) {
+            return Err(PairError::NonFinite);
+        }
+        let delta_local = [
+            dot(delta_patient, source.axis_column),
+            dot(delta_patient, source.axis_row),
+            dot(delta_patient, source.normal),
+        ];
+        self.correct_local(place, delta_local)
+    }
+
     /// Set one place's exact physical target without moving the other date.
     /// The support is redefined at the accepted point and the passed path is
     /// not re-applied.
