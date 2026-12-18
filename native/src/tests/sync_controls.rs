@@ -3,8 +3,12 @@
 //! through real egui events.
 
 use super::common::*;
+use super::sync_common::{
+    active_place, camera_of, is_out_of_coverage, pending_address, respond_error,
+    set_place_camera_to_pixel, setup_app, shown_slice, tap, workspace_of,
+};
 use crate::*;
-use kddv_native::decode::{DecodeFailure, RequestAddress, WorkerResponse};
+use kddv_native::decode::{RequestAddress, WorkerResponse};
 use kddv_native::dicom::LoadError;
 use kddv_native::mpr_load::{FrameReader, MprLoader};
 use kddv_native::series::{Catalog, FrameRef, Series};
@@ -13,7 +17,7 @@ use kddv_native::source::FrameSource;
 use kddv_native::sync::{SyncController, SyncMember, SyncSliceTarget};
 use kddv_native::sync_route::{LinkStatus, SyncMenuAction};
 use kddv_native::view_route::{PointerAction, PointerRegionKind};
-use kddv_native::workspace::{Layout, PlaceId, Workspace};
+use kddv_native::workspace::{Layout, PlaceId};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -129,63 +133,6 @@ fn image_for(catalog: &Catalog, series_index: usize, slice: usize) -> frame::Ima
     .with_instance_number(Some(slice as i64 + 1))
 }
 
-fn setup_app(
-    catalog: &Catalog,
-    places: &[PlaceId],
-    layout: Layout,
-    active: PlaceId,
-    initial_slices: [usize; 4],
-) -> KddvApp {
-    let mut app = directory_app_with_series(&[1]);
-    let mut workspace = Workspace::new(app.generation, catalog.clone());
-    if layout != Layout::Single {
-        assert!(workspace.set_layout(layout));
-    }
-    for &place in places {
-        let series_index = place.index();
-        assert!(workspace.assign_series(place, series_index));
-        let slice = initial_slices[place.index()];
-        if slice != 0 {
-            assert!(workspace
-                .place_mut(place)
-                .session_mut()
-                .restore_navigation_state(
-                    Some(kddv_native::session::Position {
-                        series: series_index,
-                        slice,
-                    }),
-                    false,
-                ));
-        }
-    }
-    if workspace.active() != active {
-        assert!(workspace.focus_place(active));
-    }
-    if let ViewState::Directory(directory) = &mut app.state {
-        directory.workspace = workspace;
-        directory.shown = None;
-        directory.other_views = [None, None, None];
-    }
-    app.sync_directory_now(ms(0), None);
-    app
-}
-
-fn pending_address(app: &KddvApp, place: PlaceId) -> RequestAddress {
-    let ViewState::Directory(directory) = &app.state else {
-        panic!("not directory");
-    };
-    let session = directory.workspace.place(place).session();
-    let position = session.requested().expect("requested position");
-    let request_id = session.outstanding_id().expect("outstanding request");
-    RequestAddress {
-        generation: session.generation(),
-        place,
-        assignment_revision: session.assignment_revision(),
-        request_id,
-        position,
-    }
-}
-
 fn respond_ok(
     app: &mut KddvApp,
     ctx: &egui::Context,
@@ -216,19 +163,6 @@ fn respond_at(
     *now += 1;
 }
 
-fn respond_error(app: &mut KddvApp, ctx: &egui::Context, place: PlaceId, now: &mut u64) {
-    let address = pending_address(app, place);
-    app.finish_worker_response(
-        ctx,
-        ms(*now),
-        WorkerResponse {
-            address,
-            result: Err(DecodeFailure::Load(LoadError::Corrupt)),
-        },
-    );
-    *now += 1;
-}
-
 fn respond_pending(
     app: &mut KddvApp,
     ctx: &egui::Context,
@@ -250,45 +184,12 @@ fn respond_pending(
     }
 }
 
-fn active_place(app: &KddvApp) -> PlaceId {
-    match &app.state {
-        ViewState::Directory(directory) => directory.workspace.active(),
-        _ => panic!("not directory"),
-    }
-}
-
-fn workspace_of(app: &KddvApp) -> &Workspace {
-    match &app.state {
-        ViewState::Directory(directory) => &directory.workspace,
-        _ => panic!("not directory"),
-    }
-}
-
-fn camera_of(app: &KddvApp, place: PlaceId) -> Camera {
-    workspace_of(app).place(place).camera()
-}
-
 fn requested_slice(app: &KddvApp, place: PlaceId) -> Option<usize> {
     workspace_of(app)
         .place(place)
         .session()
         .requested()
         .map(|position| position.slice)
-}
-
-fn shown_slice(app: &KddvApp, place: PlaceId) -> Option<usize> {
-    workspace_of(app)
-        .place(place)
-        .session()
-        .shown()
-        .map(|shown| shown.position.slice)
-}
-
-fn is_out_of_coverage(app: &KddvApp, place: PlaceId) -> bool {
-    workspace_of(app)
-        .place(place)
-        .session()
-        .is_out_of_coverage()
 }
 
 fn build_controller(catalog: &Catalog, places: &[PlaceId]) -> SyncController {
@@ -369,58 +270,6 @@ fn render_grid(ctx: &egui::Context, app: &mut KddvApp, screen: egui::Vec2) {
     app.view_geometry_expanded = expanded;
     app.view_place_rects = outcome.rects;
     app.pointer_map = outcome.pointer_map;
-}
-
-fn set_place_camera_to_pixel(app: &mut KddvApp, place: PlaceId, pixel: [f64; 2]) {
-    let geometry = app.view_geometries[place.index()].expect("place view geometry");
-    let (spacing, display_width, display_height) = {
-        let ViewState::Directory(directory) = &app.state else {
-            panic!("not directory");
-        };
-        let session = directory.workspace.place(place).session();
-        let series_index = session.assigned_series().expect("series");
-        let position = session.requested().expect("requested");
-        let frame = &directory.workspace.catalog().series[series_index].frames[position.slice];
-        (
-            frame.pixel_spacing,
-            frame.columns as f64 * frame.pixel_spacing[1],
-            frame.rows as f64 * frame.pixel_spacing[0],
-        )
-    };
-    assert!(close(geometry.image_width, display_width));
-    assert!(close(geometry.image_height, display_height));
-    let viewport_width = geometry.viewport_width();
-    let viewport_height = geometry.viewport_height();
-    let mut camera = camera_of(app, place);
-    let scale = camera
-        .scale(
-            viewport_width,
-            viewport_height,
-            geometry.image_width,
-            geometry.image_height,
-        )
-        .expect("camera scale");
-    let desired = kddv_native::measure::pixel_to_physical(pixel, spacing);
-    let center = camera.center();
-    camera.pan_by_points(
-        (center[0] - desired[0]) * scale,
-        (center[1] - desired[1]) * scale,
-        geometry.image_width,
-        geometry.image_height,
-        viewport_width,
-        viewport_height,
-    );
-    assert!(close(camera.center()[0], desired[0]));
-    assert!(close(camera.center()[1], desired[1]));
-    let ViewState::Directory(directory) = &mut app.state else {
-        panic!("not directory");
-    };
-    *directory.workspace.place_mut(place).camera_mut() = camera;
-}
-
-fn tap(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, now: &mut u64) {
-    app.process_early_input(&[press(key, Some(key)), release_key(key)], ms(*now), ctx);
-    *now += 1;
 }
 
 fn screen_rect() -> egui::Rect {

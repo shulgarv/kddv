@@ -2,6 +2,7 @@
 //! decode responses through the existing workspace/session/UI routes.
 
 use super::common::*;
+use super::sync_common::{pending_address, tap};
 use crate::*;
 use kddv_native::decode::{
     DecodeDispatcher, DecodeFailure, DecodeLimits, FrameDecoder, RequestAddress, WorkerResponse,
@@ -184,31 +185,10 @@ fn wait_idle(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) -> bool {
     false
 }
 
-fn tap(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, now: &mut u64) {
-    app.process_early_input(&[press(key, Some(key)), release_key(key)], ms(*now), ctx);
-    *now += 1;
-}
-
 fn viewer_tap(app: &mut KddvApp, key: egui::Key, now: &mut u64) -> (bool, Option<u64>) {
     let result = dispatch_viewer_events(app, &[press(key, Some(key)), release_key(key)], ms(*now));
     *now += 1;
     result
-}
-
-fn pending_address(app: &KddvApp, place: PlaceId) -> RequestAddress {
-    let ViewState::Directory(directory) = &app.state else {
-        panic!("not a directory");
-    };
-    let session = directory.workspace.place(place).session();
-    let position = session.requested().expect("requested position");
-    let request_id = session.outstanding_id().expect("outstanding request");
-    RequestAddress {
-        generation: session.generation(),
-        place,
-        assignment_revision: session.assignment_revision(),
-        request_id,
-        position,
-    }
 }
 
 fn respond(

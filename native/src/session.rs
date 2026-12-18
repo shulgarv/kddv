@@ -242,6 +242,11 @@ impl Session {
         self.outstanding.as_ref().map(|outstanding| outstanding.id)
     }
 
+    /// Position submitted to the decoder, which may lag behind requested().
+    pub fn outstanding_position(&self) -> Option<Position> {
+        self.outstanding.map(|request| request.position)
+    }
+
     pub fn error_message(&self) -> Option<&'static str> {
         self.error
             .map(|(message, _)| message)
