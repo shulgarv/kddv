@@ -6,9 +6,8 @@ use super::*;
 use kddv_native::mpr_load::{PairMprReservation, PairMprSeries};
 use kddv_native::mpr_pair::PairMpr;
 use kddv_native::series::StudyDate;
-use kddv_native::session::{PairMprAcceptance, PairMprAddress, PairMprPlace, PairMprSession};
+use kddv_native::session::{PairMprAcceptance, PairMprAddress, PairMprPlace};
 use kddv_native::sync_view::SyncView;
-use kddv_native::view_route::PointerAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PairMprStart {
@@ -29,6 +28,22 @@ pub(super) struct PairMprPending {
     pub(super) origin: PairOrigin,
     pub(super) model: PairMpr,
     pub(super) approximate: bool,
+}
+
+fn plain_key_pressed_once(events: &[egui::Event], wanted: egui::Key) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.is_none() && physical_key.unwrap_or(*key) == wanted
+        )
+    })
 }
 
 enum PairEntryDecision {
