@@ -64,7 +64,7 @@ pub const THUMBNAIL_RESERVE_CPU_BYTES: usize = thumbnail::THUMBNAIL_CACHE_BYTES
     + thumbnail::THUMBNAIL_WORKERS * (DECODE_SOURCE_BUFFER_BYTES + MAX_DECODED_FRAME_CPU_BYTES);
 
 /// Worst-case temporary frame plus source buffer used by MPR preparation,
-/// matching `mpr_load::plan_with_plane_pixels`'s temporary workspace.
+/// matching `mpr_budget`'s temporary workspace.
 pub const MPR_TEMP_RESERVE_CPU_BYTES: usize =
     dicom::MAX_PIXELS * std::mem::size_of::<f64>() + dicom::MAX_FILE_BYTES as usize;
 

@@ -9,9 +9,10 @@
 //! per-frame `Image` collection, no 3D texture). Results, errors and progress
 //! carry the study generation, series and request id so late work cannot
 //! replace a newer state. The byte budget is computed by the testable policy
-//! in `memory.rs` once per explicit request, including compact storage,
-//! metadata, read/decode/ZIP workspace, visible planes and one replacement
-//! plane; process RSS and GPU textures are outside that controlled estimate.
+//! in `memory.rs` and `mpr_budget.rs` once per explicit request, including
+//! compact storage, metadata, read/decode/ZIP workspace, visible planes and
+//! one replacement plane; process RSS and GPU textures are outside that
+//! controlled estimate.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,14 +20,12 @@ use std::sync::{Arc, Mutex};
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, LoadError};
 use crate::frame::Image;
-use crate::hu_store::{
-    classify_frame, metadata_bytes as hu_metadata_bytes, HuFormat, HuStoreBuilder, HuStoreError,
-};
-use crate::memory::{
-    default_memory_source, plan_pair_budget, plane_storage_bytes, policy_budget_bytes,
-    MemorySource, PairBudgetInputs,
-};
+#[cfg(test)]
+use crate::hu_store::HuFormat;
+use crate::hu_store::{classify_frame, HuStoreBuilder, HuStoreError};
+use crate::memory::{default_memory_source, policy_budget_bytes, MemorySource, PairBudgetInputs};
 use crate::mpr::{MprError, MprVolume, PlaneKind, SampledGeometry, VolumeGeometry};
+use crate::mpr_budget::evaluate_pair_budget;
 use crate::pool::{JobFn, LatestPool};
 use crate::series::{FrameRef, Series};
 use crate::session::{PairMprAddress, PairMprPlace};
@@ -46,235 +45,7 @@ pub struct MprSeriesKey {
     pub series: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BudgetStage {
-    /// Lower-bound check before any frame is read.
-    Planning,
-    PlaneUpdate,
-    /// Check before reading the next frame buffer.
-    BeforeRead {
-        slice: usize,
-        slices: usize,
-    },
-    /// Check before allocating compact storage for the next frame.
-    Allocation {
-        slice: usize,
-        slices: usize,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MprLoadError {
-    Geometry(MprError),
-    BudgetExceeded {
-        stage: BudgetStage,
-        required_bytes: usize,
-        budget_bytes: usize,
-    },
-    Overflow,
-    PlaneTooLarge,
-    AllocationFailed,
-    Frame(LoadError),
-    FrameGeometry,
-    PairInput,
-}
-
-fn mib_ceil(bytes: usize) -> usize {
-    bytes / MIB_BYTES + usize::from(bytes % MIB_BYTES != 0)
-}
-
-fn mib_floor(bytes: usize) -> usize {
-    bytes / MIB_BYTES
-}
-
-impl MprLoadError {
-    pub fn message(self) -> String {
-        match self {
-            Self::Geometry(error) => error.message().to_string(),
-            Self::BudgetExceeded {
-                stage,
-                required_bytes,
-                budget_bytes,
-            } => {
-                let stage = match stage {
-                    BudgetStage::PlaneUpdate => "обновление плоскостей".to_string(),
-                    BudgetStage::Planning => "планирование, нижняя оценка".to_string(),
-                    BudgetStage::BeforeRead { slice, slices } => {
-                        format!("чтение среза {slice} из {slices}")
-                    }
-                    BudgetStage::Allocation { slice, slices } => {
-                        format!("выделение под срез {slice} из {slices}")
-                    }
-                };
-                format!(
-                    "Бюджет MPR ({stage}): нужно не менее {} МиБ, бюджет {} МиБ.",
-                    mib_ceil(required_bytes),
-                    mib_floor(budget_bytes)
-                )
-            }
-            Self::Overflow => "Слишком большой объём MPR.".to_string(),
-            Self::PlaneTooLarge => "Слишком большой размер плоскости MPR.".to_string(),
-            Self::AllocationFailed => "Не удалось выделить память для MPR.".to_string(),
-            Self::Frame(error) => error.message().to_string(),
-            Self::FrameGeometry => "Кадр не совпадает с геометрией серии.".to_string(),
-            Self::PairInput => "Для парного MPR нужны два разных места и разные серии.".to_string(),
-        }
-    }
-}
-
-impl From<MprError> for MprLoadError {
-    fn from(error: MprError) -> Self {
-        Self::Geometry(error)
-    }
-}
-
-/// Checked memory and plane plan calculated before any allocation or read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VolumePlan {
-    pub voxels: usize,
-    pub frame_pixels: usize,
-    /// Lower bound for compact HU data (i16) plus per-slice metadata.
-    pub min_volume_bytes: usize,
-    /// Per-slice metadata reserved up front for the whole volume.
-    pub metadata_bytes: usize,
-    /// Sum of all three visible plane HU buffers (`f64`) plus one-bit
-    /// coverage masks (triptych worst case).
-    pub plane_bytes: usize,
-    /// One extra replacement plane while a panel is synchronized, including
-    /// its coverage mask.
-    pub replacement_bytes: usize,
-    /// `plane_bytes + replacement_bytes`.
-    pub plane_peak_bytes: usize,
-    /// Temporary source/decoded frame workspace for one frame.
-    pub temporary_bytes: usize,
-    /// Lower bound for controlled peak allocation before reading any frame.
-    pub min_peak_bytes: usize,
-    /// Pixels in axial, sagittal and coronal planes.
-    pub plane_pixels: [usize; 3],
-}
-
-/// Validate dimensions, plane sizes, checked arithmetic and the named budget.
-/// `dicom::MAX_FILE_BYTES` bounds the temporary source/ZIP buffer of one frame;
-/// `frame_bytes` bounds the decoded slice. Visible planes and one replacement
-/// plane are included as controlled CPU allocations; process RSS and GPU
-/// textures are not. The estimate is a lower bound: actual compact storage is
-/// checked per frame during build.
-/// Nothing is allocated here.
-pub fn plan_volume(
-    geometry: &VolumeGeometry,
-    budget_bytes: usize,
-) -> Result<VolumePlan, MprLoadError> {
-    let dimensions = geometry.dimensions;
-    let mut plane_pixels = [0usize; 3];
-    for (slot, kind) in [PlaneKind::Axial, PlaneKind::Sagittal, PlaneKind::Coronal]
-        .into_iter()
-        .enumerate()
-    {
-        let plane = geometry
-            .plane_geometry(kind, 0)
-            .ok_or(MprLoadError::Geometry(MprError::OutOfRange))?;
-        let pixels = plane
-            .columns
-            .checked_mul(plane.rows)
-            .ok_or(MprLoadError::Overflow)?;
-        plane_pixels[slot] = pixels;
-    }
-    plan_with_plane_pixels(dimensions, plane_pixels, budget_bytes)
-}
-
-/// Plan a shifted or variable-step stack. Source storage keeps the original
-/// frame dimensions; reconstructed sagittal/coronal plane sizes come from the
-/// physical bounds and native steps of N11i, never from a resolution cap.
-pub fn plan_sampled_volume(
-    sampled: &SampledGeometry,
-    budget_bytes: usize,
-) -> Result<VolumePlan, MprLoadError> {
-    let dimensions = sampled.source_dimensions();
-    let mut plane_pixels = [0usize; 3];
-    for (slot, kind) in [PlaneKind::Axial, PlaneKind::Sagittal, PlaneKind::Coronal]
-        .into_iter()
-        .enumerate()
-    {
-        let plane = sampled
-            .plane_geometry(kind, 0)
-            .ok_or(MprLoadError::Geometry(MprError::OutOfRange))?;
-        let pixels = plane
-            .columns
-            .checked_mul(plane.rows)
-            .ok_or(MprLoadError::Overflow)?;
-        plane_pixels[slot] = pixels;
-    }
-    plan_with_plane_pixels(dimensions, plane_pixels, budget_bytes)
-}
-
-fn plan_with_plane_pixels(
-    dimensions: [usize; 3],
-    plane_pixels: [usize; 3],
-    budget_bytes: usize,
-) -> Result<VolumePlan, MprLoadError> {
-    let [columns, rows, slices] = dimensions;
-    if columns == 0 || rows == 0 || slices == 0 {
-        return Err(MprLoadError::Geometry(MprError::IncompatibleGeometry));
-    }
-    let frame_pixels = columns.checked_mul(rows).ok_or(MprLoadError::Overflow)?;
-    let voxels = frame_pixels
-        .checked_mul(slices)
-        .ok_or(MprLoadError::Overflow)?;
-    let frame_bytes = frame_pixels
-        .checked_mul(std::mem::size_of::<f64>())
-        .ok_or(MprLoadError::Overflow)?;
-    let min_data_bytes = voxels
-        .checked_mul(HuFormat::I16.bytes_per_value())
-        .ok_or(MprLoadError::Overflow)?;
-    let metadata_bytes = hu_metadata_bytes(slices).ok_or(MprLoadError::Overflow)?;
-    let min_volume_bytes = min_data_bytes
-        .checked_add(metadata_bytes)
-        .ok_or(MprLoadError::Overflow)?;
-    let source_buffer =
-        usize::try_from(dicom::MAX_FILE_BYTES).map_err(|_| MprLoadError::Overflow)?;
-    let temporary_bytes = frame_bytes
-        .checked_add(source_buffer)
-        .ok_or(MprLoadError::Overflow)?;
-    if plane_pixels
-        .iter()
-        .any(|&pixels| pixels == 0 || pixels > MPR_MAX_PLANE_PIXELS)
-    {
-        return Err(MprLoadError::PlaneTooLarge);
-    }
-    let max_plane_pixels = plane_pixels.iter().copied().max().unwrap_or(0);
-    let plane_bytes = plane_pixels.iter().try_fold(0usize, |sum, &pixels| {
-        plane_storage_bytes(pixels)
-            .and_then(|bytes| sum.checked_add(bytes))
-            .ok_or(MprLoadError::Overflow)
-    })?;
-    let replacement_bytes = plane_storage_bytes(max_plane_pixels).ok_or(MprLoadError::Overflow)?;
-    let plane_peak_bytes = plane_bytes
-        .checked_add(replacement_bytes)
-        .ok_or(MprLoadError::Overflow)?;
-    let peak_working_bytes = temporary_bytes.max(plane_peak_bytes);
-    let min_peak_bytes = min_volume_bytes
-        .checked_add(peak_working_bytes)
-        .ok_or(MprLoadError::Overflow)?;
-    if min_peak_bytes > budget_bytes {
-        return Err(MprLoadError::BudgetExceeded {
-            stage: BudgetStage::Planning,
-            required_bytes: min_peak_bytes,
-            budget_bytes,
-        });
-    }
-    Ok(VolumePlan {
-        voxels,
-        frame_pixels,
-        min_volume_bytes,
-        metadata_bytes,
-        plane_bytes,
-        replacement_bytes,
-        plane_peak_bytes,
-        temporary_bytes,
-        min_peak_bytes,
-        plane_pixels,
-    })
-}
+pub use crate::mpr_budget::{plan_sampled_volume, plan_volume, BudgetStage, VolumePlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MprLoadPhase {
@@ -1153,37 +924,15 @@ fn build_pair(
         plane_pixels: [prepared0.plan.plane_pixels, prepared1.plan.plane_pixels],
         retained_panel_bytes: request.retained_panel_bytes,
     };
-    let Some(plan) = plan_pair_budget(&inputs) else {
-        return Some(Err(PairMprError {
-            place: place(1),
-            error: MprLoadError::Overflow,
-        }));
-    };
-    if !plan.fits(plan.volume_bytes) {
-        let Some(required_first) = plan.required_for([plan.volume_bytes[0], 0]) else {
+    let plan = match evaluate_pair_budget(&inputs) {
+        Ok(plan) => plan,
+        Err(failure) => {
             return Some(Err(PairMprError {
-                place: place(0),
-                error: MprLoadError::Overflow,
-            }));
-        };
-        let first_fits = plan
-            .occupied_bytes
-            .checked_add(required_first)
-            .is_some_and(|peak| peak <= plan.budget_bytes);
-        let (failing_side, required_bytes) = if first_fits {
-            (1, plan.required_bytes)
-        } else {
-            (0, required_first)
-        };
-        return Some(Err(PairMprError {
-            place: place(failing_side),
-            error: MprLoadError::BudgetExceeded {
-                stage: BudgetStage::Planning,
-                required_bytes,
-                budget_bytes: plan.available_bytes,
-            },
-        }));
-    }
+                place: place(failure.side()),
+                error: failure.error(),
+            }))
+        }
+    };
     if cancel.is_cancelled() {
         return None;
     }

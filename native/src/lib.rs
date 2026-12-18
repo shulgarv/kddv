@@ -13,6 +13,7 @@ pub mod loader;
 pub mod measure;
 pub mod memory;
 pub mod mpr;
+pub mod mpr_budget;
 pub mod mpr_load;
 pub mod mpr_orientation;
 pub mod mpr_pair;
