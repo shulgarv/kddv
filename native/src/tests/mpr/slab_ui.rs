@@ -397,6 +397,8 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
     let open = action_pos(&map, PointerAction::OpenMprSlabMenu);
     let plus = action_pos(&map, PointerAction::MprSlabThicknessUp);
     app.pointer_map = map;
+    app.view_geometry_layout = Some(Layout::Single);
+    app.view_geometry_expanded = false;
     app.process_early_input(
         &[
             pointer_moved(open),
