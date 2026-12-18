@@ -940,14 +940,15 @@ impl PairMprView {
         };
         let mut by_index: [Option<PairSlabPlaneResponse>; 2] = [None, None];
         for item in responses {
-            if item.index >= 2
-                || by_index[item.index].is_some()
-                || planned.reuse[item.index]
-                || planned.out_of_coverage[item.index]
+            let index = item.index;
+            if index >= 2
+                || by_index[index].is_some()
+                || planned.reuse[index]
+                || planned.out_of_coverage[index]
             {
                 return Some(Err(PairViewError::Geometry(self.sides[0].place)));
             }
-            by_index[item.index] = Some(item);
+            by_index[index] = Some(item);
         }
         for index in 0..2 {
             if !planned.out_of_coverage[index] && !planned.reuse[index] && by_index[index].is_none()

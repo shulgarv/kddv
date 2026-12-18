@@ -12,7 +12,7 @@
 use super::*;
 use kddv_native::mpr_orientation::MprOrientation;
 use kddv_native::mpr_pair::{PairError, PairMpr};
-use kddv_native::mpr_view::{adjacent_projection, MprProjection, MprView};
+use kddv_native::mpr_view::{adjacent_projection, MprProjection, MprSlabMode, MprView};
 use kddv_native::sync::SyncError;
 use kddv_native::sync_view::SyncView;
 use kddv_native::workspace::PlaceId;
