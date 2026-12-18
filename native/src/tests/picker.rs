@@ -495,13 +495,13 @@ fn picker_session_history_prefers_frequent_folder_for_f5_not_navigation() {
 
     for step in 0u64..2 {
         app.process_early_input(
-            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            &[press(egui::Key::Num2, Some(egui::Key::Num2))],
             ms(step * 10),
             &ctx,
         );
         assert!(matches!(app.state, ViewState::Loading));
         wait_past_loading(&mut app, &ctx);
-        assert!(matches!(app.state, ViewState::Image(_)));
+        assert!(matches!(app.state, ViewState::Directory(_)));
         app.process_early_input(
             &[press(egui::Key::F5, Some(egui::Key::F5))],
             ms(step * 10 + 1),
@@ -512,7 +512,7 @@ fn picker_session_history_prefers_frequent_folder_for_f5_not_navigation() {
     }
     assert_eq!(app.picker_history.preferred(), Some(dir_a.as_path()));
 
-    // Moving through the tree is not an open: only Enter counts.
+    // Moving through the tree is not an open: only the open action counts.
     app.process_early_input(
         &[press(egui::Key::Backspace, Some(egui::Key::Backspace))],
         ms(30),
@@ -532,13 +532,13 @@ fn picker_session_history_prefers_frequent_folder_for_f5_not_navigation() {
     wait_picker_listing(&mut app);
     assert_eq!(app.picker.current_path(), dir_b.as_path());
     app.process_early_input(
-        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        &[press(egui::Key::Num2, Some(egui::Key::Num2))],
         ms(33),
         &ctx,
     );
     assert!(matches!(app.state, ViewState::Loading));
     wait_past_loading(&mut app, &ctx);
-    assert!(matches!(app.state, ViewState::Image(_)));
+    assert!(matches!(app.state, ViewState::Directory(_)));
 
     // dir_a was opened twice, dir_b once: F5 prefers dir_a even though dir_b is newer.
     app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(34), &ctx);
@@ -568,7 +568,7 @@ fn picker_cancelled_open_is_not_counted_and_missing_folder_falls_back() {
     let wake_ctx = ctx.clone();
     cancelled.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
     cancelled.process_early_input(
-        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        &[press(egui::Key::Num2, Some(egui::Key::Num2))],
         ms(0),
         &ctx,
     );
@@ -592,12 +592,12 @@ fn picker_cancelled_open_is_not_counted_and_missing_folder_falls_back() {
     assert!(workdir.set_current(&dir_b));
     app.workdir = workdir;
     app.process_early_input(
-        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        &[press(egui::Key::Num2, Some(egui::Key::Num2))],
         ms(2),
         &ctx,
     );
     wait_past_loading(&mut app, &ctx);
-    assert!(matches!(app.state, ViewState::Image(_)));
+    assert!(matches!(app.state, ViewState::Directory(_)));
     assert_eq!(app.picker_history.preferred(), Some(dir_a.as_path()));
     std::fs::remove_dir_all(&dir_a).unwrap();
     app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(3), &ctx);
