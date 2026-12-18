@@ -5,8 +5,7 @@
 в ветке `kddv-native`, без Electron и локального HTTP-сервера.
 [Обычный KDDV](../README.md) остаётся эталоном пользовательских сценариев.
 
-**Текущий пакет:** [N16 — парный MPR](tasks/N16.md).
-После приёмки — [N17: доводка](tasks/N17.md). Планы не означают поддержку функций.
+**Текущий пакет:** [N17 — доводка Native](tasks/N17.md). Планы не означают поддержку функций.
 
 ## NixOS
 
@@ -111,4 +110,4 @@ CPU-аллокации, не RSS и не GPU. При отказе на вход�
 
 ## История
 
-Записи прежних итераций, а не инструкции к текущей версии: [окно и загрузка](docs/history/N01-N05.md), [навигация и настройки](docs/history/N06.md), [ZIP](docs/history/N07.md), [измерения](docs/history/N09.md), [геометрия и MPR](docs/history/N10.md), [косые плоскости](docs/history/N11.md), [плавность MPR](docs/history/N12.md), [каталог серий](docs/history/N13.md), [окна N14](docs/history/N14.md), [связь N15](docs/history/N15.md).
+Записи прежних итераций, а не инструкции к текущей версии: [окно и загрузка](docs/history/N01-N05.md), [навигация и настройки](docs/history/N06.md), [ZIP](docs/history/N07.md), [измерения](docs/history/N09.md), [геометрия и MPR](docs/history/N10.md), [косые плоскости](docs/history/N11.md), [плавность MPR](docs/history/N12.md), [каталог серий](docs/history/N13.md), [окна N14](docs/history/N14.md), [связь N15](docs/history/N15.md), [парный MPR N16](docs/history/N16.md).
