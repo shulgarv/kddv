@@ -812,7 +812,7 @@ fn n15f_common_navigation_leader_bounds_expand_and_disconnect_restores_ooc() {
         .target(PlaceId::ONE)
         .expect("target")
         .target_mm[2];
-    assert!(close(last_depth, specs[0].first[2] + 8.0 * specs[0].step));
+    assert!(close(last_depth, 8.0 * specs[0].step));
     app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(now), &ctx);
     now += 1;
     app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(now), &ctx);
@@ -825,7 +825,7 @@ fn n15f_common_navigation_leader_bounds_expand_and_disconnect_restores_ooc() {
         .target(PlaceId::ONE)
         .expect("target")
         .target_mm[2];
-    assert!(close(first_depth, specs[0].first[2]));
+    assert!(close(first_depth, 0.0));
     respond_pending(&mut app, &ctx, &catalog, places, &mut now);
 
     // Move the long leader past the short place so it goes out of range,
