@@ -24,7 +24,9 @@ use crate::frame::Image;
 use crate::hu_store::HuFormat;
 use crate::hu_store::{classify_frame, HuStoreBuilder, HuStoreError};
 use crate::memory::{default_memory_source, policy_budget_bytes, MemorySource, PairBudgetInputs};
-use crate::mpr::{MprError, MprVolume, PlaneKind, SampledGeometry, VolumeGeometry};
+#[cfg(test)]
+use crate::mpr::PlaneKind;
+use crate::mpr::{MprError, MprVolume, SampledGeometry, VolumeGeometry};
 use crate::mpr_budget::evaluate_pair_budget;
 use crate::pool::{JobFn, LatestPool};
 use crate::series::{FrameRef, Series};
@@ -46,6 +48,71 @@ pub struct MprSeriesKey {
 }
 
 pub use crate::mpr_budget::{plan_sampled_volume, plan_volume, BudgetStage, VolumePlan};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MprLoadError {
+    Geometry(MprError),
+    BudgetExceeded {
+        stage: BudgetStage,
+        required_bytes: usize,
+        budget_bytes: usize,
+    },
+    Overflow,
+    PlaneTooLarge,
+    AllocationFailed,
+    Frame(LoadError),
+    FrameGeometry,
+    PairInput,
+}
+
+fn mib_ceil(bytes: usize) -> usize {
+    bytes / MIB_BYTES + usize::from(bytes % MIB_BYTES != 0)
+}
+
+fn mib_floor(bytes: usize) -> usize {
+    bytes / MIB_BYTES
+}
+
+impl MprLoadError {
+    pub fn message(self) -> String {
+        match self {
+            Self::Geometry(error) => error.message().to_string(),
+            Self::BudgetExceeded {
+                stage,
+                required_bytes,
+                budget_bytes,
+            } => {
+                let stage = match stage {
+                    BudgetStage::PlaneUpdate => "обновление плоскостей".to_string(),
+                    BudgetStage::Planning => "планирование, нижняя оценка".to_string(),
+                    BudgetStage::BeforeRead { slice, slices } => {
+                        format!("чтение среза {slice} из {slices}")
+                    }
+                    BudgetStage::Allocation { slice, slices } => {
+                        format!("выделение под срез {slice} из {slices}")
+                    }
+                };
+                format!(
+                    "Бюджет MPR ({stage}): нужно не менее {} МиБ, бюджет {} МиБ.",
+                    mib_ceil(required_bytes),
+                    mib_floor(budget_bytes)
+                )
+            }
+            Self::Overflow => "Слишком большой объём MPR.".to_string(),
+            Self::PlaneTooLarge => "Слишком большой размер плоскости MPR.".to_string(),
+            Self::AllocationFailed => "Не удалось выделить память для MPR.".to_string(),
+            Self::Frame(error) => error.message().to_string(),
+            Self::FrameGeometry => "Кадр не совпадает с геометрией серии.".to_string(),
+            Self::PairInput => "Для парного MPR нужны два разных места и разные серии.".to_string(),
+        }
+    }
+}
+
+impl From<MprError> for MprLoadError {
+    fn from(error: MprError) -> Self {
+        Self::Geometry(error)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MprLoadPhase {
