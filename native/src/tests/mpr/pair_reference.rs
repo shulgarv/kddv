@@ -3,7 +3,6 @@
 //! landmarks, local sides, source levels, HU values and nearest frames are
 //! hardcoded from those constants rather than calculated with MPR code.
 
-use super::*;
 use kddv_native::cancel::CancelFlag;
 use kddv_native::dicom::LoadError;
 use kddv_native::frame::Image;
