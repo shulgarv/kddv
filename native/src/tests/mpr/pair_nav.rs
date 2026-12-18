@@ -326,6 +326,33 @@ fn n16e_common_navigation_uses_active_covering_or_neighbour_and_restores_short_d
 }
 
 #[test]
+fn n16e_pair_centers_images_without_separating_landmarks() {
+    let pair = reference_pair();
+    let (older, newer) = load_reference_volumes(&pair);
+    let dates = pair_dates(&pair, older, newer);
+    let mut controller = controller_at(&pair, dates, "anchor");
+    let original = points(&controller);
+    for _ in 0..2 {
+        controller.cycle_projection().unwrap();
+        let mut offsets = [[0.0; 2]; 2];
+        let mut residual = [0.0; 2];
+        for (i, place) in controller.model().places().into_iter().enumerate() {
+            let pane = controller.ui.view.pane(place).unwrap().ready().unwrap();
+            let pixel = pane.plane.patient_to_pixel(original[i]);
+            let image = pane.image();
+            let point = kddv_native::measure::pixel_to_physical(pixel, image.pixel_spacing());
+            let center = controller.ui.cameras[i].center();
+            offsets[i] = [point[0] - center[0], point[1] - center[1]];
+            residual[0] += center[0] - image.display_width() * 0.5;
+            residual[1] += center[1] - image.display_height() * 0.5;
+        }
+        close2(offsets[0], offsets[1], "aligned landmarks");
+        close2(residual, [0.0; 2], "balanced image centers");
+        assert_eq!(points(&controller), original);
+    }
+}
+
+#[test]
 fn n16e_shared_scale_pan_windows_crosshair_and_point_selection() {
     let pair = reference_pair();
     let (older, newer) = load_reference_volumes(&pair);

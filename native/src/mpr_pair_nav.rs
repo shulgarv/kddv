@@ -34,6 +34,7 @@ pub(super) struct PairMprController {
     pub(super) ui: PairMprUi,
     pub(super) correction: Option<PairCorrection>,
     view: SyncView,
+    framing_mm: [f64; 2],
     pan_mm: [f64; 2],
     pending_steps: i64,
     last_covered_place: Option<PlaceId>,
@@ -55,6 +56,7 @@ impl PairMprController {
             ui,
             correction: None,
             view,
+            framing_mm: [0.0; 2],
             pan_mm: [0.0; 2],
             pending_steps: 0,
             last_covered_place: None,
@@ -68,6 +70,7 @@ impl PairMprController {
                 .filter(|other| controller.place_covered(&controller.model, *other))
         };
         controller.last_covered_place = covered;
+        controller.center_pair();
         controller.refresh_cameras();
         Ok(controller)
     }
@@ -239,7 +242,7 @@ impl PairMprController {
         MprOrientation::physical_step(view.volume.as_ref(), normal)
     }
 
-    fn target_camera(&self, index: usize) -> Option<Camera> {
+    fn camera_target(&self, index: usize) -> Option<([f64; 2], [f64; 2])> {
         let place = *self.ui.view.places().get(index)?;
         let PairPaneState::Ready(pane) = self.ui.view.pane_at(index)? else {
             return None;
@@ -251,14 +254,42 @@ impl PairMprController {
         }
         let spacing = pane.image().pixel_spacing();
         let physical = measure::pixel_to_physical(pixel, spacing);
-        let center = [physical[0] + self.pan_mm[0], physical[1] + self.pan_mm[1]];
         let image = pane.image();
-        Camera::physical(
-            center,
-            self.view.points_per_mm(),
-            image.display_width(),
-            image.display_height(),
-        )
+        Some((physical, [image.display_width(), image.display_height()]))
+    }
+
+    // One offset in screen millimetres keeps both landmarks aligned. Freeze
+    // it while scrolling so losing a short date cannot move its neighbour.
+    fn center_pair(&mut self) {
+        let mut sum = [0.0; 2];
+        let mut low = [f64::NEG_INFINITY; 2];
+        let mut high = [f64::INFINITY; 2];
+        let mut count = 0.0;
+        for index in 0..2 {
+            let Some((point, size)) = self.camera_target(index) else {
+                continue;
+            };
+            for axis in 0..2 {
+                sum[axis] += size[axis] * 0.5 - point[axis];
+                low[axis] = low[axis].max(-point[axis]);
+                high[axis] = high[axis].min(size[axis] - point[axis]);
+            }
+            count += 1.0;
+        }
+        self.framing_mm = std::array::from_fn(|axis| {
+            if count > 0.0 && low[axis] <= high[axis] {
+                (sum[axis] / count).clamp(low[axis], high[axis])
+            } else {
+                0.0
+            }
+        });
+    }
+
+    fn target_camera(&self, index: usize) -> Option<Camera> {
+        let (point, size) = self.camera_target(index)?;
+        let center =
+            std::array::from_fn(|axis| point[axis] + self.framing_mm[axis] + self.pan_mm[axis]);
+        Camera::physical(center, self.view.points_per_mm(), size[0], size[1])
     }
 
     fn refresh_cameras(&mut self) {
@@ -277,8 +308,12 @@ impl PairMprController {
         }
         match self.ui.apply_model(&candidate) {
             Ok(_) => {
+                let projection_changed = self.model.projection() != candidate.projection();
                 self.model = candidate;
                 self.committed = self.model.clone();
+                if projection_changed {
+                    self.center_pair();
+                }
                 self.refresh_cameras();
                 self.refresh_last_covered();
                 Ok(true)
@@ -828,7 +863,9 @@ impl PairMprController {
         let Some(next) = fit else {
             return false;
         };
-        let changed = next != self.view || self.pan_mm != [0.0, 0.0];
+        let previous = self.framing_mm;
+        self.center_pair();
+        let changed = next != self.view || self.pan_mm != [0.0, 0.0] || previous != self.framing_mm;
         self.view = next;
         self.pan_mm = [0.0, 0.0];
         self.refresh_cameras();
