@@ -15,6 +15,7 @@ pub mod memory;
 pub mod mpr;
 pub mod mpr_load;
 pub mod mpr_orientation;
+pub mod mpr_pair;
 pub mod mpr_view;
 pub mod open;
 pub mod picker;
