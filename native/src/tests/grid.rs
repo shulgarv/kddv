@@ -1403,23 +1403,25 @@ fn n14e_focus_expand_and_mouse_compact_actions_match_keyboard() {
     assert_eq!(active_place(&app), PlaceId::TWO);
 
     // Hover alone never changes focus, even over a compact frame control.
+    let one_center = grid_center(&app, PlaceId::ONE);
     render_places_events(
         &ctx,
         &mut app,
         screen,
         false,
-        vec![pointer_moved(grid_center(&app, PlaceId::ONE))],
+        vec![pointer_moved(one_center)],
     );
     assert_eq!(active_place(&app), PlaceId::TWO);
 
     app.process_early_input(&h, ms(13), &ctx);
     assert_eq!(active_place(&app), PlaceId::ONE);
+    let one_center = grid_center(&app, PlaceId::ONE);
     render_places_events(
         &ctx,
         &mut app,
         screen,
         false,
-        vec![pointer_moved(grid_center(&app, PlaceId::ONE))],
+        vec![pointer_moved(one_center)],
     );
     let expand = action_center(&app, PointerAction::ExpandPlace(PlaceId::ONE));
     app.process_early_input(
@@ -1473,12 +1475,13 @@ fn n14e_focus_expand_and_mouse_compact_actions_match_keyboard() {
 
     // Mouse transition action and keyboard H/L produce the same focus cycle.
     render_places_events(&ctx, &mut app, screen, false, Vec::new());
+    let one_center = grid_center(&app, PlaceId::ONE);
     render_places_events(
         &ctx,
         &mut app,
         screen,
         false,
-        vec![pointer_moved(grid_center(&app, PlaceId::ONE))],
+        vec![pointer_moved(one_center)],
     );
     let next = action_center(&app, PointerAction::FocusStep(1));
     app.process_early_input(
