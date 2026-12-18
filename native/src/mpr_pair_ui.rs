@@ -449,18 +449,21 @@ impl PairMprView {
         if exceeds_limit {
             return Err(PairViewError::TextureLimit);
         }
+        let display_changed = reuse.iter().any(|reused| !*reused) || draft_views != self.views;
         let had_panes = self.panes.iter().any(|state| state.is_some());
         if had_panes {
-            let mut old_panes: [Option<Option<PairPaneState>>; 2] = [None, None];
-            for index in 0..2 {
-                if !reuse[index] {
-                    old_panes[index] = Some(self.panes[index].take());
+            if display_changed {
+                let mut old_panes: [Option<Option<PairPaneState>>; 2] = [None, None];
+                for index in 0..2 {
+                    if !reuse[index] {
+                        old_panes[index] = Some(self.panes[index].take());
+                    }
                 }
+                self.display_backup = Some(PairDisplayBackup {
+                    views: self.views.clone(),
+                    panes: old_panes,
+                });
             }
-            self.display_backup = Some(PairDisplayBackup {
-                views: self.views.clone(),
-                panes: old_panes,
-            });
         } else {
             self.display_backup = None;
         }

@@ -425,13 +425,26 @@ impl MprUi {
         if exceeds_limit {
             return Err(self.sync_failure("Размер плоскости MPR превышает лимит GPU".to_string()));
         }
-        let previous_view = self.last_valid_view.clone();
-        let previous_layout = self.last_valid_layout;
-        let previous_keys = self.plane_keys;
-        let previous_valid = self.valid_state;
-        let mut old_panes: [Option<Option<MprPane>>; 3] = [None, None, None];
-        for (slot_index, _) in &updates {
-            old_panes[*slot_index] = Some(self.panes[*slot_index].take());
+        let changed = !updates.is_empty()
+            || self.layout != self.last_valid_layout
+            || self.view != self.last_valid_view
+            || updated_keys != self.plane_keys;
+        if changed {
+            let previous_view = self.last_valid_view.clone();
+            let previous_layout = self.last_valid_layout;
+            let previous_keys = self.plane_keys;
+            let previous_valid = self.valid_state;
+            let mut old_panes: [Option<Option<MprPane>>; 3] = [None, None, None];
+            for (slot_index, _) in &updates {
+                old_panes[*slot_index] = Some(self.panes[*slot_index].take());
+            }
+            self.display_backup = Some(MprDisplayBackup {
+                view: previous_view,
+                layout: previous_layout,
+                plane_keys: previous_keys,
+                valid_state: previous_valid,
+                panes: old_panes,
+            });
         }
         for (slot_index, frame) in updates {
             #[cfg(test)]
@@ -440,13 +453,6 @@ impl MprUi {
             }
             self.panes[slot_index] = Some(frame);
         }
-        self.display_backup = Some(MprDisplayBackup {
-            view: previous_view,
-            layout: previous_layout,
-            plane_keys: previous_keys,
-            valid_state: previous_valid,
-            panes: old_panes,
-        });
         self.plane_keys = updated_keys;
         self.last_valid_view = self.view.clone();
         self.last_valid_layout = self.layout;
