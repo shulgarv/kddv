@@ -136,16 +136,6 @@ impl CobbAngleDraft {
         true
     }
 
-    pub(super) fn move_active(&mut self, dx: f64, dy: f64, columns: usize, rows: usize) -> bool {
-        if !dx.is_finite() || !dy.is_finite() {
-            return false;
-        }
-        let Some(current) = self.current_point() else {
-            return false;
-        };
-        self.set_active_point([current[0] + dx, current[1] + dy], columns, rows)
-    }
-
     pub(super) fn switch_end(&mut self) -> bool {
         if self.is_empty() {
             return false;

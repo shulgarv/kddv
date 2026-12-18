@@ -2917,7 +2917,7 @@ fn n17b_cobb_keyboard_blocks_uncovered_and_isolates_frame_and_series() {
     assert!(active_cobb(&masked).is_empty());
 
     let partial = masked_test_image(32, 32, [1.0, 1.0], |column, row| {
-        (15..=17).contains(&column) && row == 15
+        !((15..=17).contains(&column) && row == 15)
     });
     replace_shown_test_image(&mut masked, &ctx, partial);
     let geometry = masked.view_geometry.expect("geometry");
