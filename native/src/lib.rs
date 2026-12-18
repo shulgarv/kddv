@@ -17,6 +17,7 @@ pub mod mpr_budget;
 pub mod mpr_load;
 pub mod mpr_orientation;
 pub mod mpr_pair;
+pub mod mpr_slab;
 pub mod mpr_view;
 pub mod open;
 pub mod picker;

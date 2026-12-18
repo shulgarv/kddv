@@ -1,0 +1,609 @@
+//! N17h: independent analytical checks for thick-slab average/MIP calculation.
+
+use kddv_native::cancel::CancelFlag;
+use kddv_native::hu_store::{HuStore, HuStoreBuilder};
+use kddv_native::mpr::{MprVolume, PlaneSampleSpec, VolumeGeometry, MPR_MAX_PLANE_PIXELS};
+use kddv_native::mpr_slab::{
+    sample_slab_plane, slab_plane_bytes, SlabError, SlabProjection, SlabSpec, MAX_SLAB_THICKNESS_MM,
+};
+use kddv_native::series::{FrameRef, Series};
+use kddv_native::slice_geometry::SliceStack;
+use kddv_native::source::FrameSource;
+use std::path::PathBuf;
+
+fn frame_at(position: [f64; 3], columns: usize, rows: usize, spacing: [f64; 2]) -> FrameRef {
+    FrameRef {
+        path: PathBuf::from("f.dcm"),
+        source: FrameSource::File(PathBuf::from("f.dcm")),
+        sop_instance_uid: format!("sop.{}", position[2]),
+        instance_number: Some(position[2] as i64 + 1),
+        projection_mm: position[2],
+        position,
+        orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        pixel_spacing: spacing,
+        rows,
+        columns,
+    }
+}
+
+/// Parallel frames along patient +z with exact positions for `depths`.
+fn series_with_depths(dimensions: [usize; 3], spacing: [f64; 3], depths: &[f64]) -> Series {
+    let [columns, rows, _] = dimensions;
+    let frames = depths
+        .iter()
+        .map(|&depth| frame_at([0.0, 0.0, depth], columns, rows, [spacing[1], spacing[0]]))
+        .collect();
+    Series {
+        study_instance_uid: "study".into(),
+        series_instance_uid: "series".into(),
+        series_number: Some(1),
+        frames,
+        ..Series::default()
+    }
+}
+
+fn regular_volume(
+    dimensions: [usize; 3],
+    spacing: [f64; 3],
+    value: impl Fn(usize, usize, usize) -> f64,
+) -> MprVolume {
+    let [columns, rows, slices] = dimensions;
+    let depths: Vec<f64> = (0..slices).map(|slice| slice as f64 * spacing[2]).collect();
+    let series = series_with_depths(dimensions, spacing, &depths);
+    let geometry = VolumeGeometry::from_series(&series).expect("valid regular geometry");
+    let mut hu = Vec::with_capacity(columns * rows * slices);
+    for z in 0..slices {
+        for y in 0..rows {
+            for x in 0..columns {
+                hu.push(value(x, y, z));
+            }
+        }
+    }
+    MprVolume::new(geometry, hu).expect("valid regular volume")
+}
+
+fn stack_and_store(
+    dimensions: [usize; 3],
+    spacing: [f64; 3],
+    depths: &[f64],
+    value: impl Fn(usize, usize, usize) -> f64,
+) -> (SliceStack, HuStore) {
+    let [columns, rows, slices] = dimensions;
+    let series = series_with_depths(dimensions, spacing, depths);
+    let stack = SliceStack::from_frames(&series.frames).expect("supported stack");
+    let mut builder = HuStoreBuilder::new(dimensions).expect("store dimensions");
+    for z in 0..slices {
+        let mut slice = Vec::with_capacity(columns * rows);
+        for y in 0..rows {
+            for x in 0..columns {
+                slice.push(value(x, y, z));
+            }
+        }
+        builder.push_frame(&slice).expect("push frame");
+    }
+    (stack, builder.finish())
+}
+
+fn axial_spec(origin: [f64; 3], columns: usize, rows: usize) -> PlaneSampleSpec {
+    PlaneSampleSpec {
+        origin,
+        column_dir: [1.0, 0.0, 0.0],
+        row_dir: [0.0, 1.0, 0.0],
+        column_step_mm: 1.0,
+        row_step_mm: 1.0,
+        columns,
+        rows,
+    }
+}
+
+fn slab(projection: SlabProjection, thickness_mm: f64) -> SlabSpec {
+    SlabSpec {
+        projection,
+        thickness_mm,
+    }
+}
+
+fn assert_close(actual: f64, expected: f64, tolerance: f64, label: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{label}: actual {actual}, expected {expected}, tolerance {tolerance}"
+    );
+}
+
+#[test]
+fn n17h_constant_and_negative_hu_average_and_mip_with_regular_volume() {
+    let volume = regular_volume([4, 4, 8], [0.5, 0.6, 1.0], |_, _, _| -1000.0);
+    let mut spec = axial_spec([0.0, 0.0, 3.0], 4, 4);
+    spec.column_step_mm = 0.5;
+    spec.row_step_mm = 0.6;
+    let cancel = CancelFlag::new();
+    for projection in [SlabProjection::Average, SlabProjection::Mip] {
+        let plane = volume
+            .sample_slab_plane_spec(&spec, slab(projection, 2.5), usize::MAX, &cancel)
+            .expect("slab plane");
+        assert_eq!(plane.mask.valid_count(), 16);
+        for row in 0..4 {
+            for column in 0..4 {
+                assert_close(
+                    plane.hu_at(column, row).expect("covered HU"),
+                    -1000.0,
+                    1e-12,
+                    "constant negative HU",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn n17h_linear_gradient_and_fractional_slab_bounds_are_exact() {
+    let volume = regular_volume([2, 2, 6], [1.0, 1.0, 1.0], |x, _, z| {
+        100.0 * x as f64 - 50.0 * z as f64 - 300.0
+    });
+    // Center plane z=2.25 and thickness 3.5 place both slab ends fractions
+    // of a slice inside fully covered volume.
+    let spec = axial_spec([0.0, 0.0, 2.25], 2, 2);
+    let cancel = CancelFlag::new();
+    let average = volume
+        .sample_slab_plane_spec(
+            &spec,
+            slab(SlabProjection::Average, 3.5),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("average");
+    let mip = volume
+        .sample_slab_plane_spec(&spec, slab(SlabProjection::Mip, 3.5), usize::MAX, &cancel)
+        .expect("mip");
+    // Patient position of pixel (1,0) is [1,0,2.25].
+    assert_close(
+        average.hu_at(1, 0).expect("average HU"),
+        -312.5,
+        1e-9,
+        "gradient average",
+    );
+    // HU decreases along +z; MIP takes the z=0.5 slab end.
+    assert_close(
+        mip.hu_at(1, 0).expect("MIP HU"),
+        -225.0,
+        1e-9,
+        "gradient MIP",
+    );
+}
+
+#[test]
+fn n17h_accepts_100_mm_and_rejects_larger_or_nonpositive_thickness() {
+    let volume = regular_volume([2, 2, 2], [1.0, 1.0, 1.0], |_, _, _| 42.0);
+    let spec = axial_spec([0.0, 0.0, 0.5], 2, 2);
+    let cancel = CancelFlag::new();
+    let accepted = volume
+        .sample_slab_plane_spec(
+            &spec,
+            slab(SlabProjection::Average, MAX_SLAB_THICKNESS_MM),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("100 mm inclusive");
+    assert_eq!(accepted.mask.valid_count(), 4);
+    assert_close(accepted.hu_at(0, 0).unwrap(), 42.0, 1e-12, "100 mm value");
+
+    let too_large = volume
+        .sample_slab_plane_spec(
+            &spec,
+            slab(SlabProjection::Mip, MAX_SLAB_THICKNESS_MM + 1e-6),
+            usize::MAX,
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(too_large, SlabError::ThicknessTooLarge);
+
+    for thickness in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let error = volume
+            .sample_slab_plane_spec(
+                &spec,
+                slab(SlabProjection::Average, thickness),
+                usize::MAX,
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(error, SlabError::InvalidThickness, "thickness {thickness}");
+    }
+}
+
+#[test]
+fn n17h_single_peak_is_not_missed_and_average_does_not_mix_zero() {
+    let volume = regular_volume([3, 3, 5], [1.0, 1.0, 1.0], |x, y, z| {
+        if (x, y, z) == (1, 1, 2) {
+            1500.0
+        } else {
+            -1000.0
+        }
+    });
+    let spec = axial_spec([0.0, 0.0, 2.0], 3, 3);
+    let cancel = CancelFlag::new();
+    let mip = volume
+        .sample_slab_plane_spec(&spec, slab(SlabProjection::Mip, 2.0), usize::MAX, &cancel)
+        .expect("MIP");
+    assert_close(
+        mip.hu_at(1, 1).expect("peak ray"),
+        1500.0,
+        1e-9,
+        "single peak MIP",
+    );
+    assert_close(
+        mip.hu_at(0, 0).expect("background ray"),
+        -1000.0,
+        1e-9,
+        "background MIP",
+    );
+
+    let average = volume
+        .sample_slab_plane_spec(
+            &spec,
+            slab(SlabProjection::Average, 2.0),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("average");
+    // The slab covers z in [1,3]. The peak frame is z=2 with linear ramps
+    // to -1000 at z=1 and z=3: (-1000+1500)/2 = 250 over both segments.
+    assert_close(
+        average.hu_at(1, 1).expect("peak average"),
+        250.0,
+        1e-9,
+        "peak average",
+    );
+    assert_close(
+        average.hu_at(0, 0).expect("background average"),
+        -1000.0,
+        1e-9,
+        "background average",
+    );
+}
+
+#[test]
+fn n17h_oblique_mip_finds_interior_peak_of_bilinear_cell() {
+    let volume = regular_volume([3, 3, 2], [1.0, 1.0, 1.0], |x, y, z| {
+        if (x, y, z) == (1, 1, 0) {
+            1000.0
+        } else {
+            0.0
+        }
+    });
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let spec = PlaneSampleSpec {
+        origin: [0.5, 0.5, 0.0],
+        column_dir: [half, half, 0.0],
+        row_dir: [0.0, 0.0, 1.0],
+        column_step_mm: 1.0,
+        row_step_mm: 1.0,
+        columns: 1,
+        rows: 1,
+    };
+    let cancel = CancelFlag::new();
+    // The ray runs diagonally through cell [0,1]^2 along x+y=1. Only node
+    // (1,1) is bright, so f(s)=1000*(0.25 - s^2/2) peaks at the interior
+    // s=0 with 250, while both slab ends are near 5.
+    let thickness = 1.4;
+    let average = volume
+        .sample_slab_plane_spec(
+            &spec,
+            slab(SlabProjection::Average, thickness),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("average");
+    let mip = volume
+        .sample_slab_plane_spec(
+            &spec,
+            slab(SlabProjection::Mip, thickness),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("MIP");
+    let mean_expected = 1000.0 * (0.25 - 0.7 * 0.7 / 6.0);
+    assert_close(
+        average.hu_at(0, 0).unwrap(),
+        mean_expected,
+        1e-7,
+        "interior peak average",
+    );
+    assert_close(mip.hu_at(0, 0).unwrap(), 250.0, 1e-7, "interior peak MIP");
+}
+
+#[test]
+fn n17h_variable_frame_distances_weight_by_physical_length() {
+    let depths = [0.0, 1.0, 4.0, 5.5];
+    let frame_values = [0.0, 30.0, 120.0, 165.0];
+    let (stack, store) = stack_and_store([2, 2, 4], [1.0, 1.0, 1.0], &depths, |_, _, z| {
+        frame_values[z]
+    });
+    let spec = axial_spec([0.0, 0.0, 1.75], 2, 2);
+    let cancel = CancelFlag::new();
+    let budget = slab_plane_bytes(2, 2).unwrap();
+    let average = sample_slab_plane(
+        &stack,
+        &store,
+        &spec,
+        slab(SlabProjection::Average, 2.5),
+        budget,
+        &cancel,
+    )
+    .expect("average");
+    let mip = sample_slab_plane(
+        &stack,
+        &store,
+        &spec,
+        slab(SlabProjection::Mip, 2.5),
+        budget,
+        &cancel,
+    )
+    .expect("MIP");
+    // Slab depth is [0.5, 3.0] in physical millimetres; the linear field
+    // 30*mm has mean at 1.75 mm and maximum at 3.0 mm.
+    assert_close(average.hu_at(0, 0).unwrap(), 52.5, 1e-9, "variable average");
+    assert_close(mip.hu_at(0, 0).unwrap(), 90.0, 1e-9, "variable MIP");
+}
+
+#[test]
+fn n17h_oblique_ray_gradient_matches_analytic_center_and_endpoints() {
+    let volume = regular_volume([12, 12, 12], [1.0, 1.0, 1.0], |x, y, z| {
+        2.0 * x as f64 - 3.0 * y as f64 + 5.0 * z as f64 + 100.0
+    });
+    let angle = 30.0_f64.to_radians();
+    let (sin, cos) = angle.sin_cos();
+    let column_dir = [cos, 0.0, -sin];
+    let row_dir = [0.0, 1.0, 0.0];
+    let normal = [sin, 0.0, cos];
+    let spec = PlaneSampleSpec {
+        origin: [4.0, 4.0, 4.0],
+        column_dir,
+        row_dir,
+        column_step_mm: 1.0,
+        row_step_mm: 1.0,
+        columns: 3,
+        rows: 3,
+    };
+    let cancel = CancelFlag::new();
+    let average = volume
+        .sample_slab_plane_spec(
+            &spec,
+            slab(SlabProjection::Average, 4.0),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("average");
+    let mip = volume
+        .sample_slab_plane_spec(&spec, slab(SlabProjection::Mip, 4.0), usize::MAX, &cancel)
+        .expect("MIP");
+    let gradient_dot_normal = 2.0 * normal[0] - 3.0 * normal[1] + 5.0 * normal[2];
+    for row in 0..3 {
+        for column in 0..3 {
+            let point = [
+                spec.origin[0]
+                    + column as f64 * spec.column_step_mm * column_dir[0]
+                    + row as f64 * spec.row_step_mm * row_dir[0],
+                spec.origin[1]
+                    + column as f64 * spec.column_step_mm * column_dir[1]
+                    + row as f64 * spec.row_step_mm * row_dir[1],
+                spec.origin[2]
+                    + column as f64 * spec.column_step_mm * column_dir[2]
+                    + row as f64 * spec.row_step_mm * row_dir[2],
+            ];
+            let center = 2.0 * point[0] - 3.0 * point[1] + 5.0 * point[2] + 100.0;
+            assert_close(
+                average.hu_at(column, row).expect("average"),
+                center,
+                1e-8,
+                "oblique average",
+            );
+            assert_close(
+                mip.hu_at(column, row).expect("MIP"),
+                center + 2.0 * gradient_dot_normal,
+                1e-8,
+                "oblique MIP",
+            );
+        }
+    }
+}
+
+#[test]
+fn n17h_partial_slab_is_clipped_to_volume_and_empty_center_is_masked() {
+    let volume = regular_volume([4, 4, 4], [1.0, 1.0, 1.0], |_, _, z| 10.0 * z as f64);
+    let cancel = CancelFlag::new();
+    let mut spec = axial_spec([0.0, 0.0, 0.25], 4, 4);
+    spec.column_step_mm = 1.0;
+    spec.row_step_mm = 1.0;
+    let average = volume
+        .sample_slab_plane_spec(
+            &spec,
+            slab(SlabProjection::Average, 2.5),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("partial average");
+    let mip = volume
+        .sample_slab_plane_spec(&spec, slab(SlabProjection::Mip, 2.5), usize::MAX, &cancel)
+        .expect("partial MIP");
+    // Slab z in [-1.0, 1.5], clipped to volume z in [0, 1.5].
+    assert_close(average.hu_at(0, 0).unwrap(), 7.5, 1e-9, "partial average");
+    assert_close(mip.hu_at(0, 0).unwrap(), 15.0, 1e-9, "partial MIP");
+
+    // A lateral slab ray whose center is 1 mm outside the volume must stay
+    // masked even though the slab edge reaches the volume.
+    let outside_spec = PlaneSampleSpec {
+        origin: [-1.0, 1.0, 1.0],
+        column_dir: [0.0, 1.0, 0.0],
+        row_dir: [0.0, 0.0, 1.0],
+        column_step_mm: 1.0,
+        row_step_mm: 1.0,
+        columns: 1,
+        rows: 1,
+    };
+    let outside = volume
+        .sample_slab_plane_spec(
+            &outside_spec,
+            slab(SlabProjection::Average, 4.0),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("masked result");
+    assert!(!outside.is_valid(0, 0));
+    assert!(outside.hu_at(0, 0).is_none());
+
+    // The same ray centered at the volume edge is covered only inside the
+    // volume, and the constant field remains exact over the clipped length.
+    let constant = regular_volume([4, 4, 4], [1.0, 1.0, 1.0], |_, _, _| 100.0);
+    let edge_spec = PlaneSampleSpec {
+        origin: [0.0, 1.0, 1.0],
+        ..outside_spec
+    };
+    let edge = constant
+        .sample_slab_plane_spec(
+            &edge_spec,
+            slab(SlabProjection::Average, 4.0),
+            usize::MAX,
+            &cancel,
+        )
+        .expect("edge result");
+    assert!(edge.is_valid(0, 0));
+    assert_close(edge.hu_at(0, 0).unwrap(), 100.0, 1e-12, "edge average");
+}
+
+#[test]
+fn n17h_rejects_unsupported_geometry_bad_plane_budget_and_cancellation() {
+    let (stack, store) = stack_and_store([2, 2, 2], [1.0, 1.0, 1.0], &[0.0, 1.0], |_, _, z| {
+        10.0 * z as f64
+    });
+    let spec = axial_spec([0.0, 0.0, 0.5], 2, 2);
+    let cancel = CancelFlag::new();
+    let required = slab_plane_bytes(2, 2).unwrap();
+    assert_eq!(
+        sample_slab_plane(
+            &stack,
+            &store,
+            &spec,
+            slab(SlabProjection::Average, 2.0),
+            required,
+            &cancel,
+        )
+        .unwrap()
+        .mask
+        .valid_count(),
+        4
+    );
+
+    let budget_error = sample_slab_plane(
+        &stack,
+        &store,
+        &spec,
+        slab(SlabProjection::Average, 2.0),
+        required - 1,
+        &cancel,
+    )
+    .unwrap_err();
+    assert_eq!(
+        budget_error,
+        SlabError::BudgetExceeded {
+            required_bytes: required,
+            budget_bytes: required - 1,
+        }
+    );
+
+    // Store and stack dimensions disagree: explicit unsupported geometry.
+    let mut other = HuStoreBuilder::new([2, 2, 3]).unwrap();
+    for _ in 0..3 {
+        other.push_frame(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    }
+    let other = other.finish();
+    assert_eq!(
+        sample_slab_plane(
+            &stack,
+            &other,
+            &spec,
+            slab(SlabProjection::Average, 2.0),
+            usize::MAX,
+            &cancel,
+        )
+        .unwrap_err(),
+        SlabError::UnsupportedGeometry
+    );
+
+    // A stack whose recorded depth contradicts its actual frame position.
+    let mut bad_stack = stack.clone();
+    bad_stack.frames[1].depth_mm = 2.0;
+    assert_eq!(
+        sample_slab_plane(
+            &bad_stack,
+            &store,
+            &spec,
+            slab(SlabProjection::Average, 2.0),
+            usize::MAX,
+            &cancel,
+        )
+        .unwrap_err(),
+        SlabError::UnsupportedGeometry
+    );
+
+    let mut bad_spec = spec;
+    bad_spec.origin[0] = f64::NAN;
+    assert_eq!(
+        sample_slab_plane(
+            &stack,
+            &store,
+            &bad_spec,
+            slab(SlabProjection::Average, 2.0),
+            usize::MAX,
+            &cancel,
+        )
+        .unwrap_err(),
+        SlabError::InvalidPlane
+    );
+
+    let mut huge_spec = spec;
+    huge_spec.columns = MPR_MAX_PLANE_PIXELS + 1;
+    huge_spec.rows = 1;
+    assert_eq!(
+        sample_slab_plane(
+            &stack,
+            &store,
+            &huge_spec,
+            slab(SlabProjection::Average, 2.0),
+            usize::MAX,
+            &cancel,
+        )
+        .unwrap_err(),
+        SlabError::PlaneTooLarge
+    );
+
+    let mut overflow_spec = spec;
+    overflow_spec.columns = usize::MAX;
+    overflow_spec.rows = 2;
+    assert_eq!(
+        sample_slab_plane(
+            &stack,
+            &store,
+            &overflow_spec,
+            slab(SlabProjection::Average, 2.0),
+            usize::MAX,
+            &cancel,
+        )
+        .unwrap_err(),
+        SlabError::Overflow
+    );
+
+    let cancelled = CancelFlag::new();
+    cancelled.cancel();
+    assert_eq!(
+        sample_slab_plane(
+            &stack,
+            &store,
+            &spec,
+            slab(SlabProjection::Mip, 2.0),
+            usize::MAX,
+            &cancelled,
+        )
+        .unwrap_err(),
+        SlabError::Cancelled
+    );
+}

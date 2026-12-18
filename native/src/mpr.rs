@@ -1226,6 +1226,20 @@ impl MprVolume {
         self.sampled.is_some()
     }
 
+    /// Validated parallel-frame model for N17h slab calculations. A regular
+    /// grid builds its frame model on demand; shifted stacks borrow a clone of
+    /// their stored stack. The compact HU store is never copied.
+    pub(crate) fn slab_stack(&self) -> Option<SliceStack> {
+        match &self.sampled {
+            Some(sampled) => Some(sampled.stack.clone()),
+            None => sampling_stack_for_geometry(&self.geometry),
+        }
+    }
+
+    pub(crate) fn hu_store(&self) -> &HuStore {
+        &self.hu
+    }
+
     pub fn sampled_geometry(&self) -> Option<&SampledGeometry> {
         self.sampled.as_ref()
     }
@@ -1643,7 +1657,7 @@ pub struct PlaneMask {
 }
 
 impl PlaneMask {
-    fn empty(len: usize) -> Result<Self, SampleError> {
+    pub(crate) fn empty(len: usize) -> Result<Self, SampleError> {
         if len == 0 {
             return Err(SampleError::InvalidPlane);
         }
@@ -1662,7 +1676,7 @@ impl PlaneMask {
         })
     }
 
-    fn mark_valid(&mut self, index: usize) {
+    pub(crate) fn mark_valid(&mut self, index: usize) {
         let Some(word) = self.bits.get_mut(index / MASK_WORD_BITS) else {
             return;
         };
@@ -1742,7 +1756,7 @@ pub struct PlaneSampleSpec {
 }
 
 impl PlaneSampleSpec {
-    fn validate(&self) -> Result<(), SampleError> {
+    pub(crate) fn validate(&self) -> Result<(), SampleError> {
         if self.columns == 0 || self.rows == 0 {
             return Err(SampleError::InvalidPlane);
         }

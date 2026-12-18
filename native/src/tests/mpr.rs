@@ -35,6 +35,7 @@ mod recovery;
 mod rendering;
 mod rotation;
 mod scrolling;
+mod slab;
 
 use super::common::*;
 use crate::*;

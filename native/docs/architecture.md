@@ -63,10 +63,10 @@
    `VolumeGeometry::from_series` пропускает только `OrthogonalGrid`, остальные идут
    через `SampledGeometry`; реконструкции — `interpolated` и с маской N11h.
 3. `MprVolume::plane_pixels` выбирает целые узлы по знаковым шагам осей и копирует
-   строки из `HuStore` в `f64` без интерполяции/rescale/W-C; сравнивайте биты HU.
+   строки из `HuStore` в `f64` без интерполяции/rescale/W-C.
    `StackSampler` (N11h) даёт выборку точки и плоскости с маской, лимитом и отменой;
    `SampledPlane::into_image` → `frame::Image`, `MprPane::from_image` → панель.
-   Контракт — [выборка](mpr-sampling.md); `plan_sampled_volume` учитывает реконструкции.
+   Контракт — [выборка](mpr-sampling.md), [слой](mpr-slab.md); `plan_sampled_volume` учитывает реконструкции.
 4. `mpr_view.rs`: общая точка в координатах пациента, проекции и раскладка;
    `mpr_orientation.rs` — повороты и косые сечения: [контракт](mpr-oblique.md).
    `gesture.rs`/`main.rs`: `R`+`H/L` (1°, `A` ускоряет), `Shift+R` приоритетнее
