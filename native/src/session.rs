@@ -7,6 +7,7 @@ use crate::dicom::LoadError;
 use crate::frame::Image;
 use crate::series::Catalog;
 use crate::source::FrameSource;
+use crate::workspace::PlaceId;
 
 /// Position in the catalog: series index and slice index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +59,164 @@ pub enum ResponseOutcome {
         position: Position,
         message: &'static str,
     },
+}
+
+/// One place of a linked pair MPR load: its stable place id plus the study
+/// generation and series index requested for that place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PairMprPlace {
+    pub place: PlaceId,
+    pub generation: u64,
+    pub series: usize,
+}
+
+/// Address of one paired MPR request: both places, their generations/series
+/// and the loader request id. Results are published only for the exact same
+/// address and still-live places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PairMprAddress {
+    pub request_id: u64,
+    pub places: [PairMprPlace; 2],
+}
+
+impl PairMprAddress {
+    /// Canonical address for two distinct places (ordered by `PlaceId`) and
+    /// two distinct generation/series pairs. Returns `None` otherwise.
+    pub fn new(request_id: u64, mut places: [PairMprPlace; 2]) -> Option<Self> {
+        if places[0].place == places[1].place {
+            return None;
+        }
+        if places[0].place > places[1].place {
+            places.swap(0, 1);
+        }
+        if places[0].generation == places[1].generation && places[0].series == places[1].series {
+            return None;
+        }
+        Some(Self { request_id, places })
+    }
+
+    pub fn place(&self, place: PlaceId) -> Option<PairMprPlace> {
+        self.places
+            .iter()
+            .copied()
+            .find(|entry| entry.place == place)
+    }
+
+    /// True when `live` names the same two places with the exact generation
+    /// and series; input order is normalized.
+    pub fn matches_live(&self, mut live: [PairMprPlace; 2]) -> bool {
+        if live[0].place == live[1].place {
+            return false;
+        }
+        if live[0].place > live[1].place {
+            live.swap(0, 1);
+        }
+        live == self.places
+    }
+}
+
+/// Phase of one linked pair MPR load tracked by `PairMprSession`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairMprPhase {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+/// Outcome classification when applying a pair MPR result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairMprAcceptance {
+    Applied,
+    StaleRequest,
+    ContextChanged,
+}
+
+/// Session state machine for one paired MPR load request. It validates both
+/// places, generations, series and the request id before a result can replace
+/// the coordinated view; stale or half-pair state is never published.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairMprSession {
+    address: Option<PairMprAddress>,
+    phase: PairMprPhase,
+    failed_place: Option<PlaceId>,
+    error_message: Option<String>,
+}
+
+impl PairMprSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start a new request, replacing and invalidating any previous address.
+    pub fn begin(&mut self, address: PairMprAddress) {
+        self.address = Some(address);
+        self.phase = PairMprPhase::Loading;
+        self.failed_place = None;
+        self.error_message = None;
+    }
+
+    /// Cancel the active request (Esc, leaving the pair, or F5).
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn address(&self) -> Option<PairMprAddress> {
+        self.address
+    }
+
+    pub fn phase(&self) -> PairMprPhase {
+        self.phase
+    }
+
+    pub fn failed_place(&self) -> Option<PlaceId> {
+        self.failed_place
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    /// True when the address is the active loading request and both places
+    /// still match their generation and series in the live snapshot.
+    pub fn is_live(&self, address: &PairMprAddress, live: [PairMprPlace; 2]) -> bool {
+        self.address == Some(*address)
+            && self.phase == PairMprPhase::Loading
+            && address.matches_live(live)
+    }
+
+    /// Apply one finished result. A late/replaced request id or mismatching
+    /// place, generation or series is rejected without changing state.
+    pub fn accept(
+        &mut self,
+        address: &PairMprAddress,
+        live: [PairMprPlace; 2],
+        result: Result<(), (PlaceId, String)>,
+    ) -> PairMprAcceptance {
+        if self.address != Some(*address) || self.phase != PairMprPhase::Loading {
+            return PairMprAcceptance::StaleRequest;
+        }
+        if !address.matches_live(live) {
+            return PairMprAcceptance::ContextChanged;
+        }
+        match result {
+            Ok(()) => {
+                self.phase = PairMprPhase::Ready;
+                self.failed_place = None;
+                self.error_message = None;
+            }
+            Err((place, message)) => {
+                if address.place(place).is_none() {
+                    return PairMprAcceptance::StaleRequest;
+                }
+                self.phase = PairMprPhase::Failed;
+                self.failed_place = Some(place);
+                self.error_message = Some(message);
+            }
+        }
+        PairMprAcceptance::Applied
+    }
 }
 
 /// The decoder pixel budget does not bound either GPU texture dimension.
@@ -178,6 +337,16 @@ impl Session {
 
     pub fn assigned_series(&self) -> Option<usize> {
         self.assigned_series
+    }
+
+    /// Identity of this place for a linked pair MPR request: its generation
+    /// and assigned series, or `None` for an empty place.
+    pub fn pair_mpr_place(&self, place: PlaceId) -> Option<PairMprPlace> {
+        Some(PairMprPlace {
+            place,
+            generation: self.generation,
+            series: self.assigned_series?,
+        })
     }
 
     /// True when the place keeps its assigned date/series but the common
@@ -1594,5 +1763,134 @@ mod tests {
         assert!(!session.navigate_slice_boundary(true));
         assert!(!session.navigate_slice_boundary(false));
         assert!(session.sync().is_none());
+    }
+
+    fn pair_place(place: PlaceId, generation: u64, series: usize) -> PairMprPlace {
+        PairMprPlace {
+            place,
+            generation,
+            series,
+        }
+    }
+
+    #[test]
+    fn n16c_pair_address_normalizes_places_and_checks_generation_series_and_place() {
+        let older = pair_place(PlaceId::TWO, 1, 1);
+        let newer = pair_place(PlaceId::ONE, 1, 0);
+        let address = PairMprAddress::new(7, [older, newer]).expect("address");
+        assert_eq!(address.request_id, 7);
+        assert_eq!(address.places, [newer, older]);
+        assert_eq!(address.place(PlaceId::ONE), Some(newer));
+        assert_eq!(address.place(PlaceId::TWO), Some(older));
+        assert_eq!(address.place(PlaceId::THREE), None);
+        assert!(address.matches_live([older, newer]));
+        assert!(address.matches_live([newer, older]));
+        assert!(!address.matches_live([older, pair_place(PlaceId::ONE, 2, 0)]));
+        assert!(!address.matches_live([older, pair_place(PlaceId::ONE, 1, 9)]));
+        assert!(!address.matches_live([older, pair_place(PlaceId::THREE, 1, 0)]));
+
+        assert!(PairMprAddress::new(1, [newer, newer]).is_none());
+        let same_key = pair_place(PlaceId::TWO, 1, 0);
+        assert!(PairMprAddress::new(1, [newer, same_key]).is_none());
+    }
+
+    #[test]
+    fn n16c_pair_session_rejects_stale_request_context_and_keeps_state() {
+        let older = pair_place(PlaceId::ONE, 1, 0);
+        let newer = pair_place(PlaceId::TWO, 1, 1);
+        let address = PairMprAddress::new(10, [newer, older]).expect("address");
+        let live = [older, newer];
+        let mut session = PairMprSession::new();
+        assert_eq!(session.phase(), PairMprPhase::Idle);
+        assert!(session.address().is_none());
+
+        session.begin(address);
+        assert_eq!(session.phase(), PairMprPhase::Loading);
+        assert_eq!(session.address(), Some(address));
+        assert!(session.is_live(&address, live));
+
+        let stale_id = PairMprAddress {
+            request_id: 9,
+            ..address
+        };
+        assert_eq!(
+            session.accept(&stale_id, live, Ok(())),
+            PairMprAcceptance::StaleRequest
+        );
+        assert_eq!(session.phase(), PairMprPhase::Loading);
+
+        let wrong_generation = [older, pair_place(PlaceId::TWO, 2, 1)];
+        assert_eq!(
+            session.accept(&address, wrong_generation, Ok(())),
+            PairMprAcceptance::ContextChanged
+        );
+        let wrong_series = [pair_place(PlaceId::ONE, 1, 5), newer];
+        assert_eq!(
+            session.accept(&address, wrong_series, Ok(())),
+            PairMprAcceptance::ContextChanged
+        );
+        let wrong_place = [older, pair_place(PlaceId::FOUR, 1, 1)];
+        assert_eq!(
+            session.accept(&address, wrong_place, Ok(())),
+            PairMprAcceptance::ContextChanged
+        );
+        assert_eq!(session.phase(), PairMprPhase::Loading);
+        assert!(session.error_message().is_none());
+
+        assert_eq!(
+            session.accept(&address, live, Ok(())),
+            PairMprAcceptance::Applied
+        );
+        assert_eq!(session.phase(), PairMprPhase::Ready);
+        assert!(!session.is_live(&address, live));
+        assert_eq!(
+            session.accept(&address, live, Ok(())),
+            PairMprAcceptance::StaleRequest
+        );
+
+        let next = PairMprAddress::new(11, [newer, older]).expect("next address");
+        session.begin(next);
+        assert_eq!(
+            session.accept(&address, live, Ok(())),
+            PairMprAcceptance::StaleRequest
+        );
+        assert_eq!(session.address(), Some(next));
+        assert_eq!(session.phase(), PairMprPhase::Loading);
+
+        let message = "Бюджет MPR".to_string();
+        assert_eq!(
+            session.accept(&next, live, Err((PlaceId::TWO, message.clone()))),
+            PairMprAcceptance::Applied
+        );
+        assert_eq!(session.phase(), PairMprPhase::Failed);
+        assert_eq!(session.failed_place(), Some(PlaceId::TWO));
+        assert_eq!(session.error_message(), Some(message.as_str()));
+        assert_eq!(
+            session.accept(&next, live, Err((PlaceId::THREE, message))),
+            PairMprAcceptance::StaleRequest
+        );
+        assert_eq!(session.failed_place(), Some(PlaceId::TWO));
+
+        session.cancel();
+        assert_eq!(session.phase(), PairMprPhase::Idle);
+        assert!(session.address().is_none());
+        assert!(session.failed_place().is_none());
+        assert!(session.error_message().is_none());
+    }
+
+    #[test]
+    fn n16c_session_place_identity_uses_generation_and_assigned_series() {
+        let mut session = Session::unassigned(Arc::new(catalog()), 5);
+        assert_eq!(session.pair_mpr_place(PlaceId::TWO), None);
+        assert!(session.assign_series_index(1));
+        assert_eq!(
+            session.pair_mpr_place(PlaceId::TWO),
+            Some(pair_place(PlaceId::TWO, 5, 1))
+        );
+        let assigned = Session::with_generation(catalog(), 6);
+        assert_eq!(
+            assigned.pair_mpr_place(PlaceId::ONE),
+            Some(pair_place(PlaceId::ONE, 6, 0))
+        );
     }
 }

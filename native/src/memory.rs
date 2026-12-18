@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::frame::CoverageMask;
 #[cfg(target_os = "linux")]
 use std::fs;
 
@@ -67,6 +68,162 @@ pub fn policy_budget_bytes(snapshot: MemorySnapshot) -> usize {
         None => FALLBACK_BUDGET_BYTES,
     };
     usize::try_from(budget).unwrap_or(usize::MAX)
+}
+
+/// Controlled bytes of one visible MPR plane: `f64` HU slots plus its
+/// one-bit coverage mask, matching `frame::Image::bytes_used` worst case.
+pub fn plane_storage_bytes(pixels: usize) -> Option<usize> {
+    let hu_bytes = pixels.checked_mul(std::mem::size_of::<f64>())?;
+    let mask_bytes = CoverageMask::bytes_for(pixels)?;
+    hu_bytes.checked_add(mask_bytes)
+}
+
+/// Controlled display storage of a linked pair of MPR dates. Masks are
+/// included; old and new panes are counted together while a view is prepared
+/// for atomic publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairPanelPeak {
+    /// One pane per date in the shared projection, worst projection.
+    pub pair_bytes: usize,
+    /// Three panes of one date while the other date's pane is retained
+    /// (correction transition), including masks.
+    pub triptych_bytes: usize,
+    /// Retained old panes plus the new view prepared before publication.
+    pub transition_bytes: usize,
+}
+
+/// Calculate controlled display bytes for the pair from per-date pane pixel
+/// counts `[axial, sagittal, coronal]`. `retained_old_bytes` is the already
+/// displayed state kept while new panes are prepared (zero on first entry).
+pub fn pair_panel_peak(
+    plane_pixels: [[usize; 3]; 2],
+    retained_old_bytes: usize,
+) -> Option<PairPanelPeak> {
+    let mut storage = [[0usize; 3]; 2];
+    for (side, slots) in plane_pixels.iter().enumerate() {
+        for (slot, &pixels) in slots.iter().enumerate() {
+            if pixels == 0 {
+                return None;
+            }
+            storage[side][slot] = plane_storage_bytes(pixels)?;
+        }
+    }
+    let mut pair_bytes = 0usize;
+    for slot in 0..3 {
+        pair_bytes = pair_bytes.max(storage[0][slot].checked_add(storage[1][slot])?);
+    }
+    let max_pane = |side: usize| storage[side][0].max(storage[side][1]).max(storage[side][2]);
+    let sum_panes = |side: usize| -> Option<usize> {
+        storage[side][0]
+            .checked_add(storage[side][1])?
+            .checked_add(storage[side][2])
+    };
+    let triptych_bytes = [
+        sum_panes(0)?.checked_add(max_pane(1))?,
+        sum_panes(1)?.checked_add(max_pane(0))?,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let new_view_bytes = pair_bytes.max(triptych_bytes);
+    // The pair view itself is the minimum old state retained during the
+    // transition to a correction triptych; an explicitly supplied old view
+    // (for example a triptych or rebuilt panes) may be larger.
+    let old_state = retained_old_bytes.max(pair_bytes);
+    let transition_bytes = old_state.checked_add(new_view_bytes)?;
+    Some(PairPanelPeak {
+        pair_bytes,
+        triptych_bytes,
+        transition_bytes,
+    })
+}
+
+/// Controlled CPU inputs for a linked pair of MPR dates. Occupied session
+/// bytes and the single shared build workspace are counted once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairBudgetInputs {
+    /// Total controlled CPU budget for the session (policy budget or test).
+    pub budget_bytes: usize,
+    /// Bytes already held outside this pair: hidden places, shown frames,
+    /// thumbnail cache/workers, in-flight decodes and other MPR caches.
+    pub occupied_bytes: usize,
+    /// Compact HU data plus metadata per date (exact or lower bound).
+    pub volume_bytes: [usize; 2],
+    /// One-frame read/ZIP/decode workspace per date. Only the maximum is
+    /// spent because the single worker builds the dates one after another.
+    pub temporary_bytes: [usize; 2],
+    /// Pane pixel counts `[axial, sagittal, coronal]` per date.
+    pub plane_pixels: [[usize; 3]; 2],
+    /// Old panes retained while preparing the pair (zero on first entry).
+    pub retained_panel_bytes: usize,
+}
+
+/// Checked controlled memory plan for a linked pair of MPR dates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairBudgetPlan {
+    pub budget_bytes: usize,
+    pub occupied_bytes: usize,
+    /// Budget left for the pair after occupied session bytes, counted once.
+    pub available_bytes: usize,
+    pub volume_bytes: [usize; 2],
+    pub panel: PairPanelPeak,
+    /// Maximum of both per-date build workspaces, counted once.
+    pub shared_temporary_bytes: usize,
+    pub retained_panel_bytes: usize,
+    /// Maximum working reserve during build (shared temporary plus retained
+    /// old panes) or during transactional display of old and new panes.
+    pub working_peak_bytes: usize,
+    /// Pair-owned bytes required: both volumes plus the working peak.
+    pub required_bytes: usize,
+    /// Full session peak including occupied bytes counted once.
+    pub peak_bytes: usize,
+}
+
+impl PairBudgetPlan {
+    /// Controlled bytes demanded by the pair with `volume_bytes` substituted
+    /// for the planned (or previously refined) volume storage.
+    pub fn required_for(&self, volume_bytes: [usize; 2]) -> Option<usize> {
+        volume_bytes[0]
+            .checked_add(volume_bytes[1])?
+            .checked_add(self.working_peak_bytes)
+    }
+
+    /// True when the full session peak (occupied bytes counted once) fits.
+    pub fn fits(&self, volume_bytes: [usize; 2]) -> bool {
+        let Some(required) = self.required_for(volume_bytes) else {
+            return false;
+        };
+        self.occupied_bytes
+            .checked_add(required)
+            .is_some_and(|peak| peak <= self.budget_bytes)
+    }
+}
+
+/// Plan the controlled CPU peak of a linked pair of MPR dates before any
+/// allocation or read. Returns `None` on checked-arithmetic overflow or
+/// invalid zero-sized panes. The estimate is a lower bound that the pair
+/// builder refines from actual per-slice compact storage.
+pub fn plan_pair_budget(inputs: &PairBudgetInputs) -> Option<PairBudgetPlan> {
+    let panel = pair_panel_peak(inputs.plane_pixels, inputs.retained_panel_bytes)?;
+    let shared_temporary_bytes = inputs.temporary_bytes[0].max(inputs.temporary_bytes[1]);
+    let build_working = shared_temporary_bytes.checked_add(inputs.retained_panel_bytes)?;
+    let working_peak_bytes = build_working.max(panel.transition_bytes);
+    let volume_total = inputs.volume_bytes[0].checked_add(inputs.volume_bytes[1])?;
+    let required_bytes = volume_total.checked_add(working_peak_bytes)?;
+    let peak_bytes = inputs.occupied_bytes.checked_add(required_bytes)?;
+    let available_bytes = inputs.budget_bytes.saturating_sub(inputs.occupied_bytes);
+    Some(PairBudgetPlan {
+        budget_bytes: inputs.budget_bytes,
+        occupied_bytes: inputs.occupied_bytes,
+        available_bytes,
+        volume_bytes: inputs.volume_bytes,
+        panel,
+        shared_temporary_bytes,
+        retained_panel_bytes: inputs.retained_panel_bytes,
+        working_peak_bytes,
+        required_bytes,
+        peak_bytes,
+    })
 }
 
 /// Read the current platform estimate without touching files on non-Linux.
@@ -370,5 +527,113 @@ VmRSS:\t      2048 kB\n";
         );
         assert_eq!(parse_status_kib(status, "VmRSS:"), Some(2048 * 1024));
         assert_eq!(parse_status_kib(status, "Missing:"), None);
+    }
+
+    #[test]
+    fn n16c_plane_storage_and_pair_panels_include_masks_and_transitions() {
+        // 4 pixels: 4*8 HU + one 8-byte mask word = 40 bytes.
+        assert_eq!(plane_storage_bytes(4), Some(40));
+        // 5 pixels still use one 8-byte mask word: 40 + 8 = 48 bytes.
+        assert_eq!(plane_storage_bytes(5), Some(48));
+        assert_eq!(plane_storage_bytes(0), Some(0));
+        assert_eq!(plane_storage_bytes(usize::MAX), None);
+
+        let same = pair_panel_peak([[4, 4, 4], [4, 4, 4]], 0).expect("panel peak");
+        assert_eq!(same.pair_bytes, 80);
+        assert_eq!(same.triptych_bytes, 160);
+        // Old pair view (80) is retained while the four-pane correction view
+        // (160) is prepared; all masks are already inside storage bytes.
+        assert_eq!(same.transition_bytes, 240);
+
+        let asymmetric = pair_panel_peak([[5, 4, 4], [4, 4, 4]], 0).expect("panel peak");
+        // Shared projection 0: 48 + 40 = 88.
+        assert_eq!(asymmetric.pair_bytes, 88);
+        // Three panes of the first date plus one pane of the second: 128+40.
+        assert_eq!(asymmetric.triptych_bytes, 168);
+        assert_eq!(asymmetric.transition_bytes, 88 + 168);
+
+        let retained = pair_panel_peak([[4, 4, 4], [4, 4, 4]], 300).expect("panel peak");
+        assert_eq!(retained.transition_bytes, 300 + 160);
+        assert!(pair_panel_peak([[0, 4, 4], [4, 4, 4]], 0).is_none());
+    }
+
+    #[test]
+    fn n16c_pair_budget_counts_occupied_shared_temp_and_retained_once() {
+        let inputs = PairBudgetInputs {
+            budget_bytes: 10_000,
+            occupied_bytes: 5_000,
+            volume_bytes: [1_000, 2_000],
+            temporary_bytes: [300, 700],
+            plane_pixels: [[4, 4, 4], [4, 4, 4]],
+            retained_panel_bytes: 0,
+        };
+        let plan = plan_pair_budget(&inputs).expect("pair plan");
+        assert_eq!(plan.available_bytes, 5_000);
+        assert_eq!(plan.shared_temporary_bytes, 700);
+        assert_eq!(plan.panel.pair_bytes, 80);
+        assert_eq!(plan.panel.triptych_bytes, 160);
+        assert_eq!(plan.panel.transition_bytes, 240);
+        // max(shared temp 700, transition 240), not 700 twice.
+        assert_eq!(plan.working_peak_bytes, 700);
+        assert_eq!(plan.required_bytes, 3_000 + 700);
+        assert_eq!(plan.peak_bytes, 5_000 + 3_700);
+        assert!(plan.fits([1_000, 2_000]));
+        assert!(!plan.fits([1_000, 2_001]));
+        assert_eq!(plan.required_for([1_100, 2_200]), Some(4_000));
+        assert_eq!(plan.required_for([usize::MAX, 1]), None);
+
+        let tight = PairBudgetInputs {
+            budget_bytes: 8_699,
+            ..inputs
+        };
+        let tight = plan_pair_budget(&tight).expect("tight pair plan");
+        assert!(!tight.fits([1_000, 2_000]));
+        let exact = PairBudgetInputs {
+            budget_bytes: 8_700,
+            ..inputs
+        };
+        let exact = plan_pair_budget(&exact).expect("exact pair plan");
+        assert!(exact.fits([1_000, 2_000]));
+
+        let retained = PairBudgetInputs {
+            retained_panel_bytes: 100,
+            ..inputs
+        };
+        let retained = plan_pair_budget(&retained).expect("retained pair plan");
+        assert_eq!(retained.panel.transition_bytes, 100 + 160);
+        assert_eq!(retained.working_peak_bytes, 700 + 100);
+        assert_eq!(retained.required_bytes, 3_000 + 800);
+
+        let occupied_over = PairBudgetInputs {
+            budget_bytes: 100,
+            occupied_bytes: 5_000,
+            ..inputs
+        };
+        let occupied_over = plan_pair_budget(&occupied_over).expect("over occupied");
+        assert_eq!(occupied_over.available_bytes, 0);
+        assert!(!occupied_over.fits([1_000, 2_000]));
+        assert_eq!(occupied_over.peak_bytes, 5_000 + 3_700);
+    }
+
+    #[test]
+    fn n16c_pair_budget_overflow_is_rejected() {
+        let inputs = PairBudgetInputs {
+            budget_bytes: usize::MAX,
+            occupied_bytes: usize::MAX,
+            volume_bytes: [usize::MAX, 1],
+            temporary_bytes: [0, 0],
+            plane_pixels: [[4, 4, 4], [4, 4, 4]],
+            retained_panel_bytes: 0,
+        };
+        assert!(plan_pair_budget(&inputs).is_none());
+        let retained_overflow = PairBudgetInputs {
+            budget_bytes: usize::MAX,
+            occupied_bytes: 0,
+            volume_bytes: [0, 0],
+            temporary_bytes: [0, 0],
+            plane_pixels: [[4, 4, 4], [4, 4, 4]],
+            retained_panel_bytes: usize::MAX,
+        };
+        assert!(plan_pair_budget(&retained_overflow).is_none());
     }
 }

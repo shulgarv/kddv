@@ -18,15 +18,20 @@ use std::sync::{Arc, Mutex};
 
 use crate::cancel::CancelFlag;
 use crate::dicom::{self, LoadError};
-use crate::frame::{CoverageMask, Image};
+use crate::frame::Image;
 use crate::hu_store::{
     classify_frame, metadata_bytes as hu_metadata_bytes, HuFormat, HuStoreBuilder, HuStoreError,
 };
-use crate::memory::{default_memory_source, policy_budget_bytes, MemorySource};
+use crate::memory::{
+    default_memory_source, plan_pair_budget, plane_storage_bytes, policy_budget_bytes,
+    MemorySource, PairBudgetInputs,
+};
 use crate::mpr::{MprError, MprVolume, PlaneKind, SampledGeometry, VolumeGeometry};
 use crate::pool::{JobFn, LatestPool};
 use crate::series::{FrameRef, Series};
+use crate::session::{PairMprAddress, PairMprPlace};
 use crate::slice_geometry::{SliceStack, SliceStackClass};
+use crate::workspace::PlaceId;
 
 /// Upper bound for pixels in any resulting 2D MPR plane. The planes are
 /// displayed one at a time and must remain practical 2D textures/buffers.
@@ -71,6 +76,7 @@ pub enum MprLoadError {
     AllocationFailed,
     Frame(LoadError),
     FrameGeometry,
+    PairInput,
 }
 
 fn mib_ceil(bytes: usize) -> usize {
@@ -111,6 +117,7 @@ impl MprLoadError {
             Self::AllocationFailed => "Не удалось выделить память для MPR.".to_string(),
             Self::Frame(error) => error.message().to_string(),
             Self::FrameGeometry => "Кадр не совпадает с геометрией серии.".to_string(),
+            Self::PairInput => "Для парного MPR нужны два разных места и разные серии.".to_string(),
         }
     }
 }
@@ -269,14 +276,6 @@ fn plan_with_plane_pixels(
     })
 }
 
-/// One visible plane's controlled storage: `f64` HU slots plus its one-bit
-/// coverage mask, matching `frame::Image::bytes_used` worst case.
-fn plane_storage_bytes(pixels: usize) -> Option<usize> {
-    let hu_bytes = pixels.checked_mul(std::mem::size_of::<f64>())?;
-    let mask_bytes = CoverageMask::bytes_for(pixels)?;
-    hu_bytes.checked_add(mask_bytes)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MprLoadPhase {
     Idle,
@@ -301,19 +300,34 @@ pub struct MprProgressSnapshot {
     pub phase: MprLoadPhase,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PairProgressInternal {
+    address: PairMprAddress,
+    totals: [usize; 2],
+}
+
+struct MprProgressState {
+    snapshot: MprProgressSnapshot,
+    pair: Option<PairProgressInternal>,
+}
+
 struct MprProgress {
-    state: Mutex<MprProgressSnapshot>,
+    state: Mutex<MprProgressState>,
 }
 
 impl MprProgress {
     fn new() -> Self {
         Self {
-            state: Mutex::new(MprProgressSnapshot::default()),
+            state: Mutex::new(MprProgressState {
+                snapshot: MprProgressSnapshot::default(),
+                pair: None,
+            }),
         }
     }
 
     fn begin(&self, key: MprSeriesKey, request_id: u64, total: usize) {
-        *self.state.lock().expect("mpr progress lock") = MprProgressSnapshot {
+        let mut state = self.state.lock().expect("mpr progress lock");
+        state.snapshot = MprProgressSnapshot {
             generation: key.generation,
             series: key.series,
             request_id,
@@ -321,55 +335,121 @@ impl MprProgress {
             done: 0,
             phase: MprLoadPhase::Loading,
         };
+        state.pair = None;
+    }
+
+    fn begin_pair(&self, address: PairMprAddress, totals: [usize; 2]) {
+        let mut state = self.state.lock().expect("mpr progress lock");
+        let Some(total) = totals[0].checked_add(totals[1]) else {
+            return;
+        };
+        state.snapshot = MprProgressSnapshot {
+            generation: address.places[0].generation,
+            series: address.places[0].series,
+            request_id: address.request_id,
+            total,
+            done: 0,
+            phase: MprLoadPhase::Loading,
+        };
+        state.pair = Some(PairProgressInternal { address, totals });
     }
 
     fn matches(&self, key: MprSeriesKey, request_id: u64) -> bool {
         let state = self.state.lock().expect("mpr progress lock");
-        state.generation == key.generation
-            && state.series == key.series
-            && state.request_id == request_id
+        state.pair.is_none()
+            && state.snapshot.generation == key.generation
+            && state.snapshot.series == key.series
+            && state.snapshot.request_id == request_id
+    }
+
+    fn matches_pair(&self, address: &PairMprAddress) -> bool {
+        let state = self.state.lock().expect("mpr progress lock");
+        state.snapshot.request_id == address.request_id
+            && state.pair.is_some_and(|pair| pair.address == *address)
     }
 
     fn advance(&self, key: MprSeriesKey, request_id: u64, done: usize) -> bool {
         let mut state = self.state.lock().expect("mpr progress lock");
-        if state.generation != key.generation
-            || state.series != key.series
-            || state.request_id != request_id
-            || state.phase != MprLoadPhase::Loading
-            || done > state.total
-            || done <= state.done
+        let snapshot = &mut state.snapshot;
+        if state.pair.is_some()
+            || snapshot.generation != key.generation
+            || snapshot.series != key.series
+            || snapshot.request_id != request_id
+            || snapshot.phase != MprLoadPhase::Loading
+            || done > snapshot.total
+            || done <= snapshot.done
         {
             return false;
         }
-        state.done = done;
+        snapshot.done = done;
+        true
+    }
+
+    fn advance_pair(&self, address: &PairMprAddress, done: [usize; 2]) -> bool {
+        let mut state = self.state.lock().expect("mpr progress lock");
+        let Some(pair) = state.pair else {
+            return false;
+        };
+        if pair.address != *address
+            || state.snapshot.request_id != address.request_id
+            || state.snapshot.phase != MprLoadPhase::Loading
+            || done[0] > pair.totals[0]
+            || done[1] > pair.totals[1]
+        {
+            return false;
+        }
+        let Some(total_done) = done[0].checked_add(done[1]) else {
+            return false;
+        };
+        if total_done > state.snapshot.total || total_done <= state.snapshot.done {
+            return false;
+        }
+        state.snapshot.done = total_done;
         true
     }
 
     fn finish(&self, key: MprSeriesKey, request_id: u64, phase: MprLoadPhase) {
         let mut state = self.state.lock().expect("mpr progress lock");
-        if state.generation != key.generation
-            || state.series != key.series
-            || state.request_id != request_id
-            || state.phase != MprLoadPhase::Loading
+        let snapshot = &mut state.snapshot;
+        if state.pair.is_some()
+            || snapshot.generation != key.generation
+            || snapshot.series != key.series
+            || snapshot.request_id != request_id
+            || snapshot.phase != MprLoadPhase::Loading
         {
             return;
         }
-        state.phase = phase;
+        snapshot.phase = phase;
         if phase == MprLoadPhase::Ready {
-            state.done = state.total;
+            snapshot.done = snapshot.total;
+        }
+    }
+
+    fn finish_pair(&self, address: &PairMprAddress, phase: MprLoadPhase) {
+        let mut state = self.state.lock().expect("mpr progress lock");
+        if !state.pair.is_some_and(|pair| pair.address == *address)
+            || state.snapshot.request_id != address.request_id
+            || state.snapshot.phase != MprLoadPhase::Loading
+        {
+            return;
+        }
+        state.snapshot.phase = phase;
+        if phase == MprLoadPhase::Ready {
+            state.snapshot.done = state.snapshot.total;
         }
     }
 
     fn reset_idle(&self) {
         let mut state = self.state.lock().expect("mpr progress lock");
-        *state = MprProgressSnapshot {
+        state.snapshot = MprProgressSnapshot {
             phase: MprLoadPhase::Idle,
             ..MprProgressSnapshot::default()
         };
+        state.pair = None;
     }
 
     fn snapshot(&self) -> MprProgressSnapshot {
-        *self.state.lock().expect("mpr progress lock")
+        self.state.lock().expect("mpr progress lock").snapshot
     }
 }
 
@@ -381,12 +461,88 @@ pub struct MprOutcome {
     pub result: Result<Arc<MprVolume>, MprLoadError>,
 }
 
+/// One place and series of a linked pair MPR load request.
+#[derive(Clone, Debug)]
+pub struct PairMprSeries {
+    pub place: PlaceId,
+    pub key: MprSeriesKey,
+    pub series: Series,
+}
+
+/// Shared session reservations supplied with an explicit pair request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairMprReservation {
+    /// Bytes already held outside the pair: hidden places, shown frames,
+    /// thumbnail caches/workers, in-flight decodes and other MPR caches.
+    pub occupied_bytes: usize,
+    /// Old MPR panes retained while both dates are prepared (zero on entry).
+    pub retained_panel_bytes: usize,
+}
+
+/// A pair failure always names the place that failed and its MPR reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairMprError {
+    pub place: PlaceId,
+    pub error: MprLoadError,
+}
+
+impl PairMprError {
+    pub fn message(self) -> String {
+        format!(
+            "Пара MPR, место {}: {}",
+            self.place.number(),
+            self.error.message()
+        )
+    }
+}
+
+/// Both volumes of a linked pair published together; there is no half-pair
+/// success value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairMprOutcome {
+    pub address: PairMprAddress,
+    pub budget_bytes: usize,
+    pub result: Result<[Arc<MprVolume>; 2], PairMprError>,
+}
+
+/// Result of either a single-series or a linked-pair MPR request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MprLoaderOutcome {
+    Single(MprOutcome),
+    Pair(PairMprOutcome),
+}
+
+impl MprLoaderOutcome {
+    pub fn into_pair(self) -> Option<PairMprOutcome> {
+        match self {
+            Self::Pair(outcome) => Some(outcome),
+            Self::Single(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct MprRequest {
     key: MprSeriesKey,
     request_id: u64,
     series: Series,
     budget_bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PairMprRequest {
+    address: PairMprAddress,
+    places: [PairMprSeries; 2],
+    /// Total policy/test budget before subtracting `occupied_bytes`.
+    budget_bytes: usize,
+    occupied_bytes: usize,
+    retained_panel_bytes: usize,
+}
+
+impl PairMprRequest {
+    fn available_budget(&self) -> usize {
+        self.budget_bytes.saturating_sub(self.occupied_bytes)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -397,9 +553,81 @@ struct MprBuildResult {
     result: Result<Arc<MprVolume>, MprLoadError>,
 }
 
+#[derive(Clone, Debug)]
+struct PairMprBuildResult {
+    address: PairMprAddress,
+    budget_bytes: usize,
+    result: Result<[Arc<MprVolume>; 2], PairMprError>,
+}
+
+#[derive(Clone, Debug)]
+enum MprJobRequest {
+    Single(MprRequest),
+    Pair(PairMprRequest),
+}
+
+#[derive(Clone, Debug)]
+enum MprJobResult {
+    Single(MprBuildResult),
+    Pair(PairMprBuildResult),
+}
+
 struct CachedVolume {
     key: MprSeriesKey,
     volume: Arc<MprVolume>,
+}
+
+#[derive(Default)]
+struct MprCache {
+    volumes: Vec<CachedVolume>,
+}
+
+impl MprCache {
+    fn clear(&mut self) {
+        self.volumes.clear();
+    }
+
+    fn find(&self, key: MprSeriesKey) -> Option<Arc<MprVolume>> {
+        self.volumes
+            .iter()
+            .find(|cached| cached.key == key)
+            .map(|cached| Arc::clone(&cached.volume))
+    }
+
+    fn exact_pair(&self, keys: [MprSeriesKey; 2]) -> Option<[Arc<MprVolume>; 2]> {
+        if self.volumes.len() != 2 {
+            return None;
+        }
+        Some([self.find(keys[0])?, self.find(keys[1])?])
+    }
+
+    fn has_exact_pair(&self, keys: [MprSeriesKey; 2]) -> bool {
+        self.volumes.len() == 2
+            && self.volumes.iter().any(|cached| cached.key == keys[0])
+            && self.volumes.iter().any(|cached| cached.key == keys[1])
+    }
+
+    fn store_single(&mut self, key: MprSeriesKey, volume: Arc<MprVolume>) {
+        self.volumes.clear();
+        self.volumes.push(CachedVolume { key, volume });
+    }
+
+    fn store_pair(&mut self, keys: [MprSeriesKey; 2], volumes: &[Arc<MprVolume>; 2]) {
+        self.volumes.clear();
+        for (key, volume) in keys.into_iter().zip(volumes.iter()) {
+            self.volumes.push(CachedVolume {
+                key,
+                volume: Arc::clone(volume),
+            });
+        }
+    }
+}
+
+fn series_key(place: PairMprPlace) -> MprSeriesKey {
+    MprSeriesKey {
+        generation: place.generation,
+        series: place.series,
+    }
 }
 
 /// Injectable frame reader. The default reads through `dicom::load_source`,
@@ -411,11 +639,13 @@ fn default_reader() -> FrameReader {
     Arc::new(|frame: &FrameRef, _cancel: &CancelFlag| dicom::load_source(&frame.source))
 }
 
-/// Bounded background loader for one MPR volume per requested series.
+/// Bounded background loader for single-series or linked-pair MPR volumes.
+/// One worker and one cache; a newer request cancels the previous one.
 pub struct MprLoader {
-    pool: LatestPool<MprRequest, MprBuildResult>,
+    pool: LatestPool<MprJobRequest, MprJobResult>,
     progress: Arc<MprProgress>,
-    cache: Arc<Mutex<Option<CachedVolume>>>,
+    cache: Arc<Mutex<MprCache>>,
+    pending: Mutex<Option<MprLoaderOutcome>>,
     memory: MemorySource,
     next_id: AtomicU64,
 }
@@ -434,7 +664,7 @@ impl MprLoader {
     }
 
     /// Spawn with injectable frame decoding and memory resource estimates.
-    /// The memory source is queried only on an explicit `submit`, never on
+    /// The memory source is queried only on an explicit submit, never on
     /// motion or progress polling.
     pub fn spawn_with_resources(
         prefix: &str,
@@ -444,77 +674,129 @@ impl MprLoader {
     ) -> Option<Self> {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let progress = Arc::new(MprProgress::new());
-        let cache = Arc::new(Mutex::new(None));
+        let cache = Arc::new(Mutex::new(MprCache::default()));
         let job_progress = Arc::clone(&progress);
         let job_cache = Arc::clone(&cache);
         let job_wake = Arc::clone(&wake);
-        let job: JobFn<MprRequest, MprBuildResult> = Arc::new(move |request, cancel| {
-            let key = request.key;
-            let request_id = request.request_id;
-            if cancel.is_cancelled() {
-                return None;
-            }
-            // A ready volume for the same generation and series is reused
-            // without reading any frame again.
-            let cached = {
-                let guard = job_cache.lock().expect("mpr cache lock");
-                guard
-                    .as_ref()
-                    .filter(|cached: &&CachedVolume| cached.key == key)
-                    .map(|cached| Arc::clone(&cached.volume))
-            };
-            if let Some(volume) = cached {
-                job_progress.finish(key, request_id, MprLoadPhase::Ready);
-                (job_wake)();
-                return Some(MprBuildResult {
-                    key,
-                    request_id,
-                    budget_bytes: request.budget_bytes,
-                    result: Ok(volume),
-                });
-            }
-            if !job_progress.matches(key, request_id) {
-                return None;
-            }
-            let result = build_volume(
-                &request,
-                reader.as_ref(),
-                job_progress.as_ref(),
-                job_wake.as_ref(),
-                cancel,
-            );
-            let Some(result) = result else {
-                return None;
-            };
-            if cancel.is_cancelled() {
-                return None;
-            }
-            if let Ok(volume) = &result {
-                let mut guard = job_cache.lock().expect("mpr cache lock");
-                *guard = Some(CachedVolume {
-                    key,
-                    volume: Arc::clone(volume),
-                });
-            }
-            let phase = if result.is_ok() {
-                MprLoadPhase::Ready
-            } else {
-                MprLoadPhase::Failed
-            };
-            job_progress.finish(key, request_id, phase);
-            (job_wake)();
-            Some(MprBuildResult {
-                budget_bytes: request.budget_bytes,
-                key,
-                request_id,
-                result,
-            })
-        });
+        let job: JobFn<MprJobRequest, MprJobResult> =
+            Arc::new(move |request, cancel| match request {
+                MprJobRequest::Single(request) => {
+                    let key = request.key;
+                    let request_id = request.request_id;
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    // A ready volume for the same generation and series is
+                    // reused without reading any frame again.
+                    let cached = {
+                        let guard = job_cache.lock().expect("mpr cache lock");
+                        guard.find(key)
+                    };
+                    if let Some(volume) = cached {
+                        job_progress.finish(key, request_id, MprLoadPhase::Ready);
+                        (job_wake)();
+                        return Some(MprJobResult::Single(MprBuildResult {
+                            key,
+                            request_id,
+                            budget_bytes: request.budget_bytes,
+                            result: Ok(volume),
+                        }));
+                    }
+                    if !job_progress.matches(key, request_id) {
+                        return None;
+                    }
+                    let result = build_volume(
+                        request,
+                        reader.as_ref(),
+                        job_progress.as_ref(),
+                        job_wake.as_ref(),
+                        cancel,
+                    );
+                    let Some(result) = result else {
+                        return None;
+                    };
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    if let Ok(volume) = &result {
+                        let mut guard = job_cache.lock().expect("mpr cache lock");
+                        guard.store_single(key, Arc::clone(volume));
+                    }
+                    let phase = if result.is_ok() {
+                        MprLoadPhase::Ready
+                    } else {
+                        MprLoadPhase::Failed
+                    };
+                    job_progress.finish(key, request_id, phase);
+                    (job_wake)();
+                    Some(MprJobResult::Single(MprBuildResult {
+                        budget_bytes: request.budget_bytes,
+                        key,
+                        request_id,
+                        result,
+                    }))
+                }
+                MprJobRequest::Pair(request) => {
+                    let address = request.address;
+                    let keys = [series_key(address.places[0]), series_key(address.places[1])];
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    let cached = job_cache.lock().expect("mpr cache lock").exact_pair(keys);
+                    if let Some(volumes) = cached {
+                        job_progress.finish_pair(&address, MprLoadPhase::Ready);
+                        (job_wake)();
+                        return Some(MprJobResult::Pair(PairMprBuildResult {
+                            address,
+                            budget_bytes: request.available_budget(),
+                            result: Ok(volumes),
+                        }));
+                    }
+                    if !job_progress.matches_pair(&address) {
+                        return None;
+                    }
+                    let result = build_pair(
+                        request,
+                        reader.as_ref(),
+                        job_progress.as_ref(),
+                        job_wake.as_ref(),
+                        cancel,
+                    );
+                    let Some(result) = result else {
+                        return None;
+                    };
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    match &result {
+                        Ok(volumes) => {
+                            let mut guard = job_cache.lock().expect("mpr cache lock");
+                            guard.store_pair(keys, volumes);
+                        }
+                        Err(_) => {
+                            job_cache.lock().expect("mpr cache lock").clear();
+                        }
+                    }
+                    let phase = if result.is_ok() {
+                        MprLoadPhase::Ready
+                    } else {
+                        MprLoadPhase::Failed
+                    };
+                    job_progress.finish_pair(&address, phase);
+                    (job_wake)();
+                    Some(MprJobResult::Pair(PairMprBuildResult {
+                        address,
+                        budget_bytes: request.available_budget(),
+                        result,
+                    }))
+                }
+            });
         let pool_wake = Arc::clone(&wake);
         LatestPool::spawn(prefix, 1, move || pool_wake(), job).map(|pool| Self {
             pool,
             progress,
             cache,
+            pending: Mutex::new(None),
             memory,
             next_id: AtomicU64::new(0),
         })
@@ -551,21 +833,101 @@ impl MprLoader {
         let request_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut guard = self.cache.lock().expect("mpr cache lock");
-            if guard.as_ref().is_some_and(|cached| cached.key != key) {
-                *guard = None;
-            }
+            guard.volumes.retain(|cached| cached.key == key);
         }
+        *self.pending.lock().expect("mpr pending lock") = None;
         self.progress.begin(key, request_id, series.frames.len());
         self.pool.submit(
             request_id,
-            MprRequest {
+            MprJobRequest::Single(MprRequest {
                 key,
                 request_id,
                 series,
                 budget_bytes,
-            },
+            }),
         );
         request_id
+    }
+
+    /// Request preparation of both dates in one paired MPR request.
+    pub fn submit_pair(&self, places: [PairMprSeries; 2]) -> Result<PairMprAddress, MprLoadError> {
+        self.submit_pair_with_reservation(places, PairMprReservation::default())
+    }
+
+    /// Paired request with shared session reservations; the resource snapshot
+    /// is taken once per explicit request.
+    pub fn submit_pair_with_reservation(
+        &self,
+        places: [PairMprSeries; 2],
+        reservation: PairMprReservation,
+    ) -> Result<PairMprAddress, MprLoadError> {
+        let snapshot = self.memory.as_ref()();
+        let budget_bytes = policy_budget_bytes(snapshot);
+        self.submit_pair_with_budget_and_reservation(places, budget_bytes, reservation)
+    }
+
+    pub fn submit_pair_with_budget(
+        &self,
+        places: [PairMprSeries; 2],
+        budget_bytes: usize,
+    ) -> Result<PairMprAddress, MprLoadError> {
+        self.submit_pair_with_budget_and_reservation(
+            places,
+            budget_bytes,
+            PairMprReservation::default(),
+        )
+    }
+
+    pub fn submit_pair_with_budget_and_reservation(
+        &self,
+        mut places: [PairMprSeries; 2],
+        budget_bytes: usize,
+        reservation: PairMprReservation,
+    ) -> Result<PairMprAddress, MprLoadError> {
+        if places[0].place == places[1].place || places[0].key == places[1].key {
+            return Err(MprLoadError::PairInput);
+        }
+        if places[0].place > places[1].place {
+            places.swap(0, 1);
+        }
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let address = PairMprAddress::new(
+            request_id,
+            [
+                PairMprPlace {
+                    place: places[0].place,
+                    generation: places[0].key.generation,
+                    series: places[0].key.series,
+                },
+                PairMprPlace {
+                    place: places[1].place,
+                    generation: places[1].key.generation,
+                    series: places[1].key.series,
+                },
+            ],
+        )
+        .ok_or(MprLoadError::PairInput)?;
+        let keys = [places[0].key, places[1].key];
+        {
+            let mut guard = self.cache.lock().expect("mpr cache lock");
+            if !guard.has_exact_pair(keys) {
+                guard.clear();
+            }
+        }
+        *self.pending.lock().expect("mpr pending lock") = None;
+        let totals = [places[0].series.frames.len(), places[1].series.frames.len()];
+        self.progress.begin_pair(address, totals);
+        self.pool.submit(
+            request_id,
+            MprJobRequest::Pair(PairMprRequest {
+                address,
+                places,
+                budget_bytes,
+                occupied_bytes: reservation.occupied_bytes,
+                retained_panel_bytes: reservation.retained_panel_bytes,
+            }),
+        );
+        Ok(address)
     }
 
     /// Cancel active/pending work and clear the current progress. A cancelled
@@ -573,6 +935,7 @@ impl MprLoader {
     pub fn cancel(&self) {
         let reset_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.pool.reset(reset_id);
+        *self.pending.lock().expect("mpr pending lock") = None;
         self.progress.reset_idle();
     }
 
@@ -580,22 +943,68 @@ impl MprLoader {
         self.progress.snapshot()
     }
 
-    pub fn take_result(&self) -> Option<MprOutcome> {
-        let (request_id, result) = self.pool.take_result()?;
-        if result.request_id != request_id {
-            return None;
+    fn take_any_outcome(&self) -> Option<MprLoaderOutcome> {
+        let mut pending = self.pending.lock().expect("mpr pending lock");
+        if let Some(outcome) = pending.take() {
+            return Some(outcome);
         }
-        Some(MprOutcome {
-            budget_bytes: result.budget_bytes,
-            key: result.key,
-            request_id: result.request_id,
-            result: result.result,
-        })
+        let (request_id, result) = self.pool.take_result()?;
+        match result {
+            MprJobResult::Single(result) => {
+                if result.request_id != request_id {
+                    return None;
+                }
+                Some(MprLoaderOutcome::Single(MprOutcome {
+                    budget_bytes: result.budget_bytes,
+                    key: result.key,
+                    request_id: result.request_id,
+                    result: result.result,
+                }))
+            }
+            MprJobResult::Pair(result) => {
+                if result.address.request_id != request_id {
+                    return None;
+                }
+                Some(MprLoaderOutcome::Pair(PairMprOutcome {
+                    address: result.address,
+                    budget_bytes: result.budget_bytes,
+                    result: result.result,
+                }))
+            }
+        }
     }
 
-    /// Free the cached volume explicitly (study/series change or shutdown).
+    pub fn take_outcome(&self) -> Option<MprLoaderOutcome> {
+        self.take_any_outcome()
+    }
+
+    pub fn take_result(&self) -> Option<MprOutcome> {
+        let outcome = self.take_any_outcome()?;
+        match outcome {
+            MprLoaderOutcome::Single(outcome) => Some(outcome),
+            MprLoaderOutcome::Pair(outcome) => {
+                *self.pending.lock().expect("mpr pending lock") =
+                    Some(MprLoaderOutcome::Pair(outcome));
+                None
+            }
+        }
+    }
+
+    pub fn take_pair_result(&self) -> Option<PairMprOutcome> {
+        let outcome = self.take_any_outcome()?;
+        match outcome {
+            MprLoaderOutcome::Pair(outcome) => Some(outcome),
+            MprLoaderOutcome::Single(outcome) => {
+                *self.pending.lock().expect("mpr pending lock") =
+                    Some(MprLoaderOutcome::Single(outcome));
+                None
+            }
+        }
+    }
+
+    /// Free cached volumes explicitly (study/series change or shutdown).
     pub fn clear_cache(&self) {
-        *self.cache.lock().expect("mpr cache lock") = None;
+        self.cache.lock().expect("mpr cache lock").clear();
     }
 
     /// True when the cache currently holds a volume for this exact key.
@@ -603,18 +1012,14 @@ impl MprLoader {
         self.cache
             .lock()
             .expect("mpr cache lock")
-            .as_ref()
-            .is_some_and(|cached| cached.key == key)
+            .volumes
+            .iter()
+            .any(|cached| cached.key == key)
     }
 
     #[cfg(test)]
     fn cached_volume_for_test(&self, key: MprSeriesKey) -> Option<Arc<MprVolume>> {
-        self.cache
-            .lock()
-            .expect("mpr cache lock")
-            .as_ref()
-            .filter(|cached| cached.key == key)
-            .map(|cached| Arc::clone(&cached.volume))
+        self.cache.lock().expect("mpr cache lock").find(key)
     }
 }
 
@@ -625,6 +1030,40 @@ enum BuildGeometry {
     Sampled(SampledGeometry),
 }
 
+struct PreparedBuild {
+    geometry: BuildGeometry,
+    dimensions: [usize; 3],
+    plan: VolumePlan,
+}
+
+/// Validate geometry and calculate the lower-bound plan without comparing it
+/// with a budget yet; the pair planner checks both dates together.
+fn prepare_build(series: &Series) -> Result<PreparedBuild, MprLoadError> {
+    let stack = SliceStack::from_series(series)?;
+    let geometry = match stack.class {
+        SliceStackClass::OrthogonalGrid => {
+            BuildGeometry::Regular(VolumeGeometry::from_series(series)?)
+        }
+        SliceStackClass::RegularLateralShift | SliceStackClass::ParallelVariable => {
+            BuildGeometry::Sampled(SampledGeometry::from_stack(stack)?)
+        }
+    };
+    let (dimensions, plan) = match &geometry {
+        BuildGeometry::Regular(geometry) => {
+            (geometry.dimensions, plan_volume(geometry, usize::MAX)?)
+        }
+        BuildGeometry::Sampled(sampled) => (
+            sampled.source_dimensions(),
+            plan_sampled_volume(sampled, usize::MAX)?,
+        ),
+    };
+    Ok(PreparedBuild {
+        geometry,
+        dimensions,
+        plan,
+    })
+}
+
 fn build_volume(
     request: &MprRequest,
     reader: &(dyn Fn(&FrameRef, &CancelFlag) -> Result<Image, LoadError> + Send + Sync),
@@ -632,38 +1071,204 @@ fn build_volume(
     wake: &(dyn Fn() + Send + Sync),
     cancel: &CancelFlag,
 ) -> Option<Result<Arc<MprVolume>, MprLoadError>> {
-    let stack = match SliceStack::from_series(&request.series) {
-        Ok(stack) => stack,
-        Err(error) => return Some(Err(MprLoadError::Geometry(error))),
+    let prepared = match prepare_build(&request.series) {
+        Ok(prepared) => prepared,
+        Err(error) => return Some(Err(error)),
     };
-    let build = match stack.class {
-        SliceStackClass::OrthogonalGrid => match VolumeGeometry::from_series(&request.series) {
-            Ok(geometry) => BuildGeometry::Regular(geometry),
-            Err(error) => return Some(Err(MprLoadError::Geometry(error))),
-        },
-        SliceStackClass::RegularLateralShift | SliceStackClass::ParallelVariable => {
-            match SampledGeometry::from_stack(stack) {
-                Ok(sampled) => BuildGeometry::Sampled(sampled),
-                Err(error) => return Some(Err(MprLoadError::Geometry(error))),
-            }
+    if prepared.plan.min_peak_bytes > request.budget_bytes {
+        return Some(Err(MprLoadError::BudgetExceeded {
+            stage: BudgetStage::Planning,
+            required_bytes: prepared.plan.min_peak_bytes,
+            budget_bytes: request.budget_bytes,
+        }));
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let working_peak_bytes = prepared
+        .plan
+        .temporary_bytes
+        .max(prepared.plan.plane_peak_bytes);
+    let mut on_slice = |done: usize| {
+        if progress.advance(request.key, request.request_id, done) {
+            wake();
         }
     };
-    let (dimensions, plan) = match &build {
-        BuildGeometry::Regular(geometry) => (
-            geometry.dimensions,
-            match plan_volume(geometry, request.budget_bytes) {
-                Ok(plan) => plan,
-                Err(error) => return Some(Err(error)),
-            },
-        ),
-        BuildGeometry::Sampled(sampled) => (
-            sampled.source_dimensions(),
-            match plan_sampled_volume(sampled, request.budget_bytes) {
-                Ok(plan) => plan,
-                Err(error) => return Some(Err(error)),
-            },
-        ),
+    build_prepared_volume(
+        prepared,
+        &request.series,
+        request.budget_bytes,
+        0,
+        working_peak_bytes,
+        &mut on_slice,
+        reader,
+        cancel,
+    )
+}
+
+/// Build both linked volumes sequentially in one worker. The first finished
+/// volume is held only while the second is built; geometry, planning and
+/// budget failures publish no half-pair and name the failing place.
+fn build_pair(
+    request: &PairMprRequest,
+    reader: &(dyn Fn(&FrameRef, &CancelFlag) -> Result<Image, LoadError> + Send + Sync),
+    progress: &MprProgress,
+    wake: &(dyn Fn() + Send + Sync),
+    cancel: &CancelFlag,
+) -> Option<Result<[Arc<MprVolume>; 2], PairMprError>> {
+    let place = |side: usize| request.places[side].place;
+    let prepared0 = match prepare_build(&request.places[0].series) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Some(Err(PairMprError {
+                place: place(0),
+                error,
+            }))
+        }
     };
+    let prepared1 = match prepare_build(&request.places[1].series) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Some(Err(PairMprError {
+                place: place(1),
+                error,
+            }))
+        }
+    };
+    let inputs = PairBudgetInputs {
+        budget_bytes: request.budget_bytes,
+        occupied_bytes: request.occupied_bytes,
+        volume_bytes: [
+            prepared0.plan.min_volume_bytes,
+            prepared1.plan.min_volume_bytes,
+        ],
+        temporary_bytes: [
+            prepared0.plan.temporary_bytes,
+            prepared1.plan.temporary_bytes,
+        ],
+        plane_pixels: [prepared0.plan.plane_pixels, prepared1.plan.plane_pixels],
+        retained_panel_bytes: request.retained_panel_bytes,
+    };
+    let Some(plan) = plan_pair_budget(&inputs) else {
+        return Some(Err(PairMprError {
+            place: place(1),
+            error: MprLoadError::Overflow,
+        }));
+    };
+    if !plan.fits(plan.volume_bytes) {
+        let Some(required_first) = plan.required_for([plan.volume_bytes[0], 0]) else {
+            return Some(Err(PairMprError {
+                place: place(0),
+                error: MprLoadError::Overflow,
+            }));
+        };
+        let first_fits = plan
+            .occupied_bytes
+            .checked_add(required_first)
+            .is_some_and(|peak| peak <= plan.budget_bytes);
+        let (failing_side, required_bytes) = if first_fits {
+            (1, plan.required_bytes)
+        } else {
+            (0, required_first)
+        };
+        return Some(Err(PairMprError {
+            place: place(failing_side),
+            error: MprLoadError::BudgetExceeded {
+                stage: BudgetStage::Planning,
+                required_bytes,
+                budget_bytes: plan.available_bytes,
+            },
+        }));
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let available = plan.available_bytes;
+    let working_peak_bytes = plan.working_peak_bytes;
+    let second_minimum = prepared1.plan.min_volume_bytes;
+    let mut done = [0usize; 2];
+    let first = {
+        let mut on_slice = |done_side: usize| {
+            done[0] = done_side;
+            if progress.advance_pair(&request.address, done) {
+                wake();
+            }
+        };
+        build_prepared_volume(
+            prepared0,
+            &request.places[0].series,
+            available,
+            second_minimum,
+            working_peak_bytes,
+            &mut on_slice,
+            reader,
+            cancel,
+        )
+    };
+    let first = match first {
+        None => return None,
+        Some(Err(error)) => {
+            return Some(Err(PairMprError {
+                place: place(0),
+                error,
+            }))
+        }
+        Some(Ok(volume)) => volume,
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let external_reserve = first.bytes_used();
+    let second = {
+        let mut on_slice = |done_side: usize| {
+            done[1] = done_side;
+            if progress.advance_pair(&request.address, done) {
+                wake();
+            }
+        };
+        build_prepared_volume(
+            prepared1,
+            &request.places[1].series,
+            available,
+            external_reserve,
+            working_peak_bytes,
+            &mut on_slice,
+            reader,
+            cancel,
+        )
+    };
+    let second = match second {
+        None => return None,
+        Some(Err(error)) => {
+            return Some(Err(PairMprError {
+                place: place(1),
+                error,
+            }))
+        }
+        Some(Ok(volume)) => volume,
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(Ok([first, second]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_prepared_volume(
+    prepared: PreparedBuild,
+    series: &Series,
+    budget_bytes: usize,
+    external_reserve_bytes: usize,
+    working_peak_bytes: usize,
+    on_slice: &mut dyn FnMut(usize),
+    reader: &(dyn Fn(&FrameRef, &CancelFlag) -> Result<Image, LoadError> + Send + Sync),
+    cancel: &CancelFlag,
+) -> Option<Result<Arc<MprVolume>, MprLoadError>> {
+    let PreparedBuild {
+        geometry,
+        dimensions,
+        plan,
+    } = prepared;
     if cancel.is_cancelled() {
         return None;
     }
@@ -677,23 +1282,26 @@ fn build_volume(
     }
     let [columns, rows, slices] = dimensions;
     let temporary_bytes = plan.temporary_bytes;
-    let peak_working_bytes = temporary_bytes.max(plan.plane_peak_bytes);
-    for (index, frame) in request.series.frames.iter().enumerate() {
+    for (index, frame) in series.frames.iter().enumerate() {
         if cancel.is_cancelled() {
             return None;
         }
-        let pre_read = match store.bytes_used().checked_add(temporary_bytes) {
+        let pre_read = match store
+            .bytes_used()
+            .checked_add(external_reserve_bytes)
+            .and_then(|bytes| bytes.checked_add(temporary_bytes))
+        {
             Some(bytes) => bytes,
             None => return Some(Err(MprLoadError::Overflow)),
         };
-        if pre_read > request.budget_bytes {
+        if pre_read > budget_bytes {
             return Some(Err(MprLoadError::BudgetExceeded {
                 stage: BudgetStage::BeforeRead {
                     slice: index + 1,
                     slices,
                 },
                 required_bytes: pre_read,
-                budget_bytes: request.budget_bytes,
+                budget_bytes,
             }));
         }
         let image = match reader(frame, cancel) {
@@ -719,19 +1327,20 @@ fn build_volume(
         let allocation_peak = match store
             .bytes_used()
             .checked_add(frame_storage_bytes)
-            .and_then(|bytes| bytes.checked_add(peak_working_bytes))
+            .and_then(|bytes| bytes.checked_add(external_reserve_bytes))
+            .and_then(|bytes| bytes.checked_add(working_peak_bytes))
         {
             Some(bytes) => bytes,
             None => return Some(Err(MprLoadError::Overflow)),
         };
-        if allocation_peak > request.budget_bytes {
+        if allocation_peak > budget_bytes {
             return Some(Err(MprLoadError::BudgetExceeded {
                 stage: BudgetStage::Allocation {
                     slice: index + 1,
                     slices,
                 },
                 required_bytes: allocation_peak,
-                budget_bytes: request.budget_bytes,
+                budget_bytes,
             }));
         }
         match store.push_frame(image.hu()) {
@@ -741,9 +1350,7 @@ fn build_volume(
             }
             Err(HuStoreError::Geometry) => return Some(Err(MprLoadError::FrameGeometry)),
         }
-        if progress.advance(request.key, request.request_id, index + 1) {
-            wake();
-        }
+        on_slice(index + 1);
     }
     if cancel.is_cancelled() {
         return None;
@@ -752,7 +1359,7 @@ fn build_volume(
         return Some(Err(MprLoadError::FrameGeometry));
     }
     let finished = store.finish();
-    let volume = match build {
+    let volume = match geometry {
         BuildGeometry::Regular(geometry) => MprVolume::from_store(geometry, finished),
         BuildGeometry::Sampled(sampled) => MprVolume::from_sampled_store(sampled, finished),
     };
@@ -2271,5 +2878,568 @@ mod tests {
             assert!(has_216);
             assert!(has_neg99);
         }
+    }
+
+    fn pair_outcome_timeout(loader: &MprLoader) -> PairMprOutcome {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(outcome) = loader.take_pair_result() {
+                return outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no paired MPR outcome in time: {:?}",
+                loader.progress()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn pair_input(place: PlaceId, key: MprSeriesKey, series: Series) -> PairMprSeries {
+        PairMprSeries { place, key, series }
+    }
+
+    fn integer_pair_image(dimensions: [usize; 3], frame_index: usize) -> Image {
+        let [columns, rows, _] = dimensions;
+        let mut hu = Vec::with_capacity(columns * rows);
+        for y in 0..rows {
+            for x in 0..columns {
+                hu.push((100 * frame_index + 10 * y + x) as f64);
+            }
+        }
+        Image::new(columns, rows, [1.0, 1.0], hu).expect("integer image")
+    }
+
+    fn fractional_pair_image(dimensions: [usize; 3], frame_index: usize) -> Image {
+        let [columns, rows, _] = dimensions;
+        let mut hu = Vec::with_capacity(columns * rows);
+        for y in 0..rows {
+            for x in 0..columns {
+                hu.push(100.5 + frame_index as f64 * 0.1 + y as f64 / 3.0 + x as f64);
+            }
+        }
+        Image::new(columns, rows, [1.0, 1.0], hu).expect("fractional image")
+    }
+
+    fn named_pair_reader(
+        dimensions: [usize; 3],
+        integer_prefix: &'static str,
+        fractional_prefix: &'static str,
+        reads: Arc<AtomicUsize>,
+    ) -> FrameReader {
+        Arc::new(move |frame, _cancel| {
+            reads.fetch_add(1, AtomicOrdering::SeqCst);
+            let stem = frame
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            let z = stem
+                .rsplit('-')
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if stem.starts_with(integer_prefix) {
+                Ok(integer_pair_image(dimensions, z))
+            } else if stem.starts_with(fractional_prefix) {
+                Ok(fractional_pair_image(dimensions, z))
+            } else {
+                Err(LoadError::Corrupt)
+            }
+        })
+    }
+
+    fn plan_single_series(series: &Series) -> VolumePlan {
+        let stack = SliceStack::from_series(series).expect("orthogonal stack");
+        assert_eq!(stack.class, SliceStackClass::OrthogonalGrid);
+        let geometry = VolumeGeometry::from_series(series).expect("regular geometry");
+        plan_volume(&geometry, usize::MAX).expect("single plan")
+    }
+
+    fn pair_min_required(first: &Series, second: &Series) -> (usize, VolumePlan, VolumePlan) {
+        let plan_first = plan_single_series(first);
+        let plan_second = plan_single_series(second);
+        let inputs = crate::memory::PairBudgetInputs {
+            budget_bytes: usize::MAX,
+            occupied_bytes: 0,
+            volume_bytes: [plan_first.min_volume_bytes, plan_second.min_volume_bytes],
+            temporary_bytes: [plan_first.temporary_bytes, plan_second.temporary_bytes],
+            plane_pixels: [plan_first.plane_pixels, plan_second.plane_pixels],
+            retained_panel_bytes: 0,
+        };
+        let plan = crate::memory::plan_pair_budget(&inputs).expect("pair budget plan");
+        (plan.required_bytes, plan_first, plan_second)
+    }
+
+    #[test]
+    fn n16c_pair_planning_each_alone_fits_together_not() {
+        let dimensions = [4, 3, 2];
+        let first = test_series("one", dimensions);
+        let second = test_series("two", dimensions);
+        let (required, plan_first, plan_second) = pair_min_required(&first, &second);
+        assert!(
+            plan_first.min_peak_bytes <= required - 1,
+            "first single plan must fit the pair-minus-one budget"
+        );
+        assert!(plan_second.min_peak_bytes <= required - 1);
+        let budget = required - 1;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = named_pair_reader(dimensions, "one", "two", Arc::clone(&reads));
+        let loader = MprLoader::spawn_with_reader("kddv-test-n16c-alone", || {}, reader).unwrap();
+        let first_key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let second_key = MprSeriesKey {
+            generation: 1,
+            series: 1,
+        };
+        let address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::TWO, second_key, second.clone()),
+                    pair_input(PlaceId::ONE, first_key, first.clone()),
+                ],
+                budget,
+            )
+            .expect("pair address");
+        assert_eq!(address.places[0].place, PlaceId::ONE);
+        assert_eq!(address.places[1].place, PlaceId::TWO);
+        let outcome = pair_outcome_timeout(&loader);
+        assert_eq!(outcome.address, address);
+        assert_eq!(outcome.budget_bytes, budget);
+        let error = outcome.result.expect_err("together they must not fit");
+        assert_eq!(error.place, PlaceId::TWO);
+        assert_eq!(
+            error.error,
+            MprLoadError::BudgetExceeded {
+                stage: BudgetStage::Planning,
+                required_bytes: required,
+                budget_bytes: budget,
+            }
+        );
+        assert!(error.message().contains("место 2"));
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 0);
+        assert!(!loader.has_cached_volume(first_key));
+        assert!(!loader.has_cached_volume(second_key));
+        assert_eq!(loader.progress().phase, MprLoadPhase::Failed);
+
+        // Each date alone still fits the same budget in the same loader.
+        loader.submit_with_budget(first_key, first, budget);
+        let single_first = outcome_timeout(&loader);
+        assert!(single_first.result.is_ok());
+        loader.submit_with_budget(second_key, second, budget);
+        let single_second = outcome_timeout(&loader);
+        assert!(single_second.result.is_ok());
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    #[test]
+    fn n16c_pair_refinement_failure_at_second_place_releases_first() {
+        let dimensions = [4, 3, 2];
+        let first = test_series("one", dimensions);
+        let second = test_series("two", dimensions);
+        let (required, _, _) = pair_min_required(&first, &second);
+        let frame_pixels = dimensions[0] * dimensions[1];
+        // The second date turns out to be f64: its first frame adds
+        // frame_pixels * (8 - 2) bytes over the i16 planning bound. Half of
+        // that allowance passes planning but fails on the first frame.
+        let allowance = frame_pixels * 3;
+        let budget = required + allowance;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = named_pair_reader(dimensions, "one", "two", Arc::clone(&reads));
+        let loader = MprLoader::spawn_with_reader("kddv-test-n16c-refine", || {}, reader).unwrap();
+        let first_key = MprSeriesKey {
+            generation: 2,
+            series: 0,
+        };
+        let second_key = MprSeriesKey {
+            generation: 2,
+            series: 1,
+        };
+        let address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, first_key, first.clone()),
+                    pair_input(PlaceId::TWO, second_key, second.clone()),
+                ],
+                budget,
+            )
+            .expect("pair address");
+        let outcome = pair_outcome_timeout(&loader);
+        assert_eq!(outcome.address, address);
+        let error = outcome
+            .result
+            .expect_err("refined f64 storage must exceed budget");
+        assert_eq!(error.place, PlaceId::TWO);
+        let expected_required = required + frame_pixels * 8 - frame_pixels * 2 * dimensions[2];
+        match error.error {
+            MprLoadError::BudgetExceeded {
+                stage,
+                required_bytes,
+                budget_bytes,
+            } => {
+                assert_eq!(
+                    stage,
+                    BudgetStage::Allocation {
+                        slice: 1,
+                        slices: 2
+                    }
+                );
+                assert_eq!(required_bytes, expected_required);
+                assert_eq!(budget_bytes, budget);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        // First date read two frames, then the second failed after reading one.
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(loader.progress().phase, MprLoadPhase::Failed);
+        assert_eq!(loader.progress().done, 2);
+        assert!(!loader.has_cached_volume(first_key));
+        assert!(!loader.has_cached_volume(second_key));
+        assert!(loader.cached_volume_for_test(first_key).is_none());
+        assert!(loader.cached_volume_for_test(second_key).is_none());
+
+        // The failed pair left no reservation: a generous retry succeeds and
+        // owns both volumes until the cache is explicitly cleared.
+        let generous = required + 1024;
+        let address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, first_key, first),
+                    pair_input(PlaceId::TWO, second_key, second),
+                ],
+                generous,
+            )
+            .expect("retry address");
+        let outcome = pair_outcome_timeout(&loader);
+        assert_eq!(outcome.address, address);
+        let [volume_first, volume_second] = outcome.result.expect("pair volumes");
+        assert_eq!(volume_first.frame_format(0), Some(HuFormat::I16));
+        assert_eq!(volume_second.frame_format(0), Some(HuFormat::F64));
+        assert!(loader.has_cached_volume(first_key));
+        assert!(loader.has_cached_volume(second_key));
+        let weak_first = Arc::downgrade(&volume_first);
+        let weak_second = Arc::downgrade(&volume_second);
+        drop(volume_first);
+        drop(volume_second);
+        assert!(weak_first.upgrade().is_some());
+        assert!(weak_second.upgrade().is_some());
+        loader.clear_cache();
+        assert!(weak_first.upgrade().is_none());
+        assert!(weak_second.upgrade().is_none());
+    }
+
+    #[test]
+    fn n16c_pair_second_geometry_failure_names_place_before_any_read() {
+        let dimensions = [4, 3, 2];
+        let first = test_series("one", dimensions);
+        let mut broken = test_series("two", dimensions);
+        broken.frames[1].position[2] = 20.0;
+        broken.frames[1].projection_mm = 20.0;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = named_pair_reader(dimensions, "one", "two", Arc::clone(&reads));
+        let loader = MprLoader::spawn_with_reader("kddv-test-n16c-geom", || {}, reader).unwrap();
+        let first_key = MprSeriesKey {
+            generation: 3,
+            series: 0,
+        };
+        let second_key = MprSeriesKey {
+            generation: 3,
+            series: 1,
+        };
+        let address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, first_key, first),
+                    pair_input(PlaceId::TWO, second_key, broken),
+                ],
+                128 * 1024 * 1024,
+            )
+            .expect("pair address");
+        let outcome = pair_outcome_timeout(&loader);
+        assert_eq!(outcome.address, address);
+        let error = outcome.result.expect_err("broken second geometry");
+        assert_eq!(error.place, PlaceId::TWO);
+        assert_eq!(error.error, MprLoadError::Geometry(MprError::GapTooLarge));
+        assert!(error.message().contains("Пара MPR, место 2"));
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(loader.progress().phase, MprLoadPhase::Failed);
+        assert!(!loader.has_cached_volume(first_key));
+        assert!(!loader.has_cached_volume(second_key));
+    }
+
+    #[test]
+    fn n16c_pair_success_publishes_both_together_and_reuses_cache() {
+        let dimensions = [4, 3, 2];
+        let first = test_series("one", dimensions);
+        let second = test_series("two", dimensions);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = named_pair_reader(dimensions, "one", "two", Arc::clone(&reads));
+        let loader = MprLoader::spawn_with_reader("kddv-test-n16c-ok", || {}, reader).unwrap();
+        let first_key = MprSeriesKey {
+            generation: 4,
+            series: 0,
+        };
+        let second_key = MprSeriesKey {
+            generation: 4,
+            series: 1,
+        };
+        let budget = 128 * 1024 * 1024;
+        let address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::TWO, second_key, second.clone()),
+                    pair_input(PlaceId::ONE, first_key, first.clone()),
+                ],
+                budget,
+            )
+            .expect("pair address");
+        // Taking the single result API must not consume or drop the pair;
+        // the pair is still only visible as a whole through take_pair_result.
+        wait_for(|| loader.progress().phase == MprLoadPhase::Ready);
+        assert!(loader.take_result().is_none());
+        let outcome = loader.take_pair_result().expect("pair outcome");
+        assert_eq!(outcome.address, address);
+        assert_eq!(outcome.budget_bytes, budget);
+        let [volume_first, volume_second] = outcome.result.expect("pair volumes");
+        assert_eq!(volume_first.geometry.dimensions, dimensions);
+        assert_eq!(volume_second.geometry.dimensions, dimensions);
+        for z in 0..dimensions[2] {
+            assert_eq!(
+                volume_first.hu_at_index([0, 0, z]),
+                Some(integer_pair_image(dimensions, z).hu()[0])
+            );
+            assert_eq!(
+                volume_second.hu_at_index([0, 0, z]),
+                Some(integer_pair_image(dimensions, z).hu()[0])
+            );
+        }
+        let progress = loader.progress();
+        assert_eq!(progress.phase, MprLoadPhase::Ready);
+        assert_eq!(progress.request_id, address.request_id);
+        assert_eq!(progress.generation, 4);
+        assert_eq!(progress.series, 0);
+        assert_eq!(progress.total, 4);
+        assert_eq!(progress.done, 4);
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 4);
+        assert!(loader.has_cached_volume(first_key));
+        assert!(loader.has_cached_volume(second_key));
+        assert!(loader.take_outcome().is_none());
+
+        let before = reads.load(AtomicOrdering::SeqCst);
+        let next_address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, first_key, first),
+                    pair_input(PlaceId::TWO, second_key, second),
+                ],
+                budget,
+            )
+            .expect("repeated pair address");
+        assert_ne!(next_address.request_id, address.request_id);
+        let repeated = pair_outcome_timeout(&loader);
+        assert_eq!(repeated.address, next_address);
+        assert!(repeated.result.is_ok());
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), before);
+    }
+
+    #[test]
+    fn n16c_pair_cancel_between_builds_holds_first_then_releases_without_publish() {
+        let dimensions = [4, 3, 2];
+        let first = test_series("one", dimensions);
+        let second = test_series("two", dimensions);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let started_second = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reads);
+        let started = Arc::clone(&started_second);
+        let reader: FrameReader = Arc::new(move |frame, cancel| {
+            counter.fetch_add(1, AtomicOrdering::SeqCst);
+            let stem = frame
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            let z = stem
+                .rsplit('-')
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if stem.starts_with("one") {
+                return Ok(integer_pair_image(dimensions, z));
+            }
+            if z == 0 && started.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                for _ in 0..5000 {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(integer_pair_image(dimensions, z))
+        });
+        let loader = MprLoader::spawn_with_reader("kddv-test-n16c-cancel", || {}, reader).unwrap();
+        let first_key = MprSeriesKey {
+            generation: 5,
+            series: 0,
+        };
+        let second_key = MprSeriesKey {
+            generation: 5,
+            series: 1,
+        };
+        let address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, first_key, first.clone()),
+                    pair_input(PlaceId::TWO, second_key, second.clone()),
+                ],
+                128 * 1024 * 1024,
+            )
+            .expect("pair address");
+        wait_for(|| {
+            started_second.load(AtomicOrdering::SeqCst) == 1
+                && loader.progress().done == dimensions[2]
+        });
+        // The first volume is fully kept while the second date is being read.
+        assert_eq!(loader.progress().phase, MprLoadPhase::Loading);
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), dimensions[2] + 1);
+        loader.cancel();
+        assert_eq!(loader.progress().phase, MprLoadPhase::Idle);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(loader.take_outcome().is_none());
+        assert!(loader.take_pair_result().is_none());
+        assert!(!loader.has_cached_volume(first_key));
+        assert!(!loader.has_cached_volume(second_key));
+        assert_eq!(loader.progress().phase, MprLoadPhase::Idle);
+
+        // Nothing was kept reserved by the cancelled pair: a fresh pair works
+        // even with a budget that only admits the successful build.
+        let next_address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, first_key, first),
+                    pair_input(PlaceId::TWO, second_key, second),
+                ],
+                128 * 1024 * 1024,
+            )
+            .expect("next pair address");
+        assert_ne!(next_address.request_id, address.request_id);
+        let outcome = pair_outcome_timeout(&loader);
+        assert_eq!(outcome.address, next_address);
+        assert!(outcome.result.is_ok());
+    }
+
+    #[test]
+    fn n16c_pair_late_result_after_new_request_and_f5_is_rejected() {
+        let dimensions = [4, 3, 2];
+        let old_first = test_series("old-a", dimensions);
+        let old_second = test_series("old-b", dimensions);
+        let new_first = test_series("new-a", dimensions);
+        let new_second = test_series("new-b", dimensions);
+        let release_old = Arc::new(AtomicBool::new(false));
+        let started_old = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let release = Arc::clone(&release_old);
+        let started = Arc::clone(&started_old);
+        let counter = Arc::clone(&reads);
+        let reader: FrameReader = Arc::new(move |frame, _cancel| {
+            counter.fetch_add(1, AtomicOrdering::SeqCst);
+            let stem = frame
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            let z = stem
+                .rsplit('-')
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if stem.starts_with("old") {
+                started.fetch_add(1, AtomicOrdering::SeqCst);
+                for _ in 0..5000 {
+                    if release.load(AtomicOrdering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(integer_pair_image(dimensions, z))
+        });
+        let loader = MprLoader::spawn_with_reader("kddv-test-n16c-late", || {}, reader).unwrap();
+        let old_first_key = MprSeriesKey {
+            generation: 6,
+            series: 0,
+        };
+        let old_second_key = MprSeriesKey {
+            generation: 6,
+            series: 1,
+        };
+        let old_address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, old_first_key, old_first),
+                    pair_input(PlaceId::TWO, old_second_key, old_second),
+                ],
+                128 * 1024 * 1024,
+            )
+            .expect("old pair address");
+        wait_for(|| started_old.load(AtomicOrdering::SeqCst) > 0);
+
+        let new_first_key = MprSeriesKey {
+            generation: 7,
+            series: 0,
+        };
+        let new_second_key = MprSeriesKey {
+            generation: 7,
+            series: 1,
+        };
+        let new_address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, new_first_key, new_first),
+                    pair_input(PlaceId::TWO, new_second_key, new_second.clone()),
+                ],
+                128 * 1024 * 1024,
+            )
+            .expect("new pair address");
+        assert_ne!(new_address.request_id, old_address.request_id);
+        release_old.store(true, AtomicOrdering::SeqCst);
+        let outcome = pair_outcome_timeout(&loader);
+        assert_eq!(outcome.address, new_address);
+        assert!(outcome.result.is_ok());
+        assert_eq!(outcome.address.places[0].generation, 7);
+        assert!(loader.take_outcome().is_none());
+        assert!(!loader.has_cached_volume(old_first_key));
+        assert!(!loader.has_cached_volume(old_second_key));
+
+        // F5: cancel and replace with a new generation; the previous ready
+        // result is never published again.
+        loader.cancel();
+        assert_eq!(loader.progress().phase, MprLoadPhase::Idle);
+        let f5_first = test_series("f5-a", dimensions);
+        let f5_second = test_series("f5-b", dimensions);
+        let f5_first_key = MprSeriesKey {
+            generation: 8,
+            series: 0,
+        };
+        let f5_second_key = MprSeriesKey {
+            generation: 8,
+            series: 1,
+        };
+        let f5_address = loader
+            .submit_pair_with_budget(
+                [
+                    pair_input(PlaceId::ONE, f5_first_key, f5_first),
+                    pair_input(PlaceId::TWO, f5_second_key, f5_second),
+                ],
+                128 * 1024 * 1024,
+            )
+            .expect("f5 pair address");
+        let outcome = pair_outcome_timeout(&loader);
+        assert_eq!(outcome.address, f5_address);
+        assert_eq!(loader.progress().generation, 8);
+        assert!(loader.take_outcome().is_none());
+        assert!(!loader.has_cached_volume(new_first_key));
+        assert!(!loader.has_cached_volume(new_second_key));
     }
 }
