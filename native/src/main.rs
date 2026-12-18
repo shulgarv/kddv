@@ -25,7 +25,9 @@ use kddv_native::measure::{
 use kddv_native::mpr_load::{MprLoader, MprSeriesKey};
 use kddv_native::mpr_view::{MprProjection, MprView};
 use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
-use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
+use kddv_native::picker::{
+    self, ListPool, PickerActivate, PickerHistory, PickerModel, PickerWorkdir,
+};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::series_list::{
@@ -392,6 +394,8 @@ enum UiAction {
     PickerActivate(usize),
     PickerToggleMark(usize),
     PickerBack,
+    PickerSetWorkingDirectory,
+    PickerClearWorkingDirectory,
     OpenHelp,
     OpenSeriesList,
     OpenSeriesListAt(PlaceId),
@@ -577,6 +581,9 @@ struct KddvApp {
     state: ViewState,
     picker: PickerModel,
     picker_fallback: Option<PathBuf>,
+    workdir: PickerWorkdir,
+    picker_history: PickerHistory,
+    pending_picker_folder: Option<PathBuf>,
     open_pool: Option<OpenPool>,
     list_pool: Option<ListPool>,
     decode_worker: Option<DecodeWorker>,
@@ -675,7 +682,9 @@ impl KddvApp {
             move || ctx.request_repaint()
         };
         let thumbnails = Thumbnails::spawn(0, thumbnail_wake);
-        let (start_dir, fallback) = picker::start_directories();
+        let workdir = PickerWorkdir::load(picker::working_directory_file_path());
+        let (start_dir, fallback) =
+            picker::start_directories_with(workdir.directory().map(PathBuf::from));
         let settings_path = settings::config_file_path();
         let viewer_settings = settings_path
             .as_deref()
@@ -690,6 +699,9 @@ impl KddvApp {
             state: ViewState::Picker,
             picker: PickerModel::new(start_dir.clone()),
             picker_fallback: fallback,
+            workdir,
+            picker_history: PickerHistory::default(),
+            pending_picker_folder: None,
             open_pool,
             list_pool,
             decode_worker,
@@ -1523,9 +1535,27 @@ impl KddvApp {
         self.apply_window_to_views(slot, values);
     }
 
+    fn picker_return_folder(&self) -> PathBuf {
+        if let Some(folder) = self.picker_history.preferred_usable() {
+            return folder;
+        }
+        if let Some(folder) = self.workdir.directory() {
+            if picker::usable_directory(folder) {
+                return folder.to_path_buf();
+            }
+        }
+        let current = self.picker.current_folder();
+        if picker::usable_directory(&current) {
+            return current;
+        }
+        picker::start_directories().0
+    }
+
     fn return_to_picker(&mut self, ctx: &egui::Context) {
         let now = self.animation_clock.elapsed();
+        let target = self.picker_return_folder();
         self.series_list_modal = None;
+        self.pending_picker_folder = None;
         self.sync_setup = None;
         self.reset_mpr();
         self.reset_scroll_abort(now);
@@ -1553,13 +1583,18 @@ impl KddvApp {
         self.reset_thumbnails(self.generation);
         self.state = ViewState::Picker;
         self.loader_visual = None;
-        self.ensure_picker_listing();
+        if self.picker.current_folder() != target {
+            self.request_picker_directory(target);
+        } else {
+            self.ensure_picker_listing();
+        }
         ctx.request_repaint();
     }
 
     fn begin_study_open(&mut self) -> u64 {
         let now = self.animation_clock.elapsed();
         self.series_list_modal = None;
+        self.pending_picker_folder = None;
         self.sync_setup = None;
         self.reset_mpr();
         self.reset_scroll_abort(now);
@@ -1593,10 +1628,11 @@ impl KddvApp {
         self.state = ViewState::Loading;
     }
 
-    fn open_study(&mut self, path: PathBuf) {
+    fn start_study_open(&mut self, path: PathBuf, folder: Option<PathBuf>) {
         self.picker.clear_marks();
         let generation = self.begin_study_open();
         if let Some(pool) = &self.open_pool {
+            self.pending_picker_folder = folder;
             pool.submit(generation, path);
             self.start_loading();
         } else {
@@ -1609,6 +1645,16 @@ impl KddvApp {
         }
     }
 
+    /// Explicit CLI or direct open: never counted as a picker session open.
+    fn open_study(&mut self, path: PathBuf) {
+        self.start_study_open(path, None);
+    }
+
+    fn open_study_from_picker(&mut self, path: PathBuf) {
+        let folder = self.picker.current_folder();
+        self.start_study_open(path, Some(folder));
+    }
+
     /// Open all marked sources as one batch/request of the current generation.
     /// Taking the marks clears them before the request so an open action never
     /// leaves hidden marks behind.
@@ -1617,8 +1663,11 @@ impl KddvApp {
         if paths.is_empty() {
             return;
         }
+        let folder = self.picker.current_folder();
+        self.picker.clear_marks();
         let generation = self.begin_study_open();
         if let Some(pool) = &self.open_pool {
+            self.pending_picker_folder = Some(folder);
             pool.submit_many(generation, paths);
             self.start_loading();
         } else {
@@ -1633,7 +1682,7 @@ impl KddvApp {
 
     fn activate_picker_entry(&mut self, activate: PickerActivate) {
         match activate {
-            PickerActivate::OpenFile(path) => self.open_study(path),
+            PickerActivate::OpenFile(path) => self.open_study_from_picker(path),
             PickerActivate::EnterDirectory(path) => self.request_picker_directory(path),
         }
     }
@@ -1659,12 +1708,12 @@ impl KddvApp {
             }
             PickerInput::OpenFile => {
                 if let Some(path) = self.picker.selected_file() {
-                    self.open_study(path);
+                    self.open_study_from_picker(path);
                 }
             }
             PickerInput::OpenFolder => {
                 let folder = self.picker.current_folder();
-                self.open_study(folder);
+                self.open_study_from_picker(folder);
             }
             PickerInput::ToggleMark => {
                 self.picker.toggle_mark_selected();
@@ -1722,6 +1771,17 @@ impl KddvApp {
                     if let Some(path) = self.picker.back_target() {
                         self.request_picker_directory(path);
                     }
+                }
+            }
+            UiAction::PickerSetWorkingDirectory => {
+                if matches!(self.state, ViewState::Picker) {
+                    let folder = self.picker.current_folder();
+                    self.workdir.set_current(&folder);
+                }
+            }
+            UiAction::PickerClearWorkingDirectory => {
+                if matches!(self.state, ViewState::Picker) {
+                    self.workdir.clear();
                 }
             }
             UiAction::OpenHelp => {
@@ -2082,6 +2142,7 @@ impl KddvApp {
     }
 
     fn apply_loaded_target(&mut self, ctx: &egui::Context, target: LoadedTarget) {
+        let pending_folder = self.pending_picker_folder.take();
         let max_side = ctx.input(|input| input.max_texture_side);
         // A new study starts with the active slot's preset, never with a
         // manual window left from the previous study.
@@ -2096,6 +2157,7 @@ impl KddvApp {
         self.clear_manual_window();
         self.single_window = WindowChoice::new(preset);
         self.reset_w_gesture();
+        let mut opened = false;
         match target {
             LoadedTarget::File(Ok(image)) => {
                 if !fits_texture(image.columns(), image.rows(), max_side) {
@@ -2115,6 +2177,7 @@ impl KddvApp {
                         ctx.load_texture("frame", gray_image(&frame), egui::TextureOptions::LINEAR);
                     self.state = ViewState::Image(LoadedView { frame, texture });
                     self.begin_camera_for_frame(CameraKey::File(self.generation), width, height);
+                    opened = true;
                 }
             }
             LoadedTarget::File(Err(error)) | LoadedTarget::Failed(error) => {
@@ -2167,6 +2230,7 @@ impl KddvApp {
                         if multiple_studies {
                             self.open_series_list_for(PlaceId::ONE, now);
                         }
+                        opened = true;
                     } else {
                         self.state = ViewState::Error {
                             message: LoadError::Io.message(),
@@ -2176,6 +2240,11 @@ impl KddvApp {
                         };
                     }
                 }
+            }
+        }
+        if opened {
+            if let Some(folder) = pending_folder {
+                self.picker_history.record(folder);
             }
         }
     }
@@ -3117,7 +3186,14 @@ impl eframe::App for KddvApp {
             .frame(egui::Frame::NONE.fill(BACKGROUND))
             .show(ui, |ui| match &self.state {
                 ViewState::Picker => {
-                    draw_picker(ui, &self.picker, scroll_to_selection, &mut ui_actions);
+                    draw_picker(
+                        ui,
+                        &self.picker,
+                        self.workdir.directory(),
+                        self.workdir.notice(),
+                        scroll_to_selection,
+                        &mut ui_actions,
+                    );
                 }
                 ViewState::Synthetic(view) | ViewState::Image(view) => {
                     if self.show_info {

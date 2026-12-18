@@ -1,10 +1,14 @@
 //! Source picker rendering; selection and marks live in PickerModel.
 
+use std::path::Path;
+
 use super::*;
 
 pub(super) fn draw_picker(
     ui: &mut egui::Ui,
     picker: &PickerModel,
+    working_directory: Option<&Path>,
+    working_notice: Option<&'static str>,
     scroll_to_selection: bool,
     actions: &mut Vec<UiAction>,
 ) {
@@ -25,6 +29,22 @@ pub(super) fn draw_picker(
     ui.horizontal_wrapped(|ui| {
         ui.label("Папка:");
         ui.label(picker.current_path().display().to_string());
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Рабочая:");
+        match working_directory {
+            Some(path) => ui.label(path.display().to_string()),
+            None => ui.label("не задана"),
+        };
+        if ui.button("Сделать текущую рабочей").clicked() {
+            actions.push(UiAction::PickerSetWorkingDirectory);
+        }
+        if working_directory.is_some() && ui.button("Сбросить рабочую").clicked() {
+            actions.push(UiAction::PickerClearWorkingDirectory);
+        }
+        if let Some(notice) = working_notice {
+            ui.label(notice);
+        }
     });
     ui.add_space(4.0);
 

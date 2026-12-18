@@ -199,6 +199,23 @@ fn wait_past_loading(app: &mut KddvApp, ctx: &egui::Context) {
     }
 }
 
+fn wait_picker_listing(app: &mut KddvApp) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.poll_list();
+        if app.picker.is_listed() && !app.picker.is_loading() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "listing timeout");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn sample_dicom(study: &str, date: &str, pixel: u16) -> Vec<u8> {
+    let series = format!("{study}.1");
+    synthetic_dicom(study, &series, date, 0.0, pixel)
+}
+
 #[test]
 fn picker_keyboard_route_opens_two_dates_from_marked_folder_and_zip_and_f5_returns() {
     let ctx = egui::Context::default();
@@ -349,6 +366,7 @@ fn picker_opens_damaged_zip_as_error_and_f5_returns_to_filtered_list() {
         }
         _ => panic!("damaged archive must show an error"),
     }
+    assert_eq!(app.picker_history.preferred(), None);
 
     let generation = app.generation;
     app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(2), &ctx);
@@ -385,4 +403,243 @@ fn picker_help_action_opens_opening_topic_and_keeps_focus_and_marks() {
     );
     assert!(app.help_modal.is_none());
     assert!(matches!(app.state, ViewState::Picker));
+}
+
+#[test]
+fn picker_workdir_buttons_save_and_clear_without_touching_settings() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("n17e-workdir-ui");
+    let work = dir.path().join("work");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(work.join("a.ZIP"), b"listed only").unwrap();
+    let workdir_file = state.join("kddv-native-workdir");
+    let settings_file = dir.path().join("scroll.conf");
+    let windows_file = dir.path().join("windows.conf");
+    std::fs::write(&settings_file, "settings-unchanged").unwrap();
+    std::fs::write(&windows_file, "windows-unchanged").unwrap();
+
+    let mut app = directory_app(1);
+    load_picker_listing(&mut app, &work);
+    app.workdir = PickerWorkdir::load(Some(workdir_file.clone()));
+    app.settings_path = Some(settings_file.clone());
+    app.windows_path = Some(windows_file.clone());
+    assert!(app.picker.toggle_mark_selected());
+    let selected = app.picker.selected();
+    let marked = app.picker.marked_paths();
+
+    app.apply_ui_action(UiAction::PickerSetWorkingDirectory, &ctx);
+    assert_eq!(app.workdir.directory(), Some(work.as_path()));
+    assert_eq!(app.workdir.notice(), Some("Рабочая папка сохранена"));
+    assert_eq!(
+        std::fs::read_to_string(&workdir_file).unwrap(),
+        format!("{}\n", work.display())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings_file).unwrap(),
+        "settings-unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&windows_file).unwrap(),
+        "windows-unchanged"
+    );
+    assert_eq!(app.picker.selected(), selected);
+    assert_eq!(app.picker.marked_paths(), marked);
+
+    // A fresh process sees only the one explicitly saved path.
+    let fresh = PickerWorkdir::load(Some(workdir_file.clone()));
+    assert_eq!(fresh.directory(), Some(work.as_path()));
+    assert_eq!(fresh.notice(), None);
+
+    app.apply_ui_action(UiAction::PickerClearWorkingDirectory, &ctx);
+    assert_eq!(app.workdir.directory(), None);
+    assert_eq!(app.workdir.notice(), Some("Рабочая папка сброшена"));
+    assert!(!workdir_file.exists());
+    assert_eq!(
+        std::fs::read_to_string(&settings_file).unwrap(),
+        "settings-unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&windows_file).unwrap(),
+        "windows-unchanged"
+    );
+}
+
+#[test]
+fn picker_session_history_prefers_frequent_folder_for_f5_not_navigation() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("n17e-history");
+    let root = dir.path();
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("dir_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(
+        dir_a.join("a.dcm"),
+        sample_dicom("1.2.826.0.1.3680043.10.543.20.1", "20240115", 1024),
+    )
+    .unwrap();
+    std::fs::write(
+        dir_b.join("b.dcm"),
+        sample_dicom("1.2.826.0.1.3680043.10.543.20.2", "20240220", 1174),
+    )
+    .unwrap();
+
+    let mut app = directory_app(1);
+    load_picker_listing(&mut app, &dir_a);
+    app.list_pool = ListPool::spawn(|| {});
+    app.open_pool = OpenPool::spawn(|| {});
+    let wake_ctx = ctx.clone();
+    app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
+
+    for step in 0u64..2 {
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            ms(step * 10),
+            &ctx,
+        );
+        assert!(matches!(app.state, ViewState::Loading));
+        wait_past_loading(&mut app, &ctx);
+        assert!(matches!(app.state, ViewState::Image(_)));
+        app.process_early_input(
+            &[press(egui::Key::F5, Some(egui::Key::F5))],
+            ms(step * 10 + 1),
+            &ctx,
+        );
+        assert!(matches!(app.state, ViewState::Picker));
+        assert_eq!(app.picker.current_path(), dir_a.as_path());
+    }
+    assert_eq!(app.picker_history.preferred(), Some(dir_a.as_path()));
+
+    // Moving through the tree is not an open: only Enter counts.
+    app.process_early_input(
+        &[press(egui::Key::Backspace, Some(egui::Key::Backspace))],
+        ms(30),
+        &ctx,
+    );
+    wait_picker_listing(&mut app);
+    assert_eq!(app.picker.current_path(), root);
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(31), &ctx);
+    assert_eq!(app.picker.selected_directory(), Some(dir_b.clone()));
+    let ctrl_enter = key_event(
+        egui::Key::Enter,
+        Some(egui::Key::Enter),
+        true,
+        egui::Modifiers::CTRL,
+    );
+    app.process_early_input(&[ctrl_enter], ms(32), &ctx);
+    wait_picker_listing(&mut app);
+    assert_eq!(app.picker.current_path(), dir_b.as_path());
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(33),
+        &ctx,
+    );
+    assert!(matches!(app.state, ViewState::Loading));
+    wait_past_loading(&mut app, &ctx);
+    assert!(matches!(app.state, ViewState::Image(_)));
+
+    // dir_a was opened twice, dir_b once: F5 prefers dir_a even though dir_b is newer.
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(34), &ctx);
+    assert!(matches!(app.state, ViewState::Picker));
+    wait_picker_listing(&mut app);
+    assert_eq!(app.picker.current_path(), dir_a.as_path());
+}
+
+#[test]
+fn picker_cancelled_open_is_not_counted_and_missing_folder_falls_back() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("n17e-cancel-missing");
+    let root = dir.path();
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("dir_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(
+        dir_a.join("a.dcm"),
+        sample_dicom("1.2.826.0.1.3680043.10.543.20.3", "20240115", 1024),
+    )
+    .unwrap();
+
+    let mut cancelled = directory_app(1);
+    load_picker_listing(&mut cancelled, &dir_a);
+    cancelled.open_pool = OpenPool::spawn(|| {});
+    let wake_ctx = ctx.clone();
+    cancelled.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
+    cancelled.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(0),
+        &ctx,
+    );
+    assert!(matches!(cancelled.state, ViewState::Loading));
+    cancelled.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(1), &ctx);
+    assert!(matches!(cancelled.state, ViewState::Picker));
+    std::thread::sleep(Duration::from_millis(30));
+    cancelled.poll_open(&ctx);
+    assert!(matches!(cancelled.state, ViewState::Picker));
+    assert_eq!(cancelled.picker_history.preferred(), None);
+
+    // A successful open disappears before F5; the saved workdir is the fallback.
+    let mut app = directory_app(1);
+    load_picker_listing(&mut app, &dir_a);
+    app.list_pool = ListPool::spawn(|| {});
+    app.open_pool = OpenPool::spawn(|| {});
+    let wake_ctx = ctx.clone();
+    app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
+    let workdir_file = root.join("state").join("kddv-native-workdir");
+    let mut workdir = PickerWorkdir::load(Some(workdir_file));
+    assert!(workdir.set_current(&dir_b));
+    app.workdir = workdir;
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(2),
+        &ctx,
+    );
+    wait_past_loading(&mut app, &ctx);
+    assert!(matches!(app.state, ViewState::Image(_)));
+    assert_eq!(app.picker_history.preferred(), Some(dir_a.as_path()));
+    std::fs::remove_dir_all(&dir_a).unwrap();
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(3), &ctx);
+    assert!(matches!(app.state, ViewState::Picker));
+    wait_picker_listing(&mut app);
+    assert_eq!(app.picker.current_path(), dir_b.as_path());
+}
+
+#[test]
+fn picker_explicit_cli_open_is_not_counted_and_f5_uses_saved_workdir() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("n17e-cli-workdir");
+    let root = dir.path();
+    let work = root.join("work");
+    let cli_folder = root.join("cli");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&cli_folder).unwrap();
+    let cli_file = cli_folder.join("cli.dcm");
+    std::fs::write(
+        &cli_file,
+        sample_dicom("1.2.826.0.1.3680043.10.543.20.4", "20240115", 1024),
+    )
+    .unwrap();
+    let workdir_file = root.join("state").join("kddv-native-workdir");
+    let mut workdir = PickerWorkdir::load(Some(workdir_file));
+    assert!(workdir.set_current(&work));
+
+    let mut app = directory_app(1);
+    app.workdir = workdir;
+    app.list_pool = ListPool::spawn(|| {});
+    app.open_pool = OpenPool::spawn(|| {});
+    let wake_ctx = ctx.clone();
+    app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
+    app.open_study(cli_file);
+    assert!(matches!(app.state, ViewState::Loading));
+    wait_past_loading(&mut app, &ctx);
+    assert!(matches!(app.state, ViewState::Image(_)));
+    assert_eq!(app.picker_history.preferred(), None);
+
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(1), &ctx);
+    assert!(matches!(app.state, ViewState::Picker));
+    wait_picker_listing(&mut app);
+    assert_eq!(app.picker.current_path(), work.as_path());
+    assert_eq!(app.picker.error_message(), None);
 }

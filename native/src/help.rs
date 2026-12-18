@@ -105,6 +105,20 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         topic: HelpTopic::Opening,
+        section: "Рабочая папка",
+        action: "Сделать текущую папку рабочей",
+        keys: "Кнопка",
+        keywords: "рабочая папка текущая кнопка workdir запуск старт выбор",
+    },
+    HelpEntry {
+        topic: HelpTopic::Opening,
+        section: "Рабочая папка",
+        action: "Сбросить рабочую папку",
+        keys: "Кнопка",
+        keywords: "рабочая папка сбросить удалить кнопка workdir",
+    },
+    HelpEntry {
+        topic: HelpTopic::Opening,
         section: "Выбор файлов",
         action: "Открыть текущую папку как исследование",
         keys: "2",
@@ -1211,6 +1225,12 @@ mod tests {
         assert!(actions("фильтр")
             .iter()
             .any(|action| action.contains("папки и архивы ZIP")));
+        assert!(actions("рабочая")
+            .iter()
+            .any(|action| action.contains("рабочей")));
+        assert!(actions("сбросить рабочую")
+            .iter()
+            .any(|action| action.contains("Сбросить рабочую папку")));
         assert!(actions("список серий")
             .iter()
             .any(|action| action.contains("Открыть временный список серий")));

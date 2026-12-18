@@ -1,8 +1,10 @@
 //! Built-in file/folder picker model and asynchronous directory listing,
 //! independent of egui.
 
-use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -387,6 +389,257 @@ pub fn start_candidates(home: Option<PathBuf>, cwd: Option<PathBuf>) -> (PathBuf
 
 pub fn start_directories() -> (PathBuf, Option<PathBuf>) {
     start_candidates(home_directory(), std::env::current_dir().ok())
+}
+
+const WORKDIR_FILE_NAME: &str = "kddv-native-workdir";
+const WORKDIR_FILE_MAX_BYTES: usize = 8192;
+
+fn env_non_empty(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
+/// Path of the single explicitly chosen working directory file next to the
+/// app profile directory, never inside it.
+pub fn linux_working_directory_file(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return Some(path.join(WORKDIR_FILE_NAME));
+        }
+    }
+    let home = home.filter(|value| !value.is_empty())?;
+    Some(PathBuf::from(home).join(".config").join(WORKDIR_FILE_NAME))
+}
+
+#[cfg(windows)]
+pub fn windows_working_directory_file(appdata: Option<&OsStr>) -> Option<PathBuf> {
+    let appdata = appdata.filter(|value| !value.is_empty())?;
+    Some(PathBuf::from(appdata).join(WORKDIR_FILE_NAME))
+}
+
+fn platform_working_directory_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let appdata = env_non_empty("APPDATA");
+        windows_working_directory_file(appdata.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        let xdg = env_non_empty("XDG_CONFIG_HOME");
+        let home = env_non_empty("HOME");
+        linux_working_directory_file(xdg.as_deref(), home.as_deref())
+    }
+}
+
+pub fn working_directory_file_path() -> Option<PathBuf> {
+    platform_working_directory_file()
+}
+
+/// A directory can be used as a workdir only when it exists and can be read.
+pub fn usable_directory(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|metadata| metadata.is_dir())
+        .unwrap_or(false)
+        && fs::read_dir(path).is_ok()
+}
+
+fn read_workdir_text(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(WORKDIR_FILE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > WORKDIR_FILE_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Read one explicitly saved directory, resolving relative paths from `cwd`.
+/// Missing, malformed or inaccessible paths return `None` for safe fallback.
+pub fn load_working_directory_from(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    let text = read_workdir_text(path)?;
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() || line.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        return None;
+    }
+    let raw = PathBuf::from(line);
+    let resolved = if raw.is_absolute() {
+        raw
+    } else {
+        cwd?.join(raw)
+    };
+    usable_directory(&resolved).then_some(resolved)
+}
+
+/// Save one explicit directory using a sibling temp file and rename.
+pub fn save_working_directory_to(path: &Path, dir: &Path) -> bool {
+    if !usable_directory(dir) {
+        return false;
+    }
+    let Some(text) = dir.to_str() else {
+        return false;
+    };
+    if text.is_empty() || text.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        return false;
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let parent = parent.unwrap_or_else(|| Path::new("."));
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".tmp.{}", std::process::id()));
+    let temp_path = parent.join(temp_name);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = File::create(&temp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return false;
+    }
+    true
+}
+
+pub fn clear_working_directory_at(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Explicit startup working directory loaded from its separate file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PickerWorkdir {
+    file: Option<PathBuf>,
+    directory: Option<PathBuf>,
+    notice: Option<&'static str>,
+}
+
+impl PickerWorkdir {
+    pub fn load(file: Option<PathBuf>) -> Self {
+        let cwd = std::env::current_dir().ok();
+        let directory = file
+            .as_deref()
+            .and_then(|path| load_working_directory_from(path, cwd.as_deref()));
+        Self {
+            file,
+            directory,
+            notice: None,
+        }
+    }
+
+    pub fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
+    }
+
+    pub fn notice(&self) -> Option<&'static str> {
+        self.notice
+    }
+
+    pub fn set_current(&mut self, folder: &Path) -> bool {
+        let saved = self
+            .file
+            .as_deref()
+            .is_some_and(|path| save_working_directory_to(path, folder));
+        if saved {
+            self.directory = Some(folder.to_path_buf());
+            self.notice = Some("Рабочая папка сохранена");
+        } else {
+            self.notice = Some("Не удалось сохранить рабочую папку");
+        }
+        saved
+    }
+
+    pub fn clear(&mut self) -> bool {
+        let cleared = self.file.as_deref().is_some_and(clear_working_directory_at);
+        if cleared {
+            self.directory = None;
+            self.notice = Some("Рабочая папка сброшена");
+        } else {
+            self.notice = Some("Не удалось сбросить рабочую папку");
+        }
+        cleared
+    }
+}
+
+/// In-session counts of successful opens from the picker only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PickerHistory {
+    folders: BTreeMap<PathBuf, FolderStat>,
+    next_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FolderStat {
+    count: usize,
+    last: u64,
+}
+
+impl PickerHistory {
+    pub fn record(&mut self, folder: PathBuf) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let stat = self
+            .folders
+            .entry(folder)
+            .or_insert(FolderStat { count: 0, last: 0 });
+        stat.count += 1;
+        stat.last = seq;
+    }
+
+    pub fn preferred(&self) -> Option<&Path> {
+        self.folders
+            .iter()
+            .max_by_key(|(_, stat)| (stat.count, stat.last))
+            .map(|(folder, _)| folder.as_path())
+    }
+
+    /// Most frequent still-readable folder; equal counts prefer the latest.
+    pub fn preferred_usable(&self) -> Option<PathBuf> {
+        let mut entries: Vec<(&PathBuf, &FolderStat)> = self.folders.iter().collect();
+        entries.sort_by_key(|(_, stat)| std::cmp::Reverse((stat.count, stat.last)));
+        entries
+            .into_iter()
+            .find_map(|(folder, _)| usable_directory(folder).then(|| folder.clone()))
+    }
+}
+
+/// Pick the startup directory, using an explicit working directory only when
+/// it is readable and otherwise falling back to the ordinary home/cwd start.
+pub fn start_candidates_with(
+    working: Option<PathBuf>,
+    home: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+) -> (PathBuf, Option<PathBuf>) {
+    let (normal, normal_fallback) = start_candidates(home, cwd);
+    let Some(working) = working.filter(|path| usable_directory(path)) else {
+        return (normal, normal_fallback);
+    };
+    if working == normal {
+        return (normal, normal_fallback);
+    }
+    (working, Some(normal))
+}
+
+pub fn start_directories_with(working: Option<PathBuf>) -> (PathBuf, Option<PathBuf>) {
+    start_candidates_with(working, home_directory(), std::env::current_dir().ok())
 }
 
 #[cfg(test)]
@@ -798,5 +1051,179 @@ mod tests {
             start_candidates(Some(PathBuf::from("/same")), Some(PathBuf::from("/same")));
         assert_eq!(start, PathBuf::from("/same"));
         assert_eq!(fallback, None);
+    }
+
+    #[test]
+    fn working_directory_file_stays_next_to_profile_not_inside_it() {
+        assert_eq!(
+            linux_working_directory_file(
+                Some(OsStr::new("/tmp/xdg")),
+                Some(OsStr::new("/home/user")),
+            ),
+            Some(PathBuf::from("/tmp/xdg/kddv-native-workdir"))
+        );
+        assert_eq!(
+            linux_working_directory_file(
+                Some(OsStr::new("relative/config")),
+                Some(OsStr::new("/home/user")),
+            ),
+            Some(PathBuf::from("/home/user/.config/kddv-native-workdir"))
+        );
+        assert_eq!(
+            linux_working_directory_file(Some(OsStr::new("")), Some(OsStr::new("/home/user"))),
+            Some(PathBuf::from("/home/user/.config/kddv-native-workdir"))
+        );
+        assert_eq!(
+            linux_working_directory_file(None, Some(OsStr::new("/home/user"))),
+            Some(PathBuf::from("/home/user/.config/kddv-native-workdir"))
+        );
+        assert_eq!(linux_working_directory_file(None, None), None);
+        assert_eq!(
+            linux_working_directory_file(Some(OsStr::new("rel")), None),
+            None
+        );
+    }
+
+    #[test]
+    fn workdir_file_roundtrip_resolves_relative_and_handles_disappearance() {
+        let temp = TempDir::new("workdir");
+        let file = temp.0.join("kddv-native-workdir");
+        let directory = temp.0.join("work");
+        std::fs::create_dir_all(&directory).unwrap();
+        assert!(save_working_directory_to(&file, &directory));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{}\n", directory.display())
+        );
+        assert_eq!(
+            load_working_directory_from(&file, None),
+            Some(directory.clone())
+        );
+
+        std::fs::write(&file, "work\n").unwrap();
+        assert_eq!(
+            load_working_directory_from(&file, Some(&temp.0)),
+            Some(directory.clone())
+        );
+        assert_eq!(load_working_directory_from(&file, None), None);
+
+        std::fs::write(&file, "\n").unwrap();
+        assert_eq!(load_working_directory_from(&file, Some(&temp.0)), None);
+        std::fs::write(&file, b"one\ntwo").unwrap();
+        assert_eq!(load_working_directory_from(&file, Some(&temp.0)), None);
+        std::fs::write(&file, vec![b'a'; WORKDIR_FILE_MAX_BYTES + 1]).unwrap();
+        assert_eq!(load_working_directory_from(&file, Some(&temp.0)), None);
+        assert_eq!(
+            load_working_directory_from(&temp.0.join("missing-file"), Some(&temp.0)),
+            None
+        );
+
+        std::fs::write(&file, format!("{}\n", directory.display())).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(load_working_directory_from(&file, Some(&temp.0)), None);
+        assert!(!save_working_directory_to(&file, &directory));
+        assert!(clear_working_directory_at(&file));
+        assert!(clear_working_directory_at(&file));
+    }
+
+    #[test]
+    fn workdir_loads_in_a_new_process_and_reports_save_errors() {
+        let temp = TempDir::new("workdir-state");
+        let file = temp.0.join("kddv-native-workdir");
+        let directory = temp.0.join("work");
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let mut workdir = PickerWorkdir::load(Some(file.clone()));
+        assert_eq!(workdir.directory(), None);
+        assert!(workdir.set_current(&directory));
+        assert_eq!(workdir.directory(), Some(directory.as_path()));
+        assert_eq!(workdir.notice(), Some("Рабочая папка сохранена"));
+
+        // A fresh process loads only the single saved path.
+        let reloaded = PickerWorkdir::load(Some(file.clone()));
+        assert_eq!(reloaded.directory(), Some(directory.as_path()));
+        assert_eq!(reloaded.notice(), None);
+
+        let mut cleared = reloaded;
+        assert!(cleared.clear());
+        assert_eq!(cleared.directory(), None);
+        assert_eq!(cleared.notice(), Some("Рабочая папка сброшена"));
+        assert!(!file.exists());
+
+        // A failed save keeps the previous directory and reports an error.
+        let mut stateful = PickerWorkdir::load(Some(file.clone()));
+        assert!(stateful.set_current(&directory));
+        assert!(!stateful.set_current(&temp.0.join("missing")));
+        assert_eq!(stateful.directory(), Some(directory.as_path()));
+        assert_eq!(
+            stateful.notice(),
+            Some("Не удалось сохранить рабочую папку")
+        );
+        let blocker = temp.0.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let mut unwritable = PickerWorkdir::load(Some(blocker.join("workdir")));
+        assert!(!unwritable.set_current(&directory));
+        assert_eq!(unwritable.directory(), None);
+        assert!(!unwritable.clear());
+    }
+
+    #[test]
+    fn start_candidates_with_prefers_usable_workdir_and_falls_back() {
+        let temp = TempDir::new("workdir-start");
+        let work = temp.0.join("work");
+        let home = temp.0.join("home");
+        std::fs::create_dir_all(&work).unwrap();
+        let (start, fallback) =
+            start_candidates_with(Some(work.clone()), Some(home.clone()), Some(temp.0.clone()));
+        assert_eq!(start, work);
+        assert_eq!(fallback, Some(home.clone()));
+
+        let (start, fallback) = start_candidates_with(
+            Some(temp.0.join("missing")),
+            Some(home.clone()),
+            Some(temp.0.clone()),
+        );
+        assert_eq!(start, home);
+        assert_eq!(fallback, Some(temp.0.clone()));
+
+        let (start, fallback) =
+            start_candidates_with(Some(home.clone()), Some(home.clone()), Some(temp.0.clone()));
+        assert_eq!(start, home);
+        assert_eq!(fallback, Some(temp.0.clone()));
+        let file = temp.0.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let (start, fallback) =
+            start_candidates_with(Some(file), Some(home.clone()), Some(temp.0.clone()));
+        assert_eq!(start, home);
+        assert_eq!(fallback, Some(temp.0.clone()));
+    }
+
+    #[test]
+    fn history_prefers_frequent_then_latest_and_skips_disappeared_folders() {
+        let temp = TempDir::new("workdir-history");
+        let a = temp.0.join("a");
+        let b = temp.0.join("b");
+        let missing = temp.0.join("missing");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut history = PickerHistory::default();
+        history.record(a.clone());
+        history.record(a.clone());
+        history.record(b.clone());
+        assert_eq!(history.preferred(), Some(a.as_path()));
+        assert_eq!(history.preferred_usable(), Some(a.clone()));
+
+        history.record(b.clone());
+        assert_eq!(history.preferred(), Some(b.as_path()));
+        assert_eq!(history.preferred_usable(), Some(b.clone()));
+
+        history.record(missing.clone());
+        history.record(missing.clone());
+        assert_eq!(history.preferred(), Some(missing.as_path()));
+        assert_eq!(history.preferred_usable(), Some(b.clone()));
+        std::fs::remove_dir_all(&b).unwrap();
+        assert_eq!(history.preferred_usable(), Some(a.clone()));
+        std::fs::remove_dir_all(&a).unwrap();
+        assert_eq!(history.preferred_usable(), None);
     }
 }

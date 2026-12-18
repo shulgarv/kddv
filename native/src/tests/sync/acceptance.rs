@@ -71,7 +71,14 @@ impl Run {
             },
             |ui| {
                 if picker {
-                    draw_picker(ui, &self.app.picker, false, &mut actions);
+                    draw_picker(
+                        ui,
+                        &self.app.picker,
+                        self.app.workdir.directory(),
+                        self.app.workdir.notice(),
+                        false,
+                        &mut actions,
+                    );
                 } else {
                     modal = self.app.draw_series_list(ui.ctx());
                 }
