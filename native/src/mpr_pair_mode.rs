@@ -1,0 +1,1182 @@
+//! Binary integration of linked pair MPR entry, input, return to 2D and
+//! pointer controls (N16g). Pure physics and display live in mpr_pair.rs,
+//! mpr_pair_ui.rs and mpr_pair_nav.rs.
+
+use super::*;
+use kddv_native::mpr_load::{PairMprReservation, PairMprSeries};
+use kddv_native::mpr_pair::PairMpr;
+use kddv_native::series::StudyDate;
+use kddv_native::session::{PairMprAcceptance, PairMprAddress, PairMprPlace, PairMprSession};
+use kddv_native::sync_view::SyncView;
+use kddv_native::view_route::PointerAction;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairMprStart {
+    Pair,
+    Correction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PairOrigin {
+    pub(super) layout: Layout,
+    pub(super) expanded: bool,
+}
+
+pub(super) struct PairMprPending {
+    pub(super) address: PairMprAddress,
+    pub(super) start: PairMprStart,
+    pub(super) active_place: PlaceId,
+    pub(super) origin: PairOrigin,
+    pub(super) model: PairMpr,
+    pub(super) approximate: bool,
+}
+
+enum PairEntryDecision {
+    NotLinked,
+    Refused(String),
+    Started(PairMprAddress, PairMprPending),
+}
+
+impl KddvApp {
+    fn plan_pair_entry(&self, start: PairMprStart) -> PairEntryDecision {
+        let ViewState::Directory(directory) = &self.state else {
+            return PairEntryDecision::NotLinked;
+        };
+        let workspace = &directory.workspace;
+        if workspace.generation() != self.generation {
+            return PairEntryDecision::NotLinked;
+        }
+        if workspace.has_suspended_sync() {
+            return PairEntryDecision::Refused(
+                "MPR недоступна: завершите или отмените замену серии.".to_string(),
+            );
+        }
+        if workspace.layout() != Layout::Pair && !workspace.has_sync() {
+            return PairEntryDecision::NotLinked;
+        }
+        if workspace.layout() != Layout::Pair && workspace.has_sync() {
+            return PairEntryDecision::Refused(
+                "Парный MPR доступен только для связанной раскладки 1×2; измените раскладку и сохраните привязку."
+                    .to_string(),
+            );
+        }
+        if !workspace.has_sync() {
+            return PairEntryDecision::NotLinked;
+        }
+        let Some(sync) = workspace.sync_controller().cloned() else {
+            return PairEntryDecision::Refused(
+                "Парный MPR недоступен: связь недействительна.".to_string(),
+            );
+        };
+        let members: Vec<_> = sync.members().collect();
+        if members.len() != 2 {
+            return PairEntryDecision::Refused(
+                "Парный MPR: нужны ровно два связанных места.".to_string(),
+            );
+        }
+        let active = workspace.active();
+        if !members.iter().any(|member| member.place() == active) {
+            return PairEntryDecision::Refused(
+                "Парный MPR: активное место не входит в связанную пару.".to_string(),
+            );
+        }
+        let model = match PairMpr::from_sync(&sync, MprProjection::Coronal) {
+            Ok(model) => model,
+            Err(error) => {
+                return PairEntryDecision::Refused(format!(
+                    "Парный MPR недоступен: {}",
+                    error.message()
+                ))
+            }
+        };
+        let places = model.places();
+        if places
+            .iter()
+            .any(|place| !workspace.visible().contains(place))
+        {
+            return PairEntryDecision::Refused(
+                "Парный MPR доступен только для двух связанных мест раскладки 1×2.".to_string(),
+            );
+        }
+        let mut inputs = Vec::with_capacity(2);
+        for place in places {
+            let session = workspace.place(place).session();
+            let Some(series_index) = session.assigned_series() else {
+                return PairEntryDecision::Refused(
+                    "Парный MPR: серия одного из мест не назначена.".to_string(),
+                );
+            };
+            let Some(series) = workspace.catalog().series.get(series_index).cloned() else {
+                return PairEntryDecision::Refused(
+                    "Парный MPR: серия одного из мест не найдена.".to_string(),
+                );
+            };
+            inputs.push(PairMprSeries {
+                place,
+                key: MprSeriesKey {
+                    generation: workspace.generation(),
+                    series: series_index,
+                },
+                series,
+            });
+        }
+        let [first, second]: [PairMprSeries; 2] = match inputs.try_into() {
+            Ok(inputs) => inputs,
+            Err(_) => {
+                return PairEntryDecision::Refused(
+                    "Парный MPR: нужны ровно два связанных места.".to_string(),
+                )
+            }
+        };
+        let Some(loader) = self.mpr_loader.as_ref() else {
+            return PairEntryDecision::Refused(
+                "Парный MPR недоступен: нет загрузчика.".to_string(),
+            );
+        };
+        let occupied_bytes = self.decode_worker.as_ref().map_or(0, |worker| {
+            let stats = worker.stats();
+            stats.used_cpu_bytes.saturating_sub(stats.mpr_reserve_bytes)
+        });
+        let reservation = PairMprReservation {
+            occupied_bytes,
+            retained_panel_bytes: 0,
+        };
+        let address = match loader.submit_pair_with_reservation([first, second], reservation) {
+            Ok(address) => address,
+            Err(error) => {
+                return PairEntryDecision::Refused(format!(
+                    "Парный MPR недоступен: {}",
+                    error.message()
+                ))
+            }
+        };
+        let approximate = sync.is_approximate();
+        let pending = PairMprPending {
+            address,
+            start,
+            active_place: active,
+            origin: PairOrigin {
+                layout: workspace.layout(),
+                expanded: workspace.expanded(),
+            },
+            model,
+            approximate,
+        };
+        PairEntryDecision::Started(address, pending)
+    }
+
+    /// Try to start the linked-pair MPR. Returns false only when the grid has
+    /// no active link, so the ordinary single-series MPR path stays intact.
+    pub(super) fn try_start_pair_mpr(&mut self, start: PairMprStart) -> bool {
+        match self.plan_pair_entry(start) {
+            PairEntryDecision::NotLinked => false,
+            PairEntryDecision::Refused(message) => {
+                self.pair_notice = Some(message);
+                true
+            }
+            PairEntryDecision::Started(address, pending) => {
+                self.pair_session.begin(address);
+                self.pair_pending = Some(pending);
+                self.pair_notice = None;
+                self.mpr_notice = None;
+                self.sync_route.reset();
+                self.sync_alt_held = false;
+                self.sync_alt_active = false;
+                self.reset_gestures();
+                true
+            }
+        }
+    }
+
+    fn live_pair_places(&self, address: &PairMprAddress) -> Option<[PairMprPlace; 2]> {
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        let workspace = &directory.workspace;
+        if workspace.generation() != self.generation {
+            return None;
+        }
+        let mut live = [address.places[0], address.places[1]];
+        for (index, entry) in address.places.iter().enumerate() {
+            let session = workspace.place(entry.place).session();
+            let series = session.assigned_series()?;
+            live[index] = PairMprPlace {
+                place: entry.place,
+                generation: workspace.generation(),
+                series,
+            };
+        }
+        Some(live)
+    }
+
+    fn clear_mpr_loader_cache(&self) {
+        if let Some(loader) = &self.mpr_loader {
+            loader.clear_cache();
+        }
+    }
+
+    pub(super) fn poll_pair_mpr(&mut self, ctx: &egui::Context, now: Duration) {
+        let Some(outcome) = self
+            .mpr_loader
+            .as_ref()
+            .and_then(|loader| loader.take_pair_result())
+        else {
+            return;
+        };
+        if !self
+            .pair_pending
+            .as_ref()
+            .is_some_and(|pending| pending.address == outcome.address)
+        {
+            return;
+        }
+        let Some(pending) = self.pair_pending.take() else {
+            return;
+        };
+        let Some(live) = self.live_pair_places(&pending.address) else {
+            self.pair_session.cancel();
+            self.pair_notice = Some("Парный MPR отменён: изменился контекст.".to_string());
+            self.clear_mpr_loader_cache();
+            return;
+        };
+        let context_ok = match &self.state {
+            ViewState::Directory(directory) => {
+                let workspace = &directory.workspace;
+                workspace.generation() == self.generation
+                    && workspace.layout() == pending.origin.layout
+                    && workspace.expanded() == pending.origin.expanded
+                    && workspace.active() == pending.active_place
+                    && workspace.has_sync()
+                    && !workspace.has_suspended_sync()
+            }
+            _ => false,
+        };
+        if !context_ok {
+            self.pair_session.cancel();
+            self.clear_mpr_loader_cache();
+            return;
+        }
+        let session_result = match &outcome.result {
+            Ok(_) => Ok(()),
+            Err(error) => Err((error.place, error.message())),
+        };
+        if self
+            .pair_session
+            .accept(&pending.address, live, session_result)
+            != PairMprAcceptance::Applied
+        {
+            self.pair_session.cancel();
+            self.clear_mpr_loader_cache();
+            return;
+        }
+        let volumes = match outcome.result {
+            Ok(volumes) => volumes,
+            Err(error) => {
+                self.pair_notice = Some(error.message());
+                self.clear_mpr_loader_cache();
+                return;
+            }
+        };
+        match self.publish_pair_mpr(&pending, outcome.budget_bytes, volumes) {
+            Ok(()) => {
+                self.pair_notice = None;
+                self.mpr_notice = None;
+                self.mpr_origin = None;
+                self.sync_route.reset();
+                self.sync_alt_held = false;
+                self.sync_alt_active = false;
+                self.reset_view_geometry();
+                self.reset_gestures();
+                self.sync_pair_active_camera();
+                ctx.request_repaint();
+                let _ = now;
+            }
+            Err(message) => {
+                self.pair_session.cancel();
+                self.pair_notice = Some(message);
+                self.clear_mpr_loader_cache();
+            }
+        }
+    }
+
+    fn publish_pair_mpr(
+        &mut self,
+        pending: &PairMprPending,
+        budget_bytes: usize,
+        volumes: [std::sync::Arc<kddv_native::mpr::MprVolume>; 2],
+    ) -> Result<(), String> {
+        let (dates, scale, slot, values) = {
+            let ViewState::Directory(directory) = &self.state else {
+                return Err("Парный MPR отменён: нет открытого каталога.".to_string());
+            };
+            let workspace = &directory.workspace;
+            if workspace.generation() != self.generation
+                || !workspace.has_sync()
+                || workspace.layout() != pending.origin.layout
+                || workspace.expanded() != pending.origin.expanded
+                || workspace.active() != pending.active_place
+            {
+                return Err("Парный MPR отменён: изменился контекст.".to_string());
+            }
+            let model_places = pending.model.places();
+            if model_places
+                != [
+                    pending.address.places[0].place,
+                    pending.address.places[1].place,
+                ]
+            {
+                return Err("Парный MPR: места дат не совпадают с заявкой.".to_string());
+            }
+            let mut dates = Vec::with_capacity(2);
+            for (volume_index, entry) in pending.address.places.iter().enumerate() {
+                let series = workspace
+                    .catalog()
+                    .series
+                    .get(entry.series)
+                    .ok_or_else(|| "Парный MPR: серия одного из мест не найдена.".to_string())?;
+                let date = match &series.study_date {
+                    StudyDate::Date(value) => value.clone(),
+                    StudyDate::Missing => "дата не указана".to_string(),
+                    StudyDate::Conflicting => "даты расходятся".to_string(),
+                };
+                let series_label =
+                    series.series_description.clone().unwrap_or_else(|| {
+                        match series.series_number {
+                            Some(number) => format!("серия {number}"),
+                            None => "серия".to_string(),
+                        }
+                    });
+                dates.push(PairViewDate {
+                    place: entry.place,
+                    key: MprSeriesKey {
+                        generation: entry.generation,
+                        series: entry.series,
+                    },
+                    volume: std::sync::Arc::clone(&volumes[volume_index]),
+                    date,
+                    series: series_label,
+                });
+            }
+            let dates: [PairViewDate; 2] = dates
+                .try_into()
+                .map_err(|_| "Парный MPR: нужны ровно две даты.".to_string())?;
+            let scale = workspace.sync_view().or_else(|| {
+                workspace
+                    .place(pending.active_place)
+                    .camera()
+                    .physical_scale()
+                    .and_then(|value| SyncView::new(value).ok())
+            });
+            let choice = workspace.place(pending.active_place).window_choice();
+            let slot = choice.preset();
+            let values = choice.values(&self.window_levels);
+            (dates, scale, slot, values)
+        };
+        let mut controller = PairMprController::new(
+            pending.model.clone(),
+            dates,
+            pending.active_place,
+            pending.approximate,
+            budget_bytes,
+        )
+        .map_err(|error| error.message())?;
+        if let Some(scale) = scale {
+            let _ = controller.set_view_scale(scale);
+        }
+        let _ = controller.apply_window(slot, values);
+        if pending.start == PairMprStart::Correction {
+            controller
+                .open_correction()
+                .map_err(|error| error.message())?;
+        }
+        self.pair_origin = Some(pending.origin);
+        self.pair = Some(controller);
+        self.sync_pair_active_camera();
+        Ok(())
+    }
+
+    pub(super) fn pair_progress_label(&self) -> Option<String> {
+        let pending = self.pair_pending.as_ref()?;
+        let progress = self.mpr_loader.as_ref()?.progress();
+        if progress.request_id == pending.address.request_id {
+            Some(format!(
+                "Подготовка пары MPR: {}/{}",
+                progress.done, progress.total
+            ))
+        } else {
+            Some("Подготовка пары MPR…".to_string())
+        }
+    }
+
+    pub(super) fn flush_pair_target(&mut self) {
+        let result = self.pair.as_mut().map(|pair| pair.flush());
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+            }
+            None => {}
+        }
+        if self.pair.is_some() {
+            self.sync_pair_active_camera();
+        }
+    }
+
+    pub(super) fn ensure_pair_textures(&mut self, ctx: &egui::Context) {
+        let max_side = ctx.input(|input| input.max_texture_side);
+        let result = match self.pair.as_mut() {
+            Some(pair) => {
+                if let Some(correction) = pair.correction.as_mut() {
+                    correction.ui.ensure_textures(ctx, max_side)
+                } else {
+                    pair.ui.ensure_textures(ctx, max_side)
+                }
+            }
+            None => Ok(()),
+        };
+        if let Err(message) = result {
+            self.fail_pair_to_2d(message.to_string());
+        }
+    }
+
+    fn fail_pair_to_2d(&mut self, message: String) {
+        let returned = self.return_from_pair_to_grid();
+        if !returned {
+            self.pair = None;
+            self.pair_pending = None;
+            self.pair_origin = None;
+            self.pair_session.cancel();
+        }
+        self.pair_notice = Some(message);
+        self.reset_view_geometry();
+        self.reset_gestures();
+    }
+
+    pub(super) fn sync_pair_active_camera(&mut self) {
+        let Some(pair) = self.pair.as_ref() else {
+            return;
+        };
+        let Some(camera) = pair.active_camera() else {
+            return;
+        };
+        let place = pair.active_place();
+        let ViewState::Directory(directory) = &mut self.state else {
+            return;
+        };
+        if directory.workspace.active() != place && !directory.workspace.focus_place(place) {
+            return;
+        }
+        *directory.workspace.place_mut(place).camera_mut() = camera;
+    }
+
+    pub(super) fn active_pair_frame_key(&self) -> Option<FrameKey> {
+        if let Some(pair) = &self.pair {
+            return pair.active_frame_key();
+        }
+        if self.pair_pending.is_some() {
+            return None;
+        }
+        None
+    }
+
+    pub(super) fn active_pair_image(&self) -> Option<&frame::Image> {
+        self.pair.as_ref()?.active_image()
+    }
+
+    pub(super) fn active_pair_image_meta(&self) -> Option<(FrameKey, [f64; 2], usize, usize)> {
+        let pair = self.pair.as_ref()?;
+        let key = pair.active_frame_key()?;
+        let image = pair.active_image()?;
+        Some((key, image.pixel_spacing(), image.columns(), image.rows()))
+    }
+
+    pub(super) fn handle_pair_shortcuts(&mut self, events: &[egui::Event]) {
+        if self.pair.is_none() {
+            if let Some(pending) = self.pair_pending.as_mut() {
+                if plain_key_pressed_once(events, egui::Key::M) {
+                    pending.start = PairMprStart::Correction;
+                }
+                if plain_key_pressed_once(events, egui::Key::Tab) {
+                    pending.start = PairMprStart::Pair;
+                }
+            }
+            return;
+        }
+        if plain_key_pressed_once(events, egui::Key::V) {
+            let _ = self.return_from_pair_to_grid();
+            return;
+        }
+        if plain_key_pressed_once(events, egui::Key::Tab) {
+            self.toggle_pair_projection();
+        }
+        if plain_key_pressed_once(events, egui::Key::M) {
+            self.toggle_pair_correction();
+        }
+        if plain_key_pressed_once(events, egui::Key::C) {
+            self.toggle_pair_crosshair();
+        }
+    }
+
+    fn refresh_pair_active_geometry(&mut self) {
+        let geometry = match self.pair.as_ref() {
+            Some(pair) => {
+                if let Some(correction) = pair.correction.as_ref() {
+                    let active = correction.ui.active_projection();
+                    correction
+                        .ui
+                        .panel_geometries
+                        .get(active.index())
+                        .copied()
+                        .flatten()
+                } else {
+                    let place = pair.active_place();
+                    pair.ui
+                        .view
+                        .place_index(place)
+                        .and_then(|index| pair.ui.panel_geometries[index])
+                }
+            }
+            None => None,
+        };
+        if geometry.is_some() {
+            self.view_geometry = geometry;
+        }
+    }
+
+    pub(super) fn toggle_pair_projection(&mut self) {
+        let result = self.pair.as_mut().map(|pair| pair.cycle_projection());
+        match result {
+            Some(Ok(_)) => {
+                self.pair_notice = None;
+                self.sync_pair_active_camera();
+                self.refresh_pair_active_geometry();
+                self.reset_gestures();
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn toggle_pair_correction(&mut self) {
+        let result = self.pair.as_mut().map(|pair| pair.toggle_correction());
+        match result {
+            Some(Ok(changed)) => {
+                self.pair_notice = None;
+                if changed {
+                    if let Some(pair) = self.pair.as_mut() {
+                        pair.ui.panel_geometries = [None, None];
+                        if let Some(correction) = pair.correction.as_mut() {
+                            correction.ui.panel_geometries = [None; 3];
+                        }
+                    }
+                    self.sync_pair_active_camera();
+                    self.refresh_pair_active_geometry();
+                    self.reset_gestures();
+                }
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn toggle_pair_crosshair(&mut self) {
+        if let Some(pair) = self.pair.as_ref() {
+            let visible = !pair.crosshair_visible();
+            if let Some(pair) = self.pair.as_mut() {
+                let _ = pair.set_crosshair_visible(visible);
+            }
+        }
+    }
+
+    pub(super) fn rotate_pair_correction(&mut self, direction: i32) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.rotate_correction(direction, 1));
+        match result {
+            Some(Ok(changed)) => {
+                self.pair_notice = None;
+                self.sync_pair_active_camera();
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn reset_pair_correction_rotation(&mut self) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.reset_correction_orientation());
+        match result {
+            Some(Ok(changed)) => {
+                self.pair_notice = None;
+                self.sync_pair_active_camera();
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn apply_pair_pointer_action(
+        &mut self,
+        action: PointerAction,
+        now: Duration,
+    ) -> bool {
+        match action {
+            PointerAction::ReturnTo2D => self.return_from_pair_to_grid(),
+            PointerAction::PairCycleProjection => {
+                self.toggle_pair_projection();
+                true
+            }
+            PointerAction::PairToggleCorrection => {
+                self.toggle_pair_correction();
+                true
+            }
+            PointerAction::PairToggleCrosshair => {
+                self.toggle_pair_crosshair();
+                true
+            }
+            PointerAction::PairRotateLeft => {
+                self.rotate_pair_correction(-1);
+                true
+            }
+            PointerAction::PairRotateRight => {
+                self.rotate_pair_correction(1);
+                true
+            }
+            PointerAction::PairResetRotation => {
+                self.reset_pair_correction_rotation();
+                true
+            }
+            PointerAction::AcceptAnchorSetup
+            | PointerAction::CancelAnchorSetup
+            | PointerAction::OpenSyncMenu => {
+                let _ = now;
+                false
+            }
+        }
+    }
+
+    pub(super) fn pair_date_at(&self, pos: egui::Pos2) -> Option<PlaceId> {
+        let pair = self.pair.as_ref()?;
+        if pair.correction.is_some() {
+            return None;
+        }
+        for (index, geometry) in pair.ui.panel_geometries.iter().enumerate() {
+            let geometry = (*geometry)?;
+            if geometry.area.contains(pos) {
+                return pair.ui.view.places().get(index).copied();
+            }
+        }
+        None
+    }
+
+    pub(super) fn pair_correction_panel_at(&self, pos: egui::Pos2) -> Option<MprProjection> {
+        let pair = self.pair.as_ref()?;
+        let correction = pair.correction.as_ref()?;
+        MprProjection::ALL.into_iter().find(|projection| {
+            correction
+                .ui
+                .panel_geometries
+                .get(projection.index())
+                .and_then(|geometry| *geometry)
+                .is_some_and(|geometry| geometry.area.contains(pos))
+        })
+    }
+
+    pub(super) fn activate_pair_place(&mut self, place: PlaceId) -> bool {
+        let result = self.pair.as_mut().map(|pair| pair.set_active_place(place));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                    if let ViewState::Directory(directory) = &mut self.state {
+                        let _ = directory.workspace.focus_place(place);
+                    }
+                    self.sync_pair_active_camera();
+                    if let Some(pair) = self.pair.as_ref() {
+                        if let Some(index) = pair.ui.view.place_index(place) {
+                            if let Some(geometry) = pair.ui.panel_geometries[index] {
+                                self.view_geometry = Some(geometry);
+                            }
+                        }
+                    }
+                    self.reset_gestures();
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn step_pair_focus(&mut self, delta: i32) -> bool {
+        let Some(pair) = self.pair.as_ref() else {
+            return false;
+        };
+        if pair.correction.is_some() || delta == 0 {
+            return false;
+        }
+        let places = pair.ui.view.places();
+        let target = if delta < 0 { places[0] } else { places[1] };
+        self.activate_pair_place(target)
+    }
+
+    pub(super) fn activate_pair_correction_panel(&mut self, projection: MprProjection) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.activate_correction_panel(projection));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                    self.sync_pair_active_camera();
+                    if let Some(pair) = self.pair.as_ref() {
+                        if let Some(correction) = pair.correction.as_ref() {
+                            if let Some(geometry) =
+                                correction.ui.panel_geometries[projection.index()]
+                            {
+                                self.view_geometry = Some(geometry);
+                            }
+                        }
+                    }
+                    self.reset_gestures();
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn select_pair_correction_panel(&mut self, delta: i32) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.select_correction_panel(delta));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                    self.sync_pair_active_camera();
+                    if let Some(pair) = self.pair.as_ref() {
+                        if let Some(correction) = pair.correction.as_ref() {
+                            let active = correction.ui.active_projection();
+                            if let Some(geometry) = correction
+                                .ui
+                                .panel_geometries
+                                .get(active.index())
+                                .copied()
+                                .flatten()
+                            {
+                                self.view_geometry = Some(geometry);
+                            }
+                        }
+                    }
+                    self.reset_gestures();
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn route_pair_pointer_press(
+        &mut self,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        now: Duration,
+    ) -> Option<bool> {
+        if self.pair.is_none() && self.pair_pending.is_none() {
+            return None;
+        }
+        if let Some(region) = self.pointer_region_at([f64::from(pos.x), f64::from(pos.y)]) {
+            match region.kind {
+                PointerRegionKind::Action(action)
+                    if matches!(
+                        action,
+                        PointerAction::ReturnTo2D
+                            | PointerAction::PairCycleProjection
+                            | PointerAction::PairToggleCorrection
+                            | PointerAction::PairToggleCrosshair
+                            | PointerAction::PairRotateLeft
+                            | PointerAction::PairRotateRight
+                            | PointerAction::PairResetRotation
+                    ) =>
+                {
+                    if button == egui::PointerButton::Primary {
+                        self.apply_pair_pointer_action(action, now);
+                    }
+                    return Some(true);
+                }
+                PointerRegionKind::Action(_) | PointerRegionKind::Blocked => {
+                    return Some(true);
+                }
+            }
+        }
+        if self.pair_pending.is_some() {
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    pub(super) fn return_from_pair_to_grid(&mut self) -> bool {
+        let Some(pair) = self.pair.as_mut() else {
+            return false;
+        };
+        if let Err(error) = pair.flush() {
+            self.pair_notice = Some(error.message());
+            return false;
+        }
+        let Ok((places, targets)) = pair.accepted_points_local() else {
+            return false;
+        };
+        let active = pair.active_place();
+        let scale = pair.view_scale();
+        let slot = pair.window_slot();
+        let values = pair.window_values();
+        let mut choice = WindowChoice::new(slot);
+        if values != self.window_levels.level(slot).values() {
+            choice.set_manual(values);
+        }
+        let origin = self.pair_origin.unwrap_or(PairOrigin {
+            layout: Layout::Pair,
+            expanded: false,
+        });
+        let target_list = [(places[0], targets[0]), (places[1], targets[1])];
+        let rebased = match &mut self.state {
+            ViewState::Directory(directory) => {
+                directory
+                    .workspace
+                    .restore_context(active, origin.layout, origin.expanded);
+                directory.workspace.rebase_sync_targets(
+                    active,
+                    &target_list,
+                    Some(scale),
+                    Some(choice),
+                )
+            }
+            _ => Err(kddv_native::sync::SyncError::UnknownPlace),
+        };
+        if let Err(error) = rebased {
+            self.pair_notice = Some(format!("Пара MPR: {}", error.message()));
+            return false;
+        }
+        self.pair = None;
+        self.pair_pending = None;
+        self.pair_origin = None;
+        self.pair_notice = None;
+        self.pair_session.cancel();
+        self.mpr_origin = None;
+        if let Some(loader) = &self.mpr_loader {
+            loader.clear_cache();
+        }
+        self.reset_view_geometry();
+        self.reset_gestures();
+        let now = self.animation_clock.elapsed();
+        self.apply_window_to_views(slot, values);
+        self.sync_directory_now(now, None);
+        true
+    }
+
+    pub(super) fn pair_scroll(&mut self, delta: i32, steps: u32) -> bool {
+        let result: Option<Result<bool, PairViewError>> = self.pair.as_mut().map(|pair| {
+            if !pair.scroll(delta, steps) {
+                return Ok(false);
+            }
+            pair.flush()
+        });
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                self.sync_pair_active_camera();
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn pair_correct_depth(&mut self, place: PlaceId, delta: i32) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.correct_depth(place, delta));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                self.sync_pair_active_camera();
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn pair_correct_shift_by_points(
+        &mut self,
+        place: PlaceId,
+        dx_points: f64,
+        dy_points: f64,
+    ) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.correct_shift_by_points(place, dx_points, dy_points));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                self.sync_pair_active_camera();
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn pair_move_plane(&mut self, dx: i32, dy: i32, steps: u32) -> bool {
+        let result = self.pair.as_mut().map(|pair| {
+            if pair.correction_active() {
+                pair.move_correction_point(dx, dy, steps)
+            } else {
+                pair.move_point_in_plane(dx, dy, steps)
+            }
+        });
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                self.sync_pair_active_camera();
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn pair_rotate(&mut self, direction: i32, steps: u32) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.rotate_correction(direction, steps));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                self.sync_pair_active_camera();
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn pair_jump_boundary(&mut self, last: bool) -> bool {
+        let result = self.pair.as_mut().map(|pair| pair.jump_boundary(last));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                self.sync_pair_active_camera();
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.sync_pair_active_camera();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn sync_pair_from_app_camera(&mut self) {
+        let camera = self.camera();
+        if let Some(pair) = self.pair.as_mut() {
+            if let Some(correction) = pair.correction.as_mut() {
+                let index = correction.ui.active_projection().index();
+                correction.ui.cameras[index] = camera;
+            }
+        }
+    }
+
+    pub(super) fn restore_pair_gesture_panel(&mut self, projection: MprProjection) {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.activate_correction_panel(projection));
+        if matches!(result, Some(Ok(true))) {
+            self.sync_pair_active_camera();
+            if let Some(pair) = self.pair.as_ref() {
+                if let Some(correction) = pair.correction.as_ref() {
+                    if let Some(geometry) = correction
+                        .ui
+                        .panel_geometries
+                        .get(projection.index())
+                        .copied()
+                        .flatten()
+                    {
+                        self.view_geometry = Some(geometry);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear_pair_pointer_panel(&mut self) {
+        if let Some(pair) = self.pair.as_mut() {
+            if let Some(correction) = pair.correction.as_mut() {
+                correction.ui.pointer_panel = None;
+            }
+        }
+    }
+
+    pub(super) fn pair_alt_correction_place(&self) -> Option<PlaceId> {
+        if self.active_tool.is_some() {
+            return None;
+        }
+        let pair = self.pair.as_ref()?;
+        if pair.correction_active() {
+            None
+        } else {
+            Some(pair.active_place())
+        }
+    }
+
+    pub(super) fn pair_correction_active(&self) -> bool {
+        self.pair
+            .as_ref()
+            .is_some_and(|pair| pair.correction_active())
+    }
+
+    pub(super) fn prepare_pair_pane_overlays(&mut self) -> [ToolOverlay; 2] {
+        let KddvApp {
+            pair,
+            measurements,
+            active_tool,
+            ellipse_cache,
+            viewer_settings,
+            ..
+        } = self;
+        let Some(pair) = pair.as_ref() else {
+            return std::array::from_fn(|_| ToolOverlay::default());
+        };
+        Self::prepare_pair_overlays(
+            &pair.ui.view,
+            measurements,
+            active_tool.as_ref(),
+            ellipse_cache,
+            viewer_settings.density,
+            viewer_settings.colors,
+        )
+    }
+
+    pub(super) fn prepare_pair_correction_overlays(&mut self) -> [ToolOverlay; 3] {
+        let KddvApp {
+            pair,
+            measurements,
+            active_tool,
+            ellipse_cache,
+            viewer_settings,
+            ..
+        } = self;
+        let mut result = std::array::from_fn(|_| ToolOverlay::default());
+        let Some(pair) = pair.as_ref() else {
+            return result;
+        };
+        let Some(correction) = pair.correction.as_ref() else {
+            return result;
+        };
+        let mut visible_keys = Vec::new();
+        let mut required_all = Vec::new();
+        for projection in MprProjection::ALL {
+            let Some(pane) = correction.ui.pane_for(projection) else {
+                continue;
+            };
+            let Some(key) = correction.ui.frame_key_for(projection) else {
+                continue;
+            };
+            let fixed = measurements.get(key).to_vec();
+            let active = active_tool
+                .as_ref()
+                .filter(|tool| tool.key == key)
+                .map(|tool| (tool.kind, tool.draft));
+            let (overlay, required) = build_tool_overlay(
+                key,
+                pane.frame.image(),
+                &fixed,
+                active,
+                ellipse_cache,
+                viewer_settings.density,
+                viewer_settings.colors,
+            );
+            visible_keys.push(key);
+            required_all.extend(required);
+            result[projection.index()] = overlay;
+        }
+        ellipse_cache.retain(|cache_key, _| {
+            visible_keys.contains(&cache_key.frame) && required_all.contains(cache_key)
+        });
+        result
+    }
+}

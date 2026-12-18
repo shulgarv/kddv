@@ -30,7 +30,9 @@ use kddv_native::series::NO_SERIES_MESSAGE;
 use kddv_native::series_list::{
     compact_series_label, study_count, SeriesKey, SeriesListModel, SeriesListTarget,
 };
-use kddv_native::session::{fits_texture, DecodeResponse, ResponseOutcome, Session};
+use kddv_native::session::{
+    fits_texture, DecodeResponse, PairMprSession, ResponseOutcome, Session,
+};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 use kddv_native::sync_route::{LinkStatus, SyncMenuAction, SyncRoute};
 use kddv_native::sync_setup::SyncSetupDraft;
@@ -60,6 +62,9 @@ use mpr_pair_nav::*;
 #[allow(dead_code)]
 mod mpr_pair_correction;
 use mpr_pair_correction::*;
+
+mod mpr_pair_mode;
+use mpr_pair_mode::*;
 
 mod picker_ui;
 use picker_ui::draw_picker;
@@ -282,6 +287,28 @@ enum PointerGesture {
         place: PlaceId,
         start_pointer: [f64; 2],
         baseline: [f64; 3],
+    },
+    /// Linked pair MPR common physical pan (middle drag).
+    PairPan {
+        start_pointer: [f64; 2],
+        last_pointer: [f64; 2],
+    },
+    /// Linked pair MPR common physical zoom around the pointer anchor.
+    PairZoom {
+        last_pointer_y: f64,
+        anchor: [f64; 2],
+        viewport: [f64; 2],
+    },
+    /// Held Alt in pair view: change only the active date's depth.
+    PairCorrectionScroll {
+        place: PlaceId,
+        last_y: f64,
+        remainder: f64,
+    },
+    /// Held Alt in pair view: shift only the active date in-plane.
+    PairCorrectionShift {
+        place: PlaceId,
+        last_pointer: [f64; 2],
     },
     ToolDrag,
 }
@@ -626,6 +653,12 @@ struct KddvApp {
     /// Owner place, layout and expansion remembered when the temporary
     /// single-series MPR opened from a catalog grid.
     mpr_origin: Option<MprOrigin>,
+    /// Linked two-date MPR and its active-date correction triptych.
+    pair: Option<PairMprController>,
+    pair_pending: Option<PairMprPending>,
+    pair_session: PairMprSession,
+    pair_origin: Option<PairOrigin>,
+    pair_notice: Option<String>,
     /// Temporary anchor placement draft over the 2D grid; never a persistent
     /// panel and destroyed without restore on a generation change.
     sync_setup: Option<SyncSetupDraft>,
@@ -731,6 +764,11 @@ impl KddvApp {
             mpr: None,
             mpr_notice: None,
             mpr_origin: None,
+            pair: None,
+            pair_pending: None,
+            pair_session: PairMprSession::new(),
+            pair_origin: None,
+            pair_notice: None,
             sync_setup: None,
             sync_route: SyncRoute::new(),
             sync_alt_held: false,
@@ -810,7 +848,8 @@ impl KddvApp {
         self.gestures.reset();
         self.gestures.set_tool_mode(false);
         self.gestures.set_tool_slice_keys(false);
-        self.gestures.set_mpr_plane_mode(self.mpr.is_some());
+        self.gestures
+            .set_mpr_plane_mode(self.mpr.is_some() || self.pair.is_some());
         self.active_tool = None;
         self.tool_drag = None;
         self.preserve_cross_scroll = false;
@@ -832,7 +871,7 @@ impl KddvApp {
     }
 
     fn has_viewer_image(&self) -> bool {
-        if self.mpr.is_some() {
+        if self.mpr.is_some() || self.pair.is_some() {
             return true;
         }
         match &self.state {
@@ -845,6 +884,9 @@ impl KddvApp {
     fn current_frame_key(&self) -> Option<FrameKey> {
         if let Some(key) = self.mpr_frame_key() {
             return Some(key);
+        }
+        if self.pair.is_some() {
+            return self.active_pair_frame_key();
         }
         match &self.state {
             ViewState::Synthetic(_) => Some(FrameKey::Synthetic),
@@ -866,6 +908,9 @@ impl KddvApp {
     fn current_image_meta(&self) -> Option<(FrameKey, [f64; 2], usize, usize)> {
         if let Some(meta) = self.mpr_image_meta() {
             return Some(meta);
+        }
+        if self.pair.is_some() {
+            return self.active_pair_image_meta();
         }
         let key = self.current_frame_key()?;
         let image = match &self.state {
@@ -935,6 +980,9 @@ impl KddvApp {
         if let Some(info) = self.mpr_info_prefix() {
             return Some(info);
         }
+        if self.pair.is_some() {
+            return None;
+        }
         match &self.state {
             ViewState::Synthetic(_) => Some("SYNTHETIC".to_string()),
             ViewState::Image(view) => Some(single_file_info_prefix(view.frame.image())),
@@ -969,6 +1017,9 @@ impl KddvApp {
     fn current_image_ref(&self) -> Option<&kddv_native::frame::Image> {
         if let Some(image) = self.mpr_image_ref() {
             return Some(image);
+        }
+        if self.pair.is_some() {
+            return self.active_pair_image();
         }
         match &self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => Some(view.frame.image()),
@@ -1032,6 +1083,8 @@ impl KddvApp {
         };
         let linked_route = self.mpr.is_none()
             && self.mpr_pending.is_none()
+            && self.pair.is_none()
+            && self.pair_pending.is_none()
             && self.sync_setup.is_none()
             && matches!(&self.state, ViewState::Directory(directory)
                 if directory.workspace.sync_is_member(place)
@@ -1064,7 +1117,11 @@ impl KddvApp {
         // but the ongoing depth drag only depends on the viewport height.
         let depth_drag = matches!(
             self.pointer_gesture,
-            Some(PointerGesture::Scroll { .. } | PointerGesture::CorrectionScroll { .. })
+            Some(
+                PointerGesture::Scroll { .. }
+                    | PointerGesture::CorrectionScroll { .. }
+                    | PointerGesture::PairCorrectionScroll { .. }
+            )
         );
         if changed && active == Some(place) && !(same_linked_series && depth_drag) {
             self.pointer_gesture = None;
@@ -1078,6 +1135,28 @@ impl KddvApp {
         };
         if self.sync_correction_place().is_some() {
             return false;
+        }
+        if self.pair.is_some() && !self.pair_correction_active() {
+            let factor =
+                camera::zoom_factor(direction, steps, self.viewer_settings.zoom_step_percent);
+            let result = self.pair.as_mut().map(|pair| pair.zoom_by_factor(factor));
+            let changed = match result {
+                Some(Ok(changed)) => {
+                    if changed {
+                        self.pair_notice = None;
+                    }
+                    changed
+                }
+                Some(Err(error)) => {
+                    self.pair_notice = Some(error.message());
+                    false
+                }
+                None => false,
+            };
+            if changed {
+                self.sync_pair_active_camera();
+            }
+            return changed;
         }
         if let Some(place) = self.ensure_linked_camera() {
             let anchor = if self.sync_setup.is_some() {
@@ -1115,6 +1194,7 @@ impl KddvApp {
             anchor,
         );
         self.set_camera(camera);
+        self.sync_pair_from_app_camera();
         changed
     }
 
@@ -1134,6 +1214,36 @@ impl KddvApp {
         if self.viewer_settings.invert_pan {
             dx_points = -dx_points;
             dy_points = -dy_points;
+        }
+        if self.pair.is_some() && !self.pair_correction_active() {
+            if let Some(place) = self
+                .sync_alt_held
+                .then(|| self.pair_alt_correction_place())
+                .flatten()
+            {
+                return self.pair_correct_shift_by_points(place, dx_points, dy_points);
+            }
+            let result = self
+                .pair
+                .as_mut()
+                .map(|pair| pair.pan_by_points(dx_points, dy_points));
+            let changed = match result {
+                Some(Ok(changed)) => {
+                    if changed {
+                        self.pair_notice = None;
+                    }
+                    changed
+                }
+                Some(Err(error)) => {
+                    self.pair_notice = Some(error.message());
+                    false
+                }
+                None => false,
+            };
+            if changed {
+                self.sync_pair_active_camera();
+            }
+            return changed;
         }
         if let Some(place) = self.sync_correction_place() {
             let ViewState::Directory(directory) = &mut self.state else {
@@ -1162,6 +1272,7 @@ impl KddvApp {
             geometry.viewport_height(),
         );
         self.set_camera(camera);
+        self.sync_pair_from_app_camera();
         changed
     }
 
@@ -1180,6 +1291,25 @@ impl KddvApp {
         let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
+        if self.pair.is_some() {
+            if self.pair_correction_active() {
+                let before = self.camera();
+                let mut camera = before;
+                camera.reset_fit(geometry.image_width, geometry.image_height);
+                self.set_camera(camera);
+                self.sync_pair_from_app_camera();
+                return camera != before;
+            }
+            let viewport = [geometry.viewport_width(), geometry.viewport_height()];
+            let changed = self
+                .pair
+                .as_mut()
+                .is_some_and(|pair| pair.reset_view(viewport[0], viewport[1]));
+            if changed {
+                self.sync_pair_active_camera();
+            }
+            return changed;
+        }
         if let Some(place) = self.ensure_linked_camera() {
             let viewport = [geometry.viewport_width(), geometry.viewport_height()];
             let ViewState::Directory(directory) = &mut self.state else {
@@ -1369,6 +1499,12 @@ impl KddvApp {
         let mut changed = false;
         if let Some(mpr) = &mut self.mpr {
             changed |= mpr.apply_window(slot, values);
+        }
+        if let Some(pair) = &mut self.pair {
+            changed |= pair
+                .apply_window(slot, values)
+                .into_iter()
+                .any(|value| value);
         }
         let levels = self.window_levels.clone();
         match &mut self.state {
@@ -1701,6 +1837,44 @@ impl KddvApp {
         remainder: f64,
     ) -> bool {
         let dy = last_y - pointer_y;
+        if self.pair.is_some() {
+            let slice_count = match &self.state {
+                ViewState::Directory(directory) => directory
+                    .workspace
+                    .catalog()
+                    .series
+                    .get(
+                        directory
+                            .workspace
+                            .place(directory.workspace.active())
+                            .session()
+                            .assigned_series()
+                            .unwrap_or(usize::MAX),
+                    )
+                    .map_or(0, |series| series.frames.len()),
+                _ => 0,
+            };
+            let mut new_remainder = 0.0;
+            let mut changed = false;
+            if dy.is_finite() && slice_count > 1 {
+                let threshold =
+                    slice_drag_threshold(f64::from(geometry.area.height()), slice_count);
+                let (steps, rest) = accumulate_slice_drag(remainder, dy, threshold);
+                new_remainder = rest;
+                if steps != 0 {
+                    if let Some(pair) = self.pair.as_mut() {
+                        let _ = pair.scroll(steps, 1);
+                    }
+                    self.flush_pair_target();
+                    changed = true;
+                }
+            }
+            self.pointer_gesture = Some(PointerGesture::Scroll {
+                last_y: pointer_y,
+                remainder: new_remainder,
+            });
+            return changed;
+        }
         let Some((slice_count, current_slice)) = self.slice_drag_context() else {
             self.pointer_gesture = None;
             return false;
@@ -1855,6 +2029,9 @@ impl KddvApp {
     }
 
     fn navigate_series_requested(&mut self, delta: i32) -> bool {
+        if self.pair.is_some() || self.pair_pending.is_some() {
+            return false;
+        }
         let mpr_active = self.mpr.is_some();
         let owner = self.mpr_origin.map(|origin| origin.place);
         let (changed, was_member) = if let ViewState::Directory(directory) = &mut self.state {
@@ -3042,10 +3219,12 @@ impl eframe::App for KddvApp {
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
         self.poll_mpr(&ctx, now);
+        self.poll_pair_mpr(&ctx, now);
         if self.series_list_modal.is_some() {
             self.poll_thumbnails(&ctx);
         }
         self.flush_mpr_target();
+        self.flush_pair_target();
         let scroll_repaint = if self.settings_modal.is_some()
             || self.help_modal.is_some()
             || self.windows_modal.is_some()
@@ -3061,6 +3240,11 @@ impl eframe::App for KddvApp {
             self.flush_mpr_target();
             self.ensure_mpr_textures(&ctx);
         }
+        if self.pair.is_some() {
+            self.flush_pair_target();
+            self.ensure_pair_textures(&ctx);
+        }
+        let pair_correction_active = self.pair_correction_active();
         let mpr_triptych = self
             .mpr
             .as_ref()
@@ -3071,14 +3255,27 @@ impl eframe::App for KddvApp {
         } else {
             None
         };
+        let pair_overlays_pane = if self.pair.is_some() && !pair_correction_active {
+            Some(self.prepare_pair_pane_overlays())
+        } else {
+            None
+        };
+        let pair_overlays_correction = if pair_correction_active {
+            Some(self.prepare_pair_correction_overlays())
+        } else {
+            None
+        };
         let window_display = self.current_window_display();
-        let directory_overlays =
-            if self.mpr.is_none() && matches!(self.state, ViewState::Directory(_)) {
-                Some(self.prepare_directory_overlays())
-            } else {
-                None
-            };
-        let single_overlay = if directory_overlays.is_none() && !mpr_triptych {
+        let directory_overlays = if self.mpr.is_none()
+            && self.pair.is_none()
+            && matches!(self.state, ViewState::Directory(_))
+        {
+            Some(self.prepare_directory_overlays())
+        } else {
+            None
+        };
+        let single_overlay = if directory_overlays.is_none() && !mpr_triptych && self.pair.is_none()
+        {
             self.prepare_tool_overlay()
         } else {
             ToolOverlay::default()
@@ -3091,10 +3288,13 @@ impl eframe::App for KddvApp {
         });
         let mpr_return_available = self.mpr_from_grid();
         let info_prefix = self.current_info_prefix();
-        let mpr_progress_label = self.mpr_progress_label();
-        let mpr_notice = self.mpr_notice.clone();
+        let mpr_progress_label = self
+            .mpr_progress_label()
+            .or_else(|| self.pair_progress_label());
+        let mpr_notice = self.pair_notice.clone().or_else(|| self.mpr_notice.clone());
         let camera = self.camera();
         let mpr_ref = self.mpr.as_ref();
+        let pair_ref = self.pair.as_ref();
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
         let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
@@ -3122,6 +3322,8 @@ impl eframe::App for KddvApp {
         let mut place_rects: Option<PlaceRects> = None;
         let mut place_pointer_map = PointerMap::default();
         let mut mpr_panel_geometries_out: [Option<ViewGeometry>; 3] = [None, None, None];
+        let mut pair_panel_geometries_out: Option<[Option<ViewGeometry>; 2]> = None;
+        let mut pair_correction_geometries_out: Option<[Option<ViewGeometry>; 3]> = None;
         let mut showed_image = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BACKGROUND))
@@ -3162,7 +3364,51 @@ impl eframe::App for KddvApp {
                     {
                         ui.label(egui::RichText::new(notice).color(SETTINGS_ERROR_COLOR));
                     }
-                    if let Some(mpr) = mpr_ref {
+                    if let Some(pair) = pair_ref {
+                        let full = ui.available_rect_before_wrap();
+                        if let Some(correction) = &pair.correction {
+                            let overlay_column = pair_overlays_correction
+                                .as_ref()
+                                .expect("pair correction overlays");
+                            let (showed, geometries, active_geometry) = draw_mpr_triptych(
+                                ui,
+                                &correction.ui,
+                                overlay_column,
+                                show_zoom_frame,
+                            );
+                            pair_correction_geometries_out = Some(geometries);
+                            showed_image = showed;
+                            drawn_geometry = active_geometry;
+                        } else {
+                            let overlays = pair_overlays_pane.as_ref().expect("pair overlays");
+                            let (showed, geometries) = pair.ui.draw(ui, overlays, show_zoom_frame);
+                            pair_panel_geometries_out = Some(geometries);
+                            showed_image = showed;
+                            drawn_geometry = pair
+                                .ui
+                                .view
+                                .place_index(pair.active_place())
+                                .and_then(|index| geometries[index]);
+                        }
+                        let _ = draw_pair_toolbar(
+                            ui,
+                            full,
+                            pair.correction.is_some(),
+                            &mut place_pointer_map,
+                        );
+                        if let (Some(notice), Some(geometry)) = (&mpr_notice, drawn_geometry) {
+                            let painter = ui
+                                .painter()
+                                .with_clip_rect(geometry.area.intersect(ui.clip_rect()));
+                            painter.text(
+                                geometry.area.min + egui::vec2(8.0, 30.0),
+                                egui::Align2::LEFT_TOP,
+                                notice,
+                                egui::FontId::proportional(12.0),
+                                SETTINGS_ERROR_COLOR,
+                            );
+                        }
+                    } else if let Some(mpr) = mpr_ref {
                         if mpr.layout.is_triptych() {
                             if self.show_info {
                                 ui.horizontal_wrapped(|ui| {
@@ -3320,6 +3566,21 @@ impl eframe::App for KddvApp {
                 let active = mpr.active_projection();
                 mpr.panel_geometries[active.index()] = drawn_geometry;
             }
+        }
+        if let Some(geometries) = pair_panel_geometries_out {
+            if let Some(pair) = self.pair.as_mut() {
+                pair.ui.panel_geometries = geometries;
+            }
+        }
+        if let Some(geometries) = pair_correction_geometries_out {
+            if let Some(pair) = self.pair.as_mut() {
+                if let Some(correction) = pair.correction.as_mut() {
+                    correction.ui.panel_geometries = geometries;
+                }
+            }
+        }
+        if self.pair.is_some() {
+            self.sync_pair_active_camera();
         }
         if rendered_picker {
             self.scroll_to_selection = false;

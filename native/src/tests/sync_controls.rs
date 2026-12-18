@@ -1430,9 +1430,8 @@ fn n15f_terminations_series_failure_cancel_success_fill_empty_mpr_and_f5() {
     assert!(!workspace_of(&layout_app).has_sync());
     assert!(!layout_app.view_route.chooser_open());
 
-    // MPR: pending notice and cancel keep the link; a failed preparation
-    // keeps it; a successful single MPR ends it and restores out-of-range
-    // companions; Tab/M/C inside MPR keep their MPR meanings.
+    // Linked 2×2 never starts pair MPR automatically: it explains the 1×2
+    // requirement and leaves the grid and link unchanged.
     let grid_places = &PlaceId::ALL[..];
     let grid_initial = [
         specs[0].anchor_slice,
@@ -1465,49 +1464,34 @@ fn n15f_terminations_series_failure_cancel_success_fill_empty_mpr_and_f5() {
     assert!(is_out_of_coverage(&mpr_app, PlaceId::FOUR));
     mpr_app.mpr_loader = Some(loader_for(&catalog, false));
     tap(&mut mpr_app, &ctx, egui::Key::Tab, &mut mpr_now);
-    assert!(mpr_app.mpr_pending.is_some());
-    assert!(mpr_app
-        .mpr_notice
-        .as_deref()
-        .is_some_and(|text| text.contains("разорвана")));
-    assert!(workspace_of(&mpr_app).has_sync());
-    tap(&mut mpr_app, &ctx, egui::Key::Escape, &mut mpr_now);
-    assert!(mpr_app.mpr_pending.is_none());
-    assert!(mpr_app.mpr_notice.is_none());
-    assert!(workspace_of(&mpr_app).has_sync());
-
-    mpr_app.mpr_loader = Some(loader_for(&catalog, true));
-    tap(&mut mpr_app, &ctx, egui::Key::Tab, &mut mpr_now);
-    assert!(!wait_for_mpr(&mut mpr_app, &ctx));
     assert!(mpr_app.mpr.is_none());
+    assert!(mpr_app.mpr_pending.is_none());
+    assert!(mpr_app.pair.is_none());
+    assert!(mpr_app.pair_pending.is_none());
     assert!(mpr_app
-        .mpr_notice
+        .pair_notice
         .as_deref()
-        .is_some_and(|text| text.contains("MPR недоступна")));
+        .is_some_and(|text| text.contains("1×2")));
+    assert!(workspace_of(&mpr_app).has_sync());
+    assert!(!workspace_of(&mpr_app).has_suspended_sync());
+    assert_eq!(workspace_of(&mpr_app).layout(), Layout::Grid);
+    assert!(is_out_of_coverage(&mpr_app, PlaceId::FOUR));
+    tap(&mut mpr_app, &ctx, egui::Key::Escape, &mut mpr_now);
     assert!(workspace_of(&mpr_app).has_sync());
     assert!(is_out_of_coverage(&mpr_app, PlaceId::FOUR));
 
-    mpr_app.mpr_loader = Some(loader_for(&catalog, false));
+    // Without a link the same 2×2 grid keeps the ordinary single-series MPR
+    // path and its Tab/M/C meanings.
+    if let ViewState::Directory(directory) = &mut mpr_app.state {
+        assert!(directory.workspace.disconnect_sync());
+    }
+    mpr_app.sync_directory_now(ms(mpr_now), None);
+    respond_pending(&mut mpr_app, &ctx, &catalog, grid_places, &mut mpr_now);
     tap(&mut mpr_app, &ctx, egui::Key::Tab, &mut mpr_now);
     assert!(wait_for_mpr(&mut mpr_app, &ctx));
     assert!(mpr_app.mpr.is_some());
-    assert!(!workspace_of(&mpr_app).has_sync());
+    assert!(mpr_app.pair.is_none());
     assert!(!mpr_app.sync_route.menu_is_open());
-    assert!(!is_out_of_coverage(&mpr_app, PlaceId::FOUR));
-    let restored = workspace_of(&mpr_app)
-        .place(PlaceId::FOUR)
-        .session()
-        .requested()
-        .expect("short place restored");
-    respond_pending(
-        &mut mpr_app,
-        &ctx,
-        &catalog,
-        &[PlaceId::FOUR][..],
-        &mut mpr_now,
-    );
-    assert_eq!(shown_slice(&mpr_app, PlaceId::FOUR), Some(restored.slice));
-
     let crosshair_before = mpr_app.mpr.as_ref().expect("mpr").crosshair_visible;
     tap(&mut mpr_app, &ctx, egui::Key::C, &mut mpr_now);
     assert!(!mpr_app.sync_route.menu_is_open());
@@ -1560,4 +1544,771 @@ fn margin_pending(app: &KddvApp, place: PlaceId) -> bool {
         .session()
         .outstanding_id()
         .is_some()
+}
+
+fn loader_failing_second(catalog: &Catalog) -> MprLoader {
+    let catalog = catalog.clone();
+    let reader: FrameReader = Arc::new(move |frame: &FrameRef, _cancel| {
+        for (series_index, series) in catalog.series.iter().enumerate() {
+            if let Some(slice) = series
+                .frames
+                .iter()
+                .position(|candidate| candidate.sop_instance_uid == frame.sop_instance_uid)
+            {
+                if series_index == 1 {
+                    return Err(LoadError::Corrupt);
+                }
+                return Ok(image_for(&catalog, series_index, slice));
+            }
+        }
+        Err(LoadError::Corrupt)
+    });
+    MprLoader::spawn_with_reader("kddv-test-n16g-fail-second", || {}, reader).expect("mpr loader")
+}
+
+fn install_link_with_anchors(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    catalog: &Catalog,
+    places: &[PlaceId],
+    anchors: &[(usize, [f64; 2])],
+    scale: f64,
+    now: &mut u64,
+) {
+    let members = places
+        .iter()
+        .enumerate()
+        .map(|(index, &place)| {
+            let stack =
+                SliceStack::from_series(&catalog.series[place.index()]).expect("series stack");
+            SyncMember::new(place, stack, anchors[index].0, anchors[index].1).expect("sync member")
+        })
+        .collect();
+    let controller = SyncController::new(places[0], members).expect("sync controller");
+    if let ViewState::Directory(directory) = &mut app.state {
+        directory
+            .workspace
+            .install_sync_with_scale(controller, Some(scale))
+            .expect("install sync view");
+    }
+    let slot = app.window_slot();
+    let values = app.current_window_values();
+    app.apply_window_to_views(slot, values);
+    app.sync_directory_now(ms(*now), None);
+    *now += 1;
+    respond_pending(app, ctx, catalog, places, now);
+}
+
+fn assert_point_close(actual: [f64; 3], expected: [f64; 3], what: &str) {
+    for axis in 0..3 {
+        assert!(
+            (actual[axis] - expected[axis]).abs() <= 1e-7,
+            "{what}[{axis}]: expected {}, got {}",
+            expected[axis],
+            actual[axis]
+        );
+    }
+}
+
+fn wait_for_pair(app: &mut KddvApp, ctx: &egui::Context) -> bool {
+    for step in 0..600 {
+        app.poll_pair_mpr(ctx, ms(100 + step));
+        if app.pair.is_some() || app.pair_pending.is_none() {
+            return app.pair.is_some();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+fn render_pair(
+    ctx: &egui::Context,
+    app: &mut KddvApp,
+    screen: egui::Vec2,
+) -> ([Option<ViewGeometry>; 2], [Option<ViewGeometry>; 3], bool) {
+    let correction = app.pair_correction_active();
+    let overlays_pane = if !correction {
+        Some(app.prepare_pair_pane_overlays())
+    } else {
+        None
+    };
+    let overlays_correction = if correction {
+        Some(app.prepare_pair_correction_overlays())
+    } else {
+        None
+    };
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+        ..Default::default()
+    };
+    let mut pane_geometries = [None, None];
+    let mut correction_geometries = [None, None, None];
+    let mut showed = false;
+    let mut pointer_map = PointerMap::default();
+    let mut output = ctx.run_ui(input, |ui| {
+        let pair = app.pair.as_ref().expect("pair");
+        let full = ui.available_rect_before_wrap();
+        if let Some(correction) = &pair.correction {
+            let overlays = overlays_correction.as_ref().expect("correction overlays");
+            let (drawn, geometries, _) = draw_mpr_triptych(ui, &correction.ui, overlays, false);
+            correction_geometries = geometries;
+            showed = drawn;
+        } else {
+            let overlays = overlays_pane.as_ref().expect("pair overlays");
+            let (drawn, geometries) = pair.ui.draw(ui, overlays, false);
+            pane_geometries = geometries;
+            showed = drawn;
+        }
+        let _ = draw_pair_toolbar(ui, full, correction, &mut pointer_map);
+    });
+    output.textures_delta.clear();
+    if let Some(pair) = app.pair.as_mut() {
+        if correction {
+            if let Some(correction) = pair.correction.as_mut() {
+                correction.ui.panel_geometries = correction_geometries;
+            }
+        } else {
+            pair.ui.panel_geometries = pane_geometries;
+        }
+    }
+    let mut active_geometry = None;
+    if let Some(pair) = app.pair.as_ref() {
+        if let Some(correction) = pair.correction.as_ref() {
+            active_geometry = correction
+                .ui
+                .panel_geometries
+                .get(correction.ui.active_projection().index())
+                .copied()
+                .flatten();
+        } else {
+            active_geometry = pair
+                .ui
+                .view
+                .place_index(pair.active_place())
+                .and_then(|index| pane_geometries[index]);
+        }
+    }
+    app.view_geometry = active_geometry;
+    app.pointer_map = pointer_map;
+    if let ViewState::Directory(directory) = &app.state {
+        app.view_geometry_layout = Some(directory.workspace.layout());
+        app.view_geometry_expanded = directory.workspace.expanded();
+        app.view_place_rects = None;
+    }
+    (pane_geometries, correction_geometries, showed)
+}
+
+fn drag_pointer(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    button: egui::PointerButton,
+    now: &mut u64,
+) {
+    app.process_early_input(
+        &[pointer_moved(from), pointer_button(from, button, true)],
+        ms(*now),
+        ctx,
+    );
+    *now += 1;
+    app.process_early_input(&[pointer_moved(to)], ms(*now), ctx);
+    *now += 1;
+    app.process_early_input(&[pointer_button(to, button, false)], ms(*now), ctx);
+    *now += 1;
+}
+
+#[test]
+fn n16g_pair_entry_keyboard_mouse_correction_and_return_without_drift() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let initial = [4usize, 3, 0, 0];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    install_link_with_anchors(
+        &mut app,
+        &ctx,
+        &catalog,
+        places,
+        &[(4, [10.25, 5.75]), (3, [6.75, 11.25])],
+        4.5,
+        &mut now,
+    );
+    tap(&mut app, &ctx, egui::Key::Num2, &mut now);
+    assert_eq!(app.window_slot(), WindowSlot::Two);
+    let original_sync = workspace_of(&app)
+        .sync_controller()
+        .expect("linked")
+        .clone();
+    app.mpr_loader = Some(loader_for(&catalog, false));
+
+    // Tab from linked 1×2 opens two coronal panels and keeps the link.
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(app.pair_pending.is_some());
+    assert!(wait_for_pair(&mut app, &ctx));
+    assert!(app.pair.is_some());
+    assert!(app.mpr.is_none());
+    assert!(workspace_of(&app).has_sync());
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+    assert_eq!(
+        app.pair.as_ref().unwrap().projection(),
+        MprProjection::Coronal
+    );
+    for label in app.pair.as_ref().unwrap().ui.labels() {
+        assert_eq!(label.projection, MprProjection::Coronal);
+    }
+    let (pane_geometry, _, showed) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    assert!(showed);
+    assert!(pane_geometry.iter().all(Option::is_some));
+
+    // Keyboard and mouse choose the date; C toggles the crosshair.
+    tap(&mut app, &ctx, egui::Key::L, &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::TWO);
+    assert_eq!(workspace_of(&app).active(), PlaceId::TWO);
+    tap(&mut app, &ctx, egui::Key::H, &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::ONE);
+    let second_panel = pane_geometry[1].expect("second panel").area.center();
+    click_pos(&mut app, &ctx, second_panel, &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::TWO);
+    let first_panel = pane_geometry[0].expect("first panel").area.center();
+    click_pos(&mut app, &ctx, first_panel, &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::ONE);
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    assert!(app.pair.as_ref().unwrap().ui.crosshair_visible());
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    assert!(!app.pair.as_ref().unwrap().ui.crosshair_visible());
+
+    let points_before = [
+        app.pair
+            .as_ref()
+            .unwrap()
+            .model()
+            .point_patient(PlaceId::ONE)
+            .unwrap(),
+        app.pair
+            .as_ref()
+            .unwrap()
+            .model()
+            .point_patient(PlaceId::TWO)
+            .unwrap(),
+    ];
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert_eq!(
+        app.pair.as_ref().unwrap().projection(),
+        MprProjection::Axial
+    );
+    assert_point_close(
+        app.pair
+            .as_ref()
+            .unwrap()
+            .model()
+            .point_patient(PlaceId::ONE)
+            .unwrap(),
+        points_before[0],
+        "projection cycle keeps older point",
+    );
+    assert_point_close(
+        app.pair
+            .as_ref()
+            .unwrap()
+            .model()
+            .point_patient(PlaceId::TWO)
+            .unwrap(),
+        points_before[1],
+        "projection cycle keeps newer point",
+    );
+
+    // Mouse pan and zoom act on the common pair camera without moving points.
+    let center = pane_geometry[0].expect("active panel").area.center();
+    let pan_before = app.pair.as_ref().unwrap().pan_mm();
+    drag_pointer(
+        &mut app,
+        &ctx,
+        center,
+        center + egui::vec2(18.0, 10.0),
+        egui::PointerButton::Middle,
+        &mut now,
+    );
+    assert_ne!(app.pair.as_ref().unwrap().pan_mm(), pan_before);
+    assert_point_close(
+        app.pair
+            .as_ref()
+            .unwrap()
+            .model()
+            .point_patient(PlaceId::ONE)
+            .unwrap(),
+        points_before[0],
+        "pan keeps pair point",
+    );
+    let scale_before_zoom = app.pair.as_ref().unwrap().view_scale();
+    drag_pointer(
+        &mut app,
+        &ctx,
+        center,
+        center - egui::vec2(0.0, 40.0),
+        egui::PointerButton::Secondary,
+        &mut now,
+    );
+    let scale_before_return = app.pair.as_ref().unwrap().view_scale();
+    assert_ne!(scale_before_return, scale_before_zoom);
+
+    // M opens the active-date correction; H/L and click select panels.
+    tap(&mut app, &ctx, egui::Key::M, &mut now);
+    assert!(app.pair_correction_active());
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::ONE);
+    let (_, correction_geometry, showed) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    assert!(showed);
+    assert!(correction_geometry.iter().all(Option::is_some));
+    let axial_center = correction_geometry[0].expect("axial panel").area.center();
+    click_pos(&mut app, &ctx, axial_center, &mut now);
+    assert_eq!(
+        app.pair
+            .as_ref()
+            .unwrap()
+            .correction
+            .as_ref()
+            .unwrap()
+            .ui
+            .active_projection(),
+        MprProjection::Axial
+    );
+    tap(&mut app, &ctx, egui::Key::L, &mut now);
+    assert_eq!(
+        app.pair
+            .as_ref()
+            .unwrap()
+            .correction
+            .as_ref()
+            .unwrap()
+            .ui
+            .active_projection(),
+        MprProjection::Sagittal
+    );
+
+    // Correction rotation by keyboard R+H/L and by the mouse toolbar.
+    let correction_point_before = app
+        .pair
+        .as_ref()
+        .unwrap()
+        .correction
+        .as_ref()
+        .unwrap()
+        .point_patient();
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::H, Some(egui::Key::H)),
+            release_key(egui::Key::H),
+            release_key(egui::Key::R),
+        ],
+        ms(now),
+        &ctx,
+    );
+    now += 1;
+    assert!(app
+        .pair
+        .as_ref()
+        .unwrap()
+        .correction
+        .as_ref()
+        .unwrap()
+        .ui
+        .view
+        .is_oblique());
+    let (_, _, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    let reset = action_rect(&app, PointerAction::PairResetRotation).expect("reset button");
+    click_pos(&mut app, &ctx, reset.center(), &mut now);
+    assert!(!app
+        .pair
+        .as_ref()
+        .unwrap()
+        .correction
+        .as_ref()
+        .unwrap()
+        .ui
+        .view
+        .is_oblique());
+    let (_, _, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    let rotate_right = action_rect(&app, PointerAction::PairRotateRight).expect("rotate button");
+    click_pos(&mut app, &ctx, rotate_right.center(), &mut now);
+    assert!(app
+        .pair
+        .as_ref()
+        .unwrap()
+        .correction
+        .as_ref()
+        .unwrap()
+        .ui
+        .view
+        .is_oblique());
+    // Shift+L moves the active date's point; the pair is accepted on V.
+    app.process_early_input(
+        &[
+            key_event(
+                egui::Key::L,
+                Some(egui::Key::L),
+                true,
+                egui::Modifiers::SHIFT,
+            ),
+            key_event(
+                egui::Key::L,
+                Some(egui::Key::L),
+                false,
+                egui::Modifiers::SHIFT,
+            ),
+        ],
+        ms(now),
+        &ctx,
+    );
+    now += 1;
+    let moved_point = app
+        .pair
+        .as_ref()
+        .unwrap()
+        .correction
+        .as_ref()
+        .unwrap()
+        .point_patient();
+    assert_ne!(moved_point, correction_point_before);
+    app.apply_manual_window(WindowValues::new(400, 40).expect("manual window"));
+    let manual_values = app.current_window_values();
+    let (accepted_places, accepted_points) = app
+        .pair
+        .as_mut()
+        .unwrap()
+        .accepted_points_local()
+        .expect("accepted points");
+    let scale_before_return = app.pair.as_ref().unwrap().view_scale();
+    tap(&mut app, &ctx, egui::Key::V, &mut now);
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+    assert_eq!(workspace_of(&app).active(), PlaceId::ONE);
+    assert_eq!(
+        workspace_of(&app)
+            .sync_view()
+            .map(|view| view.points_per_mm()),
+        Some(scale_before_return.points_per_mm())
+    );
+    for place in [PlaceId::ONE, PlaceId::TWO] {
+        let choice = workspace_of(&app).place(place).window_choice();
+        assert_eq!(choice.preset(), WindowSlot::Two);
+        assert_eq!(choice.values(&app.window_levels), manual_values);
+    }
+    for (index, place) in [PlaceId::ONE, PlaceId::TWO].into_iter().enumerate() {
+        let stack = SliceStack::from_series(&catalog.series[index]).expect("series stack");
+        assert_eq!(
+            workspace_of(&app)
+                .sync_controller()
+                .expect("link")
+                .member(place)
+                .expect("member")
+                .stack(),
+            &stack,
+            "2D keeps the real stack without oblique axes"
+        );
+    }
+    let plan = workspace_of(&app)
+        .sync_controller()
+        .expect("link preserved")
+        .plan()
+        .expect("plan after return");
+    for (place, expected) in accepted_places.iter().zip(accepted_points) {
+        let target = plan.target(*place).expect("target").target_mm;
+        for axis in 0..3 {
+            assert!(
+                (target[axis] - expected[axis]).abs() <= 1e-6,
+                "place {place:?} axis {axis}: expected {}, got {}",
+                expected[axis],
+                target[axis]
+            );
+        }
+    }
+    assert!(
+        plan.target(PlaceId::ONE).unwrap().target_mm[0]
+            .fract()
+            .abs()
+            > 1e-3
+            || plan.target(PlaceId::ONE).unwrap().target_mm[1]
+                .fract()
+                .abs()
+                > 1e-3
+    );
+    assert_ne!(
+        workspace_of(&app).sync_controller().unwrap().clone(),
+        original_sync
+    );
+
+    // Nearest real frames are requested; a next linked step and re-entry do
+    // not drift from the accepted exact targets.
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    let target_one = plan.target(PlaceId::ONE).unwrap();
+    assert!(matches!(
+        target_one.slice,
+        kddv_native::sync::SyncSliceTarget::Frame { .. }
+    ));
+    let before_step = workspace_of(&app)
+        .sync_controller()
+        .unwrap()
+        .plan()
+        .unwrap();
+    let before_one = before_step.target(PlaceId::ONE).unwrap().target_mm;
+    tap(&mut app, &ctx, egui::Key::K, &mut now);
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    let after_step = workspace_of(&app)
+        .sync_controller()
+        .unwrap()
+        .plan()
+        .unwrap();
+    assert_ne!(
+        after_step.target(PlaceId::ONE).unwrap().target_mm,
+        before_one
+    );
+    let after_targets = after_step
+        .participants
+        .iter()
+        .map(|participant| (participant.place, participant.target_mm))
+        .collect::<Vec<_>>();
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    for (place, target) in &after_targets {
+        let local = app
+            .pair
+            .as_ref()
+            .unwrap()
+            .model()
+            .point_local(*place)
+            .expect("pair point");
+        for axis in 0..3 {
+            assert!(
+                (local[axis] - target[axis]).abs() <= 1e-6,
+                "re-entry drift axis {axis}: expected {}, got {}",
+                target[axis],
+                local[axis]
+            );
+        }
+    }
+    // The compact 2D button returns from the pair too.
+    let (pane_geometry, _, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    assert!(pane_geometry.iter().all(Option::is_some));
+    let return_button = action_rect(&app, PointerAction::ReturnTo2D).expect("2D button");
+    click_pos(&mut app, &ctx, return_button.center(), &mut now);
+    assert!(app.pair.is_none());
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+    assert_eq!(workspace_of(&app).active(), PlaceId::ONE);
+    let replanned = workspace_of(&app)
+        .sync_controller()
+        .unwrap()
+        .plan()
+        .unwrap();
+    for (place, target) in &after_targets {
+        let replanned_target = replanned.target(*place).unwrap().target_mm;
+        for axis in 0..3 {
+            assert!((replanned_target[axis] - target[axis]).abs() <= 1e-6);
+        }
+    }
+    assert!(specs[0].frames >= 8);
+}
+
+#[test]
+fn n16g_m_entry_second_date_failure_esc_cancel_series_and_f5() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let initial = [specs[0].anchor_slice, specs[1].anchor_slice, 0, 0];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    install_link(&mut app, &ctx, &catalog, places, 5.0, &mut now);
+    let original = workspace_of(&app).sync_controller().unwrap().clone();
+
+    // Second date failure names its place and leaves the 2D link intact.
+    app.mpr_loader = Some(loader_failing_second(&catalog));
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(!wait_for_pair(&mut app, &ctx));
+    assert!(app.pair.is_none());
+    assert!(app.mpr.is_none());
+    assert!(app
+        .pair_notice
+        .as_deref()
+        .is_some_and(|text| text.contains("место 2")));
+    assert_eq!(workspace_of(&app).sync_controller(), Some(&original));
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+    assert_eq!(workspace_of(&app).active(), PlaceId::ONE);
+
+    // Esc cancels an in-flight pair preparation before any publication.
+    app.pair_notice = None;
+    app.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(app.pair_pending.is_some());
+    tap(&mut app, &ctx, egui::Key::Escape, &mut now);
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair.is_none());
+    assert_eq!(
+        app.pair_session.phase(),
+        kddv_native::session::PairMprPhase::Idle
+    );
+    assert_eq!(workspace_of(&app).sync_controller(), Some(&original));
+
+    // M from 2D opens the active-date correction with the pair behind it.
+    tap(&mut app, &ctx, egui::Key::M, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    assert!(app.pair_correction_active());
+    assert_eq!(
+        app.pair
+            .as_ref()
+            .unwrap()
+            .correction
+            .as_ref()
+            .unwrap()
+            .active_place,
+        PlaceId::ONE
+    );
+    let (_, correction_geometry, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    assert!(correction_geometry.iter().all(Option::is_some));
+    tap(&mut app, &ctx, egui::Key::M, &mut now);
+    assert!(!app.pair_correction_active());
+    assert!(app.pair.is_some());
+
+    // Cancelling the series dialog keeps the pair and its exact state.
+    let pair_model_before = app.pair.as_ref().unwrap().model().clone();
+    app.open_series_list_for(PlaceId::ONE, ms(now));
+    now += 1;
+    assert!(app.series_list_modal.is_some());
+    app.apply_series_list_action(SeriesListModalAction::Cancel, ms(now));
+    now += 1;
+    assert!(app.series_list_modal.is_none());
+    assert_eq!(app.pair.as_ref().unwrap().model(), &pair_model_before);
+
+    // Successful participant replacement exits the pair and breaks the link.
+    let replacement = SeriesKey::new(&catalog.series[2]);
+    app.open_series_list_for(PlaceId::ONE, ms(now));
+    now += 1;
+    app.apply_series_list_action(SeriesListModalAction::Commit(replacement), ms(now));
+    now += 1;
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert!(!workspace_of(&app).has_sync());
+    assert!(workspace_of(&app).has_suspended_sync());
+    respond_ok(&mut app, &ctx, &catalog, PlaceId::ONE, &mut now);
+    assert!(!workspace_of(&app).has_sync());
+    assert!(!workspace_of(&app).has_suspended_sync());
+    assert_eq!(
+        workspace_of(&app)
+            .place(PlaceId::ONE)
+            .session()
+            .assigned_series(),
+        Some(2)
+    );
+
+    // F5 during a pending pair preparation clears everything; a late result
+    // cannot publish into the picker.
+    let mut fresh = setup_app(
+        &catalog,
+        &[PlaceId::ONE, PlaceId::TWO],
+        Layout::Pair,
+        PlaceId::ONE,
+        initial,
+    );
+    let mut f5_now = 1u64;
+    respond_pending(&mut fresh, &ctx, &catalog, places, &mut f5_now);
+    install_link(&mut fresh, &ctx, &catalog, places, 5.0, &mut f5_now);
+    fresh.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut fresh, &ctx, egui::Key::Tab, &mut f5_now);
+    assert!(fresh.pair_pending.is_some());
+    let generation = fresh.generation;
+    tap(&mut fresh, &ctx, egui::Key::F5, &mut f5_now);
+    assert!(matches!(fresh.state, ViewState::Picker));
+    assert_eq!(fresh.generation, generation + 1);
+    assert!(fresh.pair.is_none());
+    assert!(fresh.pair_pending.is_none());
+    assert_eq!(
+        fresh.pair_session.phase(),
+        kddv_native::session::PairMprPhase::Idle
+    );
+    fresh.poll_pair_mpr(&ctx, ms(f5_now));
+    assert!(matches!(fresh.state, ViewState::Picker));
+    assert!(fresh.pair.is_none());
+}
+
+#[test]
+fn n16g_expanded_pair_out_of_coverage_return_and_mouse_2d() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let initial = [6usize, 5, 0, 0];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.expand());
+    }
+    install_link_with_anchors(
+        &mut app,
+        &ctx,
+        &catalog,
+        places,
+        &[(6, [10.25, 5.75]), (5, [6.75, 11.25])],
+        4.5,
+        &mut now,
+    );
+    app.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    assert!(workspace_of(&app).expanded());
+    assert!(app.pair.is_some());
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert_eq!(
+        app.pair.as_ref().unwrap().projection(),
+        MprProjection::Axial
+    );
+
+    // Two common steps put the newer date beyond its depth coverage while
+    // the older date stays covered.
+    tap(&mut app, &ctx, egui::Key::K, &mut now);
+    tap(&mut app, &ctx, egui::Key::K, &mut now);
+    assert!(app.pair.as_ref().unwrap().place_in_coverage(PlaceId::ONE));
+    assert!(!app.pair.as_ref().unwrap().place_in_coverage(PlaceId::TWO));
+    // Date focus changes to the shorter date; the mouse 2D button returns
+    // to the expanded 1×2 with that active date and N15 coverage rules.
+    tap(&mut app, &ctx, egui::Key::L, &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::TWO);
+    let (_, _, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    let return_button = action_rect(&app, PointerAction::ReturnTo2D).expect("2D button");
+    click_pos(&mut app, &ctx, return_button.center(), &mut now);
+    assert!(app.pair.is_none());
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+    assert!(workspace_of(&app).expanded());
+    assert_eq!(workspace_of(&app).active(), PlaceId::TWO);
+    assert!(workspace_of(&app).has_sync());
+    assert!(workspace_of(&app).has_sync_view());
+    let plan = workspace_of(&app)
+        .sync_controller()
+        .unwrap()
+        .plan()
+        .unwrap();
+    let old_target = match plan.target(PlaceId::ONE).unwrap().slice {
+        kddv_native::sync::SyncSliceTarget::Frame { index, .. } => index,
+        kddv_native::sync::SyncSliceTarget::OutOfCoverage { .. } => {
+            panic!("older date should stay covered")
+        }
+    };
+    assert!(matches!(
+        plan.target(PlaceId::TWO).unwrap().slice,
+        kddv_native::sync::SyncSliceTarget::OutOfCoverage { .. }
+    ));
+    assert!(is_out_of_coverage(&app, PlaceId::TWO));
+    assert!(!is_out_of_coverage(&app, PlaceId::ONE));
+    let requested = workspace_of(&app)
+        .place(PlaceId::ONE)
+        .session()
+        .requested()
+        .expect("covered date keeps its exact request");
+    assert_eq!(requested.slice, old_target);
+    assert_eq!(specs[0].frames, 9);
 }

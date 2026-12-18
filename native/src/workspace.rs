@@ -635,6 +635,46 @@ impl Workspace {
         Ok(())
     }
 
+    /// Rebase an existing valid link group on exact stack-local targets
+    /// (returning from a linked pair MPR) while preserving its bindings,
+    /// axis policy, optional common scale and W/C choice.
+    pub fn rebase_sync_targets(
+        &mut self,
+        leader: PlaceId,
+        targets: &[(PlaceId, [f64; 3])],
+        view: Option<SyncView>,
+        window: Option<WindowChoice>,
+    ) -> Result<bool, SyncError> {
+        let (controller, member_places) = {
+            let Some(group) = self.sync.as_ref() else {
+                return Err(SyncError::UnknownPlace);
+            };
+            if !group.is_valid(self.generation, &self.places) {
+                return Err(SyncError::UnknownPlace);
+            }
+            let controller = group.controller.rebase_targets(leader, targets)?;
+            let places: Vec<PlaceId> = controller.members().map(|member| member.place()).collect();
+            (controller, places)
+        };
+        {
+            let Some(group) = self.sync.as_mut() else {
+                return Err(SyncError::UnknownPlace);
+            };
+            group.controller = controller;
+            if let Some(view) = view {
+                group.view = Some(view);
+            }
+        }
+        if let Some(choice) = window {
+            for place in member_places {
+                *self.place_mut(place).window_choice_mut() = choice;
+            }
+        }
+        self.apply_sync_plan();
+        self.apply_sync_cameras();
+        Ok(true)
+    }
+
     /// True when the valid group has a common physical view model.
     pub fn has_sync_view(&self) -> bool {
         self.sync.as_ref().is_some_and(|group| {

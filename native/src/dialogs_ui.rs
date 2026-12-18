@@ -144,6 +144,12 @@ impl KddvApp {
                     .position
                     .series
             }
+        } else if self.pair.is_some() && place == directory.workspace.active() {
+            directory
+                .workspace
+                .place(place)
+                .session()
+                .assigned_series()?
         } else {
             directory
                 .workspace

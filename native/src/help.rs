@@ -237,9 +237,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Связь: смена раскладки, серии участника, заполнение пустого места или вход в MPR разрывают связь",
+        action: "Связь: смена раскладки, серии участника или заполнение пустого места разрывают связь; парный MPR сохраняет связь",
         keys: "V, S, Tab, M",
-        keywords: "связь разрыв разорвут разорвёт раскладка серия участник пустое место mpr v s tab m",
+        keywords: "связь разрыв разорвут разорвёт раскладка серия участник пустое место mpr v s tab m парный сохраняет",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -300,6 +300,42 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         action: "Из MPR в сетку: вернуться к исходному 2D активного окна",
         keys: "V / компактная кнопка 2D",
         keywords: "mpr сетка окно активное 2d возврат вернуть исходную исходная раскладка раскрытие место v мышь кнопка 2d владелец",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Парный MPR из связанной 1×2: Tab открывает две корональные панели, M — поправку активной даты с возвратом в пару",
+        keys: "Tab / M",
+        keywords: "парный парный mpr две даты корональные панели tab m поправка активная дата возврат пара связь 1×2",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Парный MPR: H/L или клик выбирают дату, C — перекрестье; в поправке H/L и клик выбирают панель",
+        keys: "H / L, клик, C",
+        keywords: "парный mpr фокус дата панель h l клик мышь перекрестье c поправка тройка",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Поправка в парном MPR: сдвинуть точку, повернуть или сбросить ориентацию активной даты",
+        keys: "Shift+H/J/K/L, R+H/L, Shift+R; кнопки −1°, +1°, Сброс",
+        keywords: "парный mpr поправка точка поворот вращение наклон сброс ориентация активная дата мышь кнопки r shift",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Из парного MPR в 2D: принять точки обеих дат и вернуть раскладку 1×2, связь, масштаб и W/C",
+        keys: "V / кнопка 2D",
+        keywords: "парный mpr 2d возврат вернуть точки обеих дат связь опоры масштаб wc раскладка 1×2 кнопка v",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Парный MPR: в связанной 2×2 не открывается — нужны раскладка 1×2 и привязка; Tab/M без связи работают с активной серией",
+        keys: "Tab / M",
+        keywords: "парный mpr 2×2 сетка ограничение связь раскладка 1×2 привязка независимый режим tab m",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Мышь в парном MPR: клик — дата или панель, СКМ — общий сдвиг, ПКМ — масштаб, Alt+ЛКМ/СКМ — поправка, кнопки — проекция, поправка, поворот и 2D",
+        keys: "Мышь / Alt",
+        keywords: "парный mpr мышь клик скм пкм масштаб сдвиг alt поправка кнопка проекция поправка поворот 2d",
     },
     // Масштаб и перемещение
     HelpEntry {
@@ -954,6 +990,67 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("Из MPR в сетку")),
+                "{query:?}"
+            );
+        }
+        for query in [
+            "парный MPR",
+            "две даты",
+            "корональные панели",
+            "поправка активной даты",
+        ] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Парный MPR из связанной")),
+                "{query:?}"
+            );
+        }
+        for query in ["фокус дата", "выбирают дату", "выбирают панель", "клик"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Парный MPR: H/L")),
+                "{query:?}"
+            );
+        }
+        for query in [
+            "поправка в парном",
+            "поворот",
+            "кнопки −1°",
+            "сбросить ориентацию",
+        ] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Поправка в парном MPR")),
+                "{query:?}"
+            );
+        }
+        for query in ["из парного MPR", "точки обеих дат", "опоры", "масштаб"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Из парного MPR в 2D")),
+                "{query:?}"
+            );
+        }
+        for query in ["2×2", "ограничение", "привязка", "независимый режим"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("в связанной 2×2 не открывается")),
+                "{query:?}"
+            );
+        }
+        for query in ["мышь", "Alt+ЛКМ", "общий сдвиг", "масштаб"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Мышь в парном MPR")),
                 "{query:?}"
             );
         }

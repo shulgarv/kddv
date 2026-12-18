@@ -121,7 +121,12 @@ impl KddvApp {
     /// Propagate the active linked member's preset slot and manual W/C to the
     /// rest of the group. Preset definitions are not modified.
     pub(super) fn propagate_sync_window_choice(&mut self) -> bool {
-        if self.sync_setup.is_some() || self.mpr.is_some() || self.mpr_pending.is_some() {
+        if self.sync_setup.is_some()
+            || self.mpr.is_some()
+            || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+        {
             return false;
         }
         let generation = self.generation;
@@ -138,7 +143,12 @@ impl KddvApp {
     /// Active place whose camera is driven by a valid linked group. MPR and
     /// temporary anchor setup keep their independent camera route.
     pub(super) fn linked_camera_place(&self) -> Option<PlaceId> {
-        if self.mpr.is_some() || self.mpr_pending.is_some() || self.sync_setup.is_some() {
+        if self.mpr.is_some()
+            || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+            || self.sync_setup.is_some()
+        {
             return None;
         }
         let ViewState::Directory(directory) = &self.state else {
@@ -180,7 +190,7 @@ impl KddvApp {
     /// expansion state is never reused after the grid changed or the
     /// generation reset.
     pub(super) fn active_view_geometry(&self) -> Option<ViewGeometry> {
-        if self.mpr.is_some() {
+        if self.mpr.is_some() || self.pair.is_some() {
             return self.view_geometry;
         }
         if let ViewState::Directory(directory) = &self.state {
@@ -277,6 +287,9 @@ impl KddvApp {
     pub(super) fn open_layout_chooser(&mut self, now: Duration) -> bool {
         if !self.layout_commands_available()
             || self.mpr.is_some()
+            || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
             || self.active_tool.is_some()
             || self.sync_setup.is_some()
         {
@@ -415,7 +428,13 @@ impl KddvApp {
     }
 
     pub(super) fn focus_view_place(&mut self, place: PlaceId, now: Duration) -> bool {
-        if self.mpr.is_some() || self.active_tool.is_some() || self.sync_setup.is_some() {
+        if self.mpr.is_some()
+            || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+            || self.active_tool.is_some()
+            || self.sync_setup.is_some()
+        {
             return false;
         }
         let changed = {
@@ -440,7 +459,12 @@ impl KddvApp {
     }
 
     pub(super) fn step_view_focus(&mut self, delta: i32, now: Duration) -> bool {
-        if self.mpr.is_some() || self.active_tool.is_some() || self.sync_setup.is_some() {
+        if self.mpr.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+            || self.active_tool.is_some()
+            || self.sync_setup.is_some()
+        {
             return false;
         }
         let changed = {
@@ -465,7 +489,12 @@ impl KddvApp {
     }
 
     pub(super) fn toggle_view_expand(&mut self, now: Duration) -> bool {
-        if self.mpr.is_some() || self.active_tool.is_some() || self.sync_setup.is_some() {
+        if self.mpr.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+            || self.active_tool.is_some()
+            || self.sync_setup.is_some()
+        {
             return false;
         }
         let changed = {
@@ -492,6 +521,9 @@ impl KddvApp {
     pub(super) fn activate_place_under_pointer(&mut self, now: Duration) -> bool {
         if !self.layout_commands_available()
             || self.mpr.is_some()
+            || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
             || self.active_tool.is_some()
             || self.sync_setup.is_some()
             || self.pointer_gesture.is_some()
@@ -519,7 +551,9 @@ impl KddvApp {
                 && !self.w_held
                 && self.active_tool.is_none()
                 && self.mpr.is_none()
-                && self.mpr_pending.is_none() => {}
+                && self.mpr_pending.is_none()
+                && self.pair.is_none()
+                && self.pair_pending.is_none() => {}
             egui::Event::PointerButton { .. }
             | egui::Event::PointerGone
             | egui::Event::MouseWheel { .. }
@@ -567,6 +601,23 @@ impl KddvApp {
                     return GridPointerRoute::Pass;
                 }
                 return GridPointerRoute::Consumed;
+            }
+            return GridPointerRoute::Pass;
+        }
+        if self.pair_pending.is_some() {
+            let _ = self.route_pair_pointer_press(pos, button, now);
+            return GridPointerRoute::Consumed;
+        }
+        if self.pair.is_some() {
+            if self.active_tool.is_some() || modifiers.any() {
+                return GridPointerRoute::Pass;
+            }
+            if let Some(consumed) = self.route_pair_pointer_press(pos, button, now) {
+                return if consumed {
+                    GridPointerRoute::Consumed
+                } else {
+                    GridPointerRoute::Pass
+                };
             }
             return GridPointerRoute::Pass;
         }
@@ -687,12 +738,33 @@ impl KddvApp {
         }
     }
 
+    fn leave_pair_for_series_switch(&mut self) -> bool {
+        if self.pair.is_some() {
+            return self.return_from_pair_to_grid();
+        }
+        if self.pair_pending.is_some() {
+            if let Some(loader) = &self.mpr_loader {
+                loader.cancel();
+                loader.clear_cache();
+            }
+            self.pair_pending = None;
+            self.pair_origin = None;
+            self.pair_notice = None;
+            self.pair_session.cancel();
+        }
+        true
+    }
+
     pub(super) fn commit_series_list(&mut self, key: &SeriesKey, now: Duration) {
         let Some(dialog) = self.series_list_modal.take() else {
             return;
         };
         self.cancel_thumbnail_work();
         let target = dialog.target;
+        let pair_owned = self.pair.is_some() || self.pair_pending.is_some();
+        if pair_owned && !self.leave_pair_for_series_switch() {
+            return;
+        }
         let mut grid_assignment = false;
         let mut focus_target = None;
         let mut link_ended = false;

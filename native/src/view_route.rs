@@ -32,6 +32,18 @@ pub enum PointerAction {
     CancelAnchorSetup,
     /// Compact link state in a place caption opens the temporary link menu.
     OpenSyncMenu,
+    /// Linked pair MPR: cycle the common comparison projection (Tab).
+    PairCycleProjection,
+    /// Linked pair MPR: switch between the pair and the active-date correction.
+    PairToggleCorrection,
+    /// Linked pair MPR: show or hide the crosshairs (C).
+    PairToggleCrosshair,
+    /// Pair correction triptych: rotate the active date one degree counter-clockwise.
+    PairRotateLeft,
+    /// Pair correction triptych: rotate the active date one degree clockwise.
+    PairRotateRight,
+    /// Pair correction triptych: reset the active date orientation.
+    PairResetRotation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

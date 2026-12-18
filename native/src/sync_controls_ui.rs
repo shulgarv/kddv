@@ -22,6 +22,8 @@ impl KddvApp {
     pub(super) fn sync_menu_available(&self) -> bool {
         if self.mpr.is_some()
             || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
             || self.active_tool.is_some()
             || self.sync_setup.is_some()
             || self.help_modal.is_some()
@@ -232,6 +234,8 @@ impl KddvApp {
     pub(super) fn sync_correction_place_for(&self, alt_held: bool) -> Option<PlaceId> {
         if self.mpr.is_some()
             || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
             || self.sync_setup.is_some()
             || self.active_tool.is_some()
         {
@@ -309,6 +313,8 @@ impl KddvApp {
             self.pointer_gesture,
             Some(PointerGesture::CorrectionScroll { .. })
                 | Some(PointerGesture::CorrectionShift { .. })
+                | Some(PointerGesture::PairCorrectionScroll { .. })
+                | Some(PointerGesture::PairCorrectionShift { .. })
         );
         if correction_pointer {
             self.pointer_gesture = None;

@@ -865,4 +865,145 @@ impl PairMprController {
             .as_ref()
             .and_then(|correction| correction.ui.crosshair_overlay(projection))
     }
+
+    pub(super) fn active_frame_key(&self) -> Option<FrameKey> {
+        if let Some(correction) = &self.correction {
+            let active = correction.ui.active_projection();
+            return correction.ui.frame_key_for(active);
+        }
+        let place = self.ui.view.active_place();
+        self.ui.view.shown_plane_key(place)
+    }
+
+    pub(super) fn active_image(&self) -> Option<&frame::Image> {
+        if let Some(correction) = &self.correction {
+            return correction.ui.active_pane().map(|pane| pane.frame.image());
+        }
+        let place = self.ui.view.active_place();
+        self.ui.view.pane(place).and_then(PairPaneState::image)
+    }
+
+    pub(super) fn active_camera(&self) -> Option<Camera> {
+        if let Some(correction) = &self.correction {
+            let index = correction.ui.active_projection().index();
+            return correction.ui.cameras.get(index).copied();
+        }
+        let place = self.ui.view.active_place();
+        let index = self.ui.view.place_index(place)?;
+        self.ui.cameras.get(index).copied()
+    }
+
+    /// Exact stack-local points of both dates after accepting the current
+    /// correction point (without transferring oblique orientations to 2D).
+    pub(super) fn accepted_points_local(
+        &mut self,
+    ) -> Result<([PlaceId; 2], [[f64; 3]; 2]), PairViewError> {
+        self.flush()?;
+        let mut candidate = self.model.clone();
+        if let Some(correction) = &self.correction {
+            let point = correction.point_patient();
+            candidate
+                .set_point_patient(correction.active_place, point)
+                .map_err(PairViewError::Model)?;
+        }
+        let places = candidate.places();
+        let first = candidate
+            .point_local(places[0])
+            .ok_or(PairViewError::UnknownPlace(places[0]))?;
+        let second = candidate
+            .point_local(places[1])
+            .ok_or(PairViewError::UnknownPlace(places[1]))?;
+        Ok((places, [first, second]))
+    }
+
+    /// Move the pair's common physical point by whole pixels in the active
+    /// date's shown plane. Both dates follow through the shared local
+    /// displacement; a point outside coverage cannot be moved by pixels.
+    pub(super) fn move_point_in_plane(
+        &mut self,
+        column_delta: i32,
+        row_delta: i32,
+        steps: u32,
+    ) -> Result<bool, PairViewError> {
+        if self.correction.is_some() || (column_delta == 0 && row_delta == 0) || steps == 0 {
+            return Ok(false);
+        }
+        self.flush()?;
+        let active = self.ui.view.active_place();
+        let Some(PairPaneState::Ready(pane)) = self.ui.view.pane(active) else {
+            return Ok(false);
+        };
+        let factor = i32::try_from(steps).unwrap_or(i32::MAX);
+        let column = column_delta.saturating_mul(factor);
+        let row = row_delta.saturating_mul(factor);
+        let spacing = pane.image().pixel_spacing();
+        let column_mm = f64::from(column) * spacing[1];
+        let row_mm = f64::from(row) * spacing[0];
+        let mut delta = [0.0; 3];
+        for axis in 0..3 {
+            delta[axis] =
+                pane.plane.column_dir[axis] * column_mm + pane.plane.row_dir[axis] * row_mm;
+        }
+        let mut candidate = self.model.clone();
+        candidate
+            .step_from(active, delta)
+            .map_err(PairViewError::Model)?;
+        self.commit_candidate(candidate)
+    }
+
+    /// Common physical zoom around a viewport-local pointer anchor. Keeps the
+    /// image point under the pointer fixed in both dates.
+    pub(super) fn zoom_at_points(
+        &mut self,
+        factor: f64,
+        anchor_points: [f64; 2],
+        viewport: [f64; 2],
+    ) -> Result<bool, PairViewError> {
+        if self.correction.is_some() || !factor.is_finite() || factor <= 0.0 {
+            return Ok(false);
+        }
+        if !finite2(anchor_points) || !finite2(viewport) || viewport[0] <= 0.0 || viewport[1] <= 0.0
+        {
+            return Err(PairViewError::Sync(SyncError::NonFinite));
+        }
+        let active = self.ui.view.active_place();
+        let index = self
+            .ui
+            .view
+            .place_index(active)
+            .ok_or(PairViewError::UnknownPlace(active))?;
+        let point_patient = self
+            .model
+            .point_patient(active)
+            .ok_or(PairViewError::UnknownPlace(active))?;
+        let Some(PairPaneState::Ready(pane)) = self.ui.view.pane_at(index) else {
+            return Ok(false);
+        };
+        let pixel = pane.plane.patient_to_pixel(point_patient);
+        if !finite2(pixel) {
+            return Ok(false);
+        }
+        let old_scale = self.view.points_per_mm();
+        let next_view = self.view.scaled_by(factor).map_err(PairViewError::Sync)?;
+        let new_scale = next_view.points_per_mm();
+        let offset = [
+            anchor_points[0] - viewport[0] * 0.5,
+            anchor_points[1] - viewport[1] * 0.5,
+        ];
+        let next_pan = [
+            self.pan_mm[0] + offset[0] / old_scale - offset[0] / new_scale,
+            self.pan_mm[1] + offset[1] / old_scale - offset[1] / new_scale,
+        ];
+        if !finite2(next_pan) {
+            return Err(PairViewError::Sync(SyncError::NonFinite));
+        }
+        let changed = next_view != self.view || next_pan != self.pan_mm;
+        if !changed {
+            return Ok(false);
+        }
+        self.view = next_view;
+        self.pan_mm = next_pan;
+        self.refresh_cameras();
+        Ok(true)
+    }
 }

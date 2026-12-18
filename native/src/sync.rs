@@ -465,6 +465,82 @@ impl SyncController {
         Ok(())
     }
 
+    /// Rebase the same member set on exact stack-local targets (for example
+    /// the current points of a linked pair MPR). Each member anchor uses the
+    /// nearest real frame and the fractional pixel on that actual plane; the
+    /// residual depth is carried by the shared offset of the leader and by
+    /// per-place corrections, so every plan target stays exact. Axis tolerance
+    /// policy and leader are preserved.
+    pub fn rebase_targets(
+        &self,
+        leader: PlaceId,
+        targets: &[(PlaceId, [f64; 3])],
+    ) -> Result<Self, SyncError> {
+        if self.index_of(leader).is_none() {
+            return Err(SyncError::UnknownPlace);
+        }
+        let mut members = Vec::with_capacity(self.participants.len());
+        let mut residuals = Vec::with_capacity(self.participants.len());
+        for participant in &self.participants {
+            let place = participant.member.place;
+            let target = targets
+                .iter()
+                .find(|(candidate, _)| *candidate == place)
+                .map(|(_, value)| *value)
+                .ok_or(SyncError::UnknownPlace)?;
+            if !finite3(target) {
+                return Err(SyncError::NonFinite);
+            }
+            let stack = &participant.member.stack;
+            let frame_index = stack
+                .nearest_frame_index_for_depth(target[2])
+                .ok_or(SyncError::Geometry(MprError::IncompatibleGeometry))?;
+            let plane = stack.frame(frame_index).ok_or(SyncError::InvalidFrame)?;
+            let mut patient_at_frame = [0.0; 3];
+            for axis in 0..3 {
+                patient_at_frame[axis] = stack.origin[axis]
+                    + stack.axis_column[axis] * target[0]
+                    + stack.axis_row[axis] * target[1]
+                    + stack.normal[axis] * plane.depth_mm;
+            }
+            let pixel = plane
+                .patient_to_pixel(patient_at_frame)
+                .ok_or(SyncError::NonFinite)?;
+            let member = SyncMember::new(place, stack.clone(), frame_index, pixel)?;
+            let anchor = member.anchor.local_mm;
+            residuals.push((
+                place,
+                [
+                    target[0] - anchor[0],
+                    target[1] - anchor[1],
+                    target[2] - anchor[2],
+                ],
+            ));
+            members.push(member);
+        }
+        let mut controller = Self::with_axis_policy(leader, members, self.is_approximate())?;
+        let leader_residual = residuals
+            .iter()
+            .find(|(place, _)| *place == leader)
+            .map(|(_, residual)| *residual)
+            .ok_or(SyncError::UnknownPlace)?;
+        controller.set_common_offset(leader_residual)?;
+        for (place, residual) in residuals {
+            if place == leader {
+                continue;
+            }
+            controller.set_correction(
+                place,
+                [
+                    residual[0] - leader_residual[0],
+                    residual[1] - leader_residual[1],
+                    residual[2] - leader_residual[2],
+                ],
+            )?;
+        }
+        Ok(controller)
+    }
+
     fn index_of(&self, place: PlaceId) -> Option<usize> {
         self.participants
             .iter()

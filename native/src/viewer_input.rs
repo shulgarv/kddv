@@ -247,6 +247,12 @@ impl KddvApp {
                         self.show_info = !self.show_info;
                     }
                     self.handle_mpr_shortcuts(events);
+                    if self.pair_pending.is_some() {
+                        // Only Esc/F5/modals and the pending M/Tab choice act
+                        // while both pair volumes are loading; hidden grid
+                        // commands and gestures wait for publication.
+                        return EarlyInput::none();
+                    }
                     // Pointer and held-W state are processed before key/wheel
                     // gestures so the same frame cannot both start a mouse
                     // gesture and correct W/C, or scroll with the wheel while
@@ -277,7 +283,14 @@ impl KddvApp {
                     if self.mpr.is_some() {
                         self.flush_mpr_target();
                     }
-                    if changed && matches!(self.state, ViewState::Directory(_)) {
+                    if self.pair.is_some() {
+                        self.flush_pair_target();
+                    }
+                    if changed
+                        && matches!(self.state, ViewState::Directory(_))
+                        && self.pair.is_none()
+                        && self.pair_pending.is_none()
+                    {
                         let wheel = viewer_events
                             .iter()
                             .any(|e| matches!(e, ViewerEvent::WheelSlice(_)));
@@ -315,7 +328,7 @@ impl KddvApp {
         };
         match action {
             GestureAction::Slice(_) => {
-                let (is_directory, ready) = if self.mpr.is_some() {
+                let (is_directory, ready) = if self.mpr.is_some() || self.pair.is_some() {
                     (true, true)
                 } else {
                     match &self.state {
@@ -350,7 +363,7 @@ impl KddvApp {
                 }
             }
             GestureAction::MovePoint(..) | GestureAction::Rotate(..) => {
-                if self.mpr.is_none() {
+                if self.mpr.is_none() && self.pair.is_none() {
                     self.gestures.reset();
                     return None;
                 }
@@ -377,6 +390,34 @@ impl KddvApp {
                         _ => false,
                     };
                     if loading {
+                        return None;
+                    }
+                    return self.gestures.next_due().map(|due| due.saturating_sub(now));
+                }
+                if let Some(place) = self
+                    .sync_alt_held
+                    .then(|| self.pair_alt_correction_place())
+                    .flatten()
+                {
+                    let moved =
+                        self.pair_correct_depth(place, direction.saturating_mul(step.steps as i32));
+                    if !moved {
+                        let was_slice = self.gestures.is_slice_active();
+                        self.gestures.clear_active();
+                        if was_slice {
+                            self.scroll_trace.end_hold(now, true);
+                        }
+                        return None;
+                    }
+                    return self.gestures.next_due().map(|due| due.saturating_sub(now));
+                }
+                if self.pair.is_some() {
+                    if !self.pair_scroll(direction, step.steps) {
+                        let was_slice = self.gestures.is_slice_active();
+                        self.gestures.clear_active();
+                        if was_slice {
+                            self.scroll_trace.end_hold(now, true);
+                        }
                         return None;
                     }
                     return self.gestures.next_due().map(|due| due.saturating_sub(now));
@@ -426,14 +467,24 @@ impl KddvApp {
                 self.gestures.next_due().map(|due| due.saturating_sub(now))
             }
             GestureAction::MovePoint(dx, dy) => {
-                if !self.mpr_move_plane(dx, dy, step.steps) {
+                let moved = if self.pair.is_some() {
+                    self.pair_move_plane(dx, dy, step.steps)
+                } else {
+                    self.mpr_move_plane(dx, dy, step.steps)
+                };
+                if !moved {
                     self.gestures.clear_active();
                     return None;
                 }
                 self.gestures.next_due().map(|due| due.saturating_sub(now))
             }
             GestureAction::Rotate(direction) => {
-                if !self.mpr_rotate(direction, step.steps) {
+                let rotated = if self.pair.is_some() {
+                    self.pair_rotate(direction, step.steps)
+                } else {
+                    self.mpr_rotate(direction, step.steps)
+                };
+                if !rotated {
                     self.gestures.clear_active();
                     return None;
                 }
@@ -496,6 +547,24 @@ impl KddvApp {
                     let ctrl = ctrl || self.gestures.q_held();
                     // Any other key press breaks a pending `g` prefix.
                     self.gg_prefix = None;
+                    if self.pair.is_some()
+                        && matches!(key, ViewerKey::H | ViewerKey::L)
+                        && !ctrl
+                        && !blocked
+                        && !shift
+                        && !self.gestures.r_held()
+                        && self.active_tool.is_none()
+                        && !self.gestures.tool_mode()
+                        && !self.gestures.z_held()
+                    {
+                        let delta = if key == ViewerKey::H { -1 } else { 1 };
+                        if self.pair_correction_active() {
+                            self.select_pair_correction_panel(delta);
+                        } else {
+                            self.step_pair_focus(delta);
+                        }
+                        continue;
+                    }
                     if self
                         .mpr
                         .as_ref()
@@ -518,6 +587,8 @@ impl KddvApp {
                         && !ctrl
                         && !blocked
                         && self.mpr.is_none()
+                        && self.pair.is_none()
+                        && self.pair_pending.is_none()
                         && self.active_tool.is_none()
                         && !self.gestures.tool_mode()
                         && !self.gestures.r_held()
@@ -539,7 +610,8 @@ impl KddvApp {
                                 | ViewerKey::H
                                 | ViewerKey::L
                         )
-                        && self.sync_correction_place_for(true).is_some()
+                        && (self.sync_correction_place_for(true).is_some()
+                            || self.pair_alt_correction_place().is_some())
                     {
                         self.set_sync_alt_state(true, now);
                         gesture_blocked = false;
@@ -565,6 +637,31 @@ impl KddvApp {
                                 if let Some(place) = self.sync_correction_place() {
                                     let delta = direction.saturating_mul(step.steps as i32);
                                     if self.adjust_correction_depth(place, delta) != 0 {
+                                        changed = true;
+                                    } else if self.gestures.is_active() {
+                                        let was = self.gestures.is_slice_active();
+                                        self.gestures.clear_active();
+                                        if was {
+                                            self.scroll_trace.end_hold(now, true);
+                                        }
+                                    }
+                                } else if let Some(place) = self
+                                    .sync_alt_held
+                                    .then(|| self.pair_alt_correction_place())
+                                    .flatten()
+                                {
+                                    let delta = direction.saturating_mul(step.steps as i32);
+                                    if self.pair_correct_depth(place, delta) {
+                                        changed = true;
+                                    } else if self.gestures.is_active() {
+                                        let was = self.gestures.is_slice_active();
+                                        self.gestures.clear_active();
+                                        if was {
+                                            self.scroll_trace.end_hold(now, true);
+                                        }
+                                    }
+                                } else if self.pair.is_some() {
+                                    if self.pair_scroll(direction, step.steps) {
                                         changed = true;
                                     } else if self.gestures.is_active() {
                                         let was = self.gestures.is_slice_active();
@@ -615,19 +712,30 @@ impl KddvApp {
                             GestureAction::Tool(key, shift) => {
                                 // Tool changes need the shown frame pixels.
                                 self.flush_mpr_target();
+                                self.flush_pair_target();
                                 if !self.apply_tool_action(key, shift, step.steps) {
                                     self.gestures.clear_active();
                                 }
                             }
                             GestureAction::MovePoint(dx, dy) => {
-                                if self.mpr_move_plane(dx, dy, step.steps) {
+                                let moved = if self.pair.is_some() {
+                                    self.pair_move_plane(dx, dy, step.steps)
+                                } else {
+                                    self.mpr_move_plane(dx, dy, step.steps)
+                                };
+                                if moved {
                                     changed = true;
                                 } else {
                                     self.gestures.clear_active();
                                 }
                             }
                             GestureAction::Rotate(direction) => {
-                                if self.mpr_rotate(direction, step.steps) {
+                                let rotated = if self.pair.is_some() {
+                                    self.pair_rotate(direction, step.steps)
+                                } else {
+                                    self.mpr_rotate(direction, step.steps)
+                                };
+                                if rotated {
                                     changed = true;
                                 } else {
                                     self.gestures.clear_active();
@@ -674,11 +782,23 @@ impl KddvApp {
                             changed = true;
                             owner = None;
                         }
+                    } else if self.pair.is_some() {
+                        let reset = self.reset_pair_correction_rotation();
+                        let was_slice = self.gestures.is_slice_active();
+                        self.reset_gestures();
+                        if was_slice {
+                            self.scroll_trace.end_hold(now, false);
+                        }
+                        if reset {
+                            changed = true;
+                            owner = None;
+                        }
                     }
                 }
                 ViewerEvent::FocusLost => {
                     // Commit the final requested target before clearing inputs.
                     self.flush_mpr_target();
+                    self.flush_pair_target();
                     self.clear_correction_on_focus_loss();
                     let was_slice = self.gestures.is_slice_active();
                     self.gestures.handle(GestureInput::FocusLost, now);
@@ -696,6 +816,9 @@ impl KddvApp {
                 }
                 ViewerEvent::Series(delta) => {
                     self.gg_prefix = None;
+                    if self.pair.is_some() || self.pair_pending.is_some() {
+                        continue;
+                    }
                     if self.navigate_series_requested(delta) {
                         changed = true;
                         owner = None;
@@ -710,6 +833,20 @@ impl KddvApp {
                     }
                     if let Some(place) = self.sync_correction_place() {
                         if self.adjust_correction_depth(place, delta) != 0 {
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    if self.pair.is_some() {
+                        if let Some(place) = self
+                            .sync_alt_held
+                            .then(|| self.pair_alt_correction_place())
+                            .flatten()
+                        {
+                            if self.pair_correct_depth(place, delta) {
+                                changed = true;
+                            }
+                        } else if self.pair_scroll(delta, 1) {
                             changed = true;
                         }
                         continue;
@@ -733,6 +870,12 @@ impl KddvApp {
                     if self.w_held {
                         continue;
                     }
+                    if let Some(place) = self.pair_alt_correction_place() {
+                        if self.pair_correct_depth(place, direction) {
+                            changed = true;
+                        }
+                        continue;
+                    }
                     let place = if self.sync_alt_held {
                         self.sync_correction_place()
                     } else if self.sync_correction_place_for(true).is_some() {
@@ -751,6 +894,7 @@ impl KddvApp {
                     self.gg_prefix = None;
                     // Switching the instrument is a command boundary.
                     self.flush_mpr_target();
+                    self.flush_pair_target();
                     match command {
                         ToolCommand::Ruler => self.toggle_tool(ToolKind::Ruler, now),
                         ToolCommand::Ellipse => self.toggle_tool(ToolKind::Ellipse, now),
@@ -760,6 +904,7 @@ impl KddvApp {
                 ViewerEvent::ToolSpace => {
                     self.gg_prefix = None;
                     self.flush_mpr_target();
+                    self.flush_pair_target();
                     if self.space_keeps_ruler_priority() {
                         self.switch_tool_end();
                     } else {
@@ -769,14 +914,21 @@ impl KddvApp {
                 ViewerEvent::CommitTool => {
                     self.gg_prefix = None;
                     self.flush_mpr_target();
+                    self.flush_pair_target();
                     let committed = self.commit_active_tool();
-                    if !committed && self.active_tool.is_none() && self.mpr.is_none() {
+                    if !committed
+                        && self.active_tool.is_none()
+                        && self.mpr.is_none()
+                        && self.pair.is_none()
+                        && self.pair_pending.is_none()
+                    {
                         self.toggle_view_expand(now);
                     }
                 }
                 ViewerEvent::DeleteLast => {
                     self.gg_prefix = None;
                     self.flush_mpr_target();
+                    self.flush_pair_target();
                     self.delete_last_measurement();
                 }
                 ViewerEvent::BreakGg => {
@@ -796,7 +948,7 @@ impl KddvApp {
                         self.gg_prefix = None;
                         continue;
                     }
-                    if self.mpr.is_some() {
+                    if self.mpr.is_some() || self.pair.is_some() {
                         let was_slice = self.gestures.is_slice_active();
                         self.gestures.cancel_holds();
                         self.pointer_gesture = None;
@@ -817,11 +969,13 @@ impl KddvApp {
                     }
                     let jumped = if self.mpr.is_some() {
                         self.mpr_jump_boundary(!shift)
+                    } else if self.pair.is_some() {
+                        self.pair_jump_boundary(!shift)
                     } else {
                         self.jump_to_slice_boundary(!shift, now)
                     };
                     if jumped {
-                        if self.mpr.is_none() && self.active_tool.is_some() {
+                        if self.mpr.is_none() && self.pair.is_none() && self.active_tool.is_some() {
                             self.reset_gestures();
                         }
                         changed = true;
@@ -865,6 +1019,7 @@ impl KddvApp {
                     }
                     if *pressed {
                         self.flush_mpr_target();
+                        self.flush_pair_target();
                         // Pressing W cancels any mouse gesture already begun so
                         // movement cannot zoom/pan/scroll and correct W/C at once.
                         self.pointer_gesture = None;
@@ -909,6 +1064,7 @@ impl KddvApp {
                     // final dragged target (including the last step on release)
                     // before tool/panel actions read shown pixels.
                     self.flush_mpr_target();
+                    self.flush_pair_target();
                     if self.w_held {
                         self.pointer_gesture = None;
                         self.last_middle_click = None;
@@ -938,8 +1094,22 @@ impl KddvApp {
                         self.last_middle_click = None;
                         continue;
                     }
-                    if *pressed && self.mpr_activate_panel_at(*pos).is_some() {
-                        geometry = self.active_view_geometry();
+                    if *pressed {
+                        if self.pair.is_some() {
+                            if self.pair_correction_active() {
+                                if let Some(projection) = self.pair_correction_panel_at(*pos) {
+                                    if self.activate_pair_correction_panel(projection) {
+                                        geometry = self.active_view_geometry();
+                                    }
+                                }
+                            } else if let Some(place) = self.pair_date_at(*pos) {
+                                if self.activate_pair_place(place) {
+                                    geometry = self.active_view_geometry();
+                                }
+                            }
+                        } else if self.mpr_activate_panel_at(*pos).is_some() {
+                            geometry = self.active_view_geometry();
+                        }
                     }
                     let Some(geometry) = geometry else {
                         self.pointer_gesture = None;
@@ -955,6 +1125,20 @@ impl KddvApp {
                                         last_y: f64::from(pos.y),
                                         remainder: 0.0,
                                     });
+                                    self.grid_click = Default::default();
+                                    continue;
+                                }
+                                if let Some(place) = self
+                                    .sync_alt_held
+                                    .then(|| self.pair_alt_correction_place())
+                                    .flatten()
+                                {
+                                    self.pointer_gesture =
+                                        Some(PointerGesture::PairCorrectionScroll {
+                                            place,
+                                            last_y: f64::from(pos.y),
+                                            remainder: 0.0,
+                                        });
                                     self.grid_click = Default::default();
                                     continue;
                                 }
@@ -1033,9 +1217,13 @@ impl KddvApp {
                                 && self.pointer_gesture.is_none()
                                 && modifiers.is_none()
                                 && geometry.area.contains(*pos)
-                                && self.slice_drag_context().is_some()
+                                && (self.slice_drag_context().is_some() || self.pair.is_some())
                             {
-                                if self.mpr.is_none() && self.mpr_pending.is_none() {
+                                if self.mpr.is_none()
+                                    && self.mpr_pending.is_none()
+                                    && self.pair.is_none()
+                                    && self.pair_pending.is_none()
+                                {
                                     if let Some(place) =
                                         self.place_at_pointer([pos.x.into(), pos.y.into()])
                                     {
@@ -1052,6 +1240,8 @@ impl KddvApp {
                             if matches!(
                                 self.pointer_gesture,
                                 Some(PointerGesture::CorrectionScroll { .. })
+                                    | Some(PointerGesture::PairCorrectionScroll { .. })
+                                    | Some(PointerGesture::PairCorrectionShift { .. })
                             ) {
                                 self.pointer_gesture = None;
                                 self.tool_drag = None;
@@ -1072,6 +1262,7 @@ impl KddvApp {
                                 }
                             }
                             self.mpr_clear_pointer_panel();
+                            self.clear_pair_pointer_panel();
                             self.end_pointer_capture();
                         }
                         (egui::PointerButton::Secondary, true) => {
@@ -1093,16 +1284,35 @@ impl KddvApp {
                                 } else {
                                     self.linked_zoom_start(geometry, anchor)
                                 };
-                                self.pointer_gesture = Some(PointerGesture::Zoom {
-                                    anchor,
-                                    start_camera: self.camera(),
-                                    start_pointer: [f64::from(pos.x), f64::from(pos.y)],
-                                    linked,
-                                });
+                                if self
+                                    .pair
+                                    .as_ref()
+                                    .is_some_and(|pair| !pair.correction_active())
+                                {
+                                    self.pointer_gesture = Some(PointerGesture::PairZoom {
+                                        last_pointer_y: f64::from(pos.y),
+                                        anchor,
+                                        viewport: [
+                                            geometry.viewport_width(),
+                                            geometry.viewport_height(),
+                                        ],
+                                    });
+                                } else {
+                                    self.pointer_gesture = Some(PointerGesture::Zoom {
+                                        anchor,
+                                        start_camera: self.camera(),
+                                        start_pointer: [f64::from(pos.x), f64::from(pos.y)],
+                                        linked,
+                                    });
+                                }
                             }
                         }
                         (egui::PointerButton::Secondary, false) => {
-                            if matches!(self.pointer_gesture, Some(PointerGesture::Zoom { .. })) {
+                            if matches!(
+                                self.pointer_gesture,
+                                Some(PointerGesture::Zoom { .. })
+                                    | Some(PointerGesture::PairZoom { .. })
+                            ) {
                                 self.pointer_gesture = None;
                             }
                             self.end_pointer_capture();
@@ -1131,6 +1341,28 @@ impl KddvApp {
                                                 baseline,
                                             });
                                     }
+                                } else if self
+                                    .pair
+                                    .as_ref()
+                                    .is_some_and(|pair| !pair.correction_active())
+                                {
+                                    if self.sync_alt_held {
+                                        if let Some(place) = self.pair_alt_correction_place() {
+                                            self.pointer_gesture =
+                                                Some(PointerGesture::PairCorrectionShift {
+                                                    place,
+                                                    last_pointer: [
+                                                        f64::from(pos.x),
+                                                        f64::from(pos.y),
+                                                    ],
+                                                });
+                                        }
+                                    } else {
+                                        self.pointer_gesture = Some(PointerGesture::PairPan {
+                                            start_pointer: [f64::from(pos.x), f64::from(pos.y)],
+                                            last_pointer: [f64::from(pos.x), f64::from(pos.y)],
+                                        });
+                                    }
                                 } else {
                                     let linked = if self.sync_setup.is_some() {
                                         None
@@ -1149,22 +1381,30 @@ impl KddvApp {
                             if matches!(
                                 self.pointer_gesture,
                                 Some(PointerGesture::CorrectionShift { .. })
+                                    | Some(PointerGesture::PairCorrectionShift { .. })
                             ) {
                                 self.pointer_gesture = None;
-                            } else if let Some(PointerGesture::Pan { start_pointer, .. }) =
-                                self.pointer_gesture
-                            {
-                                let dx = f64::from(pos.x) - start_pointer[0];
-                                let dy = f64::from(pos.y) - start_pointer[1];
-                                if dx.hypot(dy) <= f64::from(CLICK_MAX_DIST)
-                                    && geometry.area.contains(*pos)
-                                {
-                                    self.last_middle_click =
-                                        Some(MiddleClick { at: now, pos: *pos });
-                                } else {
-                                    self.last_middle_click = None;
+                            } else {
+                                let start_pointer = match self.pointer_gesture {
+                                    Some(PointerGesture::Pan { start_pointer, .. })
+                                    | Some(PointerGesture::PairPan { start_pointer, .. }) => {
+                                        Some(start_pointer)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(start_pointer) = start_pointer {
+                                    let dx = f64::from(pos.x) - start_pointer[0];
+                                    let dy = f64::from(pos.y) - start_pointer[1];
+                                    if dx.hypot(dy) <= f64::from(CLICK_MAX_DIST)
+                                        && geometry.area.contains(*pos)
+                                    {
+                                        self.last_middle_click =
+                                            Some(MiddleClick { at: now, pos: *pos });
+                                    } else {
+                                        self.last_middle_click = None;
+                                    }
+                                    self.pointer_gesture = None;
                                 }
-                                self.pointer_gesture = None;
                             }
                             self.end_pointer_capture();
                         }
@@ -1210,6 +1450,21 @@ impl KddvApp {
                                 self.mpr_restore_gesture_panel(panel);
                                 geometry = self.active_view_geometry();
                             }
+                        } else if let Some(panel) = self
+                            .pair
+                            .as_ref()
+                            .and_then(|pair| pair.correction.as_ref())
+                            .and_then(|correction| correction.ui.pointer_panel)
+                        {
+                            let active = self.pair.as_ref().and_then(|pair| {
+                                pair.correction
+                                    .as_ref()
+                                    .map(|correction| correction.ui.active_projection())
+                            });
+                            if active.is_some_and(|projection| projection != panel) {
+                                self.restore_pair_gesture_panel(panel);
+                                geometry = self.active_view_geometry();
+                            }
                         }
                     }
                     let Some(gesture) = self.pointer_gesture else {
@@ -1249,7 +1504,41 @@ impl KddvApp {
                                     anchor,
                                 );
                                 self.set_camera(camera);
+                                self.sync_pair_from_app_camera();
                             }
+                        }
+                        PointerGesture::PairZoom {
+                            last_pointer_y,
+                            anchor,
+                            viewport,
+                        } => {
+                            let dy = pointer[1] - last_pointer_y;
+                            let factor = camera::drag_zoom_factor(dy);
+                            let result = self
+                                .pair
+                                .as_mut()
+                                .map(|pair| pair.zoom_at_points(factor, anchor, viewport));
+                            let changed = match result {
+                                Some(Ok(changed)) => {
+                                    if changed {
+                                        self.pair_notice = None;
+                                    }
+                                    changed
+                                }
+                                Some(Err(error)) => {
+                                    self.pair_notice = Some(error.message());
+                                    false
+                                }
+                                None => false,
+                            };
+                            if changed {
+                                self.sync_pair_active_camera();
+                            }
+                            self.pointer_gesture = Some(PointerGesture::PairZoom {
+                                last_pointer_y: pointer[1],
+                                anchor,
+                                viewport,
+                            });
                         }
                         PointerGesture::Pan {
                             start_camera,
@@ -1275,7 +1564,36 @@ impl KddvApp {
                                     geometry.viewport_height(),
                                 );
                                 self.set_camera(camera);
+                                self.sync_pair_from_app_camera();
                             }
+                        }
+                        PointerGesture::PairPan {
+                            start_pointer,
+                            last_pointer,
+                        } => {
+                            let dx = pointer[0] - last_pointer[0];
+                            let dy = pointer[1] - last_pointer[1];
+                            let result = self.pair.as_mut().map(|pair| pair.pan_by_points(dx, dy));
+                            let changed = match result {
+                                Some(Ok(changed)) => {
+                                    if changed {
+                                        self.pair_notice = None;
+                                    }
+                                    changed
+                                }
+                                Some(Err(error)) => {
+                                    self.pair_notice = Some(error.message());
+                                    false
+                                }
+                                None => false,
+                            };
+                            if changed {
+                                self.sync_pair_active_camera();
+                            }
+                            self.pointer_gesture = Some(PointerGesture::PairPan {
+                                start_pointer,
+                                last_pointer: pointer,
+                            });
                         }
                         PointerGesture::Scroll { last_y, remainder } => {
                             if self.apply_slice_drag_move(pointer[1], geometry, last_y, remainder) {
@@ -1344,6 +1662,49 @@ impl KddvApp {
                             self.correction_shift_to_baseline(place, baseline, dx, dy);
                             self.grid_click = Default::default();
                         }
+                        PointerGesture::PairCorrectionScroll {
+                            place,
+                            last_y,
+                            remainder,
+                        } => {
+                            let dy = last_y - pointer[1];
+                            let threshold =
+                                slice_drag_threshold(f64::from(geometry.area.height()), 8);
+                            let mut new_remainder = 0.0;
+                            if dy.is_finite() {
+                                let (steps, rest) = accumulate_slice_drag(remainder, dy, threshold);
+                                new_remainder = rest;
+                                if steps != 0 {
+                                    let moved = self.pair_correct_depth(place, steps);
+                                    if !moved {
+                                        new_remainder = 0.0;
+                                    } else {
+                                        slice_changed = true;
+                                    }
+                                }
+                            }
+                            self.pointer_gesture = Some(PointerGesture::PairCorrectionScroll {
+                                place,
+                                last_y: pointer[1],
+                                remainder: new_remainder,
+                            });
+                            self.grid_click = Default::default();
+                        }
+                        PointerGesture::PairCorrectionShift {
+                            place,
+                            last_pointer,
+                        } => {
+                            let dx = pointer[0] - last_pointer[0];
+                            let dy = pointer[1] - last_pointer[1];
+                            if dx != 0.0 || dy != 0.0 {
+                                let _ = self.pair_correct_shift_by_points(place, dx, dy);
+                            }
+                            self.pointer_gesture = Some(PointerGesture::PairCorrectionShift {
+                                place,
+                                last_pointer: pointer,
+                            });
+                            self.grid_click = Default::default();
+                        }
                         PointerGesture::ToolDrag => {}
                     }
                 }
@@ -1354,12 +1715,14 @@ impl KddvApp {
                         self.set_sync_alt_state(false, now);
                     }
                     self.flush_mpr_target();
+                    self.flush_pair_target();
                     self.pointer_gesture = None;
                     self.tool_drag = None;
                     self.last_middle_click = None;
                     self.w_anchor = None;
                     self.end_pointer_capture();
                     self.mpr_clear_pointer_panel();
+                    self.clear_pair_pointer_panel();
                     if matches!(event, egui::Event::PointerGone) {
                         // Pausing while the pointer is out of the window keeps
                         // W physically held; returning inside re-anchors.
@@ -1378,6 +1741,8 @@ impl KddvApp {
         // Reversal or release can supersede that frame immediately.
         let dragging = matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. }));
         if self.mpr.is_none()
+            && self.pair.is_none()
+            && self.pair_pending.is_none()
             && self.sync_setup.is_none()
             && matches!(&self.state, ViewState::Directory(d) if d.workspace.has_sync())
         {
@@ -1392,7 +1757,11 @@ impl KddvApp {
             matches!(&self.state, ViewState::Directory(d) if d.session().pending_on_drag_path());
         // MPR never decodes during a drag; its deferred target is flushed once
         // at the end of the update, so only the 2D path syncs here.
-        if self.mpr.is_none() && ((on_path && !dragging) || (slice_changed && !on_path)) {
+        if self.mpr.is_none()
+            && self.pair.is_none()
+            && self.pair_pending.is_none()
+            && ((on_path && !dragging) || (slice_changed && !on_path))
+        {
             self.sync_directory_now(now, None);
         }
     }

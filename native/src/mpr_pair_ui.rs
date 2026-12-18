@@ -604,6 +604,85 @@ pub(super) fn equal_pair_rects(area: egui::Rect) -> [egui::Rect; 2] {
     ]
 }
 
+/// Compact pair MPR mouse controls (including rotation of the active date
+/// in the correction triptych). Deterministic geometry so tests and the
+/// pointer map use the same rectangles as drawing.
+pub(super) fn pair_toolbar_buttons(
+    area: egui::Rect,
+    correction: bool,
+) -> Vec<(PointerAction, &'static str, egui::Rect)> {
+    let specs: &[(PointerAction, &'static str, f32)] = if correction {
+        &[
+            (PointerAction::PairToggleCorrection, "Пара", 42.0),
+            (PointerAction::PairCycleProjection, "Проекция", 66.0),
+            (PointerAction::PairRotateLeft, "−1°", 34.0),
+            (PointerAction::PairRotateRight, "+1°", 34.0),
+            (PointerAction::PairResetRotation, "Сброс", 46.0),
+            (PointerAction::PairToggleCrosshair, "Скрест.", 56.0),
+            (PointerAction::ReturnTo2D, "2D", 32.0),
+        ]
+    } else {
+        &[
+            (PointerAction::PairCycleProjection, "Проекция", 66.0),
+            (PointerAction::PairToggleCorrection, "Поправка", 68.0),
+            (PointerAction::PairToggleCrosshair, "Скрест.", 56.0),
+            (PointerAction::ReturnTo2D, "2D", 32.0),
+        ]
+    };
+    let gap = 4.0;
+    let total: f32 = specs.iter().map(|(_, _, width)| *width).sum::<f32>()
+        + gap * (specs.len().saturating_sub(1) as f32);
+    let mut x = (area.max.x - 6.0 - total).max(area.min.x + 4.0);
+    let y = area.min.y + 6.0;
+    let mut result = Vec::with_capacity(specs.len());
+    for (action, label, width) in specs {
+        let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(*width, 22.0));
+        result.push((*action, *label, rect));
+        x += *width + gap;
+    }
+    result
+}
+
+pub(super) fn draw_pair_toolbar(
+    ui: &egui::Ui,
+    area: egui::Rect,
+    correction: bool,
+    pointer_map: &mut PointerMap,
+) -> Vec<(PointerAction, egui::Rect)> {
+    if !area.width().is_finite()
+        || !area.height().is_finite()
+        || area.width() < 80.0
+        || area.height() < 32.0
+    {
+        return Vec::new();
+    }
+    let hover = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pointer| pointer.y >= area.min.y && pointer.y <= area.max.y);
+    let mut result = Vec::new();
+    for (action, label, rect) in pair_toolbar_buttons(area, correction) {
+        if rect.max.x > area.max.x + 0.5 {
+            continue;
+        }
+        let hovered = hover
+            && ui
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|pointer| rect.contains(pointer));
+        paint_compact_action(ui, rect, label, hovered);
+        pointer_map.push_action(
+            kddv_native::view_grid::GridRect::new(
+                f64::from(rect.min.x),
+                f64::from(rect.min.y),
+                f64::from(rect.max.x),
+                f64::from(rect.max.y),
+            ),
+            action,
+        );
+        result.push((action, rect));
+    }
+    result
+}
+
 /// Egui wrapper owning per-date cameras, textures and equal-area drawing.
 pub(super) struct PairMprUi {
     pub(super) view: PairMprView,

@@ -474,6 +474,11 @@ impl KddvApp {
         self.mpr = None;
         self.mpr_notice = None;
         self.mpr_origin = None;
+        self.pair = None;
+        self.pair_pending = None;
+        self.pair_origin = None;
+        self.pair_notice = None;
+        self.pair_session.cancel();
         self.gestures.set_mpr_plane_mode(false);
     }
 
@@ -741,6 +746,10 @@ impl KddvApp {
     }
 
     pub(super) fn handle_mpr_shortcuts(&mut self, events: &[egui::Event]) {
+        if self.pair.is_some() || self.pair_pending.is_some() {
+            self.handle_pair_shortcuts(events);
+            return;
+        }
         if plain_key_pressed_once(events, egui::Key::Tab) {
             self.handle_mpr_tab();
         }
@@ -794,6 +803,7 @@ impl KddvApp {
     }
 
     fn start_mpr_request(&mut self, initial_projection: MprProjection, initial_layout: MprLayout) {
+        self.pair_notice = None;
         let linked_grid = matches!(&self.state, ViewState::Directory(directory) if directory.workspace.has_sync());
         match &self.state {
             ViewState::Synthetic(_) | ViewState::Image(_) => {
@@ -869,6 +879,9 @@ impl KddvApp {
         if self.mpr_pending.is_some() {
             return;
         }
+        if self.try_start_pair_mpr(PairMprStart::Pair) {
+            return;
+        }
         self.start_mpr_request(MprProjection::Sagittal, MprLayout::Single);
     }
 
@@ -883,6 +896,9 @@ impl KddvApp {
                 pending.initial_layout = MprLayout::Triptych;
                 pending.initial_projection = MprProjection::Axial;
             }
+            return;
+        }
+        if self.try_start_pair_mpr(PairMprStart::Correction) {
             return;
         }
         self.start_mpr_request(MprProjection::Axial, MprLayout::Triptych);
@@ -1353,6 +1369,17 @@ impl KddvApp {
     }
 
     pub(super) fn cancel_mpr_preparation(&mut self) -> bool {
+        if self.pair_pending.is_some() {
+            if let Some(loader) = &self.mpr_loader {
+                loader.cancel();
+                loader.clear_cache();
+            }
+            self.pair_pending = None;
+            self.pair_session.cancel();
+            self.pair_origin = None;
+            self.pair_notice = None;
+            return true;
+        }
         if self.mpr_pending.is_none() {
             return false;
         }
