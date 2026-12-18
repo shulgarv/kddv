@@ -78,6 +78,76 @@ impl LineMeasurement {
     }
 }
 
+/// Two independent straight lines on one image plane, used for the Cobb
+/// angle. Each line keeps its two endpoint pixel-centre points; the order of
+/// the lines and of their endpoints does not affect the angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CobbAngleMeasurement {
+    pub lines: [LineMeasurement; 2],
+}
+
+impl CobbAngleMeasurement {
+    /// Build from two lines whose endpoints are all finite. Zero-length lines
+    /// are kept so callers can represent an incomplete draft; `angle_deg`
+    /// returns `None` for them.
+    pub fn new(lines: [LineMeasurement; 2]) -> Option<Self> {
+        let measurement = Self { lines };
+        measurement.is_valid().then_some(measurement)
+    }
+
+    /// Build from four pixel-centre points: the first pair is one line and
+    /// the second pair is the other line.
+    pub fn from_points(a: PixelPoint, b: PixelPoint, c: PixelPoint, d: PixelPoint) -> Option<Self> {
+        Self::new([LineMeasurement { a, b }, LineMeasurement { a: c, b: d }])
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.lines.iter().all(|line| {
+            line.a
+                .iter()
+                .chain(line.b.iter())
+                .all(|value| value.is_finite())
+        })
+    }
+
+    pub fn is_non_degenerate(&self) -> bool {
+        self.is_valid() && self.lines.iter().all(LineMeasurement::is_non_degenerate)
+    }
+
+    /// Smaller angle between the two lines in degrees, `0..=90`. Directions
+    /// are measured in physical millimetres using both `PixelSpacing` steps
+    /// (`[row_spacing, column_spacing]`), so the same geometry works for
+    /// oblique MPR planes. Returns `None` for invalid points or spacing and
+    /// for a zero-length line.
+    pub fn angle_deg(&self, spacing: [f64; 2]) -> Option<f64> {
+        if !self.is_valid() || !spacing.iter().all(|step| step.is_finite() && *step > 0.0) {
+            return None;
+        }
+        let u = physical_unit_direction_mm(&self.lines[0], spacing)?;
+        let v = physical_unit_direction_mm(&self.lines[1], spacing)?;
+        let det = u[0] * v[1] - u[1] * v[0];
+        let dot = u[0] * v[0] + u[1] * v[1];
+        if !det.is_finite() || !dot.is_finite() {
+            return None;
+        }
+        let angle = det.abs().atan2(dot.abs()).to_degrees();
+        angle.is_finite().then_some(angle)
+    }
+}
+
+fn physical_unit_direction_mm(line: &LineMeasurement, spacing: [f64; 2]) -> Option<[f64; 2]> {
+    let dx = (line.b[0] - line.a[0]) * spacing[1];
+    let dy = (line.b[1] - line.a[1]) * spacing[0];
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let length = dx.hypot(dy);
+    if !length.is_finite() || !(length > 0.0) {
+        return None;
+    }
+    Some([dx / length, dy / length])
+}
+
 /// Axis-aligned ellipse with the center in pixel-centre coordinates and
 /// semi-axes in physical millimetres. The physical axes are independent of
 /// the pixel spacing, so a circle stays round on non-square pixels.
@@ -898,6 +968,289 @@ mod tests {
         let physical = pixel_to_physical([2.0, 4.0], spacing);
         assert!(close(physical[0], 1.5));
         assert!(close(physical[1], 3.6));
+    }
+
+    fn cobb_line(origin: PixelPoint, angle_deg: f64, length: f64) -> LineMeasurement {
+        let (sin, cos) = angle_deg.to_radians().sin_cos();
+        LineMeasurement {
+            a: origin,
+            b: [origin[0] + cos * length, origin[1] + sin * length],
+        }
+    }
+
+    #[test]
+    fn cobb_angle_reference_angles_use_smaller_angle_only() {
+        let spacing = [1.0, 1.0];
+        let origin = [3.0, 7.0];
+        let horizontal = cobb_line(origin, 0.0, 10.0);
+        for (degrees, expected) in [(0.0, 0.0), (30.0, 30.0), (90.0, 90.0), (110.0, 70.0)] {
+            let measurement =
+                CobbAngleMeasurement::new([horizontal, cobb_line(origin, degrees, 10.0)])
+                    .expect("cobb angle");
+            let angle = measurement.angle_deg(spacing).expect("angle");
+            assert!(close(angle, expected), "{degrees}: got {angle}");
+            assert!((0.0..=90.0).contains(&angle));
+        }
+        let opposite = CobbAngleMeasurement::new([horizontal, cobb_line(origin, 180.0, 10.0)])
+            .expect("cobb angle");
+        assert!(close(opposite.angle_deg(spacing).unwrap(), 0.0));
+    }
+
+    #[test]
+    fn cobb_angle_ignores_line_and_endpoint_order() {
+        let spacing = [0.8, 0.6];
+        let first = cobb_line([4.0, 9.0], 23.0, 17.0);
+        let second = cobb_line([-2.0, 5.0], 141.0, 11.0);
+        let base = CobbAngleMeasurement::new([first, second])
+            .expect("cobb angle")
+            .angle_deg(spacing)
+            .expect("angle");
+        let reversed_first = LineMeasurement {
+            a: first.b,
+            b: first.a,
+        };
+        let reversed_second = LineMeasurement {
+            a: second.b,
+            b: second.a,
+        };
+        for lines in [
+            [second, first],
+            [reversed_first, second],
+            [first, reversed_second],
+            [reversed_second, reversed_first],
+            [reversed_first, reversed_second],
+        ] {
+            let measurement = CobbAngleMeasurement::new(lines).expect("cobb angle");
+            let angle = measurement.angle_deg(spacing).expect("angle");
+            assert!(close(angle, base), "got {angle}, expected {base}");
+        }
+    }
+
+    #[test]
+    fn cobb_angle_uses_both_physical_spacing_steps_not_pixel_slopes() {
+        // row spacing 2 mm, column spacing 0.5 mm.
+        let spacing = [2.0, 0.5];
+        let horizontal = LineMeasurement {
+            a: [0.0, 0.0],
+            b: [10.0, 0.0],
+        };
+        let pixel_diagonal = LineMeasurement {
+            a: [0.0, 0.0],
+            b: [10.0, 10.0],
+        };
+        let angle = CobbAngleMeasurement::new([horizontal, pixel_diagonal])
+            .unwrap()
+            .angle_deg(spacing)
+            .expect("angle");
+        // Physical direction is (5, 20) mm, not the 45 degree pixel slope.
+        assert!(close(angle, 20.0_f64.atan2(5.0).to_degrees()));
+        assert!((angle - 45.0).abs() > 20.0);
+
+        // Build a physical 30 degree line and convert its endpoint to pixels.
+        let (sin, cos) = 30.0_f64.to_radians().sin_cos();
+        let physical_30 = [10.0 * cos, 10.0 * sin];
+        let line_30 = LineMeasurement {
+            a: [0.0, 0.0],
+            b: [physical_30[0] / spacing[1], physical_30[1] / spacing[0]],
+        };
+        let angle_30 = CobbAngleMeasurement::new([horizontal, line_30])
+            .unwrap()
+            .angle_deg(spacing)
+            .expect("angle");
+        assert!(close(angle_30, 30.0));
+    }
+
+    #[test]
+    fn cobb_angle_on_oblique_mpr_plane_matches_physical_directions() {
+        use crate::mpr::PlaneKind;
+        use crate::mpr_orientation::{ObliquePlane, PlanePath};
+
+        let half = 0.5_f64.sqrt();
+        let plane = ObliquePlane {
+            kind: PlaneKind::Sagittal,
+            columns: 256,
+            rows: 256,
+            column_spacing_mm: 0.6,
+            row_spacing_mm: 0.8,
+            position: [10.0, -20.0, 30.0],
+            column_dir: [half, half, 0.0],
+            row_dir: [0.0, 0.0, 1.0],
+            normal: [half, -half, 0.0],
+            point_pixel: [128.0, 128.0],
+            tilt_from_base_deg: 30.0,
+            interpolated: true,
+            path: PlanePath::Sampled,
+        };
+        let measurement = CobbAngleMeasurement::new([
+            LineMeasurement {
+                a: [10.0, 20.0],
+                b: [90.0, 35.0],
+            },
+            LineMeasurement {
+                a: [15.0, 60.0],
+                b: [120.0, 55.0],
+            },
+        ])
+        .expect("cobb angle");
+        let spacing = [plane.row_spacing_mm, plane.column_spacing_mm];
+        let angle = measurement.angle_deg(spacing).expect("angle");
+
+        let point = |pixel: PixelPoint| plane.pixel_patient_position(pixel[0], pixel[1]);
+        let direction = |line: &LineMeasurement| {
+            let a = point(line.a);
+            let b = point(line.b);
+            [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+        };
+        let u = direction(&measurement.lines[0]);
+        let v = direction(&measurement.lines[1]);
+        let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+        let cross = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let cross_length = cross[0].hypot(cross[1]).hypot(cross[2]);
+        let expected = cross_length.atan2(dot.abs()).to_degrees();
+        assert!(close(angle, expected), "got {angle}, expected {expected}");
+        let pixel_angle = measurement.angle_deg([1.0, 1.0]).expect("pixel angle");
+        assert!((angle - pixel_angle).abs() > 1.0);
+    }
+
+    #[test]
+    fn cobb_angle_survives_zoom_and_pan_screen_roundtrip() {
+        use crate::camera::Camera;
+
+        let spacing = [0.7, 0.9];
+        let columns = 200usize;
+        let rows = 180usize;
+        let image_width = columns as f64 * spacing[1];
+        let image_height = rows as f64 * spacing[0];
+        let viewport = (800.0, 600.0);
+        let measurement = CobbAngleMeasurement::new([
+            LineMeasurement {
+                a: [20.0, 30.0],
+                b: [100.0, 60.0],
+            },
+            LineMeasurement {
+                a: [40.0, 150.0],
+                b: [170.0, 120.0],
+            },
+        ])
+        .expect("cobb angle");
+        let expected = measurement.angle_deg(spacing).expect("angle");
+        let roundtrip = |camera: &Camera| {
+            let mut transformed = measurement;
+            for line in &mut transformed.lines {
+                let mapped = [line.a, line.b].map(|point| {
+                    let physical = pixel_to_physical(point, spacing);
+                    let screen = camera
+                        .viewport_point_of(
+                            physical,
+                            viewport.0,
+                            viewport.1,
+                            image_width,
+                            image_height,
+                        )
+                        .expect("screen point");
+                    let back = camera
+                        .image_point_at(screen, viewport.0, viewport.1, image_width, image_height)
+                        .expect("image point");
+                    physical_to_pixel(back, spacing)
+                });
+                line.a = mapped[0];
+                line.b = mapped[1];
+            }
+            transformed
+        };
+        let mut cameras = [
+            Camera::fit(image_width, image_height),
+            Camera::physical(
+                [image_width * 0.5, image_height * 0.5],
+                4.0,
+                image_width,
+                image_height,
+            )
+            .expect("physical camera"),
+        ];
+        for camera in &mut cameras {
+            for _ in 0..2 {
+                let transformed = roundtrip(camera);
+                let angle = transformed.angle_deg(spacing).expect("angle");
+                assert!(close(angle, expected), "got {angle}, expected {expected}");
+                assert!(camera.zoom_by_factor(
+                    2.0,
+                    image_width,
+                    image_height,
+                    viewport.0,
+                    viewport.1,
+                    [170.0, 120.0],
+                ));
+                assert!(camera.pan_by_points(
+                    -35.0,
+                    25.0,
+                    image_width,
+                    image_height,
+                    viewport.0,
+                    viewport.1,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn cobb_angle_rejects_zero_length_non_finite_and_unknown_scale() {
+        let valid =
+            CobbAngleMeasurement::from_points([0.0, 0.0], [10.0, 0.0], [0.0, 0.0], [0.0, 10.0])
+                .expect("cobb angle");
+        assert!(valid.is_non_degenerate());
+        for spacing in [
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [-1.0, 1.0],
+            [1.0, -1.0],
+            [f64::NAN, 1.0],
+            [1.0, f64::NAN],
+            [f64::INFINITY, 1.0],
+            [1.0, f64::NEG_INFINITY],
+        ] {
+            assert!(valid.angle_deg(spacing).is_none(), "spacing {spacing:?}");
+        }
+
+        let zero = CobbAngleMeasurement::new([
+            LineMeasurement {
+                a: [1.0, 1.0],
+                b: [1.0, 1.0],
+            },
+            LineMeasurement {
+                a: [0.0, 0.0],
+                b: [1.0, 0.0],
+            },
+        ])
+        .expect("finite endpoints");
+        assert!(!zero.is_non_degenerate());
+        assert!(zero.angle_deg([1.0, 1.0]).is_none());
+
+        let non_finite = CobbAngleMeasurement {
+            lines: [
+                LineMeasurement {
+                    a: [f64::NAN, 0.0],
+                    b: [1.0, 0.0],
+                },
+                LineMeasurement {
+                    a: [0.0, 0.0],
+                    b: [0.0, 1.0],
+                },
+            ],
+        };
+        assert!(!non_finite.is_valid());
+        assert!(non_finite.angle_deg([1.0, 1.0]).is_none());
+        assert!(CobbAngleMeasurement::from_points(
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 0.0],
+            [f64::INFINITY, 1.0],
+        )
+        .is_none());
     }
 
     #[test]
