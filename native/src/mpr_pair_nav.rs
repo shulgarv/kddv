@@ -336,9 +336,7 @@ impl PairMprController {
         let reserved = self.correction_reserved_bytes(active)?;
         let mut correction = PairCorrection::new(active, comparison, view, budget);
         correction.ui.set_reserved_bytes(reserved);
-        correction
-            .ui
-            .set_crosshair_visible(self.ui.crosshair_visible());
+        correction.ui.crosshair_visible = self.ui.crosshair_visible();
         let slot = self.ui.view.window_slot();
         let values = self.ui.view.window_values();
         correction
@@ -850,7 +848,7 @@ impl PairMprController {
     pub(super) fn set_crosshair_visible(&mut self, visible: bool) -> bool {
         let changed = self.ui.set_crosshair_visible(visible);
         if let Some(correction) = self.correction.as_mut() {
-            correction.ui.set_crosshair_visible(visible);
+            correction.ui.crosshair_visible = visible;
         }
         changed
     }

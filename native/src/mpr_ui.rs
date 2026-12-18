@@ -268,7 +268,7 @@ impl MprUi {
     ) -> Result<(), MprSyncFailure> {
         let mut updated_keys = self.plane_keys;
         // Old panes (even hidden ones) stay alive until the entire batch commits.
-        let mut peak = self
+        let peak = self
             .view
             .volume
             .bytes_used()
