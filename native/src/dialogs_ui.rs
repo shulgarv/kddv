@@ -466,10 +466,11 @@ fn help_row(ui: &mut egui::Ui, action: &str, keys: &str, heading: bool) {
 }
 
 fn draw_help_search(ui: &mut egui::Ui, dialog: &mut HelpDialog) {
-    let has_query = !dialog.query.is_empty();
-    let clear_width = if has_query { 26.0 } else { 0.0 };
-    let gap = if has_query { 4.0 } else { 0.0 };
     ui.horizontal(|ui| {
+        // Keep the clear button slot reserved so showing it after the first
+        // typed character does not reflow the search field.
+        let clear_width = 26.0;
+        let gap = 4.0;
         let width = (ui.available_width() - clear_width - gap).max(60.0);
         let search = ui.add(
             egui::TextEdit::singleline(&mut dialog.query)
@@ -485,7 +486,7 @@ fn draw_help_search(ui: &mut egui::Ui, dialog: &mut HelpDialog) {
         if search.changed() {
             dialog.scroll_to_top = true;
         }
-        if has_query {
+        if !dialog.query.is_empty() {
             let (_, rect) = ui.allocate_space(egui::vec2(clear_width, 22.0));
             let response = ui.interact(rect, help_clear_id(), egui::Sense::click());
             let hovered = response.hovered();
@@ -507,6 +508,8 @@ fn draw_help_search(ui: &mut egui::Ui, dialog: &mut HelpDialog) {
             if response.clicked() {
                 dialog.clear_search();
             }
+        } else {
+            let _ = ui.allocate_space(egui::vec2(clear_width, 22.0));
         }
     });
 }
