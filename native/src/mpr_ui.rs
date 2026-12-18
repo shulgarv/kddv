@@ -375,6 +375,8 @@ pub(super) struct MprUi {
     #[cfg(test)]
     pub(super) slab_jobs_submitted: u64,
     #[cfg(test)]
+    pub(super) slab_jobs_cancelled: u64,
+    #[cfg(test)]
     pub(super) slab_delay_ms: u64,
     #[cfg(test)]
     pub(super) slab_fail_next: bool,
@@ -497,6 +499,8 @@ impl MprUi {
             fail_sample_projection: None,
             #[cfg(test)]
             slab_jobs_submitted: 0,
+            #[cfg(test)]
+            slab_jobs_cancelled: 0,
             #[cfg(test)]
             slab_delay_ms: 0,
             #[cfg(test)]
@@ -672,6 +676,10 @@ impl MprUi {
 
     fn cancel_slab_pending(&mut self) {
         if self.slab_pending.take().is_some() {
+            #[cfg(test)]
+            {
+                self.slab_jobs_cancelled += 1;
+            }
             self.slab_next_id = self.slab_next_id.wrapping_add(1).max(1);
             if let Some(pool) = self.slab_pool.as_ref() {
                 pool.reset(self.slab_next_id);
@@ -797,12 +805,14 @@ impl MprUi {
             #[cfg(test)]
             fail: std::mem::replace(&mut self.slab_fail_next, false),
         };
-        pool.submit(id, request);
-        self.slab_pending = Some(MprSlabPending { id, key });
         #[cfg(test)]
         {
             self.slab_jobs_submitted += 1;
+            // LatestPool invalidates even a completed but uncollected reply.
+            self.slab_jobs_cancelled += u64::from(self.slab_pending.is_some());
         }
+        pool.submit(id, request);
+        self.slab_pending = Some(MprSlabPending { id, key });
         Ok(())
     }
 
