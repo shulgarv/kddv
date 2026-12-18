@@ -373,6 +373,77 @@ impl Session {
         self.error = None;
     }
 
+    /// Give an assigned place that has no requested slice (out of coverage)
+    /// an actual source slice for temporary anchor navigation without changing
+    /// its assignment identity. A place with a requested slice is untouched.
+    pub fn ensure_source_position(&mut self) -> bool {
+        let Some(series) = self.assigned_series else {
+            return false;
+        };
+        if self.requested.is_some() && !self.out_of_coverage {
+            return false;
+        }
+        if self.series_frame_count(series) == 0 {
+            return false;
+        }
+        self.assignment_error = None;
+        self.out_of_coverage = false;
+        self.requested = Some(Position { series, slice: 0 });
+        self.error = None;
+        self.shown = None;
+        self.outstanding = None;
+        true
+    }
+
+    /// Restore a saved navigation position without copying pixels. A changed
+    /// target drops the mismatching shown frame so the next sync decodes the
+    /// restored slice instead of presenting an old frame as current.
+    pub fn restore_navigation_state(
+        &mut self,
+        requested: Option<Position>,
+        out_of_coverage: bool,
+    ) -> bool {
+        if self.requested == requested && self.out_of_coverage == out_of_coverage {
+            return false;
+        }
+        if out_of_coverage {
+            if self.assigned_series.is_none() {
+                return false;
+            }
+            return self.set_sync_out_of_coverage();
+        }
+        let Some(position) = requested else {
+            if self.assigned_series.is_none() {
+                return false;
+            }
+            self.requested = None;
+            self.out_of_coverage = false;
+            self.error = None;
+            self.outstanding = None;
+            self.shown = None;
+            return true;
+        };
+        if self.assigned_series != Some(position.series)
+            || position.slice >= self.series_frame_count(position.series)
+        {
+            return false;
+        }
+        self.requested = Some(position);
+        self.out_of_coverage = false;
+        self.error = None;
+        self.assignment_rollback = None;
+        self.assignment_error = None;
+        self.outstanding = None;
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.position != position)
+        {
+            self.shown = None;
+        }
+        true
+    }
+
     /// Update the required real slice of the current assigned series from a
     /// linked plan without changing the assignment revision. A rejected slice
     /// index leaves the session untouched.

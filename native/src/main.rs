@@ -32,6 +32,7 @@ use kddv_native::series_list::{
 };
 use kddv_native::session::{fits_texture, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
+use kddv_native::sync_setup::SyncSetupDraft;
 use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
 use kddv_native::view_grid::PlaceRects;
 use kddv_native::view_route::{PointerAction, PointerMap, PointerRegionKind, ViewRoute};
@@ -60,6 +61,8 @@ use view_place::GridPointerRoute;
 
 mod view_route_ui;
 use view_route_ui::*;
+
+mod sync_setup_ui;
 
 mod cursor;
 use cursor::*;
@@ -578,6 +581,9 @@ struct KddvApp {
     /// Owner place, layout and expansion remembered when the temporary
     /// single-series MPR opened from a catalog grid.
     mpr_origin: Option<MprOrigin>,
+    /// Temporary anchor placement draft over the 2D grid; never a persistent
+    /// panel and destroyed without restore on a generation change.
+    sync_setup: Option<SyncSetupDraft>,
 }
 
 impl KddvApp {
@@ -675,6 +681,7 @@ impl KddvApp {
             mpr: None,
             mpr_notice: None,
             mpr_origin: None,
+            sync_setup: None,
         };
 
         match startup {
@@ -985,9 +992,12 @@ impl KddvApp {
         let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
-        let anchor = self
-            .tool_anchor_viewport()
-            .unwrap_or_else(|| geometry.center_anchor());
+        let anchor = if self.sync_setup.is_some() {
+            geometry.center_anchor()
+        } else {
+            self.tool_anchor_viewport()
+                .unwrap_or_else(|| geometry.center_anchor())
+        };
         let mut camera = self.camera();
         let changed = camera.zoom_by_steps(
             direction,
@@ -1531,6 +1541,11 @@ impl KddvApp {
             self.last_pointer_pos = Some([f64::from(pos.x), f64::from(pos.y)]);
         }
 
+        self.discard_stale_sync_setup();
+        if self.sync_setup.is_some() {
+            return self.handle_sync_anchor_setup_input(events, f5, escape, enter, now, ctx);
+        }
+
         if self.series_list_modal.is_some() {
             if f5 {
                 self.return_to_picker(ctx);
@@ -1778,6 +1793,7 @@ impl KddvApp {
     fn return_to_picker(&mut self, ctx: &egui::Context) {
         let now = self.animation_clock.elapsed();
         self.series_list_modal = None;
+        self.sync_setup = None;
         self.reset_mpr();
         self.reset_scroll_abort(now);
         self.measurements.clear();
@@ -1808,6 +1824,7 @@ impl KddvApp {
     fn begin_study_open(&mut self) -> u64 {
         let now = self.animation_clock.elapsed();
         self.series_list_modal = None;
+        self.sync_setup = None;
         self.reset_mpr();
         self.reset_scroll_abort(now);
         self.measurements.clear();
@@ -1980,7 +1997,16 @@ impl KddvApp {
     }
 
     fn navigate_slice_requested(&mut self, delta: i32) -> i32 {
+        let setup_place = self.sync_setup.as_ref().map(SyncSetupDraft::current_place);
         if let ViewState::Directory(directory) = &mut self.state {
+            if let Some(place) = setup_place {
+                let session = directory.workspace.place_mut(place).session_mut();
+                let before = session.requested();
+                session.navigate_slice(delta);
+                return before
+                    .zip(session.requested())
+                    .map_or(0, |(a, b)| (b.slice as i64 - a.slice as i64) as i32);
+            }
             if let Some(moved) = directory.workspace.sync_step_from_active(delta) {
                 return moved;
             }
@@ -2727,6 +2753,9 @@ impl KddvApp {
                     if physical_key.unwrap_or(*key) != egui::Key::W || *repeat {
                         continue;
                     }
+                    if self.sync_setup.is_some() {
+                        continue;
+                    }
                     if *pressed {
                         self.flush_mpr_target();
                         // Pressing W cancels any mouse gesture already begun so
@@ -2921,10 +2950,14 @@ impl KddvApp {
                         }
                         (egui::PointerButton::Secondary, true) => {
                             if self.pointer_gesture.is_none() && geometry.area.contains(*pos) {
-                                let anchor = self.tool_anchor_viewport().unwrap_or([
-                                    f64::from(pos.x - geometry.area.min.x),
-                                    f64::from(pos.y - geometry.area.min.y),
-                                ]);
+                                let anchor = if self.sync_setup.is_some() {
+                                    geometry.center_anchor()
+                                } else {
+                                    self.tool_anchor_viewport().unwrap_or([
+                                        f64::from(pos.x - geometry.area.min.x),
+                                        f64::from(pos.y - geometry.area.min.y),
+                                    ])
+                                };
                                 self.pointer_gesture = Some(PointerGesture::Zoom {
                                     anchor,
                                     start_camera: self.camera(),
@@ -4633,6 +4666,7 @@ impl eframe::App for KddvApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = self.animation_clock.elapsed();
+        self.discard_stale_sync_setup();
         let events = ctx.input(|input| input.events.clone());
         let early = self.process_early_input(&events, now, &ctx);
         if early.close_window {
@@ -4688,6 +4722,12 @@ impl eframe::App for KddvApp {
         } else {
             ToolOverlay::default()
         };
+        let anchor_setup_overlay = self.sync_setup.as_ref().map(|setup| AnchorSetupOverlay {
+            place: setup.current_place(),
+            step: setup.current_index(),
+            total: setup.places().len(),
+            error: setup.error().map(|error| error.message()),
+        });
         let mpr_return_available = self.mpr_from_grid();
         let info_prefix = self.current_info_prefix();
         let mpr_progress_label = self.mpr_progress_label();
@@ -4823,6 +4863,7 @@ impl eframe::App for KddvApp {
                                 compact_labels: grid_mode,
                                 show_zoom_frame,
                                 overlay: &single_overlay,
+                                anchor_setup: anchor_setup_overlay,
                                 overlays: directory_overlays.as_ref(),
                                 info_prefix: info_prefix.as_deref(),
                                 window_display: &window_display,

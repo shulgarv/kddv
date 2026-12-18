@@ -17,5 +17,6 @@ mod mpr;
 mod series_list;
 mod sync;
 mod sync_linked;
+mod sync_setup;
 mod thumbnails;
 mod windows;

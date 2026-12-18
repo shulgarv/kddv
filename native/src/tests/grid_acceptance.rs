@@ -241,6 +241,7 @@ fn render_places_events(
             compact_labels: true,
             show_zoom_frame: false,
             overlay: &overlay,
+            anchor_setup: None,
             overlays: None,
             info_prefix: None,
             window_display: &window_display,

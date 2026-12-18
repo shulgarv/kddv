@@ -26,6 +26,10 @@ pub enum PointerAction {
     /// Explicit return from the temporary single-series MPR opened from a grid
     /// back to the original 2D grid context.
     ReturnTo2D,
+    /// Temporary button of the anchor placement draft accepts the current point.
+    AcceptAnchorSetup,
+    /// Temporary button of the anchor placement draft cancels the draft.
+    CancelAnchorSetup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -177,6 +177,30 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
+        action: "Настройка ориентиров: принять показанный кадр и точку прицела",
+        keys: "Enter / кнопка Принять",
+        keywords: "связь синхронизация ориентир прицел кадр принять enter кнопка точка",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Настройка ориентиров: отменить и вернуть прежнее состояние",
+        keys: "Esc / кнопка Отмена",
+        keywords: "связь синхронизация ориентир отмена отменить esc кнопка вернуть прежнее состояние",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Настройка ориентиров: листать срезы текущего окна",
+        keys: "J/K, колесо или ЛКМ",
+        keywords: "связь ориентир листать срезы текущее окно j k колесо лкм",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Настройка ориентиров: двигать снимок под прицел и масштабировать от центра",
+        keys: "Ctrl+H/J/K/L, средняя/правая кнопка, Z+J/K, + / -",
+        keywords: "связь ориентир сдвиг снимок прицел масштаб центр ctrl+h ctrl+j ctrl+k ctrl+l мышь z j k",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
         action: "Клик переводит фокус в окно под курсором, наведение не меняет фокус",
         keys: "Мышь",
         keywords: "мышь клик фокус окно место рамка наведение переход соседнее",
@@ -700,6 +724,14 @@ mod tests {
         assert!(actions("Esc")
             .iter()
             .any(|action| action.contains("закрыть без изменений")));
+        for query in ["ориентир", "связь", "прицел", "отмена"] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Настройка ориентиров")),
+                "{query:?}"
+            );
+        }
         assert!(actions("V")
             .iter()
             .any(|action| action.contains("раскладку окон")));

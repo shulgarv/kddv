@@ -328,6 +328,16 @@ impl Workspace {
         self.place_mut(active)
     }
 
+    /// Move focus between visible places for temporary anchor placement
+    /// without changing order, layout, cameras, assignments or link leader.
+    pub fn activate_for_sync_setup(&mut self, place: PlaceId) -> bool {
+        if place == self.active || !self.is_visible(place) {
+            return false;
+        }
+        self.active = place;
+        true
+    }
+
     /// Apply an addressed response to the place named in its address.
     pub fn handle_address_response(
         &mut self,

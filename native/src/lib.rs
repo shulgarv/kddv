@@ -27,6 +27,7 @@ pub mod settings;
 pub mod slice_geometry;
 pub mod source;
 pub mod sync;
+pub mod sync_setup;
 pub mod thumbnail;
 #[cfg(test)]
 mod timing;

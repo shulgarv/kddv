@@ -214,7 +214,11 @@ impl KddvApp {
     }
 
     pub(super) fn open_layout_chooser(&mut self, now: Duration) -> bool {
-        if !self.layout_commands_available() || self.mpr.is_some() || self.active_tool.is_some() {
+        if !self.layout_commands_available()
+            || self.mpr.is_some()
+            || self.active_tool.is_some()
+            || self.sync_setup.is_some()
+        {
             return false;
         }
         let opened = self.view_route.open_chooser();
@@ -319,6 +323,9 @@ impl KddvApp {
     }
 
     pub(super) fn choose_layout(&mut self, layout: Layout, now: Duration) -> bool {
+        if self.sync_setup.is_some() {
+            return false;
+        }
         let changed = {
             let KddvApp {
                 state, view_route, ..
@@ -340,7 +347,7 @@ impl KddvApp {
     }
 
     pub(super) fn focus_view_place(&mut self, place: PlaceId, now: Duration) -> bool {
-        if self.mpr.is_some() || self.active_tool.is_some() {
+        if self.mpr.is_some() || self.active_tool.is_some() || self.sync_setup.is_some() {
             return false;
         }
         let changed = {
@@ -365,7 +372,7 @@ impl KddvApp {
     }
 
     pub(super) fn step_view_focus(&mut self, delta: i32, now: Duration) -> bool {
-        if self.mpr.is_some() || self.active_tool.is_some() {
+        if self.mpr.is_some() || self.active_tool.is_some() || self.sync_setup.is_some() {
             return false;
         }
         let changed = {
@@ -390,7 +397,7 @@ impl KddvApp {
     }
 
     pub(super) fn toggle_view_expand(&mut self, now: Duration) -> bool {
-        if self.mpr.is_some() || self.active_tool.is_some() {
+        if self.mpr.is_some() || self.active_tool.is_some() || self.sync_setup.is_some() {
             return false;
         }
         let changed = {
@@ -418,6 +425,7 @@ impl KddvApp {
         if !self.layout_commands_available()
             || self.mpr.is_some()
             || self.active_tool.is_some()
+            || self.sync_setup.is_some()
             || self.pointer_gesture.is_some()
             || self.view_route.captured().is_some()
         {
@@ -463,6 +471,37 @@ impl KddvApp {
         now: Duration,
     ) -> GridPointerRoute {
         let point = [f64::from(pos.x), f64::from(pos.y)];
+        if self.sync_setup.is_some() {
+            if let Some(region) = self.pointer_region_at(point) {
+                match region.kind {
+                    PointerRegionKind::Action(PointerAction::AcceptAnchorSetup) => {
+                        if button == egui::PointerButton::Primary {
+                            let _ = self.accept_sync_anchor_point(now);
+                        }
+                        return GridPointerRoute::Consumed;
+                    }
+                    PointerRegionKind::Action(PointerAction::CancelAnchorSetup) => {
+                        if button == egui::PointerButton::Primary {
+                            let _ = self.cancel_sync_anchor_setup(now);
+                        }
+                        return GridPointerRoute::Consumed;
+                    }
+                    PointerRegionKind::Action(_) | PointerRegionKind::Blocked => {
+                        return GridPointerRoute::Consumed;
+                    }
+                }
+            }
+            if button == egui::PointerButton::Primary {
+                if self
+                    .active_view_geometry()
+                    .is_some_and(|geometry| geometry.area.contains(pos))
+                {
+                    return GridPointerRoute::Pass;
+                }
+                return GridPointerRoute::Consumed;
+            }
+            return GridPointerRoute::Pass;
+        }
         if self.mpr.is_some() {
             if self.active_tool.is_some() || modifiers.any() {
                 return GridPointerRoute::Pass;

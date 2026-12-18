@@ -316,11 +316,21 @@ pub(super) fn draw_frame_image_in_area(
     }
 }
 
+/// Temporary anchor placement overlay drawn over the current grid step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AnchorSetupOverlay<'a> {
+    pub(super) place: PlaceId,
+    pub(super) step: usize,
+    pub(super) total: usize,
+    pub(super) error: Option<&'a str>,
+}
+
 pub(super) struct PlaceDrawOptions<'a> {
     pub(super) show_info: bool,
     pub(super) compact_labels: bool,
     pub(super) show_zoom_frame: bool,
     pub(super) overlay: &'a ToolOverlay,
+    pub(super) anchor_setup: Option<AnchorSetupOverlay<'a>>,
     /// Optional per-place overlays prepared for the visible grid. When absent
     /// (test fixtures drawing one active overlay) only the active place uses
     /// `overlay` and neighbours stay empty as before.
@@ -446,6 +456,117 @@ fn draw_active_place_marker(ui: &egui::Ui, area: egui::Rect) {
         egui::Stroke::new(1.5, egui::Color32::from_gray(235)),
         egui::StrokeKind::Inside,
     );
+}
+
+fn draw_anchor_setup_overlay(
+    ui: &egui::Ui,
+    cell: egui::Rect,
+    setup: AnchorSetupOverlay<'_>,
+    pointer_map: &mut PointerMap,
+) {
+    let clip = cell.intersect(ui.clip_rect());
+    if clip.width() <= 0.0 || clip.height() <= 0.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(clip);
+    let center = cell.center();
+    let stroke = egui::Stroke::new(
+        1.5,
+        egui::Color32::from_rgba_unmultiplied(127, 215, 171, 220),
+    );
+    let gap = 6.0;
+    painter.line_segment(
+        [
+            egui::pos2(clip.min.x, center.y),
+            egui::pos2((center.x - gap).max(clip.min.x), center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2((center.x + gap).min(clip.max.x), center.y),
+            egui::pos2(clip.max.x, center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x, clip.min.y),
+            egui::pos2(center.x, (center.y - gap).max(clip.min.y)),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x, (center.y + gap).min(clip.max.y)),
+            egui::pos2(center.x, clip.max.y),
+        ],
+        stroke,
+    );
+    painter.circle_stroke(center, gap, egui::Stroke::new(1.0, stroke.color));
+
+    let wrap = (clip.width() - 12.0).max(1.0);
+    let label = format!(
+        "Ориентир {}/{}: место {}",
+        setup.step + 1,
+        setup.total,
+        setup.place.number()
+    );
+    let font = egui::FontId::proportional(13.0);
+    let color = egui::Color32::from_gray(240);
+    let galley = painter.layout(label, font.clone(), color, wrap);
+    let pad = 4.0;
+    let origin = clip.min + egui::vec2(6.0, 6.0);
+    let label_rect =
+        egui::Rect::from_min_size(origin, galley.size() + egui::vec2(pad * 2.0, pad * 2.0));
+    painter.rect_filled(label_rect, 2.0, egui::Color32::from_black_alpha(180));
+    painter.galley(origin + egui::vec2(pad, pad), galley, color);
+    pointer_map.push_blocked(grid_rect_of(label_rect));
+
+    let mut bottom = label_rect.max.y;
+    if let Some(error) = setup.error {
+        let galley = painter.layout(
+            error.to_owned(),
+            egui::FontId::proportional(12.0),
+            SETTINGS_ERROR_COLOR,
+            wrap,
+        );
+        let origin = egui::pos2(clip.min.x + 6.0, bottom + 4.0);
+        let rect =
+            egui::Rect::from_min_size(origin, galley.size() + egui::vec2(pad * 2.0, pad * 2.0));
+        painter.rect_filled(rect, 2.0, egui::Color32::from_black_alpha(180));
+        painter.galley(origin + egui::vec2(pad, pad), galley, SETTINGS_ERROR_COLOR);
+        pointer_map.push_blocked(grid_rect_of(rect));
+        bottom = rect.max.y;
+    }
+
+    let button_h = 28.0;
+    let button_gap = 8.0;
+    let available = (clip.width() - 12.0).max(1.0);
+    let button_w = ((available - button_gap) * 0.5).clamp(1.0, 104.0);
+    let left = center.x - (button_w * 2.0 + button_gap) * 0.5;
+    let top = (clip.max.y - button_h - 10.0).max((bottom + 4.0).min(clip.max.y - button_h));
+    let accept_rect =
+        egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(button_w, button_h));
+    let cancel_rect = egui::Rect::from_min_size(
+        egui::pos2(left + button_w + button_gap, top),
+        egui::vec2(button_w, button_h),
+    );
+    let hover = ui.ctx().pointer_hover_pos();
+    paint_compact_action(
+        ui,
+        accept_rect,
+        "Принять",
+        hover.is_some_and(|pos| accept_rect.contains(pos)),
+    );
+    paint_compact_action(
+        ui,
+        cancel_rect,
+        "Отмена",
+        hover.is_some_and(|pos| cancel_rect.contains(pos)),
+    );
+    pointer_map.push_action(grid_rect_of(accept_rect), PointerAction::AcceptAnchorSetup);
+    pointer_map.push_action(grid_rect_of(cancel_rect), PointerAction::CancelAnchorSetup);
 }
 
 /// Draw every visible place in the current layout. In 1×1 it keeps the
@@ -731,6 +852,11 @@ pub(super) fn draw_directory_places(
         if placeholder_click && click_opens_series_list(ui, cell, place_id) {
             if let Some(actions) = options.actions.as_mut() {
                 actions.push(UiAction::OpenSeriesListAt(place_id));
+            }
+        }
+        if let Some(setup) = options.anchor_setup {
+            if setup.place == place_id {
+                draw_anchor_setup_overlay(ui, cell, setup, &mut outcome.pointer_map);
             }
         }
     }
