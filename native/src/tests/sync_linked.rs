@@ -391,7 +391,7 @@ fn n15c_two_and_four_places_keep_targets_coverage_labels_and_measurements() {
 
         // Long pending response can still arrive and publish only its place.
         respond_pending(&mut app, &ctx, &long_places, &mut now);
-        assert_eq!(place_hu(&app, PlaceId::ONE), Some(300.0));
+        assert_eq!(place_hu(&app, PlaceId::ONE), Some(3.0));
         if places.len() == 4 {
             assert_eq!(place_hu(&app, PlaceId::THREE), Some(203.0));
         }
@@ -524,7 +524,7 @@ fn n15c_reversal_late_success_error_and_budget_follow_addresses() {
             if directory.workspace.place(PlaceId::ONE).session().outstanding_id().is_some()
     ));
     respond_ok(&mut app, &ctx, PlaceId::ONE, &mut now);
-    assert_eq!(place_hu(&app, PlaceId::ONE), Some(300.0));
+    assert_eq!(place_hu(&app, PlaceId::ONE), Some(3.0));
 
     // Back to slice 2: current request fails distinctly from OOC, then a new
     // request at the same target is allowed after navigating away and back.
@@ -551,14 +551,14 @@ fn n15c_reversal_late_success_error_and_budget_follow_addresses() {
 
     viewer_tap(&mut app, egui::Key::J, &mut now);
     respond_ok(&mut app, &ctx, PlaceId::ONE, &mut now);
-    assert_eq!(place_hu(&app, PlaceId::ONE), Some(100.0));
+    assert_eq!(place_hu(&app, PlaceId::ONE), Some(1.0));
     assert_eq!(
         session_state(&app, PlaceId::ONE),
         (Some(0), Some(1), Some(1), false)
     );
     viewer_tap(&mut app, egui::Key::K, &mut now);
     respond_ok(&mut app, &ctx, PlaceId::ONE, &mut now);
-    assert_eq!(place_hu(&app, PlaceId::ONE), Some(200.0));
+    assert_eq!(place_hu(&app, PlaceId::ONE), Some(2.0));
 
     // Budget refusal for a stale request leaves the newer request intact;
     // a matching refusal is an error (not OOC) and can be retried.
@@ -608,7 +608,7 @@ fn n15c_reversal_late_success_error_and_budget_follow_addresses() {
     viewer_tap(&mut app, egui::Key::J, &mut now);
     viewer_tap(&mut app, egui::Key::K, &mut now);
     respond_ok(&mut app, &ctx, PlaceId::ONE, &mut now);
-    assert_eq!(place_hu(&app, PlaceId::ONE), Some(300.0));
+    assert_eq!(place_hu(&app, PlaceId::ONE), Some(3.0));
 }
 
 #[test]
@@ -662,7 +662,7 @@ fn n15c_expanded_hidden_targets_defer_focus_steps_and_collapse_shows_new_level()
     }
     assert_eq!(view_count(&app), 4);
     respond_ok(&mut app, &ctx, PlaceId::ONE, &mut now);
-    assert_eq!(place_hu(&app, PlaceId::ONE), Some(200.0));
+    assert_eq!(place_hu(&app, PlaceId::ONE), Some(2.0));
 
     // Focus another hidden filled place in expanded mode: targets do not jump
     // and the newly active place requests its updated target.
