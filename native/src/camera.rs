@@ -1,14 +1,21 @@
 //! Image camera geometry independent of GPU and egui.
 //!
 //! The image is described in physical units (`display_width`/`display_height`
-//! already include `PixelSpacing`). The camera keeps a single zoom factor
-//! relative to the fit-to-viewport scale and the image point placed at the
-//! viewport centre, so resizing the window keeps that point in the centre.
+//! already include `PixelSpacing`). An independent camera keeps a single zoom
+//! factor relative to the fit-to-viewport scale and the image point placed at
+//! the viewport centre, so resizing the window keeps that point in the centre.
+//! A linked camera stores an absolute physical scale in logical points per
+//! millimetre instead, so window resize and grid expansion preserve the same
+//! physical level and centre without accumulating a fit-relative zoom.
 
 /// Smallest zoom relative to fit.
 pub const MIN_ZOOM: f64 = 0.1;
 /// Largest zoom relative to fit.
 pub const MAX_ZOOM: f64 = 32.0;
+/// Smallest physical screen scale of a linked view: logical points per mm.
+pub const MIN_POINTS_PER_MM: f64 = 0.01;
+/// Largest physical screen scale of a linked view: logical points per mm.
+pub const MAX_POINTS_PER_MM: f64 = 100.0;
 /// Keyboard zoom step in percent of the current scale: `1..=10`.
 pub const KEYBOARD_ZOOM_MIN_PERCENT: u32 = 1;
 pub const KEYBOARD_ZOOM_MAX_PERCENT: u32 = 10;
@@ -60,6 +67,9 @@ impl ScreenRect {
 pub struct Camera {
     zoom: f64,
     center: [f64; 2],
+    /// Linked views use a common absolute physical scale instead of the
+    /// fit-relative `zoom` field.
+    fixed_scale: Option<f64>,
 }
 
 impl Default for Camera {
@@ -67,6 +77,7 @@ impl Default for Camera {
         Self {
             zoom: 1.0,
             center: [0.0, 0.0],
+            fixed_scale: None,
         }
     }
 }
@@ -121,11 +132,41 @@ impl Camera {
 
     pub fn reset_fit(&mut self, image_width: f64, image_height: f64) {
         self.zoom = 1.0;
+        self.fixed_scale = None;
         if valid_size(image_width, image_height) {
             self.center = [image_width * 0.5, image_height * 0.5];
         } else {
             self.center = [0.0, 0.0];
         }
+    }
+
+    /// Camera with an absolute physical scale (logical points per mm) and an
+    /// image point at the viewport centre. Invalid input is rejected.
+    pub fn physical(
+        center: [f64; 2],
+        points_per_mm: f64,
+        image_width: f64,
+        image_height: f64,
+    ) -> Option<Self> {
+        if !valid_point(center)
+            || !valid_size(image_width, image_height)
+            || !points_per_mm.is_finite()
+            || points_per_mm <= 0.0
+        {
+            return None;
+        }
+        let mut camera = Self {
+            zoom: 1.0,
+            center,
+            fixed_scale: Some(points_per_mm.clamp(MIN_POINTS_PER_MM, MAX_POINTS_PER_MM)),
+        };
+        camera.clamp_center(image_width, image_height);
+        Some(camera)
+    }
+
+    /// Absolute physical scale when the camera is linked, otherwise None.
+    pub fn physical_scale(&self) -> Option<f64> {
+        self.fixed_scale
     }
 
     pub fn zoom(&self) -> f64 {
@@ -160,6 +201,12 @@ impl Camera {
         image_height: f64,
     ) -> Option<f64> {
         let fit = Self::fit_scale(viewport_width, viewport_height, image_width, image_height)?;
+        if let Some(scale) = self
+            .fixed_scale
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+        {
+            return Some(scale);
+        }
         let zoom = if self.zoom.is_finite() {
             self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
         } else {
@@ -264,21 +311,34 @@ impl Camera {
         {
             return false;
         }
-        let Some(fit) = Self::fit_scale(viewport_width, viewport_height, image_width, image_height)
-        else {
-            return false;
-        };
-        let old_zoom = if self.zoom.is_finite() {
-            self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        let fit = Self::fit_scale(viewport_width, viewport_height, image_width, image_height);
+        let (old_scale, new_scale, fixed) = if let Some(scale) = self
+            .fixed_scale
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+        {
+            if fit.is_none() {
+                return false;
+            }
+            let new_scale = (scale * factor).clamp(MIN_POINTS_PER_MM, MAX_POINTS_PER_MM);
+            if new_scale == scale {
+                return false;
+            }
+            (scale, new_scale, true)
         } else {
-            1.0
+            let Some(fit) = fit else {
+                return false;
+            };
+            let old_zoom = if self.zoom.is_finite() {
+                self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+            } else {
+                1.0
+            };
+            let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+            if new_zoom == old_zoom {
+                return false;
+            }
+            (fit * old_zoom, fit * new_zoom, false)
         };
-        let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        if new_zoom == old_zoom {
-            return false;
-        }
-        let old_scale = fit * old_zoom;
-        let new_scale = fit * new_zoom;
         let offset = [
             anchor[0] - viewport_width * 0.5,
             anchor[1] - viewport_height * 0.5,
@@ -291,13 +351,19 @@ impl Camera {
             return false;
         }
         let old_center = self.center;
-        self.zoom = new_zoom;
+        let old_zoom = self.zoom;
+        let old_fixed_scale = self.fixed_scale;
+        if fixed {
+            self.fixed_scale = Some(new_scale);
+        } else {
+            self.zoom = new_scale / fit.expect("independent camera has fit");
+        }
         self.center = [
             image_anchor[0] - offset[0] / new_scale,
             image_anchor[1] - offset[1] / new_scale,
         ];
         self.clamp_center(image_width, image_height);
-        self.zoom != old_zoom || self.center != old_center
+        self.zoom != old_zoom || self.fixed_scale != old_fixed_scale || self.center != old_center
     }
 
     /// Zoom by keyboard gesture steps around a viewport-local anchor.
@@ -770,5 +836,64 @@ mod tests {
         assert!(close(drag_zoom_factor(100.0), DRAG_ZOOM_BASE, 1e-12));
         assert_eq!(drag_zoom_factor(f64::NAN), 1.0);
         assert_eq!(drag_zoom_factor(f64::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn physical_camera_keeps_scale_and_center_across_resize_and_zoom_bounds() {
+        let image = (400.0, 300.0);
+        let old_view = (800.0, 600.0);
+        let new_view = (300.0, 900.0);
+        let mut camera =
+            Camera::physical([123.0, 77.0], 5.0, image.0, image.1).expect("physical camera");
+        assert_eq!(camera.physical_scale(), Some(5.0));
+        assert!(close(
+            camera
+                .scale(old_view.0, old_view.1, image.0, image.1)
+                .unwrap(),
+            5.0,
+            1e-12
+        ));
+        // Resize preserves the absolute points-per-mm scale and centre.
+        assert!(close(
+            camera
+                .scale(new_view.0, new_view.1, image.0, image.1)
+                .unwrap(),
+            5.0,
+            1e-12
+        ));
+        assert!(close_point(camera.center(), [123.0, 77.0], 1e-12));
+        let center_at = camera
+            .image_point_at(
+                [new_view.0 * 0.5, new_view.1 * 0.5],
+                new_view.0,
+                new_view.1,
+                image.0,
+                image.1,
+            )
+            .unwrap();
+        assert!(close_point(center_at, [123.0, 77.0], 1e-9));
+
+        // Anchor zoom keeps the image point and clamps to the common bounds.
+        let anchor = [120.0, 240.0];
+        let before = camera
+            .image_point_at(anchor, new_view.0, new_view.1, image.0, image.1)
+            .unwrap();
+        assert!(camera.zoom_by_factor(2.0, image.0, image.1, new_view.0, new_view.1, anchor));
+        assert_eq!(camera.physical_scale(), Some(10.0));
+        let after = camera
+            .image_point_at(anchor, new_view.0, new_view.1, image.0, image.1)
+            .unwrap();
+        assert!(close_point(after, before, 1e-9));
+        assert!(camera.zoom_by_factor(1.0e9, image.0, image.1, new_view.0, new_view.1, anchor));
+        assert_eq!(camera.physical_scale(), Some(MAX_POINTS_PER_MM));
+        assert!(!camera.zoom_by_factor(2.0, image.0, image.1, new_view.0, new_view.1, anchor));
+        assert!(camera.zoom_by_factor(1.0e-12, image.0, image.1, new_view.0, new_view.1, anchor));
+        assert_eq!(camera.physical_scale(), Some(MIN_POINTS_PER_MM));
+
+        // An independent reset returns to the fit-relative mode.
+        camera.reset_fit(image.0, image.1);
+        assert_eq!(camera.physical_scale(), None);
+        assert_eq!(camera.zoom(), 1.0);
+        assert!(close_point(camera.center(), [200.0, 150.0], 1e-12));
     }
 }

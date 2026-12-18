@@ -33,6 +33,7 @@ use kddv_native::series_list::{
 use kddv_native::session::{fits_texture, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 use kddv_native::sync_setup::SyncSetupDraft;
+use kddv_native::sync_view::SyncBaseline;
 use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
 use kddv_native::view_grid::PlaceRects;
 use kddv_native::view_route::{PointerAction, PointerMap, PointerRegionKind, ViewRoute};
@@ -224,15 +225,25 @@ impl DirectoryView {
 /// incremental deltas. Left-button slice dragging accumulates increments and
 /// keeps the last pointer Y plus the unused distance remainder.
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct LinkedZoomStart {
+    place: PlaceId,
+    baseline: SyncBaseline,
+    anchor_local_mm: [f64; 2],
+    offset_points: [f64; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PointerGesture {
     Zoom {
         anchor: [f64; 2],
         start_camera: Camera,
         start_pointer: [f64; 2],
+        linked: Option<LinkedZoomStart>,
     },
     Pan {
         start_camera: Camera,
         start_pointer: [f64; 2],
+        linked: Option<SyncBaseline>,
     },
     Scroll {
         last_y: f64,
@@ -970,14 +981,30 @@ impl KddvApp {
             ViewState::Directory(directory) => Some(directory.workspace.active()),
             _ => None,
         };
+        let linked_route = self.mpr.is_none()
+            && self.mpr_pending.is_none()
+            && self.sync_setup.is_none()
+            && matches!(&self.state, ViewState::Directory(directory)
+                if directory.workspace.sync_is_member(place)
+                    && directory.workspace.sync_view().is_some());
         let changed = if let ViewState::Directory(directory) = &mut self.state {
-            let target = directory.workspace.place_mut(place);
-            if target.camera_key() == Some(key) {
-                false
+            if linked_route {
+                let cameras_changed = directory.workspace.apply_sync_cameras();
+                let target = directory.workspace.place_mut(place);
+                let key_changed = target.camera_key() != Some(key);
+                if key_changed {
+                    target.set_camera_key(Some(key));
+                }
+                cameras_changed || key_changed
             } else {
-                target.camera_mut().reset_fit(image_width, image_height);
-                target.set_camera_key(Some(key));
-                true
+                let target = directory.workspace.place_mut(place);
+                if target.camera_key() == Some(key) {
+                    false
+                } else {
+                    target.camera_mut().reset_fit(image_width, image_height);
+                    target.set_camera_key(Some(key));
+                    true
+                }
             }
         } else {
             false
@@ -992,6 +1019,24 @@ impl KddvApp {
         let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
+        if let Some(place) = self.ensure_linked_camera() {
+            let anchor = if self.sync_setup.is_some() {
+                geometry.center_anchor()
+            } else {
+                self.tool_anchor_viewport()
+                    .unwrap_or_else(|| geometry.center_anchor())
+            };
+            let factor =
+                camera::zoom_factor(direction, steps, self.viewer_settings.zoom_step_percent);
+            let viewport = [geometry.viewport_width(), geometry.viewport_height()];
+            let ViewState::Directory(directory) = &mut self.state else {
+                return false;
+            };
+            return directory
+                .workspace
+                .sync_zoom_at_viewport(place, factor, viewport, anchor)
+                .unwrap_or(false);
+        }
         let anchor = if self.sync_setup.is_some() {
             geometry.center_anchor()
         } else {
@@ -1025,6 +1070,15 @@ impl KddvApp {
             dx_points = -dx_points;
             dy_points = -dy_points;
         }
+        if self.ensure_linked_camera().is_some() {
+            let ViewState::Directory(directory) = &mut self.state else {
+                return false;
+            };
+            return directory
+                .workspace
+                .sync_pan_by_points(dx_points, dy_points)
+                .unwrap_or(false);
+        }
         let mut camera = self.camera();
         let changed = camera.pan_by_points(
             dx_points,
@@ -1053,12 +1107,83 @@ impl KddvApp {
         let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
+        if let Some(place) = self.ensure_linked_camera() {
+            let viewport = [geometry.viewport_width(), geometry.viewport_height()];
+            let ViewState::Directory(directory) = &mut self.state else {
+                return false;
+            };
+            return directory
+                .workspace
+                .sync_reset_view(place, viewport)
+                .unwrap_or(false);
+        }
         let before = self.camera();
         let mut camera = before;
         camera.reset_fit(geometry.image_width, geometry.image_height);
         self.set_camera(camera);
         self.mpr_store_active_camera();
         camera != before
+    }
+
+    fn linked_zoom_start(
+        &mut self,
+        geometry: ViewGeometry,
+        anchor: [f64; 2],
+    ) -> Option<LinkedZoomStart> {
+        let place = self.ensure_linked_camera()?;
+        let viewport = [geometry.viewport_width(), geometry.viewport_height()];
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        let baseline = directory.workspace.sync_baseline()?;
+        let anchor_local_mm = directory
+            .workspace
+            .sync_local_at_viewport(place, viewport, anchor)?;
+        let offset_points = [anchor[0] - viewport[0] * 0.5, anchor[1] - viewport[1] * 0.5];
+        Some(LinkedZoomStart {
+            place,
+            baseline,
+            anchor_local_mm,
+            offset_points,
+        })
+    }
+
+    fn linked_pan_baseline(&mut self) -> Option<SyncBaseline> {
+        let _ = self.ensure_linked_camera()?;
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        directory.workspace.sync_baseline()
+    }
+
+    /// Leader's physical screen scale at link confirmation, from its current
+    /// camera and actual drawn viewport. Missing geometry falls back to the
+    /// legacy scale-less install used by library tests.
+    fn sync_leader_physical_scale(&self, leader: PlaceId) -> Option<f64> {
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        let geometry = self.view_geometries[leader.index()].or_else(|| {
+            if directory.workspace.layout() == Layout::Single {
+                self.view_geometry
+            } else {
+                None
+            }
+        })?;
+        let (image_width, image_height) = match directory.view(leader) {
+            Some(view) => {
+                let image = view.frame.image();
+                (image.display_width(), image.display_height())
+            }
+            None => (geometry.image_width, geometry.image_height),
+        };
+        let camera = directory.workspace.place(leader).camera();
+        camera.scale(
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            image_width,
+            image_height,
+        )
     }
 
     /// Space fits only the active camera; an old keyboard/mouse camera
@@ -1140,6 +1265,7 @@ impl KddvApp {
             return false;
         }
         self.window_choice_mut().set_manual(values);
+        self.propagate_sync_window_choice();
         let slot = self.window_slot();
         self.apply_window_to_views(slot, values)
     }
@@ -1206,6 +1332,7 @@ impl KddvApp {
     fn set_window_slot(&mut self, slot: WindowSlot) {
         let values = self.window_levels.level(slot).values();
         self.window_choice_mut().set_preset(slot);
+        self.propagate_sync_window_choice();
         self.w_anchor = None;
         self.apply_window_to_views(slot, values);
     }
@@ -2958,10 +3085,16 @@ impl KddvApp {
                                         f64::from(pos.y - geometry.area.min.y),
                                     ])
                                 };
+                                let linked = if self.sync_setup.is_some() {
+                                    None
+                                } else {
+                                    self.linked_zoom_start(geometry, anchor)
+                                };
                                 self.pointer_gesture = Some(PointerGesture::Zoom {
                                     anchor,
                                     start_camera: self.camera(),
                                     start_pointer: [f64::from(pos.x), f64::from(pos.y)],
+                                    linked,
                                 });
                             }
                         }
@@ -2986,9 +3119,15 @@ impl KddvApp {
                                 self.pointer_gesture = None;
                                 self.reset_camera_to_fit();
                             } else if self.pointer_gesture.is_none() {
+                                let linked = if self.sync_setup.is_some() {
+                                    None
+                                } else {
+                                    self.linked_pan_baseline()
+                                };
                                 self.pointer_gesture = Some(PointerGesture::Pan {
                                     start_camera: self.camera(),
                                     start_pointer: [f64::from(pos.x), f64::from(pos.y)],
+                                    linked,
                                 });
                             }
                         }
@@ -3066,35 +3205,58 @@ impl KddvApp {
                             anchor,
                             start_camera,
                             start_pointer,
+                            linked,
                         } => {
                             let dy = pointer[1] - start_pointer[1];
-                            let mut camera = start_camera;
-                            camera.zoom_by_factor(
-                                camera::drag_zoom_factor(dy),
-                                geometry.image_width,
-                                geometry.image_height,
-                                geometry.viewport_width(),
-                                geometry.viewport_height(),
-                                anchor,
-                            );
-                            self.set_camera(camera);
+                            if let Some(start) = linked {
+                                let factor = camera::drag_zoom_factor(dy);
+                                if let ViewState::Directory(directory) = &mut self.state {
+                                    let _ = directory.workspace.sync_zoom_from_baseline(
+                                        start.baseline,
+                                        start.place,
+                                        start.anchor_local_mm,
+                                        start.offset_points,
+                                        factor,
+                                    );
+                                }
+                            } else {
+                                let mut camera = start_camera;
+                                camera.zoom_by_factor(
+                                    camera::drag_zoom_factor(dy),
+                                    geometry.image_width,
+                                    geometry.image_height,
+                                    geometry.viewport_width(),
+                                    geometry.viewport_height(),
+                                    anchor,
+                                );
+                                self.set_camera(camera);
+                            }
                         }
                         PointerGesture::Pan {
                             start_camera,
                             start_pointer,
+                            linked,
                         } => {
                             let dx = pointer[0] - start_pointer[0];
                             let dy = pointer[1] - start_pointer[1];
-                            let mut camera = start_camera;
-                            camera.pan_by_points(
-                                dx,
-                                dy,
-                                geometry.image_width,
-                                geometry.image_height,
-                                geometry.viewport_width(),
-                                geometry.viewport_height(),
-                            );
-                            self.set_camera(camera);
+                            if let Some(baseline) = linked {
+                                if let ViewState::Directory(directory) = &mut self.state {
+                                    let _ = directory
+                                        .workspace
+                                        .sync_pan_from_baseline(baseline, dx, dy);
+                                }
+                            } else {
+                                let mut camera = start_camera;
+                                camera.pan_by_points(
+                                    dx,
+                                    dy,
+                                    geometry.image_width,
+                                    geometry.image_height,
+                                    geometry.viewport_width(),
+                                    geometry.viewport_height(),
+                                );
+                                self.set_camera(camera);
+                            }
                         }
                         PointerGesture::Scroll { last_y, remainder } => {
                             if self.apply_slice_drag_move(pointer[1], geometry, last_y, remainder) {

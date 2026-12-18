@@ -14,7 +14,10 @@ use crate::frame::{Image, WindowChoice, WindowLevels, WindowSlot, WindowValues};
 use crate::series::Catalog;
 use crate::session::{ResponseOutcome, Session};
 use crate::slice_geometry::SliceStack;
-use crate::sync::{StepOutcome, SyncController, SyncDirection, SyncError, SyncSliceTarget};
+use crate::sync::{
+    StepOutcome, SyncController, SyncDirection, SyncError, SyncParticipantPlan, SyncSliceTarget,
+};
+use crate::sync_view::{self, SyncBaseline, SyncView};
 
 /// Stable identity of one viewing place, independent from series numbers,
 /// layout slots and focus.
@@ -218,6 +221,7 @@ struct SyncGroup {
     controller: SyncController,
     bindings: Vec<SyncBinding>,
     generation: u64,
+    view: Option<SyncView>,
 }
 
 impl SyncGroup {
@@ -398,7 +402,18 @@ impl Workspace {
 
     /// Install one explicit group built from the current assigned series
     /// geometry and immediately apply its common target to all participants.
-    pub fn install_sync(&mut self, mut controller: SyncController) -> Result<(), SyncError> {
+    pub fn install_sync(&mut self, controller: SyncController) -> Result<(), SyncError> {
+        self.install_sync_with_scale(controller, None)
+    }
+
+    /// Install one explicit group and, when given, its common physical screen
+    /// scale in logical points per millimetre. The leader's W/C choice is
+    /// copied to all members without changing the shared preset definitions.
+    pub fn install_sync_with_scale(
+        &mut self,
+        mut controller: SyncController,
+        points_per_mm: Option<f64>,
+    ) -> Result<(), SyncError> {
         if controller.member(self.active).is_some() && controller.set_leader(self.active).is_err() {
             return Err(SyncError::UnknownPlace);
         }
@@ -424,15 +439,431 @@ impl Workspace {
                 assignment_revision: session.assignment_revision(),
             });
         }
+        let view = match points_per_mm {
+            Some(scale) => Some(SyncView::new(scale)?),
+            None => None,
+        };
+        let leader = controller.leader();
+        let member_places: Vec<PlaceId> = bindings.iter().map(|binding| binding.place).collect();
         let group = SyncGroup {
             controller,
             bindings,
             generation: self.generation,
+            view,
         };
         group.controller.plan()?;
         self.sync = Some(group);
+        let leader_window = self.place(leader).window_choice();
+        for place in member_places {
+            *self.place_mut(place).window_choice_mut() = leader_window;
+        }
         self.apply_sync_plan();
+        self.apply_sync_cameras();
         Ok(())
+    }
+
+    /// True when the valid group has a common physical view model.
+    pub fn has_sync_view(&self) -> bool {
+        self.sync.as_ref().is_some_and(|group| {
+            group.view.is_some() && group.is_valid(self.generation, &self.places)
+        })
+    }
+
+    /// True when `place` is a member of the currently valid group.
+    pub fn sync_is_member(&self, place: PlaceId) -> bool {
+        self.sync.as_ref().is_some_and(|group| {
+            group.is_valid(self.generation, &self.places)
+                && group.bindings.iter().any(|binding| binding.place == place)
+        })
+    }
+
+    pub fn sync_view(&self) -> Option<SyncView> {
+        let group = self.sync.as_ref()?;
+        if !group.is_valid(self.generation, &self.places) {
+            return None;
+        }
+        group.view
+    }
+
+    pub fn sync_baseline(&self) -> Option<SyncBaseline> {
+        let group = self.sync.as_ref()?;
+        if !group.is_valid(self.generation, &self.places) {
+            return None;
+        }
+        let view = group.view?;
+        Some(SyncBaseline::capture(&group.controller, view))
+    }
+
+    /// Initialize the common physical view if a legacy/library install left it
+    /// without a scale. Cameras are recomputed from the supplied scale.
+    pub fn sync_ensure_view(&mut self, points_per_mm: f64) -> Result<bool, SyncError> {
+        let (valid, has_view) = match self.sync.as_ref() {
+            Some(group) => (
+                group.is_valid(self.generation, &self.places),
+                group.view.is_some(),
+            ),
+            None => (false, false),
+        };
+        if !valid {
+            self.sync = None;
+            return Ok(false);
+        }
+        if has_view {
+            return Ok(false);
+        }
+        let view = SyncView::new(points_per_mm)?;
+        if let Some(group) = self.sync.as_mut() {
+            group.view = Some(view);
+        }
+        self.apply_sync_cameras();
+        Ok(true)
+    }
+
+    /// Propagate the source member's preset slot and manual W/C choice to all
+    /// linked places, including hidden and out-of-coverage ones. Shared preset
+    /// definitions are never changed here.
+    pub fn sync_propagate_window_from(&mut self, source: PlaceId) -> bool {
+        let places = {
+            let Some(group) = self.sync.as_ref() else {
+                return false;
+            };
+            if !group.is_valid(self.generation, &self.places)
+                || !group.bindings.iter().any(|binding| binding.place == source)
+            {
+                return false;
+            }
+            group
+                .bindings
+                .iter()
+                .map(|binding| binding.place)
+                .collect::<Vec<_>>()
+        };
+        let choice = self.place(source).window_choice();
+        let mut changed = false;
+        for place in places {
+            let target = self.place_mut(place);
+            if target.window_choice() != choice {
+                *target.window_choice_mut() = choice;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn sync_place_frame_index(
+        &self,
+        place: PlaceId,
+        participant: &SyncParticipantPlan,
+        binding_series: usize,
+    ) -> Option<usize> {
+        let session = self.places[place.index()].session();
+        if session.assigned_series() != Some(binding_series) || session.is_out_of_coverage() {
+            return None;
+        }
+        if let Some(shown) = session.shown() {
+            if shown.position.series == binding_series {
+                return Some(shown.position.slice);
+            }
+        }
+        if let Some(requested) = session.requested() {
+            if requested.series == binding_series {
+                return Some(requested.slice);
+            }
+        }
+        match participant.slice {
+            SyncSliceTarget::Frame { index, .. } => Some(index),
+            SyncSliceTarget::OutOfCoverage { .. } => None,
+        }
+    }
+
+    /// Recompute every participant camera from the common physical scale and
+    /// the exact controller target on its actual source plane. Out-of-coverage
+    /// places keep their last camera; the group state remembers the target.
+    pub fn apply_sync_cameras(&mut self) -> bool {
+        let updates = {
+            let Some(group) = self.sync.as_ref() else {
+                return false;
+            };
+            if !group.is_valid(self.generation, &self.places) {
+                None
+            } else {
+                match group.view {
+                    None => Some(Vec::new()),
+                    Some(view) => match group.controller.plan() {
+                        Err(_) => None,
+                        Ok(plan) => {
+                            let mut updates = Vec::new();
+                            let mut failed = false;
+                            for participant in &plan.participants {
+                                let Some(member) = group.controller.member(participant.place)
+                                else {
+                                    failed = true;
+                                    break;
+                                };
+                                let Some(binding) = group
+                                    .bindings
+                                    .iter()
+                                    .find(|binding| binding.place == participant.place)
+                                else {
+                                    failed = true;
+                                    break;
+                                };
+                                let Some(frame_index) = self.sync_place_frame_index(
+                                    participant.place,
+                                    participant,
+                                    binding.series,
+                                ) else {
+                                    continue;
+                                };
+                                let target = [participant.target_mm[0], participant.target_mm[1]];
+                                let Some(camera) =
+                                    sync_view::camera_for_target(member, frame_index, target, view)
+                                else {
+                                    failed = true;
+                                    break;
+                                };
+                                updates.push((participant.place, camera));
+                            }
+                            if failed {
+                                None
+                            } else {
+                                Some(updates)
+                            }
+                        }
+                    },
+                }
+            }
+        };
+        let Some(updates) = updates else {
+            self.sync = None;
+            return false;
+        };
+        let mut changed = false;
+        for (place, camera) in updates {
+            let target = self.place_mut(place);
+            if target.camera() != camera {
+                *target.camera_mut() = camera;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Local in-plane millimetre coordinates under a viewport-local pointer of
+    /// the active member using its current physical camera.
+    pub fn sync_local_at_viewport(
+        &self,
+        place: PlaceId,
+        viewport: [f64; 2],
+        anchor: [f64; 2],
+    ) -> Option<[f64; 2]> {
+        if !viewport
+            .iter()
+            .all(|value| value.is_finite() && *value > 0.0)
+            || !anchor.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        let group = self.sync.as_ref()?;
+        if !group.is_valid(self.generation, &self.places) {
+            return None;
+        }
+        let member = group.controller.member(place)?;
+        let binding = group
+            .bindings
+            .iter()
+            .find(|binding| binding.place == place)?;
+        let plan = group.controller.plan().ok()?;
+        let participant = plan.target(place)?;
+        let frame_index = self.sync_place_frame_index(place, participant, binding.series)?;
+        let camera = self.places[place.index()].camera();
+        let size = sync_view::image_size(member, frame_index)?;
+        let physical = camera.image_point_at(anchor, viewport[0], viewport[1], size[0], size[1])?;
+        sync_view::image_physical_to_local_mm(member, frame_index, physical)
+    }
+
+    /// Apply one common zoom from a gesture-start baseline around the active
+    /// member's pointer anchor. The active member's image point under the
+    /// pointer, and every member's scale, come from one group transform.
+    pub fn sync_zoom_from_baseline(
+        &mut self,
+        baseline: SyncBaseline,
+        place: PlaceId,
+        anchor_local_mm: [f64; 2],
+        offset_points: [f64; 2],
+        factor: f64,
+    ) -> Result<bool, SyncError> {
+        if !anchor_local_mm.iter().all(|value| value.is_finite())
+            || !offset_points.iter().all(|value| value.is_finite())
+        {
+            return Err(SyncError::NonFinite);
+        }
+        let (new_view, new_offset) = {
+            let group = self.sync.as_ref().ok_or(SyncError::UnknownPlace)?;
+            if !group.is_valid(self.generation, &self.places) {
+                return Ok(false);
+            }
+            let Some(current_view) = group.view else {
+                return Ok(false);
+            };
+            let member = group
+                .controller
+                .member(place)
+                .ok_or(SyncError::UnknownPlace)?;
+            let anchor = member.anchor().local_mm;
+            let correction = group
+                .controller
+                .correction_mm(place)
+                .ok_or(SyncError::UnknownPlace)?;
+            let current_offset = group.controller.common_offset_mm();
+            let new_view = baseline.view.scaled_by(factor)?;
+            let scale = new_view.points_per_mm();
+            let new_uv = [
+                anchor_local_mm[0] - offset_points[0] / scale - anchor[0] - correction[0],
+                anchor_local_mm[1] - offset_points[1] / scale - anchor[1] - correction[1],
+            ];
+            if !new_uv.iter().all(|value| value.is_finite()) {
+                return Err(SyncError::NonFinite);
+            }
+            let new_offset = [new_uv[0], new_uv[1], current_offset[2]];
+            if new_view == current_view && new_offset == current_offset {
+                return Ok(false);
+            }
+            (new_view, new_offset)
+        };
+        {
+            let group = self.sync.as_mut().ok_or(SyncError::UnknownPlace)?;
+            group.controller.set_common_offset(new_offset)?;
+            group.view = Some(new_view);
+        }
+        self.apply_sync_cameras();
+        Ok(true)
+    }
+
+    /// Common zoom around a viewport-local anchor of the active member.
+    pub fn sync_zoom_at_viewport(
+        &mut self,
+        place: PlaceId,
+        factor: f64,
+        viewport: [f64; 2],
+        anchor: [f64; 2],
+    ) -> Result<bool, SyncError> {
+        let Some(baseline) = self.sync_baseline() else {
+            return Ok(false);
+        };
+        let Some(anchor_local_mm) = self.sync_local_at_viewport(place, viewport, anchor) else {
+            return Ok(false);
+        };
+        let offset_points = [anchor[0] - viewport[0] * 0.5, anchor[1] - viewport[1] * 0.5];
+        self.sync_zoom_from_baseline(baseline, place, anchor_local_mm, offset_points, factor)
+    }
+
+    /// Apply one common pan from a gesture-start baseline in screen points.
+    pub fn sync_pan_from_baseline(
+        &mut self,
+        baseline: SyncBaseline,
+        dx_points: f64,
+        dy_points: f64,
+    ) -> Result<bool, SyncError> {
+        if !dx_points.is_finite() || !dy_points.is_finite() {
+            return Err(SyncError::NonFinite);
+        }
+        let (new_offset, view) = {
+            let group = self.sync.as_ref().ok_or(SyncError::UnknownPlace)?;
+            if !group.is_valid(self.generation, &self.places) {
+                return Ok(false);
+            }
+            let Some(current_view) = group.view else {
+                return Ok(false);
+            };
+            let current_offset = group.controller.common_offset_mm();
+            let scale = baseline.view.points_per_mm();
+            let new_offset = [
+                baseline.offset_mm[0] - dx_points / scale,
+                baseline.offset_mm[1] - dy_points / scale,
+                current_offset[2],
+            ];
+            if !new_offset.iter().all(|value| value.is_finite()) {
+                return Err(SyncError::NonFinite);
+            }
+            if new_offset == current_offset && current_view == baseline.view {
+                return Ok(false);
+            }
+            (new_offset, baseline.view)
+        };
+        {
+            let group = self.sync.as_mut().ok_or(SyncError::UnknownPlace)?;
+            group.controller.set_common_offset(new_offset)?;
+            group.view = Some(view);
+        }
+        self.apply_sync_cameras();
+        Ok(true)
+    }
+
+    /// Common pan by screen points from the current group state.
+    pub fn sync_pan_by_points(
+        &mut self,
+        dx_points: f64,
+        dy_points: f64,
+    ) -> Result<bool, SyncError> {
+        let Some(baseline) = self.sync_baseline() else {
+            return Ok(false);
+        };
+        self.sync_pan_from_baseline(baseline, dx_points, dy_points)
+    }
+
+    /// Common camera reset: fit the active member's current image in the
+    /// active viewport and return every member to its anchor plus correction.
+    /// The common depth offset stays untouched.
+    pub fn sync_reset_view(
+        &mut self,
+        place: PlaceId,
+        viewport: [f64; 2],
+    ) -> Result<bool, SyncError> {
+        if !viewport
+            .iter()
+            .all(|value| value.is_finite() && *value > 0.0)
+        {
+            return Ok(false);
+        }
+        let (new_view, new_offset) = {
+            let group = self.sync.as_ref().ok_or(SyncError::UnknownPlace)?;
+            if !group.is_valid(self.generation, &self.places) {
+                return Ok(false);
+            }
+            let member = group
+                .controller
+                .member(place)
+                .ok_or(SyncError::UnknownPlace)?;
+            let binding = group
+                .bindings
+                .iter()
+                .find(|binding| binding.place == place)
+                .ok_or(SyncError::UnknownPlace)?;
+            let plan = group.controller.plan()?;
+            let participant = plan.target(place).ok_or(SyncError::UnknownPlace)?;
+            let Some(frame_index) = self.sync_place_frame_index(place, participant, binding.series)
+            else {
+                return Ok(false);
+            };
+            let Some(new_view) = sync_view::fit_view(member, frame_index, viewport[0], viewport[1])
+            else {
+                return Ok(false);
+            };
+            let current_offset = group.controller.common_offset_mm();
+            let new_offset = [0.0, 0.0, current_offset[2]];
+            if group.view == Some(new_view) && new_offset == current_offset {
+                return Ok(false);
+            }
+            (new_view, new_offset)
+        };
+        {
+            let group = self.sync.as_mut().ok_or(SyncError::UnknownPlace)?;
+            group.controller.set_common_offset(new_offset)?;
+            group.view = Some(new_view);
+        }
+        self.apply_sync_cameras();
+        Ok(true)
     }
 
     /// Apply the controller's current plan to every participant session,

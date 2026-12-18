@@ -192,12 +192,15 @@ impl KddvApp {
             };
             (controller, setup.leader(), setup.current_place())
         };
+        let leader_scale = self.sync_leader_physical_scale(leader);
         let install = {
             let ViewState::Directory(directory) = &mut self.state else {
                 return false;
             };
             directory.workspace.activate_for_sync_setup(leader);
-            let result = directory.workspace.install_sync(controller);
+            let result = directory
+                .workspace
+                .install_sync_with_scale(controller, leader_scale);
             if result.is_err() {
                 directory.workspace.activate_for_sync_setup(current_place);
             }
@@ -210,6 +213,9 @@ impl KddvApp {
             return false;
         }
         self.sync_setup = None;
+        let slot = self.window_slot();
+        let values = self.current_window_values();
+        self.apply_window_to_views(slot, values);
         self.interrupt_holds_and_anchors(now);
         self.sync_directory_now(now, None);
         true

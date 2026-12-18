@@ -115,6 +115,65 @@ impl KddvApp {
 
     pub(super) fn clear_manual_window(&mut self) {
         self.window_choice_mut().clear_manual();
+        self.propagate_sync_window_choice();
+    }
+
+    /// Propagate the active linked member's preset slot and manual W/C to the
+    /// rest of the group. Preset definitions are not modified.
+    pub(super) fn propagate_sync_window_choice(&mut self) -> bool {
+        if self.sync_setup.is_some() || self.mpr.is_some() || self.mpr_pending.is_some() {
+            return false;
+        }
+        let generation = self.generation;
+        let ViewState::Directory(directory) = &mut self.state else {
+            return false;
+        };
+        if directory.workspace.generation() != generation {
+            return false;
+        }
+        let active = directory.workspace.active();
+        directory.workspace.sync_propagate_window_from(active)
+    }
+
+    /// Active place whose camera is driven by a valid linked group. MPR and
+    /// temporary anchor setup keep their independent camera route.
+    pub(super) fn linked_camera_place(&self) -> Option<PlaceId> {
+        if self.mpr.is_some() || self.mpr_pending.is_some() || self.sync_setup.is_some() {
+            return None;
+        }
+        let ViewState::Directory(directory) = &self.state else {
+            return None;
+        };
+        let active = directory.workspace.active();
+        directory.workspace.sync_is_member(active).then_some(active)
+    }
+
+    /// Ensure the group has a physical scale before a linked camera action.
+    pub(super) fn ensure_linked_camera(&mut self) -> Option<PlaceId> {
+        let place = self.linked_camera_place()?;
+        let has_view = matches!(
+            &self.state,
+            ViewState::Directory(directory) if directory.workspace.sync_view().is_some()
+        );
+        if has_view {
+            return Some(place);
+        }
+        let geometry = self.active_view_geometry()?;
+        let camera = self.camera();
+        let scale = camera.scale(
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            geometry.image_width,
+            geometry.image_height,
+        )?;
+        let ViewState::Directory(directory) = &mut self.state else {
+            return None;
+        };
+        directory
+            .workspace
+            .sync_ensure_view(scale)
+            .ok()
+            .and_then(|_| Some(place))
     }
 
     /// Geometry used for input. A rectangle drawn for a previous layout or
