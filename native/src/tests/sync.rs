@@ -132,7 +132,8 @@ fn find_series<'a>(catalog: &'a Catalog, expected: &ExpectedSeries, source: &str
     assert_eq!(
         matches.len(),
         1,
-        "{source}: expected one series {expected.description}"
+        "{source}: expected one series {}",
+        expected.description
     );
     matches[0]
 }
