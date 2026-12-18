@@ -132,6 +132,7 @@
 `tests/common.rs` — заготовки, `tests/input.rs` и `tests/gestures.rs` — ввод,
 `tests/loading.rs` — открытие, `tests/measurements.rs` — измерения,
 `tests/series_list.rs` — список серий, `tests/thumbnails.rs` — миниатюры,
-`tests/mpr.rs` и `tests/mpr/` — сценарии MPR и фантомы. Связь — `tests/sync*.rs`,
+`tests/mpr.rs` и `tests/mpr/` — сценарии MPR и фантомы; `tests/mpr/pair_reference.rs` —
+эталон пары N16a. Связь — `tests/sync*.rs`,
 сквозные маршруты — `tests/sync/acceptance.rs`.
 Внешние фикстуры и пробы времени — [проверки](testing.md).
