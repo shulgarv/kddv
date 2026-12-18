@@ -509,6 +509,14 @@ impl KddvApp {
         let mut owner = None;
         let directory_view = matches!(self.state, ViewState::Directory(_));
         for event in events {
+            if !matches!(event, ViewerEvent::WheelSlice(_))
+                && self
+                    .pair
+                    .as_ref()
+                    .is_some_and(|pair| pair.pending_steps() != 0)
+            {
+                self.flush_pair_target();
+            }
             match *event {
                 ViewerEvent::PanModifier(held) => {
                     self.gg_prefix = None;
@@ -846,7 +854,7 @@ impl KddvApp {
                             if self.pair_correct_depth(place, delta) {
                                 changed = true;
                             }
-                        } else if self.pair_scroll(delta, 1) {
+                        } else if self.queue_pair_mouse_scroll(delta) {
                             changed = true;
                         }
                         continue;

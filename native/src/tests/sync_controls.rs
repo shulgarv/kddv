@@ -1719,6 +1719,67 @@ fn drag_pointer(
 }
 
 #[test]
+fn n16g_pair_mouse_bursts_sample_once_per_direction() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, [4, 3, 0, 0]);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    install_link(&mut app, &ctx, &catalog, places, 4.5, &mut now);
+    app.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    let (panes, _, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    let area = panes[0].unwrap().area;
+    let start = area.center();
+    let builds = |app: &KddvApp| app.pair.as_ref().unwrap().ui.view.sample_builds;
+    let points = |app: &KddvApp| {
+        let model = app.pair.as_ref().unwrap().model();
+        model
+            .places()
+            .map(|place| model.point_local(place).unwrap())
+    };
+    let initial = points(&app);
+    let before = builds(&app);
+    let tick = |delta| wheel(delta, egui::Modifiers::NONE);
+    app.process_early_input(&[tick(1.0), tick(1.0)], ms(now), &ctx);
+    assert_eq!(builds(&app), before.map(|n| n + 1));
+    let after_two = points(&app);
+    assert_ne!(after_two, initial);
+
+    // Reversing within one update must not cancel the two runs algebraically.
+    now += 1;
+    app.process_early_input(&[tick(1.0), tick(-1.0)], ms(now), &ctx);
+    assert_eq!(builds(&app), before.map(|n| n + 3));
+    assert_eq!(points(&app), after_two);
+    for _ in 0..2 {
+        now += 1;
+        app.process_early_input(&[tick(-1.0)], ms(now), &ctx);
+    }
+    assert_eq!(points(&app), initial);
+
+    let step = area.height() / specs()[0].frames as f32;
+    let end = start - egui::vec2(0.0, 2.25 * step);
+    let before = builds(&app);
+    now += 1;
+    app.process_early_input(
+        &[
+            pointer_moved(start),
+            pointer_button(start, egui::PointerButton::Primary, true),
+            pointer_moved(start - egui::vec2(0.0, 1.25 * step)),
+            pointer_moved(end),
+            pointer_button(end, egui::PointerButton::Primary, false),
+        ],
+        ms(now),
+        &ctx,
+    );
+    assert_eq!(builds(&app), before.map(|n| n + 1));
+    assert_eq!(points(&app), after_two);
+    assert_eq!(app.pair.as_ref().unwrap().pending_steps(), 0);
+}
+
+#[test]
 fn n16g_pair_entry_keyboard_mouse_correction_and_return_without_drift() {
     let ctx = egui::Context::default();
     let catalog = catalog();

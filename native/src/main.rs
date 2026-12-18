@@ -1862,11 +1862,7 @@ impl KddvApp {
                 let (steps, rest) = accumulate_slice_drag(remainder, dy, threshold);
                 new_remainder = rest;
                 if steps != 0 {
-                    if let Some(pair) = self.pair.as_mut() {
-                        let _ = pair.scroll(steps, 1);
-                    }
-                    self.flush_pair_target();
-                    changed = true;
+                    changed = self.queue_pair_mouse_scroll(steps);
                 }
             }
             self.pointer_gesture = Some(PointerGesture::Scroll {

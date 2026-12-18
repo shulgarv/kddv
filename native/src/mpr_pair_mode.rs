@@ -926,6 +926,19 @@ impl KddvApp {
         true
     }
 
+    // Keep same-direction mouse steps together until the next command or draw.
+    // A reversal must start at the actual endpoint: coverage can change the
+    // leading date and step length, and correction panels clamp at the edge.
+    pub(super) fn queue_pair_mouse_scroll(&mut self, delta: i32) -> bool {
+        if let Some(pair) = &self.pair {
+            let pending = pair.pending_steps();
+            if pending != 0 && pending.signum() != i64::from(delta.signum()) {
+                self.flush_pair_target();
+            }
+        }
+        self.pair.as_mut().is_some_and(|pair| pair.scroll(delta, 1))
+    }
+
     pub(super) fn pair_scroll(&mut self, delta: i32, steps: u32) -> bool {
         let result: Option<Result<bool, PairViewError>> = self.pair.as_mut().map(|pair| {
             if !pair.scroll(delta, steps) {
