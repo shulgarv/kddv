@@ -552,19 +552,31 @@ fn n17j_controls_mouse_dialog_and_help_search() {
             app,
         );
     };
-    let mip_center = modal.mode_buttons[2].1.center();
+    // Warm up the modal layer before the first pointer click.
+    click(Vec::new(), &mut app);
+    let rendered_center = |id: egui::Id| {
+        ctx.read_response(id)
+            .expect("modal control rendered")
+            .rect
+            .center()
+    };
+    let mip_center = rendered_center(egui::Id::unique(("kddv-mpr-slab-mode", 2usize)));
+    assert!(
+        (mip_center - modal.mode_buttons[2].1.center()).length() < 1.0,
+        "modal geometry must match the rendered control"
+    );
     click_at(mip_center, &mut app);
     assert_eq!(
         app.slab_entry_dialog.as_ref().unwrap().mode,
         MprSlabMode::Mip
     );
-    let preset_20 = modal.preset_buttons[3].1.center();
+    let preset_20 = rendered_center(egui::Id::unique(("kddv-mpr-slab-preset", 3usize)));
     click_at(preset_20, &mut app);
     assert_eq!(
         app.slab_entry_dialog.as_ref().unwrap().thickness_mm(),
         Some(20.0)
     );
-    let apply_center = modal.apply_button.center();
+    let apply_center = rendered_center(egui::Id::unique(("kddv-mpr-slab-button", 1u8)));
     click_at(apply_center, &mut app);
     assert!(app.slab_entry_dialog.is_none());
     assert!(app.mpr_pending.is_some());
