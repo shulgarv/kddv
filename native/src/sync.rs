@@ -117,7 +117,9 @@ impl SyncAnchor {
         let local_mm = [
             dot(delta, stack.axis_column),
             dot(delta, stack.axis_row),
-            dot(delta, stack.normal),
+            // The point belongs to this real plane. Reprojecting the pixel
+            // can put a tilted end frame a few ulps outside strict coverage.
+            plane.depth_mm,
         ];
         if !finite3(patient_mm) || !finite3(local_mm) {
             return Err(SyncError::NonFinite);
@@ -903,6 +905,48 @@ mod tests {
                     "N15a series {column} offset {offset}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn n15b_tilted_end_frame_anchors_stay_on_the_selected_planes() {
+        let stack = make_stack(
+            "tilted-edges",
+            [91.3, -237.7, 114.2],
+            &[0.0, 1.25, 2.5],
+            [1.0, 0.0, 0.0, 0.0, 0.8, 0.6],
+            [0.73, 0.81],
+            512,
+            512,
+        );
+        for index in [0, 2] {
+            let depth = stack.frame_depth(index).unwrap();
+            let members = [PlaceId::ONE, PlaceId::TWO]
+                .into_iter()
+                .map(|place| {
+                    SyncMember::new(place, stack.clone(), index, [197.25, 255.75]).unwrap()
+                })
+                .collect();
+            let mut controller = SyncController::new(PlaceId::ONE, members).unwrap();
+            for target in controller.plan().unwrap().participants {
+                assert_eq!(target.target_depth_mm(), depth);
+                assert_eq!(
+                    target.slice,
+                    SyncSliceTarget::Frame {
+                        index,
+                        depth_mm: depth
+                    }
+                );
+            }
+            let direction = if index == 0 {
+                SyncDirection::Next
+            } else {
+                SyncDirection::Previous
+            };
+            assert!(matches!(
+                controller.step(direction).unwrap(),
+                StepOutcome::Moved { frame_index: 1, .. }
+            ));
         }
     }
 

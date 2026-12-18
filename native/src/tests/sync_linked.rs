@@ -268,6 +268,37 @@ fn session_state(
 }
 
 #[test]
+fn n15c_all_outside_return_to_nearest_edge_without_alt() {
+    let ctx = egui::Context::default();
+    let catalog = sync_catalog();
+    let places = &[PlaceId::ONE, PlaceId::TWO];
+    let mut app = linked_app(&ctx, &catalog, places, Layout::Pair, None);
+    let ViewState::Directory(directory) = &mut app.state else {
+        panic!("directory");
+    };
+    let workspace = &mut directory.workspace;
+    assert!(workspace.focus_place(PlaceId::TWO));
+    for (offset, inward, edge) in [(12.0, -1, 8), (-4.0, 1, 0)] {
+        workspace
+            .sync_controller_mut()
+            .unwrap()
+            .set_common_depth(offset)
+            .unwrap();
+        workspace.apply_sync_plan();
+        assert!(places
+            .iter()
+            .all(|&p| workspace.place(p).session().is_out_of_coverage()));
+        assert_eq!(workspace.sync_step_from_active(-inward), Some(0));
+        assert_eq!(workspace.sync_step_from_active(inward), Some(inward));
+        assert_eq!(workspace.active(), PlaceId::TWO);
+        let session = workspace.place(PlaceId::ONE).session();
+        assert!(!session.is_out_of_coverage());
+        assert_eq!(session.requested().unwrap().slice, edge);
+        assert!(workspace.has_sync());
+    }
+}
+
+#[test]
 fn n15c_two_and_four_places_keep_targets_coverage_labels_and_measurements() {
     let ctx = egui::Context::default();
     let catalog = sync_catalog();

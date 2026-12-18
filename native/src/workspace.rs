@@ -1128,8 +1128,9 @@ impl Workspace {
     /// Choose the series whose real planes drive common navigation. A
     /// covering active member leads directly; an active member outside its
     /// depth range hands leadership to the first covering member instead of
-    /// getting stuck. `None` means the group is invalid or lacks a member.
-    fn sync_navigation_leader(&self, active: PlaceId) -> Option<PlaceId> {
+    /// getting stuck. If none covers the target, return via the nearest
+    /// reachable edge in the requested direction without changing focus.
+    fn sync_navigation_leader(&self, active: PlaceId, delta: i32) -> Option<PlaceId> {
         let group = self.sync.as_ref()?;
         if !group.is_valid(self.generation, &self.places)
             || group.controller.member(active).is_none()
@@ -1143,10 +1144,27 @@ impl Workspace {
         {
             return Some(active);
         }
-        plan.participants
-            .iter()
-            .find(|participant| matches!(participant.slice, SyncSliceTarget::Frame { .. }))
-            .map(|participant| participant.place)
+        let mut nearest = None;
+        let mut distance = f64::INFINITY;
+        for target in &plan.participants {
+            let SyncSliceTarget::OutOfCoverage {
+                first_depth_mm,
+                last_depth_mm,
+            } = target.slice
+            else {
+                return Some(target.place);
+            };
+            let gap = if delta > 0 {
+                first_depth_mm - target.target_depth_mm()
+            } else {
+                target.target_depth_mm() - last_depth_mm
+            };
+            if gap > 0.0 && gap < distance {
+                distance = gap;
+                nearest = Some(target.place);
+            }
+        }
+        nearest
     }
 
     /// Step from the exact common target along the active member's real
@@ -1175,7 +1193,7 @@ impl Workspace {
             Some(false) => return None,
             Some(true) => {}
         }
-        let Some(leader) = self.sync_navigation_leader(self.active) else {
+        let Some(leader) = self.sync_navigation_leader(self.active, delta) else {
             return Some(0);
         };
         let mut failed = false;

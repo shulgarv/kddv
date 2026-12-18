@@ -681,7 +681,6 @@ pub(super) fn draw_directory_places(
                             }
                         }
                     }
-                    ui.label("Вне диапазона");
                     return;
                 }
                 let Some(view) = shown else {
@@ -734,8 +733,7 @@ pub(super) fn draw_directory_places(
     if !grid_mode {
         if active_session.is_out_of_coverage() {
             let available = ui.available_size();
-            let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-            draw_place_placeholder(ui, area, "Вне диапазона", false);
+            let _ = ui.allocate_exact_size(available, egui::Sense::hover());
             return outcome;
         }
         if let Some(message) = active_session.error_message() {
@@ -898,7 +896,6 @@ pub(super) fn draw_directory_places(
                             }
                         }
                     }
-                    draw_place_placeholder(ui, cell, "Вне диапазона", false);
                 }
                 PlaceDisplay::Shown | PlaceDisplay::Replacing => {
                     draw_loading_placeholder(ui, cell);
