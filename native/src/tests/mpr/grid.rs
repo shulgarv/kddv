@@ -2,6 +2,27 @@
 
 use super::*;
 
+fn active_place(app: &KddvApp) -> PlaceId {
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    directory.workspace.active()
+}
+
+fn place_layout(app: &KddvApp) -> Layout {
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    directory.workspace.layout()
+}
+
+fn place_expanded(app: &KddvApp) -> bool {
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    directory.workspace.expanded()
+}
+
 fn show_grid_place(
     app: &mut KddvApp,
     ctx: &egui::Context,
