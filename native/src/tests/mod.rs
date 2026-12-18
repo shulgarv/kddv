@@ -14,6 +14,7 @@ mod input;
 mod loading;
 mod measurements;
 mod mpr;
+mod picker;
 mod series_list;
 mod sync;
 mod sync_common;

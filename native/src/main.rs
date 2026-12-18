@@ -392,6 +392,7 @@ enum UiAction {
     PickerActivate(usize),
     PickerToggleMark(usize),
     PickerBack,
+    OpenHelp,
     OpenSeriesList,
     OpenSeriesListAt(PlaceId),
 }
@@ -1722,6 +1723,10 @@ impl KddvApp {
                         self.request_picker_directory(path);
                     }
                 }
+            }
+            UiAction::OpenHelp => {
+                let now = self.animation_clock.elapsed();
+                self.open_help(now);
             }
             UiAction::OpenSeriesList => {
                 let now = self.animation_clock.elapsed();

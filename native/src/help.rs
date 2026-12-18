@@ -99,6 +99,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Opening,
         section: "Выбор файлов",
+        action: "В списке видны папки и архивы ZIP (расширение без учёта регистра)",
+        keys: "—",
+        keywords: "выбор фильтр список папки zip архивы файлы скрыть регистр",
+    },
+    HelpEntry {
+        topic: HelpTopic::Opening,
+        section: "Выбор файлов",
         action: "Открыть текущую папку как исследование",
         keys: "2",
         keywords: "выбор папка открыть folder текущая 2 two",
@@ -1201,6 +1208,9 @@ mod tests {
         assert!(actions("пустое место").contains(&"Открыть временный список серий"));
         assert!(actions("клик по фону").contains(&"Список серий: закрыть без изменений"));
         assert!(actions("чекбокс").iter().any(|a| a.contains("квадрату")));
+        assert!(actions("фильтр")
+            .iter()
+            .any(|action| action.contains("папки и архивы ZIP")));
         assert!(actions("список серий")
             .iter()
             .any(|action| action.contains("Открыть временный список серий")));

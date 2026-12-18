@@ -15,18 +15,17 @@ pub(super) fn draw_picker(
         if picker.is_loading() {
             ui.label("Загрузка...");
         }
+        if ui
+            .button(egui::RichText::new("Справка по выбору (F1)").strong())
+            .clicked()
+        {
+            actions.push(UiAction::OpenHelp);
+        }
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Папка:");
         ui.label(picker.current_path().display().to_string());
     });
-    ui.label(
-        egui::RichText::new(
-            "↑/↓ или J/K — выбор · Space — отметить · Ctrl+клик — отметить · Enter — открыть выбранное/набор · Ctrl+Enter — войти в папку · Delete — снять все · Backspace — наверх · 1 — файл/ZIP · 2 — текущая папка",
-        )
-        .small()
-        .weak(),
-    );
     ui.add_space(4.0);
 
     if let Some(message) = picker.error_message() {

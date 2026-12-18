@@ -5,8 +5,8 @@
 
 ## Открытие и декодирование
 
-- `main.rs`: CLI, KddvApp/ViewState, смена серии. `picker.rs`: фокус и
-  отметки; `picker_ui.rs`: отрисовка выбора. `loader.rs`: только анимация.
+- `main.rs`: CLI, KddvApp/ViewState, смена серии. `picker.rs`: фокус,
+  отметки и фильтр папок/ZIP; `picker_ui.rs`: отрисовка. `loader.rs`: анимация.
 - `open.rs`: путь или набор файлов/папок/ZIP, одна заявка поколения,
   общие сортировка, дедупликация, прогресс и отмена (`cancel.rs`),
   частичный отказ `sources_failed`/`sources_total`. `source.rs`: порядок и бюджет,

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::cancel::CancelFlag;
 use crate::dicom::LoadError;
+use crate::open::is_zip_path;
 use crate::pool::{JobFn, LatestPool};
 
 /// Kind of entry shown in the picker. Folders always sort before files.
@@ -62,15 +63,19 @@ pub fn list_directory(path: &Path, cancel: &CancelFlag) -> Option<Result<Vec<Ent
         if file_type.is_symlink() {
             continue;
         }
+        let path = entry.path();
         let kind = if file_type.is_dir() {
             EntryKind::Directory
         } else if file_type.is_file() {
+            if !is_zip_path(&path) {
+                continue;
+            }
             EntryKind::File
         } else {
             continue;
         };
         entries.push(Entry {
-            path: entry.path(),
+            path,
             name: entry.file_name(),
             kind,
         });
@@ -419,25 +424,33 @@ mod tests {
     }
 
     #[test]
-    fn listing_puts_folders_first_then_names_and_skips_symlinks() {
+    fn listing_keeps_folders_and_zip_case_insensitively_and_skips_other_files() {
         let temp = TempDir::new("sort");
         std::fs::create_dir_all(temp.0.join("zeta")).unwrap();
         std::fs::create_dir_all(temp.0.join("alpha")).unwrap();
-        std::fs::write(temp.0.join("b.dcm"), b"x").unwrap();
-        std::fs::write(temp.0.join("a.txt"), b"x").unwrap();
+        for name in [
+            "read.ZIP",
+            "scan.zip",
+            "image.dcm",
+            "ignore.txt",
+            "archive.zip.txt",
+        ] {
+            std::fs::write(temp.0.join(name), b"x").unwrap();
+        }
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(temp.0.join("a.txt"), temp.0.join("link-file")).unwrap();
+            std::os::unix::fs::symlink(temp.0.join("ignore.txt"), temp.0.join("link-file"))
+                .unwrap();
             std::os::unix::fs::symlink(temp.0.join("alpha"), temp.0.join("link-dir")).unwrap();
         }
         let entries = list_directory(&temp.0, &CancelFlag::new())
             .unwrap()
             .expect("listing succeeded");
         let names: Vec<String> = entries.iter().map(Entry::display_name).collect();
-        assert_eq!(names, vec!["alpha", "zeta", "a.txt", "b.dcm"]);
+        assert_eq!(names, vec!["alpha", "zeta", "read.ZIP", "scan.zip"]);
         assert_eq!(entries[0].kind, EntryKind::Directory);
         assert_eq!(entries[2].kind, EntryKind::File);
-        assert_eq!(entries[2].path, temp.0.join("a.txt"));
+        assert_eq!(entries[2].path, temp.0.join("read.ZIP"));
     }
 
     #[test]
@@ -451,6 +464,92 @@ mod tests {
         let missing = list_directory(&temp.0.join("missing"), &CancelFlag::new())
             .expect("missing directory returns a result");
         assert!(matches!(missing, Err(LoadError::Io)));
+
+        let file = temp.0.join("not-a-directory");
+        std::fs::write(&file, b"x").unwrap();
+        let not_directory =
+            list_directory(&file, &CancelFlag::new()).expect("file path returns a result");
+        assert!(matches!(not_directory, Err(LoadError::Io)));
+    }
+
+    #[test]
+    fn filtering_preserves_focus_and_marks_by_full_path() {
+        let temp = TempDir::new("filtered-indices");
+        std::fs::create_dir_all(temp.0.join("alpha")).unwrap();
+        std::fs::create_dir_all(temp.0.join("zeta")).unwrap();
+        for name in ["read.ZIP", "scan.zip", "ignore.txt", "image.dcm"] {
+            std::fs::write(temp.0.join(name), b"x").unwrap();
+        }
+        let mut picker = PickerModel::new(temp.0.clone());
+        let id = picker.request(temp.0.clone());
+        let entries = list_directory(&temp.0, &CancelFlag::new())
+            .unwrap()
+            .expect("listing succeeded");
+        assert!(picker.apply_result(id, Ok(entries)));
+        assert_eq!(
+            picker
+                .entries()
+                .iter()
+                .map(Entry::display_name)
+                .collect::<Vec<_>>(),
+            vec!["alpha", "zeta", "read.ZIP", "scan.zip"]
+        );
+        assert!(picker.move_selection(2));
+        assert!(picker.toggle_mark_selected());
+        assert!(picker.is_marked(&temp.0.join("read.ZIP")));
+        assert!(!picker.is_marked(&temp.0.join("scan.zip")));
+        picker.select(0);
+        assert!(picker.toggle_mark_selected());
+        picker.select(2);
+
+        std::fs::write(temp.0.join("aaa.txt"), b"x").unwrap();
+        std::fs::write(temp.0.join("aaa.ZIP"), b"x").unwrap();
+        let id = picker.request(temp.0.clone());
+        let entries = list_directory(&temp.0, &CancelFlag::new())
+            .unwrap()
+            .expect("listing succeeded");
+        assert!(picker.apply_result(id, Ok(entries)));
+        assert_eq!(
+            picker
+                .entries()
+                .iter()
+                .map(Entry::display_name)
+                .collect::<Vec<_>>(),
+            vec!["alpha", "zeta", "aaa.ZIP", "read.ZIP", "scan.zip"]
+        );
+        assert_eq!(picker.selected(), Some(3));
+        assert_eq!(
+            picker.selected_entry().map(|entry| entry.path.clone()),
+            Some(temp.0.join("read.ZIP"))
+        );
+        assert!(picker.is_marked(&temp.0.join("alpha")));
+        assert!(picker.is_marked(&temp.0.join("read.ZIP")));
+        assert!(!picker.is_marked(&temp.0.join("aaa.ZIP")));
+        assert_eq!(
+            picker.marked_paths(),
+            vec![temp.0.join("alpha"), temp.0.join("read.ZIP")]
+        );
+    }
+
+    #[test]
+    fn damaged_zip_is_listed_without_reading_and_open_reports_corruption() {
+        let temp = TempDir::new("damaged-zip");
+        std::fs::write(temp.0.join("broken.ZIP"), b"not a ZIP").unwrap();
+        std::fs::write(temp.0.join("ignored.dcm"), b"not a DICOM").unwrap();
+        let entries = list_directory(&temp.0, &CancelFlag::new())
+            .unwrap()
+            .expect("listing succeeds without opening the archive");
+        assert_eq!(
+            entries.iter().map(Entry::display_name).collect::<Vec<_>>(),
+            vec!["broken.ZIP"]
+        );
+        let broken = temp.0.join("broken.ZIP");
+        match crate::open::open_path(&broken, &CancelFlag::new()) {
+            crate::open::OpenResult::Ready(crate::open::LoadedTarget::Directory(Err(error))) => {
+                assert_eq!(error, LoadError::Corrupt);
+            }
+            _ => panic!("unexpected damaged archive result"),
+        }
     }
 
     #[test]
