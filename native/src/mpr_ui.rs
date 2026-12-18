@@ -14,6 +14,7 @@ use kddv_native::mpr_view::{
 use kddv_native::pool::LatestPool;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct MprPending {
     pub(super) key: MprSeriesKey,
     pub(super) request_id: u64,
@@ -23,13 +24,10 @@ pub(super) struct MprPending {
     pub(super) origin: MprOrigin,
     /// Exact 2D source context for the slab entry; `None` for ordinary MPR.
     pub(super) slab_entry: Option<MprSourceEntry>,
-    /// Prepared slab UI waiting for its first coherent pane set. The 2D view
-    /// stays visible and unchanged until this becomes ready.
-    pub(super) prepared_ui: Option<Box<MprUi>>,
 }
 
 /// Exact 2D view context captured before entering a thick-slab MPR.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct MprSourceEntry {
     pub(super) source_slice: usize,
     pub(super) center_pixel: [f64; 2],
@@ -1258,6 +1256,7 @@ impl KddvApp {
             loader.clear_cache();
         }
         self.mpr_pending = None;
+        self.mpr_prepared_ui = None;
         // A deferred target lives only in `mpr.view`; dropping the MPR state
         // cancels it together with the series/generation it belongs to.
         self.mpr = None;
@@ -1574,7 +1573,7 @@ impl KddvApp {
 
     pub(super) fn mpr_progress_label(&self) -> Option<String> {
         let pending = self.mpr_pending.as_ref()?;
-        if pending.prepared_ui.is_some() {
+        if self.mpr_prepared_ui.is_some() {
             return Some("Подготовка толстого слоя…".to_string());
         }
         let progress = self.mpr_loader.as_ref()?.progress();
@@ -1826,8 +1825,8 @@ impl KddvApp {
                     let spacing = image.pixel_spacing();
                     if image.columns() != plane.columns
                         || image.rows() != plane.rows
-                        || (spacing[1] - plane.column_spacing_mm).abs() > 1e-6
-                        || (spacing[0] - plane.row_spacing_mm).abs() > 1e-6
+                        || (spacing[1] - plane.column_spacing_mm()).abs() > 1e-6
+                        || (spacing[0] - plane.row_spacing_mm()).abs() > 1e-6
                     {
                         return Err(
                             "кадр 2D не совпадает с точной геометрией исходного среза.".to_string()
@@ -1862,8 +1861,8 @@ impl KddvApp {
                         center_patient,
                         columns: plane.columns,
                         rows: plane.rows,
-                        column_spacing_mm: plane.column_spacing_mm,
-                        row_spacing_mm: plane.row_spacing_mm,
+                        column_spacing_mm: plane.column_spacing_mm(),
+                        row_spacing_mm: plane.row_spacing_mm(),
                         position: plane.position,
                         column_dir: plane.column_dir,
                         row_dir: plane.row_dir,
@@ -1903,7 +1902,6 @@ impl KddvApp {
             initial_layout: MprLayout::Single,
             origin,
             slab_entry: Some(entry),
-            prepared_ui: None,
         });
         self.mpr_notice = linked_grid.then(|| "Связь будет разорвана при входе в MPR.".to_string());
         self.reset_gestures();
@@ -1917,37 +1915,37 @@ impl KddvApp {
     /// Poll the already built slab UI while 2D stays visible. Only a fully
     /// coherent pane set transfers the view; any refusal leaves 2D untouched.
     fn poll_pending_slab_entry(&mut self, ctx: &egui::Context, now: Duration) -> bool {
-        let Some(origin) = self
-            .mpr_pending
-            .as_ref()
-            .filter(|pending| pending.prepared_ui.is_some())
-            .map(|pending| pending.origin)
-        else {
+        if self.mpr_prepared_ui.is_none() {
+            return false;
+        }
+        let Some(pending) = self.mpr_pending else {
+            self.mpr_prepared_ui = None;
             return false;
         };
+        let origin = pending.origin;
         let (slot, values) = match &self.state {
             ViewState::Directory(directory) => {
                 let place = directory.workspace.place(origin.place);
                 let choice = place.window_choice();
                 (choice.preset(), choice.values(&self.window_levels))
             }
-            _ => return false,
+            _ => {
+                self.mpr_prepared_ui = None;
+                self.mpr_pending = None;
+                return false;
+            }
         };
-        let Some(mut pending) = self.mpr_pending.take() else {
-            return false;
-        };
-        let Some(ui_box) = pending.prepared_ui.take() else {
-            self.mpr_pending = Some(pending);
+        let Some(ui_box) = self.mpr_prepared_ui.take() else {
             return false;
         };
         let mut ui = *ui_box;
         if let Some(failure) = ui.poll_slab(slot, values) {
+            self.mpr_pending = None;
             self.mpr_notice = Some(failure.message);
             return true;
         }
         if ui.slab_pending() || !ui.valid_state() || ui.active_pane().is_none() {
-            pending.prepared_ui = Some(Box::new(ui));
-            self.mpr_pending = Some(pending);
+            self.mpr_prepared_ui = Some(Box::new(ui));
             ctx.request_repaint_after(Duration::from_millis(16));
             return true;
         }
@@ -1962,6 +1960,7 @@ impl KddvApp {
             _ => false,
         };
         if !context_ok {
+            self.mpr_pending = None;
             self.mpr_notice =
                 Some("Толстый слой из 2D: состояние вида изменилось до готовности.".to_string());
             return true;
@@ -2153,7 +2152,6 @@ impl KddvApp {
                     initial_layout,
                     origin,
                     slab_entry: None,
-                    prepared_ui: None,
                 });
                 self.mpr_notice =
                     linked_grid.then(|| "Связь будет разорвана при входе в MPR.".to_string());
@@ -2553,7 +2551,7 @@ impl KddvApp {
         else {
             return;
         };
-        let Some(pending) = self.mpr_pending.take() else {
+        let Some(mut pending) = self.mpr_pending.take() else {
             return;
         };
         if pending.key != outcome.key || pending.request_id != outcome.request_id {
@@ -2679,15 +2677,9 @@ impl KddvApp {
                 }
                 return;
             }
-            self.mpr_pending = Some(MprPending {
-                key: pending.key,
-                request_id: pending.request_id,
-                initial_projection: pending.initial_projection,
-                initial_layout: pending.initial_layout,
-                origin,
-                slab_entry: None,
-                prepared_ui: Some(Box::new(mpr)),
-            });
+            pending.slab_entry = None;
+            self.mpr_pending = Some(pending);
+            self.mpr_prepared_ui = Some(Box::new(mpr));
             ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
@@ -2780,6 +2772,7 @@ impl KddvApp {
             loader.clear_cache();
         }
         self.mpr_pending = None;
+        self.mpr_prepared_ui = None;
         self.mpr_notice = None;
         true
     }

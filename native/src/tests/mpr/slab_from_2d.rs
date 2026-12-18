@@ -305,7 +305,6 @@ fn n17j_cancel_loading_memory_shortage_f5_and_series_switch() {
     }
     assert!(*gate.started.0.lock().unwrap());
     press_key(&mut app, &ctx, egui::Key::Escape, at);
-    at += 1;
     assert!(app.mpr_pending.is_none());
     assert!(app.mpr.is_none());
     *gate.release.0.lock().unwrap() = true;
@@ -511,7 +510,6 @@ fn n17j_controls_mouse_dialog_and_help_search() {
         .as_deref()
         .is_some_and(|info| info.contains("Среднее · 7.25 мм")));
     press_key(&mut app, &ctx, egui::Key::F5, at);
-    at += 1;
     assert!(matches!(app.state, ViewState::Picker));
 
     // Mouse dialog: open, choose MIP, preset 20 mm and Apply starts the same

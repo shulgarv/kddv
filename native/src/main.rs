@@ -636,6 +636,9 @@ struct KddvApp {
     mpr_notice: Option<String>,
     /// Thick-slab selector opened directly from ordinary 2D.
     slab_entry_dialog: Option<MprSlabDialog>,
+    /// Prepared slab UI waiting for its first coherent pane set; 2D stays
+    /// visible until it is ready.
+    mpr_prepared_ui: Option<Box<MprUi>>,
     /// Linked two-date MPR and its active-date correction triptych.
     pair: Option<PairMprController>,
     pair_pending: Option<PairMprPending>,
@@ -752,6 +755,7 @@ impl KddvApp {
             max_texture_side: usize::MAX,
             mpr_notice: None,
             slab_entry_dialog: None,
+            mpr_prepared_ui: None,
             pair: None,
             pair_pending: None,
             pair_session: PairMprSession::new(),
