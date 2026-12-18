@@ -865,6 +865,14 @@ impl MprLoader {
     }
 }
 
+/// Synchronously validate that a series can be built into an MPR volume
+/// (geometry and lower-bound plan) without reading frames or allocating a
+/// volume. Used by the 2D slab entry to refuse unsupported source geometry
+/// before the view changes.
+pub fn validate_mpr_series(series: &Series) -> Result<(), MprLoadError> {
+    prepare_build(series).map(|_| ())
+}
+
 /// Build one dense volume without publishing anything. `None` means
 /// cancellation between frames or before publication.
 enum BuildGeometry {

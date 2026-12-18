@@ -6,7 +6,7 @@ use super::*;
 use kddv_native::cancel::CancelFlag;
 use kddv_native::mpr::PlaneKind;
 use kddv_native::mpr_load::{BudgetStage, MprLoadError};
-use kddv_native::mpr_orientation::{ObliquePlane, PlaneGeometryKey};
+use kddv_native::mpr_orientation::{ObliquePlane, PlaneAxes, PlaneGeometryKey, PlanePath};
 use kddv_native::mpr_slab::{SlabError, SlabProjection, SlabSpec};
 use kddv_native::mpr_view::{
     adjacent_projection, adjusted_slab_thickness, slab_spec_label, MprLayout, MprSlabMode,
@@ -14,7 +14,6 @@ use kddv_native::mpr_view::{
 use kddv_native::pool::LatestPool;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MprPending {
     pub(super) key: MprSeriesKey,
     pub(super) request_id: u64,
@@ -22,6 +21,31 @@ pub(super) struct MprPending {
     pub(super) initial_layout: MprLayout,
     /// Owner, layout and expansion returned by `V`/2D or a fallback.
     pub(super) origin: MprOrigin,
+    /// Exact 2D source context for the slab entry; `None` for ordinary MPR.
+    pub(super) slab_entry: Option<MprSourceEntry>,
+    /// Prepared slab UI waiting for its first coherent pane set. The 2D view
+    /// stays visible and unchanged until this becomes ready.
+    pub(super) prepared_ui: Option<Box<MprUi>>,
+}
+
+/// Exact 2D view context captured before entering a thick-slab MPR.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MprSourceEntry {
+    pub(super) source_slice: usize,
+    pub(super) center_pixel: [f64; 2],
+    pub(super) center_patient: [f64; 3],
+    pub(super) columns: usize,
+    pub(super) rows: usize,
+    pub(super) column_spacing_mm: f64,
+    pub(super) row_spacing_mm: f64,
+    pub(super) position: [f64; 3],
+    pub(super) column_dir: [f64; 3],
+    pub(super) row_dir: [f64; 3],
+    pub(super) mode: MprSlabMode,
+    pub(super) thickness_mm: f64,
+    pub(super) camera: Camera,
+    pub(super) points_per_mm: f64,
+    pub(super) single_window: bool,
 }
 
 /// Grid context remembered while a single-series MPR temporarily owns the
@@ -153,6 +177,16 @@ impl MprSlabDialog {
         }
     }
 
+    /// Default draft for entering a thick slab directly from 2D: only
+    /// Average/MIP are meaningful and the ordinary thickness is 10 mm.
+    pub(super) fn for_source_slab() -> Self {
+        Self {
+            mode: MprSlabMode::Average,
+            thickness_text: format_slab_input(kddv_native::mpr_view::DEFAULT_SLAB_THICKNESS_MM),
+            error: None,
+        }
+    }
+
     pub(super) fn thickness_mm(&self) -> Option<f64> {
         let value = kddv_native::settings::parse_decimal(&self.thickness_text)?;
         (value > 0.0 && value <= kddv_native::mpr_slab::MAX_SLAB_THICKNESS_MM).then_some(value)
@@ -186,6 +220,64 @@ fn slab_failure_message(error: SlabError) -> String {
         ),
         other => format!("Толстый слой: {}", other.message()),
     }
+}
+
+fn close3(left: [f64; 3], right: [f64; 3], tolerance: f64) -> bool {
+    (0..3).all(|axis| (left[axis] - right[axis]).abs() <= tolerance)
+}
+
+/// Check that the loaded volume really contains the exact source frame chosen
+/// in 2D, without replacing its (possibly oblique) plane by an anatomical one.
+/// Returns the exact physical centre on that source plane.
+fn validate_slab_source_volume(
+    volume: &kddv_native::mpr::MprVolume,
+    entry: &MprSourceEntry,
+) -> Result<[f64; 3], String> {
+    let Some(geometry) = volume.plane_geometry(PlaneKind::Axial, entry.source_slice) else {
+        return Err("геометрия исходного среза недоступна.".to_string());
+    };
+    if geometry.columns != entry.columns || geometry.rows != entry.rows {
+        return Err("размеры исходного среза не совпадают с объёмом.".to_string());
+    }
+    if (geometry.column_spacing_mm - entry.column_spacing_mm).abs() > 1e-6
+        || (geometry.row_spacing_mm - entry.row_spacing_mm).abs() > 1e-6
+        || !close3(geometry.position, entry.position, 1e-6)
+    {
+        return Err("положение или шаг исходного среза не совпадают с объёмом.".to_string());
+    }
+    let Some(axes) = PlaneAxes::from_geometry(&geometry) else {
+        return Err("точная ориентация исходного среза недоступна.".to_string());
+    };
+    if !close3(axes.column, entry.column_dir, 1e-9) || !close3(axes.row, entry.row_dir, 1e-9) {
+        return Err("ориентация исходного среза не совпадает с объёмом.".to_string());
+    }
+    let point = [
+        geometry.position[0]
+            + axes.column[0] * entry.center_pixel[0] * entry.column_spacing_mm
+            + axes.row[0] * entry.center_pixel[1] * entry.row_spacing_mm,
+        geometry.position[1]
+            + axes.column[1] * entry.center_pixel[0] * entry.column_spacing_mm
+            + axes.row[1] * entry.center_pixel[1] * entry.row_spacing_mm,
+        geometry.position[2]
+            + axes.column[2] * entry.center_pixel[0] * entry.column_spacing_mm
+            + axes.row[2] * entry.center_pixel[1] * entry.row_spacing_mm,
+    ];
+    if !point.iter().all(|value| value.is_finite()) {
+        return Err("физический центр исходного среза недоступен.".to_string());
+    }
+    if !close3(point, entry.center_patient, 1e-3) {
+        return Err("физический центр исходного среза не совпадает с объёмом.".to_string());
+    }
+    Ok(point)
+}
+
+fn source_entry_plane_matches(view: &MprView, entry: &MprSourceEntry) -> bool {
+    let Ok(plane) = view.oblique_plane(MprProjection::Axial) else {
+        return false;
+    };
+    matches!(plane.path, PlanePath::SourceFrame(index) if index == entry.source_slice)
+        && (plane.point_pixel[0] - entry.center_pixel[0]).abs() <= 1e-4
+        && (plane.point_pixel[1] - entry.center_pixel[1]).abs() <= 1e-4
 }
 
 fn run_slab_request(request: &MprSlabRequest, cancel: &CancelFlag) -> Option<MprSlabResponse> {
@@ -256,6 +348,8 @@ pub(super) struct MprUi {
     pub(super) layout: MprLayout,
     /// Grid context remembered while this MPR owns the viewer.
     pub(super) origin: Option<MprOrigin>,
+    /// 2D camera saved at slab entry and restored when returning to 2D.
+    pub(super) source_entry_camera: Option<Camera>,
     pub(super) panel_geometries: [Option<ViewGeometry>; 3],
     pub(super) pointer_panel: Option<MprProjection>,
     pub(super) crosshair_visible: bool,
@@ -382,6 +476,7 @@ impl MprUi {
             cameras,
             layout: initial_layout,
             origin: None,
+            source_entry_camera: None,
             panel_geometries: [None, None, None],
             pointer_panel: None,
             crosshair_visible: false,
@@ -1166,6 +1261,7 @@ impl KddvApp {
         // A deferred target lives only in `mpr.view`; dropping the MPR state
         // cancels it together with the series/generation it belongs to.
         self.mpr = None;
+        self.slab_entry_dialog = None;
         self.mpr_notice = None;
         self.reset_pair_mode();
         self.gestures.set_mpr_plane_mode(false);
@@ -1251,6 +1347,7 @@ impl KddvApp {
             return false;
         };
         let key = mpr.view.key;
+        let saved_camera = mpr.source_entry_camera;
         let restored = if let ViewState::Directory(directory) = &mut self.state {
             let (slot, values) = {
                 let place = directory.workspace.place(owner);
@@ -1303,11 +1400,21 @@ impl KddvApp {
         };
         if let ViewState::Directory(directory) = &mut self.state {
             let place = directory.workspace.place_mut(owner);
-            place.camera_mut().reset_fit(width, height);
+            if let Some(camera) = saved_camera {
+                *place.camera_mut() = camera;
+            } else {
+                place.camera_mut().reset_fit(width, height);
+            }
             place.set_camera_key(Some(CameraKey::Series {
                 generation: key.generation,
                 series: key.series,
             }));
+        } else if let Some(camera) = saved_camera {
+            self.single_camera = camera;
+            self.single_camera_key = Some(CameraKey::Series {
+                generation: key.generation,
+                series: key.series,
+            });
         } else {
             self.camera_mut().reset_fit(width, height);
             self.set_camera_key(Some(CameraKey::Series {
@@ -1467,6 +1574,9 @@ impl KddvApp {
 
     pub(super) fn mpr_progress_label(&self) -> Option<String> {
         let pending = self.mpr_pending.as_ref()?;
+        if pending.prepared_ui.is_some() {
+            return Some("Подготовка толстого слоя…".to_string());
+        }
         let progress = self.mpr_loader.as_ref()?.progress();
         if progress.generation == pending.key.generation
             && progress.series == pending.key.series
@@ -1581,6 +1691,302 @@ impl KddvApp {
                 let _ = self.commit_mpr_slab_dialog();
             }
         }
+    }
+
+    /// Open the thick-slab selector directly from ordinary 2D. Nothing is
+    /// loaded until the choice is applied with Average or MIP.
+    pub(super) fn open_slab_entry_dialog(&mut self, now: Duration) -> bool {
+        if self.mpr.is_some()
+            || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+            || self.sync_setup.is_some()
+            || self.active_tool.is_some()
+            || self.view_route.chooser_open()
+            || self.sync_route.correction_latched().is_some()
+        {
+            return false;
+        }
+        let ViewState::Directory(directory) = &self.state else {
+            self.mpr_notice =
+                Some("Толстый слой из 2D недоступен: нужна открытая серия.".to_string());
+            return false;
+        };
+        let owner = directory.workspace.active();
+        if directory.view(owner).is_none()
+            || directory.workspace.place(owner).session().shown().is_none()
+        {
+            self.mpr_notice =
+                Some("Толстый слой из 2D недоступен: нет показанного кадра.".to_string());
+            return false;
+        }
+        self.stop_gestures_for_modal(now);
+        self.slab_entry_dialog = Some(MprSlabDialog::for_source_slab());
+        true
+    }
+
+    pub(super) fn cancel_slab_entry_dialog(&mut self, ctx: &egui::Context) {
+        self.slab_entry_dialog = None;
+        ctx.memory_mut(|memory| memory.surrender_focus(mpr_slab_thickness_id()));
+    }
+
+    pub(super) fn draw_and_apply_slab_entry_dialog(&mut self, ctx: &egui::Context) {
+        let action = {
+            let Some(dialog) = self.slab_entry_dialog.as_mut() else {
+                return;
+            };
+            draw_mpr_slab_modal(ctx, dialog)
+        };
+        match action {
+            MprSlabModalAction::None => {}
+            MprSlabModalAction::Cancel => self.cancel_slab_entry_dialog(ctx),
+            MprSlabModalAction::Apply => {
+                let _ = self.commit_slab_entry_dialog();
+            }
+        }
+    }
+
+    /// Commit the 2D slab draft. Average/MIP only; a valid choice starts the
+    /// existing single-volume MPR loader at the exact source frame.
+    pub(super) fn commit_slab_entry_dialog(&mut self) -> bool {
+        let Some(dialog) = self.slab_entry_dialog.clone() else {
+            return false;
+        };
+        let Some(thickness) = dialog.thickness_mm() else {
+            if let Some(draft) = self.slab_entry_dialog.as_mut() {
+                draft.error = Some("Толщина слоя: число больше 0 и не больше 100 мм.");
+            }
+            return false;
+        };
+        if dialog.mode == MprSlabMode::Normal {
+            if let Some(draft) = self.slab_entry_dialog.as_mut() {
+                draft.error = Some("Для входа из 2D выберите среднее или MIP.");
+            }
+            return false;
+        }
+        self.slab_entry_dialog = None;
+        self.start_mpr_slab_from_2d(dialog.mode, thickness)
+    }
+
+    fn start_mpr_slab_from_2d(&mut self, mode: MprSlabMode, thickness_mm: f64) -> bool {
+        if mode == MprSlabMode::Normal {
+            self.mpr_notice =
+                Some("Толстый слой из 2D недоступен: выберите среднее или MIP.".to_string());
+            return false;
+        }
+        if self.mpr.is_some()
+            || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+        {
+            self.mpr_notice = Some("Толстый слой из 2D недоступен: уже открыт MPR.".to_string());
+            return false;
+        }
+        self.pair_notice = None;
+        let linked_grid = matches!(&self.state, ViewState::Directory(directory) if directory.workspace.has_sync());
+        let prepared = match &self.state {
+            ViewState::Directory(directory) => {
+                let owner = directory.workspace.active();
+                let origin = MprOrigin {
+                    place: owner,
+                    layout: directory.workspace.layout(),
+                    expanded: directory.workspace.expanded(),
+                };
+                let result: Result<
+                    (MprSeriesKey, kddv_native::series::Series, MprSourceEntry),
+                    String,
+                > = (|| {
+                    let session = directory.workspace.place(owner).session();
+                    let shown = session
+                        .shown()
+                        .ok_or_else(|| "серия ещё не показана.".to_string())?;
+                    let position = shown.position;
+                    let view = directory
+                        .view(owner)
+                        .ok_or_else(|| "нет показанного кадра.".to_string())?;
+                    let image = view.frame.image();
+                    let series = session
+                        .catalog()
+                        .series
+                        .get(position.series)
+                        .cloned()
+                        .ok_or_else(|| "серия не найдена.".to_string())?;
+                    let geometry = self
+                        .active_view_geometry()
+                        .ok_or_else(|| "нет геометрии вида 2D.".to_string())?;
+                    kddv_native::mpr_load::validate_mpr_series(&series)
+                        .map_err(|error| error.message())?;
+                    let stack = kddv_native::slice_geometry::SliceStack::from_series(&series)
+                        .map_err(|error| MprLoadError::Geometry(error).message())?;
+                    let plane = stack
+                        .frames
+                        .get(position.slice)
+                        .cloned()
+                        .ok_or_else(|| "исходный срез вне серии.".to_string())?;
+                    let spacing = image.pixel_spacing();
+                    if image.columns() != plane.columns
+                        || image.rows() != plane.rows
+                        || (spacing[1] - plane.column_spacing_mm).abs() > 1e-6
+                        || (spacing[0] - plane.row_spacing_mm).abs() > 1e-6
+                    {
+                        return Err(
+                            "кадр 2D не совпадает с точной геометрией исходного среза.".to_string()
+                        );
+                    }
+                    let center_pixel = self
+                        .visible_image_center_pixel(spacing, geometry)
+                        .unwrap_or([
+                            image.columns() as f64 * 0.5 - 0.5,
+                            image.rows() as f64 * 0.5 - 0.5,
+                        ]);
+                    let center_patient =
+                        plane
+                            .pixel_to_patient(center_pixel[0], center_pixel[1])
+                            .ok_or_else(|| "физический центр недоступен.".to_string())?;
+                    let camera = self.camera();
+                    let points_per_mm = camera
+                        .scale(
+                            geometry.viewport_width(),
+                            geometry.viewport_height(),
+                            image.display_width(),
+                            image.display_height(),
+                        )
+                        .ok_or_else(|| "масштаб 2D недоступен.".to_string())?;
+                    let key = MprSeriesKey {
+                        generation: self.generation,
+                        series: position.series,
+                    };
+                    let entry = MprSourceEntry {
+                        source_slice: position.slice,
+                        center_pixel,
+                        center_patient,
+                        columns: plane.columns,
+                        rows: plane.rows,
+                        column_spacing_mm: plane.column_spacing_mm,
+                        row_spacing_mm: plane.row_spacing_mm,
+                        position: plane.position,
+                        column_dir: plane.column_dir,
+                        row_dir: plane.row_dir,
+                        mode,
+                        thickness_mm,
+                        camera,
+                        points_per_mm,
+                        single_window: origin.layout == Layout::Single && !origin.expanded,
+                    };
+                    Ok((key, series, entry))
+                })();
+                result.map(|(key, series, entry)| (key, series, entry, origin))
+            }
+            _ => Err("нужна открытая серия.".to_string()),
+        };
+        let (key, series, entry, origin) = match prepared {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                self.mpr_notice = Some(format!("Толстый слой из 2D недоступен: {reason}"));
+                return false;
+            }
+        };
+        let Some(loader) = self.mpr_loader.as_ref() else {
+            self.mpr_notice =
+                Some("Толстый слой из 2D недоступен: нет фонового загрузчика.".to_string());
+            return false;
+        };
+        let reserved_bytes = self.decode_worker.as_ref().map_or(0, |worker| {
+            let stats = worker.stats();
+            stats.used_cpu_bytes.saturating_sub(stats.mpr_reserve_bytes)
+        });
+        let request_id = loader.submit_with_reserve(key, series, reserved_bytes);
+        self.mpr_pending = Some(MprPending {
+            key,
+            request_id,
+            initial_projection: MprProjection::Axial,
+            initial_layout: MprLayout::Single,
+            origin,
+            slab_entry: Some(entry),
+            prepared_ui: None,
+        });
+        self.mpr_notice = linked_grid.then(|| "Связь будет разорвана при входе в MPR.".to_string());
+        self.reset_gestures();
+        if linked_grid {
+            self.sync_route.clear_correction();
+            self.sync_alt_active = false;
+        }
+        true
+    }
+
+    /// Poll the already built slab UI while 2D stays visible. Only a fully
+    /// coherent pane set transfers the view; any refusal leaves 2D untouched.
+    fn poll_pending_slab_entry(&mut self, ctx: &egui::Context, now: Duration) -> bool {
+        let Some(origin) = self
+            .mpr_pending
+            .as_ref()
+            .filter(|pending| pending.prepared_ui.is_some())
+            .map(|pending| pending.origin)
+        else {
+            return false;
+        };
+        let (slot, values) = match &self.state {
+            ViewState::Directory(directory) => {
+                let place = directory.workspace.place(origin.place);
+                let choice = place.window_choice();
+                (choice.preset(), choice.values(&self.window_levels))
+            }
+            _ => return false,
+        };
+        let Some(mut pending) = self.mpr_pending.take() else {
+            return false;
+        };
+        let Some(ui_box) = pending.prepared_ui.take() else {
+            self.mpr_pending = Some(pending);
+            return false;
+        };
+        let mut ui = *ui_box;
+        if let Some(failure) = ui.poll_slab(slot, values) {
+            self.mpr_notice = Some(failure.message);
+            return true;
+        }
+        if ui.slab_pending() || !ui.valid_state() || ui.active_pane().is_none() {
+            pending.prepared_ui = Some(Box::new(ui));
+            self.mpr_pending = Some(pending);
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return true;
+        }
+        let context_ok = match &self.state {
+            ViewState::Directory(directory) => {
+                self.generation == pending.key.generation
+                    && directory.workspace.generation() == pending.key.generation
+                    && directory.workspace.active() == origin.place
+                    && directory.workspace.layout() == origin.layout
+                    && directory.workspace.expanded() == origin.expanded
+            }
+            _ => false,
+        };
+        if !context_ok {
+            self.mpr_notice =
+                Some("Толстый слой из 2D: состояние вида изменилось до готовности.".to_string());
+            return true;
+        }
+        ui.origin = Some(origin);
+        let camera = ui.cameras[ui.active_projection().index()];
+        self.set_camera(camera);
+        let broke_link = match &mut self.state {
+            ViewState::Directory(directory) => directory.workspace.disconnect_sync(),
+            _ => false,
+        };
+        self.mpr = Some(ui);
+        self.mpr_pending = None;
+        self.gestures.set_mpr_plane_mode(true);
+        self.reset_gestures();
+        self.mpr_notice = None;
+        if broke_link {
+            self.sync_route.reset();
+            self.sync_alt_held = false;
+            self.sync_alt_active = false;
+            self.sync_directory_now(now, None);
+        }
+        self.flush_mpr_target();
+        ctx.request_repaint();
+        true
     }
 
     /// Commit the dialog draft. Invalid thickness keeps the dialog open with
@@ -1746,6 +2152,8 @@ impl KddvApp {
                     initial_projection,
                     initial_layout,
                     origin,
+                    slab_entry: None,
+                    prepared_ui: None,
                 });
                 self.mpr_notice =
                     linked_grid.then(|| "Связь будет разорвана при входе в MPR.".to_string());
@@ -2135,6 +2543,9 @@ impl KddvApp {
         let max_side = ctx.input(|input| input.max_texture_side);
         self.sync_mpr_texture_limits(max_side);
         self.poll_mpr_slab();
+        if self.poll_pending_slab_entry(ctx, now) {
+            return;
+        }
         let Some(outcome) = self
             .mpr_loader
             .as_ref()
@@ -2142,13 +2553,13 @@ impl KddvApp {
         else {
             return;
         };
-        let Some(pending) = self.mpr_pending else {
+        let Some(pending) = self.mpr_pending.take() else {
             return;
         };
         if pending.key != outcome.key || pending.request_id != outcome.request_id {
+            self.mpr_pending = Some(pending);
             return;
         }
-        self.mpr_pending = None;
         let origin = pending.origin;
         // A late result from a previous owner, layout, expansion or
         // generation must never take over the grid or lose its state.
@@ -2177,10 +2588,109 @@ impl KddvApp {
         let volume = match outcome.result {
             Ok(volume) => volume,
             Err(error) => {
-                self.mpr_notice = Some(format!("MPR недоступна: {}", error.message()));
+                self.mpr_notice = Some(if pending.slab_entry.is_some() {
+                    format!("Толстый слой из 2D недоступен: {}", error.message())
+                } else {
+                    format!("MPR недоступна: {}", error.message())
+                });
                 return;
             }
         };
+        if let Some(entry) = pending.slab_entry.clone() {
+            let target = match validate_slab_source_volume(&volume, &entry) {
+                Ok(point) => point,
+                Err(reason) => {
+                    self.mpr_notice = Some(format!("Толстый слой из 2D недоступен: {reason}"));
+                    if let Some(loader) = &self.mpr_loader {
+                        loader.clear_cache();
+                    }
+                    return;
+                }
+            };
+            let Some(mut view) = MprView::from_patient_target(
+                volume,
+                outcome.key,
+                target,
+                MprProjection::Axial,
+                None,
+            ) else {
+                self.mpr_notice = Some(
+                    "Толстый слой из 2D недоступен: точная ориентация исходного среза недоступна."
+                        .to_string(),
+                );
+                if let Some(loader) = &self.mpr_loader {
+                    loader.clear_cache();
+                }
+                return;
+            };
+            if !source_entry_plane_matches(&view, &entry) || !view.set_slab_mode(entry.mode) {
+                self.mpr_notice = Some(
+                    "Толстый слой из 2D недоступен: точная геометрия исходного среза недоступна."
+                        .to_string(),
+                );
+                if let Some(loader) = &self.mpr_loader {
+                    loader.clear_cache();
+                }
+                return;
+            }
+            if let Err(error) = view.set_slab_thickness_mm(entry.thickness_mm) {
+                self.mpr_notice = Some(format!(
+                    "Толстый слой из 2D недоступен: {}",
+                    error.message()
+                ));
+                if let Some(loader) = &self.mpr_loader {
+                    loader.clear_cache();
+                }
+                return;
+            }
+            let mut mpr = MprUi::from_view(view, MprLayout::Single, outcome.budget_bytes);
+            let active = mpr.active_projection();
+            let image_width = entry.columns as f64 * entry.column_spacing_mm;
+            let image_height = entry.rows as f64 * entry.row_spacing_mm;
+            mpr.cameras[active.index()] = if entry.single_window {
+                entry.camera
+            } else {
+                Camera::physical(
+                    entry.camera.center(),
+                    entry.points_per_mm,
+                    image_width,
+                    image_height,
+                )
+                .unwrap_or_else(|| Camera::fit(image_width, image_height))
+            };
+            mpr.source_entry_camera = Some(entry.camera);
+            mpr.set_texture_limit(max_side);
+            mpr.origin = Some(origin);
+            let (slot, values) = match &self.state {
+                ViewState::Directory(directory) => {
+                    let place = directory.workspace.place(origin.place);
+                    let choice = place.window_choice();
+                    (choice.preset(), choice.values(&self.window_levels))
+                }
+                _ => (self.window_slot(), self.current_window_values()),
+            };
+            if let Err(failure) = mpr.sync_frames(slot, values) {
+                self.mpr_notice = Some(format!(
+                    "Толстый слой из 2D недоступен: {}",
+                    failure.message
+                ));
+                if let Some(loader) = &self.mpr_loader {
+                    loader.clear_cache();
+                }
+                return;
+            }
+            self.mpr_pending = Some(MprPending {
+                key: pending.key,
+                request_id: pending.request_id,
+                initial_projection: pending.initial_projection,
+                initial_layout: pending.initial_layout,
+                origin,
+                slab_entry: None,
+                prepared_ui: Some(Box::new(mpr)),
+            });
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
         let owner = origin.place;
         let prepared = match &self.state {
             ViewState::Directory(directory) => {

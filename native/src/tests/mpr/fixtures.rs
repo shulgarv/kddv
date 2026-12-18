@@ -34,6 +34,11 @@ impl Synthetic {
         }
     }
 
+    pub(super) fn with_orientation(mut self, orientation: [f64; 6]) -> Self {
+        self.orientation = orientation;
+        self
+    }
+
     pub(super) fn hu(&self, index: [usize; 3]) -> f64 {
         1000.0 + 100.0 * index[2] as f64 + 10.0 * index[1] as f64 + index[0] as f64 + 0.5
     }

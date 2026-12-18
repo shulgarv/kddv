@@ -36,6 +36,7 @@ mod rendering;
 mod rotation;
 mod scrolling;
 mod slab;
+mod slab_from_2d;
 mod slab_ui;
 
 use super::common::*;

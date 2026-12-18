@@ -108,6 +108,60 @@ impl KddvApp {
         Some(blocking)
     }
 
+    /// Slab selector opened directly from 2D: blocking modal keys, Esc closes
+    /// without loading and Enter starts the existing volume pipeline.
+    pub(super) fn handle_slab_entry_dialog_early_input(
+        &mut self,
+        events: &[egui::Event],
+        f5: bool,
+        escape: bool,
+        enter: bool,
+        ctx: &egui::Context,
+    ) -> Option<EarlyInput> {
+        self.slab_entry_dialog.as_ref()?;
+        if f5 {
+            self.cancel_slab_entry_dialog(ctx);
+            return None;
+        }
+        let blocking = EarlyInput {
+            blocking: true,
+            close_window: false,
+            apply_settings: false,
+            apply_windows: false,
+        };
+        if escape {
+            self.cancel_slab_entry_dialog(ctx);
+            return Some(blocking);
+        }
+        let text_focused = ctx.memory(|memory| memory.focused().is_some());
+        if !text_focused {
+            if let Some(dialog) = self.slab_entry_dialog.as_mut() {
+                apply_slab_dialog_keys(events, dialog);
+            }
+        }
+        if enter {
+            let _ = self.commit_slab_entry_dialog();
+            return Some(blocking);
+        }
+        Some(blocking)
+    }
+
+    pub(super) fn open_slab_entry_dialog_early_input(
+        &mut self,
+        events: &[egui::Event],
+        now: Duration,
+    ) -> Option<EarlyInput> {
+        if !plain_key_pressed_once(events, egui::Key::X) || !self.open_slab_entry_dialog(now) {
+            return None;
+        }
+        Some(EarlyInput {
+            blocking: true,
+            close_window: false,
+            apply_settings: false,
+            apply_windows: false,
+        })
+    }
+
     /// Single-MPR slab shortcuts: X opens the temporary selector, N returns
     /// to the ordinary slice in one action, comma/period step quick presets.
     /// Slice navigation and thickness are independent.
@@ -304,6 +358,11 @@ impl KddvApp {
         {
             return early;
         }
+        if let Some(early) =
+            self.handle_slab_entry_dialog_early_input(events, f5, escape, enter, ctx)
+        {
+            return early;
+        }
         if let Some(early) = self.handle_layout_chooser_early_input(events, f5, escape, now, ctx) {
             return early;
         }
@@ -318,6 +377,9 @@ impl KddvApp {
                 apply_settings: false,
                 apply_windows: false,
             };
+        }
+        if let Some(early) = self.open_slab_entry_dialog_early_input(events, now) {
+            return early;
         }
         if escape && self.sync_route.correction_latched().is_some() {
             self.sync_route.clear_correction();

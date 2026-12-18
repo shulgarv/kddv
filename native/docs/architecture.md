@@ -89,7 +89,11 @@
    `FrameKey::Series` — поколение, серия и срез. Толстый слой: режим/толщина в
    `MprView`, заявка в `LatestPool` с ключом из геометрии, проекции и толщины;
    поздний ответ отбрасывается, отказ откатывает вид/панели, подпись читает
-   `MprPane.slab`, измерения скрыты.
+   `MprPane.slab`, измерения скрыты. Вход из 2D (`X`, N17j) в `mpr_ui.rs`/
+   `viewer_input.rs` использует тот же `MprLoader`: `MprPending.slab_entry` хранит
+   точную геометрию кадра, центр, камеру и режим; `validate_mpr_series` отказывает
+   до заявки, `prepared_ui` держит 2D до готового слоя, возврат восстанавливает
+   соответствующий кадр и камеру `source_entry_camera`.
 5. Номер плоскости, позиция исходного среза и `Im` — разные величины; последние две —
    по ближайшему к общей точке кадру и фактической глубине. Общая точка не округляется
    при `Tab`/`M`; прокрутка идёт по кадрам или физическому шагу сетки. При ошибке
@@ -136,5 +140,6 @@
 Тесты бинарника: `tests/common.rs` — заготовки, `tests/input.rs` и
 `tests/gestures.rs` — ввод, `tests/loading.rs` — открытие, `tests/measurements.rs` —
 измерения, `tests/series_list.rs` — список серий, `tests/thumbnails.rs` — миниатюры,
-`tests/mpr/` — MPR и фантомы, [приёмка пары](testing-pair.md); связь — `tests/sync*.rs`,
+`tests/mpr/` — MPR и фантомы (`tests/mpr/slab.rs`, `tests/mpr/slab_ui.rs`, `tests/mpr/slab_from_2d.rs`),
+[приёмка пары](testing-pair.md); связь — `tests/sync*.rs`,
 сквозные маршруты — `tests/sync/acceptance.rs`, фикстуры — [проверки](testing.md).
