@@ -15,7 +15,8 @@ fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 target = Path(sys.argv[1])
 for name in ('directory', 'charset', 'mixed', 'invalid', 'directory-only', 'mpr', 'mpr-slab',
-            'mpr-superior', 'mpr-inferior', 'two-series', 'two-dates', 'two-dates-grid', 'service-series'):
+            'mpr-superior', 'mpr-inferior', 'two-series', 'two-dates', 'two-dates-grid',
+            'sync-two-dates', 'service-series'):
     (target / name).mkdir(parents=True, exist_ok=True)
 for instance in range(1, 4):
     (target / 'directory' / f'ct-{instance}.dcm').write_bytes(fixtures.image_bytes(instance=instance))
@@ -111,6 +112,57 @@ for study_name, suffix, date, specs in (
             value = base + 10 * instance
             grid.PixelData = struct.pack('<4096H', *([value] * 4096))
             grid.save_as(target / 'two-dates-grid' / f'{study_name}-{tag}-{instance:02d}.dcm')
+# N15a sync reference: two dates x two series, small uniform frames. Background
+# HU = 1000 * series_id + zero-based frame index; only the reference frame has
+# a 9-pixel cross (center and ±2 along both axes) with HU 5000. All four series
+# share the LPS landmark (12, -8, 0) mm at different pixels, frames and origins.
+sync_landmark = (12.0, -8.0, 0.0)
+sync_cross_hu = 5000
+for study_name, suffix, date, specs in (
+        ('older', '.30', '20240115', (
+            ('one', 1, 'Synthetic sync older one', 1, 16, 16, [1.0, 1.0], (10, 5), 4, 1.25, 9),
+            ('two', 2, 'Synthetic sync older two', 2, 24, 16, [1.5, 1.25], (6, 11), 3, 2.0, 7),
+        )),
+        ('newer', '.31', '20240220', (
+            ('one', 3, 'Synthetic sync newer one', 3, 20, 20, [0.8, 1.2], (13, 7), 5, 1.5, 11),
+            ('two', 4, 'Synthetic sync newer two', 4, 16, 20, [1.25, 0.75], (4, 14), 1, 2.5, 3),
+        ))):
+    study_uid = f'1.2.826.0.1.3680043.10.543.9{suffix}'
+    for tag, number, description, series_id, columns, rows, spacing, pixel, ref, step, count in specs:
+        series_uid = study_uid + f'.{number}'
+        col, row = pixel
+        row_spacing, col_spacing = spacing
+        origin = [round(sync_landmark[0] - col * col_spacing, 6),
+                  round(sync_landmark[1] - row * row_spacing, 6),
+                  round(sync_landmark[2] - ref * step, 6)]
+        for index in range(count):
+            sync = pydicom.dcmread(io.BytesIO(fixtures.image_bytes(instance=index + 1)))
+            sync.StudyInstanceUID = study_uid
+            sync.SeriesInstanceUID = series_uid
+            sync.FrameOfReferenceUID = series_uid + '.99'
+            sync.StudyDate = date
+            sync.SeriesNumber = number
+            sync.SeriesDescription = description
+            sync.SliceThickness = step
+            sync.InstanceNumber = index + 1
+            sync.Rows = rows
+            sync.Columns = columns
+            sync.PixelSpacing = spacing
+            sync.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+            sync.ImagePositionPatient = [origin[0], origin[1], round(origin[2] + index * step, 6)]
+            sop = f'{series_uid}.{index + 1}'
+            sync.SOPInstanceUID = sop
+            sync.file_meta.MediaStorageSOPInstanceUID = sop
+            background = 1024 + 1000 * series_id + index
+            cross = 1024 + sync_cross_hu
+            pixels = []
+            for y in range(rows):
+                for x in range(columns):
+                    on_cross = index == ref and (
+                        (x == col and abs(y - row) <= 2) or (y == row and abs(x - col) <= 2))
+                    pixels.append(cross if on_cross else background)
+            sync.PixelData = struct.pack(f'<{columns * rows}H', *pixels)
+            sync.save_as(target / 'sync-two-dates' / f'{study_name}-{tag}-{index + 1:02d}.dcm')
 (target / 'directory' / 'DICOMDIR').write_bytes(fixtures.directory_bytes())
 (target / 'directory-only' / 'DICOMDIR').write_bytes(fixtures.directory_bytes())
 (target / 'invalid' / 'invalid.dcm').write_bytes(b'not DICOM')
