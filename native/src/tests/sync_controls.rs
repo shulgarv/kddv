@@ -2788,7 +2788,6 @@ fn n17g_pair_navigation_move_dispatch_is_preserved() {
         ms(now),
         &ctx,
     );
-    now += 1;
     let after = app
         .pair
         .as_ref()

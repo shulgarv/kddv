@@ -770,15 +770,16 @@ impl KddvApp {
         let mut focus_target = None;
         let mut link_ended = false;
         let mut suspended_assignment = false;
+        let mpr_owner = self.mpr.is_some() || self.mpr_pending.is_some();
+        let mpr_origin = self.mpr_origin();
         let changed = match &mut self.state {
             ViewState::Directory(directory) => {
                 if directory.workspace.generation() != target.generation {
                     return;
                 }
                 let expanded = directory.workspace.expanded();
-                let mpr_owner = self.mpr.is_some() || self.mpr_pending.is_some();
                 let place = if mpr_owner {
-                    self.mpr_origin()
+                    mpr_origin
                         .map(|origin| origin.place)
                         .unwrap_or(target.place)
                 } else {
