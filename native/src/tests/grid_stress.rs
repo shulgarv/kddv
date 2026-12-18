@@ -62,7 +62,7 @@ fn stress_decoder() -> FrameDecoder {
         let hu = vec![(series * 100 + slice) as f64; 64 * 64];
         kddv_native::frame::Image::new(64, 64, [1.0, 1.0], hu)
             .map(|image| image.with_instance_number(Some(slice as i64 + 1)))
-            .map_err(|_| LoadError::Corrupt)
+            .ok_or(LoadError::Corrupt)
     })
 }
 

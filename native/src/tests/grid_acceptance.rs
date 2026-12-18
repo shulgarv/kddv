@@ -43,6 +43,7 @@ impl FixtureSource {
     }
 }
 
+#[derive(Debug)]
 struct ExpectedGridSeries {
     date: &'static str,
     number: i64,
