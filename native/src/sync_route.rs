@@ -297,7 +297,7 @@ mod tests {
             series: vec![Series {
                 study_instance_uid: "study.1".into(),
                 series_instance_uid: "series.1".into(),
-                frames: vec![FrameRef::file(PathBuf::from("a.dcm"), "a".into(), 0.0)],
+                frames: vec![FrameRef::file(PathBuf::from("a.dcm"), "a", 0.0)],
                 ..Series::default()
             }],
             skipped: 0,
