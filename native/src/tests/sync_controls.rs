@@ -701,6 +701,50 @@ fn n15f_menu_both_ways_setup_replace_cancel_and_disconnect() {
 }
 
 #[test]
+fn four_linked_places_keep_useful_requests_across_idle_peer_completion_and_reversal() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let places = &PlaceId::ALL[..];
+    let anchors = specs().map(|spec| spec.anchor_slice);
+    let mut app = setup_app(&catalog, places, Layout::Grid, PlaceId::ONE, anchors);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    install_link(&mut app, &ctx, &catalog, places, 5.0, &mut now);
+
+    let scroll = |app: &mut KddvApp, delta, now: &mut u64| {
+        app.process_early_input(&[wheel(delta, egui::Modifiers::NONE)], ms(*now), &ctx);
+        *now += 1;
+    };
+    scroll(&mut app, 1.0, &mut now);
+    let first = pending_address(&app, PlaceId::ONE);
+    let peer = pending_address(&app, PlaceId::TWO);
+    scroll(&mut app, 1.0, &mut now);
+    app.process_early_input(&[], ms(now), &ctx);
+    now += 1;
+    scroll(&mut app, 1.0, &mut now);
+    assert_eq!(requested_slice(&app, PlaceId::ONE), Some(7));
+    assert_eq!(requested_slice(&app, PlaceId::TWO), Some(5));
+    assert!(is_out_of_coverage(&app, PlaceId::FOUR));
+    respond_at(&mut app, &ctx, &catalog, first, &mut now);
+    assert_eq!(shown_slice(&app, PlaceId::ONE), Some(5));
+    respond_at(&mut app, &ctx, &catalog, peer, &mut now);
+    assert_eq!(shown_slice(&app, PlaceId::TWO), Some(4));
+
+    let stale = pending_address(&app, PlaceId::ONE);
+    assert_eq!(stale.position.slice, 7);
+    for _ in 0..3 {
+        scroll(&mut app, -1.0, &mut now);
+    }
+    respond_at(&mut app, &ctx, &catalog, stale, &mut now);
+    assert_eq!(shown_slice(&app, PlaceId::ONE), Some(5));
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    for &place in places {
+        assert_eq!(shown_slice(&app, place), Some(anchors[place.index()]));
+    }
+}
+
+#[test]
 fn linked_wheel_keeps_one_useful_frame_and_drag_survives_camera_update() {
     let ctx = egui::Context::default();
     let catalog = catalog();

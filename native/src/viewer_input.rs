@@ -389,6 +389,7 @@ impl KddvApp {
         let mut has_image = self.has_viewer_image();
         let mut geometry = self.active_view_geometry();
         let mut slice_changed = false;
+        let was_dragging = matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. }));
         for event in events {
             self.track_grid_click(event);
             match event {
@@ -928,6 +929,17 @@ impl KddvApp {
         // decoder finish a useful frame before submitting the newest target.
         // Reversal or release can supersede that frame immediately.
         let dragging = matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. }));
+        if self.mpr.is_none()
+            && self.sync_setup.is_none()
+            && matches!(&self.state, ViewState::Directory(d) if d.workspace.has_sync())
+        {
+            // A wheel request is not a released drag. Idle pointer passes must
+            // not replace it; on movement evaluate each member independently.
+            if slice_changed || (was_dragging && !dragging) {
+                self.sync_directory_targets(now, None, dragging);
+            }
+            return;
+        }
         let on_path =
             matches!(&self.state, ViewState::Directory(d) if d.session().pending_on_drag_path());
         // MPR never decodes during a drag; its deferred target is flushed once

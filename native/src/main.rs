@@ -2487,7 +2487,7 @@ impl KddvApp {
         self.sync_directory_targets(now, owner, false);
     }
 
-    fn sync_directory_targets(&mut self, now: Duration, owner: Option<u64>, wheel: bool) {
+    fn sync_directory_targets(&mut self, now: Duration, owner: Option<u64>, continuous: bool) {
         let active_place = match &self.state {
             ViewState::Directory(directory) => directory.workspace.active(),
             _ => return,
@@ -2557,9 +2557,9 @@ impl KddvApp {
                     }
                     continue;
                 }
-                // Continuous wheel input can outrun the shared decoder. Keep one
+                // Wheel and drag input can outrun the shared decoder. Keep one
                 // useful intermediate per member, never a request past a reversal.
-                let keep = wheel
+                let keep = continuous
                     && directory.workspace.sync_is_member(place_id)
                     && directory
                         .workspace
@@ -2995,7 +2995,7 @@ impl KddvApp {
                                 }
                                 self.resolve_sync_after_outcome(place, now);
                                 if deferred {
-                                    self.sync_directory_now(now, None);
+                                    self.sync_directory_targets(now, None, true);
                                 }
                                 return;
                             }
@@ -3028,7 +3028,7 @@ impl KddvApp {
                     }
                     self.resolve_sync_after_outcome(place, now);
                     if deferred {
-                        self.sync_directory_now(now, None);
+                        self.sync_directory_targets(now, None, true);
                     }
                     return;
                 }
@@ -3036,7 +3036,7 @@ impl KddvApp {
         self.resolve_sync_after_outcome(place, now);
         self.apply_decode_outcome_for_place(ctx, place, response_id, outcome, slot, values, now);
         if deferred {
-            self.sync_directory_now(now, None);
+            self.sync_directory_targets(now, None, true);
         }
     }
 
