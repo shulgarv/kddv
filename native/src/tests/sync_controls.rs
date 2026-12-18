@@ -2,6 +2,8 @@
 //! navigation, per-place correction, explicit link endings and MPR boundaries
 //! through real egui events.
 
+mod pair_acceptance;
+
 use super::common::*;
 use super::sync_common::{
     active_place, camera_of, is_out_of_coverage, pending_address, respond_error,

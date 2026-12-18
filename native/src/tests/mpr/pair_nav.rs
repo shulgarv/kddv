@@ -1,6 +1,8 @@
 //! N16e pair navigation controller tests on the N16a analytic reference pair.
 //! No user input, loader wiring or display window is used.
 
+mod timing;
+
 use super::pair_reference::{reference_pair, Landmark, ReferencePair, LANDMARKS};
 use super::*;
 use kddv_native::frame::{WindowSlot, WindowValues};

@@ -11,6 +11,24 @@ mod pair_correction;
 mod pair_model;
 mod pair_nav;
 mod pair_reference;
+
+pub(super) fn pair_input_fixture(compatible: bool) -> (Catalog, FrameReader) {
+    let mut pair = pair_reference::reference_pair();
+    if compatible {
+        // Original in-plane rotation exceeds the N15 limit. Keep the shear,
+        // and narrow the second field so it leaves sagittal coverage first.
+        pair.newer.orientation = pair.older.orientation;
+        pair.newer.columns = 8;
+        pair.newer.description = "Synthetic pair newer shifted";
+    }
+    let catalog = Catalog {
+        series: vec![pair.older.series(), pair.newer.series()],
+        skipped: 0,
+        sources_total: 1,
+        sources_failed: 0,
+    };
+    (catalog, pair.reader())
+}
 mod pair_view;
 mod performance;
 mod recovery;

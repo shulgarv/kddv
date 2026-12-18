@@ -191,6 +191,8 @@ pub(super) struct PairMprView {
     #[cfg(test)]
     pub(super) sample_builds: [u64; 2],
     #[cfg(test)]
+    pub(super) transition_peak_bytes: usize,
+    #[cfg(test)]
     fail_sample_place: Option<PlaceId>,
 }
 
@@ -234,6 +236,8 @@ impl PairMprView {
             window_values,
             #[cfg(test)]
             sample_builds: [0; 2],
+            #[cfg(test)]
+            transition_peak_bytes: 0,
             #[cfg(test)]
             fail_sample_place: None,
         };
@@ -393,6 +397,10 @@ impl PairMprView {
             {
                 self.sample_builds[index] += 1;
             }
+        }
+        #[cfg(test)]
+        {
+            self.transition_peak_bytes = peak;
         }
         // Both replacements are ready: only now publish either of them.
         for index in 0..2 {
