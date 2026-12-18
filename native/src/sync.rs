@@ -289,7 +289,7 @@ struct Participant {
 /// Library-only physical synchronization model of one explicit place group.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SyncController {
-    approximate: bool,
+    tilt_degrees: Option<f64>,
     participants: Vec<Participant>,
     leader: PlaceId,
     common_offset_mm: [f64; 3],
@@ -315,7 +315,11 @@ impl SyncController {
     }
 
     pub fn is_approximate(&self) -> bool {
-        self.approximate
+        self.tilt_degrees.is_some()
+    }
+
+    pub(crate) fn tilt_degrees(&self) -> Option<f64> {
+        self.tilt_degrees
     }
 
     pub(crate) fn with_axis_policy(
@@ -354,6 +358,7 @@ impl SyncController {
         let approximate = members
             .iter()
             .any(|m| !axes_compatible(&m.stack, reference_axes));
+        let mut max_angle = 0.0_f64;
         if approximate {
             if !allow_tilt {
                 return Err(SyncError::IncompatibleAxes);
@@ -370,9 +375,11 @@ impl SyncController {
                         (a.axis_row, b.axis_row),
                         (a.normal, b.normal),
                     ] {
-                        if dot(u, v) < min_cos * norm(u) * norm(v) {
+                        let cos = dot(u, v) / (norm(u) * norm(v));
+                        if cos < min_cos {
                             return Err(SyncError::IncompatibleAxes);
                         }
+                        max_angle = max_angle.max(cos.clamp(-1.0, 1.0).acos().to_degrees());
                     }
                 }
             }
@@ -386,7 +393,7 @@ impl SyncController {
             .collect();
         participants.sort_by_key(|participant| participant.member.place);
         Ok(Self {
-            approximate,
+            tilt_degrees: approximate.then_some(max_angle),
             participants,
             leader,
             common_offset_mm: [0.0; 3],

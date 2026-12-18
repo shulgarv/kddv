@@ -130,10 +130,12 @@ impl SyncSetupDraft {
         Self::begin_with_confirmation(workspace, false)
     }
 
-    pub fn begin_with_confirmation(
-        workspace: &mut Workspace,
-        confirmed: bool,
-    ) -> Result<Self, SetupError> {
+    /// Read-only preflight for the menu. Revalidate on confirmation.
+    pub fn preview_tilt(workspace: &Workspace) -> Result<Option<f64>, SetupError> {
+        Self::inspect_grid(workspace).map(|(_, tilt)| tilt)
+    }
+
+    fn inspect_grid(workspace: &Workspace) -> Result<(Vec<PlaceId>, Option<f64>), SetupError> {
         if workspace.layout() == Layout::Single || workspace.expanded() {
             return Err(SetupError::GridRequired);
         }
@@ -175,9 +177,18 @@ impl SyncSetupDraft {
                 SyncMember::from_series(place, series, 0, [0.0, 0.0]).map_err(SetupError::Sync)?;
             members.push(member);
         }
-        let approximate = SyncController::with_axis_policy(active, members, true)
-            .map_err(SetupError::Sync)?
-            .is_approximate();
+        let controller =
+            SyncController::with_axis_policy(active, members, true).map_err(SetupError::Sync)?;
+        Ok((places, controller.tilt_degrees()))
+    }
+
+    pub fn begin_with_confirmation(
+        workspace: &mut Workspace,
+        confirmed: bool,
+    ) -> Result<Self, SetupError> {
+        let active = workspace.active();
+        let (places, tilt) = Self::inspect_grid(workspace)?;
+        let approximate = tilt.is_some();
         if approximate && !confirmed {
             return Err(SetupError::ConfirmTilt);
         }

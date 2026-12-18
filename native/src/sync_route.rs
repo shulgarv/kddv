@@ -38,6 +38,7 @@ pub struct SyncMenuState {
     actions: Vec<SyncMenuAction>,
     focus: usize,
     error: Option<&'static str>,
+    warning: Option<String>,
 }
 
 impl Default for SyncMenuState {
@@ -46,6 +47,7 @@ impl Default for SyncMenuState {
             open: false,
             linked: false,
             actions: Vec::new(),
+            warning: None,
             focus: 0,
             error: None,
         }
@@ -63,6 +65,10 @@ impl SyncMenuState {
 
     pub fn actions(&self) -> &[SyncMenuAction] {
         &self.actions
+    }
+
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
     }
 
     pub fn focus_index(&self) -> usize {
@@ -96,6 +102,7 @@ impl SyncMenuState {
     fn close(&mut self) {
         self.open = false;
         self.actions.clear();
+        self.warning = None;
         self.focus = 0;
         self.error = None;
     }
@@ -231,7 +238,13 @@ impl SyncRoute {
         }
         let active = workspace.active();
         let linked = workspace.has_sync();
-        let mut actions = vec![SyncMenuAction::SetAnchors];
+        let warning = crate::sync_setup::SyncSetupDraft::preview_tilt(workspace)
+            .ok().flatten().map(|angle| format!("Макс. угол между осями: {angle:.3}°.\nВдали от ориентира уровни могут расходиться."));
+        let mut actions = vec![if warning.is_some() {
+            SyncMenuAction::ConfirmTilt
+        } else {
+            SyncMenuAction::SetAnchors
+        }];
         if linked {
             actions.push(SyncMenuAction::Disconnect);
             if workspace.sync_is_member(active) {
@@ -241,6 +254,7 @@ impl SyncRoute {
         actions.push(SyncMenuAction::Cancel);
         self.menu = SyncMenuState {
             open: true,
+            warning,
             linked,
             actions,
             focus: 0,
@@ -268,11 +282,6 @@ impl SyncRoute {
             return None;
         }
         self.menu.focus()
-    }
-
-    pub fn offer_approximate_link(&mut self) {
-        self.menu.actions = vec![SyncMenuAction::Cancel, SyncMenuAction::ConfirmTilt];
-        self.menu.focus = 0;
     }
 
     pub fn menu_set_error(&mut self, message: &'static str) {

@@ -160,9 +160,6 @@ impl KddvApp {
                         self.sync_route.clear_correction();
                     }
                     Err(error) => {
-                        if error == kddv_native::sync_setup::SetupError::ConfirmTilt {
-                            self.sync_route.offer_approximate_link();
-                        }
                         self.sync_route.menu_set_error(error.message());
                     }
                 }

@@ -21,7 +21,11 @@ pub(super) fn sync_menu_geometry(
     actions: &[SyncMenuAction],
 ) -> SyncMenuGeometry {
     let width = sync_menu_width(screen);
-    let reserved_error = 20.0;
+    let reserved_error = if actions.contains(&SyncMenuAction::ConfirmTilt) {
+        40.0
+    } else {
+        20.0
+    };
     let button_height = 34.0;
     let gap = 8.0;
     let top_pad = 76.0;
@@ -102,17 +106,22 @@ pub(super) fn draw_sync_menu(
                 caption_galley,
                 egui::Color32::from_gray(205),
             );
-            if let Some(error) = error {
+            if let Some(error) = error.or_else(|| state.warning()) {
+                let color = if state.error().is_some() {
+                    SETTINGS_ERROR_COLOR
+                } else {
+                    egui::Color32::YELLOW
+                };
                 let galley = painter.layout(
                     error.to_owned(),
                     egui::FontId::proportional(11.0),
-                    SETTINGS_ERROR_COLOR,
+                    color,
                     caption_wrap,
                 );
                 painter.galley(
                     egui::pos2(geometry.panel.min.x + 14.0, geometry.panel.min.y + 58.0),
                     galley,
-                    SETTINGS_ERROR_COLOR,
+                    color,
                 );
             }
             for (index, (row_action, rect)) in geometry.buttons.iter().enumerate() {

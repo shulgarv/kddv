@@ -571,12 +571,12 @@ fn tilted_pair_requires_explicit_choice_before_setup() {
     let mut now = 1u64;
     respond_pending(&mut app, &ctx, &catalog, places, &mut now);
     render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
-    for key in [egui::Key::C, egui::Key::Enter] {
-        tap(&mut app, &ctx, key, &mut now);
-    }
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
     assert!(app.sync_setup.is_none());
-    assert_eq!(app.sync_route.menu_confirm(), Some(SyncMenuAction::Cancel));
-    tap(&mut app, &ctx, egui::Key::J, &mut now);
+    assert!(app.sync_route.menu().warning().unwrap().contains("2.000°"));
+    tap(&mut app, &ctx, egui::Key::Escape, &mut now);
+    assert!(app.sync_setup.is_none());
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
     assert_eq!(
         app.sync_route.menu_confirm(),
         Some(SyncMenuAction::ConfirmTilt)
