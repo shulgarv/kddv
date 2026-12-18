@@ -432,3 +432,170 @@ fn n14f_single_mpr_v_preserves_on_cancel_and_switches_to_grid_on_choice() {
     };
     assert_eq!(directory.session().assigned_series(), Some(0));
 }
+
+#[test]
+fn n17g_single_opening_rejects_late_result_after_context_change() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([5, 4, 4]);
+
+    // Active owner changed while loading: late result must not take over.
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17g-grid-owner", || {}, synthetic.reader())
+            .unwrap();
+    let mut app = grid_mpr_app(&ctx, &synthetic, loader);
+    press_tab(&mut app, &ctx, 1);
+    assert!(app.mpr_pending.is_some());
+    assert_eq!(
+        app.mpr_origin.map(|origin| origin.place),
+        Some(PlaceId::TWO)
+    );
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.focus_place(PlaceId::ONE));
+    }
+    assert!(!wait_for_mpr(&mut app, &ctx));
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(app.mpr_origin.is_none());
+    assert_eq!(active_place(&app), PlaceId::ONE);
+    assert_eq!(place_layout(&app), Layout::Grid);
+
+    // Layout change while loading: result is refused, saved grid is untouched.
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17g-grid-layout", || {}, synthetic.reader())
+            .unwrap();
+    let mut app = grid_mpr_app(&ctx, &synthetic, loader);
+    press_tab(&mut app, &ctx, 2);
+    assert!(app.mpr_pending.is_some());
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.set_layout(Layout::Pair));
+    }
+    assert!(!wait_for_mpr(&mut app, &ctx));
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(app.mpr_origin.is_none());
+    assert_eq!(place_layout(&app), Layout::Pair);
+
+    // Expansion change while loading: result is refused.
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17g-grid-expand", || {}, synthetic.reader())
+            .unwrap();
+    let mut app = grid_mpr_app(&ctx, &synthetic, loader);
+    press_tab(&mut app, &ctx, 3);
+    assert!(app.mpr_pending.is_some());
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.expand());
+    }
+    assert!(!wait_for_mpr(&mut app, &ctx));
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(app.mpr_origin.is_none());
+    assert!(place_expanded(&app));
+    assert_eq!(place_layout(&app), Layout::Grid);
+
+    // Series replacement while loading leaves MPR and ignores the late volume.
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17g-grid-series", || {}, synthetic.reader())
+            .unwrap();
+    let mut app = grid_mpr_app(&ctx, &synthetic, loader);
+    press_tab(&mut app, &ctx, 4);
+    assert!(app.mpr_pending.is_some());
+    app.process_early_input(
+        &[key_event(
+            egui::Key::Period,
+            Some(egui::Key::Period),
+            true,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(5),
+        &ctx,
+    );
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(app.mpr_origin.is_none());
+    assert_eq!(place_layout(&app), Layout::Grid);
+    for attempt in 0..100 {
+        app.poll_mpr(&ctx, ms(100 + attempt));
+        if app.mpr.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.mpr.is_none());
+
+    // F5 raises the generation and drops the pending request.
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17g-grid-f5", || {}, synthetic.reader()).unwrap();
+    let mut app = grid_mpr_app(&ctx, &synthetic, loader);
+    let generation = app.generation;
+    press_tab(&mut app, &ctx, 6);
+    assert!(app.mpr_pending.is_some());
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(7), &ctx);
+    assert!(matches!(app.state, ViewState::Picker));
+    assert_eq!(app.generation, generation + 1);
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert!(app.mpr_origin.is_none());
+    for attempt in 0..100 {
+        app.poll_mpr(&ctx, ms(200 + attempt));
+        if app.mpr.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(matches!(app.state, ViewState::Picker));
+    assert!(app.mpr.is_none());
+}
+
+#[test]
+fn n17g_single_and_pair_modes_are_mutually_exclusive() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([5, 4, 4]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17g-exclusive", || {}, synthetic.reader())
+            .unwrap();
+    let mut app = grid_mpr_app(&ctx, &synthetic, loader);
+    press_tab(&mut app, &ctx, 1);
+    assert!(app.mpr_pending.is_some());
+    assert!(app.mpr.is_none());
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair.is_none());
+    // A direct pair attempt while a single opening is pending is refused; it
+    // cannot submit a second request or replace the pending one.
+    assert!(app.try_start_pair_mpr(PairMprStart::Pair));
+    assert!(app.mpr_pending.is_some());
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair.is_none());
+    assert!(app
+        .pair_notice
+        .as_deref()
+        .is_some_and(|notice| notice.contains("одиночный MPR")));
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(2),
+        &ctx,
+    );
+    assert!(app.mpr_pending.is_none());
+    assert!(app.mpr_origin.is_none());
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+
+    // A direct pair attempt while single MPR is active keeps the active MPR.
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17g-exclusive-active", || {}, synthetic.reader())
+            .unwrap();
+    let mut app = grid_mpr_app(&ctx, &synthetic, loader);
+    enter_mpr(&mut app, &ctx);
+    let projection = app.mpr.as_ref().unwrap().view.active_projection();
+    assert!(app.try_start_pair_mpr(PairMprStart::Correction));
+    assert!(app.mpr.is_some());
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert!(app
+        .pair_notice
+        .as_deref()
+        .is_some_and(|notice| notice.contains("одиночный MPR")));
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        projection
+    );
+}

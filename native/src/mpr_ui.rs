@@ -957,6 +957,10 @@ impl KddvApp {
     }
 
     fn start_mpr_request(&mut self, initial_projection: MprProjection, initial_layout: MprLayout) {
+        if self.pair.is_some() || self.pair_pending.is_some() {
+            self.mpr_notice = Some("MPR недоступна: активен парный MPR.".to_string());
+            return;
+        }
         self.pair_notice = None;
         let linked_grid = matches!(&self.state, ViewState::Directory(directory) if directory.workspace.has_sync());
         match &self.state {

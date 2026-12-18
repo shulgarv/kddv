@@ -183,6 +183,13 @@ impl KddvApp {
     /// Try to start the linked-pair MPR. Returns false only when the grid has
     /// no active link, so the ordinary single-series MPR path stays intact.
     pub(super) fn try_start_pair_mpr(&mut self, start: PairMprStart) -> bool {
+        if self.pair.is_some() || self.pair_pending.is_some() {
+            return true;
+        }
+        if self.mpr.is_some() || self.mpr_pending.is_some() {
+            self.pair_notice = Some("Парный MPR недоступен: активен одиночный MPR.".to_string());
+            return true;
+        }
         match self.plan_pair_entry(start) {
             PairEntryDecision::NotLinked => false,
             PairEntryDecision::Refused(message) => {

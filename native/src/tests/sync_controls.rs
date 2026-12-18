@@ -2590,3 +2590,134 @@ fn n17f_pair_mpr_texture_limit_keeps_2d_previous_pair_and_retries() {
         .as_deref()
         .is_none_or(|message| !message.contains("лимит GPU")));
 }
+
+#[test]
+fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
+    use crate::mpr_pair_mode::PairMprStart;
+
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let initial = [specs[0].anchor_slice, specs[1].anchor_slice, 0, 0];
+    let setup_linked = |now: &mut u64, app: &mut KddvApp| {
+        respond_pending(app, &ctx, &catalog, places, now);
+        install_link(app, &ctx, &catalog, places, 5.0, now);
+        app.mpr_loader = Some(loader_for(&catalog, false));
+    };
+
+    // Repeated Tab/M while loading only change the start view; no second
+    // request and no single MPR request are created. Esc cancels only loading.
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    setup_linked(&mut now, &mut app);
+    let original_sync = workspace_of(&app).sync_controller().unwrap().clone();
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(app.pair_pending.is_some());
+    assert!(app.pair.is_none());
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    let pending_id = app.pair_pending.as_ref().unwrap().address.request_id;
+    assert!(app.try_start_pair_mpr(PairMprStart::Correction));
+    assert_eq!(
+        app.pair_pending.as_ref().unwrap().address.request_id,
+        pending_id
+    );
+    assert!(app.pair_pending.as_ref().unwrap().start == PairMprStart::Pair);
+    tap(&mut app, &ctx, egui::Key::M, &mut now);
+    assert!(app.pair_pending.as_ref().unwrap().start == PairMprStart::Correction);
+    assert_eq!(
+        app.pair_pending.as_ref().unwrap().address.request_id,
+        pending_id
+    );
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(app.pair_pending.as_ref().unwrap().start == PairMprStart::Pair);
+    assert_eq!(
+        app.pair_pending.as_ref().unwrap().address.request_id,
+        pending_id
+    );
+    tap(&mut app, &ctx, egui::Key::Escape, &mut now);
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair.is_none());
+    assert!(app.pair_origin.is_none());
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_pending.is_none());
+    assert_eq!(
+        app.pair_session.phase(),
+        kddv_native::session::PairMprPhase::Idle
+    );
+    assert_eq!(workspace_of(&app).sync_controller(), Some(&original_sync));
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+
+    // Active-place change while loading rejects the late pair response.
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    setup_linked(&mut now, &mut app);
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(app.pair_pending.is_some());
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.focus_place(PlaceId::TWO));
+    }
+    assert!(!wait_for_pair(&mut app, &ctx));
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair_origin.is_none());
+    assert_eq!(
+        app.pair_session.phase(),
+        kddv_native::session::PairMprPhase::Idle
+    );
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+    assert!(workspace_of(&app).has_sync());
+
+    // Expansion change while loading rejects the late pair response.
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    setup_linked(&mut now, &mut app);
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(app.pair_pending.is_some());
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.expand());
+    }
+    assert!(!wait_for_pair(&mut app, &ctx));
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair_origin.is_none());
+    assert!(workspace_of(&app).expanded());
+    assert!(workspace_of(&app).has_sync());
+
+    // Layout change while loading also drops the late result.
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    setup_linked(&mut now, &mut app);
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(app.pair_pending.is_some());
+    if let ViewState::Directory(directory) = &mut app.state {
+        assert!(directory.workspace.set_layout(Layout::Grid));
+    }
+    assert!(!wait_for_pair(&mut app, &ctx));
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair_origin.is_none());
+    assert_eq!(workspace_of(&app).layout(), Layout::Grid);
+
+    // F5 raises the generation and cancels the pending pair request.
+    let mut fresh = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut f5_now = 1u64;
+    setup_linked(&mut f5_now, &mut fresh);
+    tap(&mut fresh, &ctx, egui::Key::Tab, &mut f5_now);
+    assert!(fresh.pair_pending.is_some());
+    let generation = fresh.generation;
+    tap(&mut fresh, &ctx, egui::Key::F5, &mut f5_now);
+    assert!(matches!(fresh.state, ViewState::Picker));
+    assert_eq!(fresh.generation, generation + 1);
+    assert!(fresh.pair.is_none());
+    assert!(fresh.pair_pending.is_none());
+    assert!(fresh.pair_origin.is_none());
+    assert_eq!(
+        fresh.pair_session.phase(),
+        kddv_native::session::PairMprPhase::Idle
+    );
+    fresh.poll_pair_mpr(&ctx, ms(f5_now + 1));
+    assert!(matches!(fresh.state, ViewState::Picker));
+    assert!(fresh.pair.is_none());
+}
