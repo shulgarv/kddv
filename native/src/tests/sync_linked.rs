@@ -334,7 +334,7 @@ fn n15c_two_and_four_places_keep_targets_coverage_labels_and_measurements() {
         ));
 
         // One step: all places request slice 2; the short series stays covered.
-        let (changed, _) = viewer_tap(&mut app, egui::Key::J, &mut now);
+        let (changed, _) = viewer_tap(&mut app, egui::Key::K, &mut now);
         assert!(changed);
         respond_pending(&mut app, &ctx, places, &mut now);
         for &place in places {
@@ -353,7 +353,7 @@ fn n15c_two_and_four_places_keep_targets_coverage_labels_and_measurements() {
 
         // Two steps from the anchor: short series leave coverage while the
         // long series still advance and keep their pixels.
-        let (changed, _) = viewer_tap(&mut app, egui::Key::J, &mut now);
+        let (changed, _) = viewer_tap(&mut app, egui::Key::K, &mut now);
         assert!(changed);
         let long_places: Vec<PlaceId> = places
             .iter()
@@ -415,7 +415,7 @@ fn n15c_two_and_four_places_keep_targets_coverage_labels_and_measurements() {
         );
 
         // Previous from the OOC leader returns short series to slice 2.
-        let (changed, _) = viewer_tap(&mut app, egui::Key::K, &mut now);
+        let (changed, _) = viewer_tap(&mut app, egui::Key::J, &mut now);
         assert!(changed);
         respond_pending(&mut app, &ctx, places, &mut now);
         for &place in places {
@@ -446,9 +446,9 @@ fn n15c_reversal_late_success_error_and_budget_follow_addresses() {
     assert_eq!(view_count(&app), 4);
 
     // Target slice 2 without answering, then reverse to shown slice 1.
-    viewer_tap(&mut app, egui::Key::J, &mut now);
-    let two_slice2 = pending_address(&app, PlaceId::TWO);
     viewer_tap(&mut app, egui::Key::K, &mut now);
+    let two_slice2 = pending_address(&app, PlaceId::TWO);
+    viewer_tap(&mut app, egui::Key::J, &mut now);
     assert_eq!(
         session_state(&app, PlaceId::TWO),
         (Some(1), Some(1), Some(1), false)
@@ -474,10 +474,10 @@ fn n15c_reversal_late_success_error_and_budget_follow_addresses() {
 
     // Two forward steps without answers: short places leave coverage; the
     // earlier pending slice-2 success must be stale after OOC.
-    viewer_tap(&mut app, egui::Key::J, &mut now);
+    viewer_tap(&mut app, egui::Key::K, &mut now);
     let two_slice2_new = pending_address(&app, PlaceId::TWO);
     let one_slice2_new = pending_address(&app, PlaceId::ONE);
-    viewer_tap(&mut app, egui::Key::J, &mut now);
+    viewer_tap(&mut app, egui::Key::K, &mut now);
     assert_eq!(
         session_state(&app, PlaceId::TWO),
         (Some(1), None, None, true)
@@ -528,7 +528,7 @@ fn n15c_reversal_late_success_error_and_budget_follow_addresses() {
 
     // Back to slice 2: current request fails distinctly from OOC, then a new
     // request at the same target is allowed after navigating away and back.
-    viewer_tap(&mut app, egui::Key::K, &mut now);
+    viewer_tap(&mut app, egui::Key::J, &mut now);
     let one_slice2_current = pending_address(&app, PlaceId::ONE);
     respond(
         &mut app,
@@ -549,24 +549,24 @@ fn n15c_reversal_late_success_error_and_budget_follow_addresses() {
     assert_eq!(PlaceDisplay::from_session(failed), PlaceDisplay::Failed);
     assert_eq!(place_hu(&app, PlaceId::ONE), None);
 
-    viewer_tap(&mut app, egui::Key::K, &mut now);
+    viewer_tap(&mut app, egui::Key::J, &mut now);
     respond_ok(&mut app, &ctx, PlaceId::ONE, &mut now);
     assert_eq!(place_hu(&app, PlaceId::ONE), Some(100.0));
     assert_eq!(
         session_state(&app, PlaceId::ONE),
         (Some(0), Some(1), Some(1), false)
     );
-    viewer_tap(&mut app, egui::Key::J, &mut now);
+    viewer_tap(&mut app, egui::Key::K, &mut now);
     respond_ok(&mut app, &ctx, PlaceId::ONE, &mut now);
     assert_eq!(place_hu(&app, PlaceId::ONE), Some(200.0));
 
     // Budget refusal for a stale request leaves the newer request intact;
     // a matching refusal is an error (not OOC) and can be retried.
-    viewer_tap(&mut app, egui::Key::J, &mut now);
-    let one_slice3_stale = pending_address(&app, PlaceId::ONE);
     viewer_tap(&mut app, egui::Key::K, &mut now);
-    // Back at shown slice 2 cancels the pending slice-3 request.
+    let one_slice3_stale = pending_address(&app, PlaceId::ONE);
     viewer_tap(&mut app, egui::Key::J, &mut now);
+    // Back at shown slice 2 cancels the pending slice-3 request.
+    viewer_tap(&mut app, egui::Key::K, &mut now);
     let one_slice3_current = pending_address(&app, PlaceId::ONE);
     respond(
         &mut app,
@@ -605,8 +605,8 @@ fn n15c_reversal_late_success_error_and_budget_follow_addresses() {
     assert!(refused.error_message().is_some());
     assert!(!refused.is_out_of_coverage());
     // Retry after moving away: error clears and a fresh request can succeed.
-    viewer_tap(&mut app, egui::Key::K, &mut now);
     viewer_tap(&mut app, egui::Key::J, &mut now);
+    viewer_tap(&mut app, egui::Key::K, &mut now);
     respond_ok(&mut app, &ctx, PlaceId::ONE, &mut now);
     assert_eq!(place_hu(&app, PlaceId::ONE), Some(300.0));
 }
@@ -634,7 +634,7 @@ fn n15c_expanded_hidden_targets_defer_focus_steps_and_collapse_shows_new_level()
     // Expand the active long place; hidden views are not decoded while hidden.
     assert!(app.toggle_view_expand(ms(now)));
     now += 1;
-    viewer_tap(&mut app, egui::Key::J, &mut now);
+    viewer_tap(&mut app, egui::Key::K, &mut now);
     let ViewState::Directory(directory) = &app.state else {
         panic!("not directory");
     };
@@ -764,7 +764,7 @@ fn n15c_real_dispatcher_stress_f5_and_budget_stay_bounded() {
     let catalog = sync_catalog();
     let places = &PlaceId::ALL[..];
     let failing = Arc::new(Mutex::new(HashSet::new()));
-    let limits = DecodeLimits::with_reserves(DECODE_SOURCE_BUFFER_BYTES + 8 * 64 * 1024, 0, 0);
+    let limits = generous_limits();
     let mut app = linked_app(
         &ctx,
         &catalog,
@@ -806,7 +806,7 @@ fn n15c_real_dispatcher_stress_f5_and_budget_stay_bounded() {
     };
     sample(&app, &mut peaks);
     for cycle in 0..16 {
-        for key in [egui::Key::J, egui::Key::J, egui::Key::K] {
+        for key in [egui::Key::K, egui::Key::K, egui::Key::J] {
             viewer_tap(&mut app, key, &mut now);
             sample(&app, &mut peaks);
         }
@@ -824,7 +824,7 @@ fn n15c_real_dispatcher_stress_f5_and_budget_stay_bounded() {
     assert!(wait_idle(&mut app, &ctx, &mut now));
     // Return active place and short places consistently through real planes.
     for _ in 0..10 {
-        viewer_tap(&mut app, egui::Key::K, &mut now);
+        viewer_tap(&mut app, egui::Key::J, &mut now);
     }
     assert!(wait_idle(&mut app, &ctx, &mut now));
     let ViewState::Directory(directory) = &app.state else {
@@ -837,7 +837,7 @@ fn n15c_real_dispatcher_stress_f5_and_budget_stay_bounded() {
     }));
 
     // F5 during a new linked request cancels work and clears the group/views.
-    viewer_tap(&mut app, egui::Key::J, &mut now);
+    viewer_tap(&mut app, egui::Key::K, &mut now);
     tap(&mut app, &ctx, egui::Key::F5, &mut now);
     assert!(matches!(app.state, ViewState::Picker));
     for _ in 0..2000 {
@@ -921,7 +921,7 @@ fn n15c_real_dispatcher_budget_refusal_keeps_assignment_and_is_retryable() {
     }
     // Navigation clears the error and attempts a fresh addressed request,
     // which is refused again without changing the assigned series or link.
-    let (changed, _) = viewer_tap(&mut app, egui::Key::J, &mut now);
+    let (changed, _) = viewer_tap(&mut app, egui::Key::K, &mut now);
     assert!(changed);
     assert!(wait_idle(&mut app, &ctx, &mut now));
     let ViewState::Directory(directory) = &app.state else {
