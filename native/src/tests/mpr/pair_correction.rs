@@ -806,6 +806,21 @@ fn n16f_memory_boundary_and_refusal_keep_last_agreed_view_with_retry() {
     }
     let open_peak = pair_peak.checked_add(correction_peak).expect("open peak");
     assert!(open_peak > pair_peak);
+    let mut pair_planned_peak = 0usize;
+    for date in &dates {
+        pair_planned_peak = pair_planned_peak
+            .checked_add(date.volume.bytes_used())
+            .expect("pair volume sum");
+    }
+    for index in 0..2 {
+        let Some(PairPaneState::Ready(pane)) = probe.ui.view.pane_at(index) else {
+            panic!("probe pair pane {index} is ready");
+        };
+        pair_planned_peak = pair_planned_peak
+            .checked_add(pane.plane.sample_bytes().expect("pair sample bytes"))
+            .expect("pair planned sum");
+    }
+    assert!(open_peak > pair_planned_peak);
     let open_keys = probe.correction_plane_keys();
     let open_point = probe.correction_point_patient();
     let open_frames = probe.correction.as_ref().unwrap().frames();
@@ -857,13 +872,13 @@ fn n16f_memory_boundary_and_refusal_keep_last_agreed_view_with_retry() {
     assert_eq!(tight.model(), &model_before);
     assert_eq!(tight.ui.view.shown_plane_keys(), pair_keys_before);
 
-    // Tight budget cannot even open the triptych if only the pair fits.
+    // Tight budget cannot even open the triptych if only the pair plan fits.
     let mut no_room = controller_at(
         &pair,
         dates.clone(),
         PlaceId::ONE,
         MprProjection::Axial,
-        pair_peak,
+        pair_planned_peak,
     );
     let error = no_room
         .open_correction()
