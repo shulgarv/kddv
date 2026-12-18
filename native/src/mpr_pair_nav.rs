@@ -1,16 +1,18 @@
-//! Coordinated navigation controller of the linked MPR pair (N16e).
+//! Coordinated navigation controller of the linked MPR pair (N16e/N16f).
 //!
 //! The controller owns the N16b physical model beside the N16d display. Tab
 //! projection cycling, common scrolling/jumps from the active covering place
 //! (otherwise the neighbour), point selection, per-place corrections, shared
-//! physical scale/pan/W-C and the crosshair toggle are routed here. User input
-//! is not wired until N16g; fast navigation is accumulated and planes are
-//! prepared once on `flush`.
+//! physical scale/pan/W-C and the crosshair toggle are routed here. The N16f
+//! temporary correction triptych of the active date lives beside the pair and
+//! never moves or duplicates the neighbour. User input is not wired until
+//! N16g; fast navigation is accumulated and planes are prepared once on
+//! `flush`.
 
 use super::*;
 use kddv_native::mpr_orientation::MprOrientation;
 use kddv_native::mpr_pair::{PairError, PairMpr};
-use kddv_native::mpr_view::MprProjection;
+use kddv_native::mpr_view::{adjacent_projection, MprProjection, MprView};
 use kddv_native::sync::SyncError;
 use kddv_native::sync_view::SyncView;
 use kddv_native::workspace::PlaceId;
@@ -30,6 +32,7 @@ pub(super) struct PairMprController {
     model: PairMpr,
     committed: PairMpr,
     pub(super) ui: PairMprUi,
+    pub(super) correction: Option<PairCorrection>,
     view: SyncView,
     pan_mm: [f64; 2],
     pending_steps: i64,
@@ -50,6 +53,7 @@ impl PairMprController {
             committed: model.clone(),
             model,
             ui,
+            correction: None,
             view,
             pan_mm: [0.0; 2],
             pending_steps: 0,
@@ -90,6 +94,78 @@ impl PairMprController {
 
     pub(super) fn last_covered_place(&self) -> Option<PlaceId> {
         self.last_covered_place
+    }
+
+    pub(super) fn correction_active(&self) -> bool {
+        self.correction.is_some()
+    }
+
+    pub(super) fn correction_point_patient(&self) -> Option<[f64; 3]> {
+        self.correction.as_ref().map(PairCorrection::point_patient)
+    }
+
+    pub(super) fn correction_active_projection(&self) -> Option<MprProjection> {
+        self.correction
+            .as_ref()
+            .map(PairCorrection::active_projection)
+    }
+
+    pub(super) fn correction_comparison_projection(&self) -> Option<MprProjection> {
+        self.correction
+            .as_ref()
+            .map(|correction| correction.comparison_projection)
+    }
+
+    pub(super) fn correction_plane_key(&self, projection: MprProjection) -> Option<FrameKey> {
+        self.correction
+            .as_ref()
+            .and_then(|correction| correction.plane_key(projection))
+    }
+
+    pub(super) fn correction_plane_keys(&self) -> Option<[Option<FrameKey>; 3]> {
+        self.correction.as_ref().map(PairCorrection::plane_keys)
+    }
+
+    fn correction_reserved_bytes(&self, active: PlaceId) -> Result<usize, PairViewError> {
+        let pair_peak = self
+            .ui
+            .view
+            .current_peak_bytes()
+            .ok_or(PairViewError::Overflow)?;
+        let active_volume = self
+            .ui
+            .view
+            .view_for(active)
+            .ok_or(PairViewError::UnknownPlace(active))?
+            .volume
+            .bytes_used();
+        pair_peak
+            .checked_sub(active_volume)
+            .ok_or(PairViewError::Overflow)
+    }
+
+    fn sync_correction(&mut self) -> Result<bool, PairViewError> {
+        let Some(active) = self.correction.as_ref().map(|c| c.active_place) else {
+            return Ok(false);
+        };
+        let reserved = self.correction_reserved_bytes(active)?;
+        let slot = self.ui.view.window_slot();
+        let values = self.ui.view.window_values();
+        let Some(correction) = self.correction.as_mut() else {
+            return Ok(false);
+        };
+        correction.ui.set_reserved_bytes(reserved);
+        match correction.ui.sync_frames(slot, values) {
+            Ok(()) => Ok(true),
+            Err(failure) => Err(PairViewError::Correction {
+                message: format!(
+                    "Пара MPR, поправка места {}: {}",
+                    active.number(),
+                    failure.message
+                ),
+                preserved: failure.preserved,
+            }),
+        }
     }
 
     fn other_place_of(&self, model: &PairMpr, place: PlaceId) -> Option<PlaceId> {
@@ -214,7 +290,125 @@ impl PairMprController {
         }
     }
 
-    /// Queue physical steps along the current projection normal. No plane is
+    /// Open the temporary three-plane correction view of the active date.
+    /// The comparison projection is remembered and the other date is not
+    /// duplicated or moved. The call is transactional: on refusal the pair
+    /// view stays exactly as before and the action can be repeated.
+    pub(super) fn open_correction(&mut self) -> Result<bool, PairViewError> {
+        if self.correction.is_some() {
+            return Ok(false);
+        }
+        self.flush()?;
+        let active = self.ui.view.active_place();
+        let comparison = self.model.projection();
+        let date = self
+            .ui
+            .view
+            .date(active)
+            .cloned()
+            .ok_or(PairViewError::UnknownPlace(active))?;
+        let point = self
+            .model
+            .point_patient(active)
+            .ok_or(PairViewError::UnknownPlace(active))?;
+        let frames = self
+            .model
+            .frames(active)
+            .ok_or(PairViewError::InvalidBasis(active))?;
+        if date.volume.sample_patient(point).is_none() {
+            return Err(PairViewError::Correction {
+                message: format!(
+                    "Пара MPR, поправка места {}: цель вне покрытия.",
+                    active.number()
+                ),
+                preserved: true,
+            });
+        }
+        let view = MprView::from_patient_target(
+            std::sync::Arc::clone(&date.volume),
+            date.key,
+            point,
+            comparison,
+            Some(frames),
+        )
+        .ok_or(PairViewError::InvalidBasis(active))?;
+        let budget = self.ui.view.budget_bytes();
+        let reserved = self.correction_reserved_bytes(active)?;
+        let mut correction = PairCorrection::new(active, comparison, view, budget);
+        correction.ui.set_reserved_bytes(reserved);
+        correction
+            .ui
+            .set_crosshair_visible(self.ui.crosshair_visible());
+        let slot = self.ui.view.window_slot();
+        let values = self.ui.view.window_values();
+        correction
+            .ui
+            .sync_frames(slot, values)
+            .map_err(|failure| PairViewError::Correction {
+                message: format!(
+                    "Пара MPR, поправка места {}: {}",
+                    active.number(),
+                    failure.message
+                ),
+                preserved: true,
+            })?;
+        self.correction = Some(correction);
+        Ok(true)
+    }
+
+    /// Repeated `M`: accept the correction point and tilt of the active date,
+    /// return the pair to the remembered comparison projection through the
+    /// new active point and the unchanged neighbour point. A refusal keeps the
+    /// last agreed pair view and the open correction so the action can be
+    /// retried.
+    pub(super) fn commit_correction(&mut self) -> Result<bool, PairViewError> {
+        if self.correction.is_none() {
+            return Ok(false);
+        }
+        self.flush()?;
+        let Some(correction) = self.correction.as_ref() else {
+            return Ok(false);
+        };
+        let active = correction.active_place;
+        let comparison = correction.comparison_projection;
+        let point = correction.point_patient();
+        let frames = correction
+            .frames()
+            .ok_or(PairViewError::InvalidBasis(active))?;
+        let retained = correction.pane_bytes().ok_or(PairViewError::Overflow)?;
+        let mut candidate = self.model.clone();
+        candidate
+            .set_point_patient(active, point)
+            .map_err(PairViewError::Model)?;
+        candidate
+            .set_frames(active, frames)
+            .map_err(PairViewError::Model)?;
+        candidate.set_projection(comparison);
+        if candidate == self.committed {
+            self.model = candidate;
+            self.correction = None;
+            return Ok(true);
+        }
+        self.ui.apply_model_retaining(&candidate, retained)?;
+        self.model = candidate.clone();
+        self.committed = candidate;
+        self.refresh_cameras();
+        self.refresh_last_covered();
+        self.correction = None;
+        Ok(true)
+    }
+
+    /// `M` toggles between the pair and the active-date correction triptych.
+    pub(super) fn toggle_correction(&mut self) -> Result<bool, PairViewError> {
+        if self.correction.is_some() {
+            self.commit_correction()
+        } else {
+            self.open_correction()
+        }
+    }
+
+    /// Queue physical steps along the current projection normal (pair) or
+    /// the active correction panel normal (only the active date). No plane is
     /// sampled and no pane is prepared until `flush`.
     pub(super) fn scroll(&mut self, delta: i32, steps: u32) -> bool {
         if delta == 0 || steps == 0 {
@@ -227,12 +421,26 @@ impl PairMprController {
 
     /// Apply all accumulated steps to the model one by one (so a leader
     /// switch or a return from outside coverage follows the same rules as
-    /// individual commands), then prepare both panes once.
+    /// individual commands), then prepare both panes once. In the correction
+    /// triptych only the active date's point moves and its three planes are
+    /// prepared transactionally.
     pub(super) fn flush(&mut self) -> Result<bool, PairViewError> {
         if self.pending_steps == 0 {
             return Ok(false);
         }
         let pending = std::mem::take(&mut self.pending_steps);
+        if self.correction.is_some() {
+            let direction = if pending > 0 { 1 } else { -1 };
+            let steps = u32::try_from(pending.unsigned_abs()).unwrap_or(u32::MAX);
+            let moved = self
+                .correction
+                .as_mut()
+                .is_some_and(|correction| correction.ui.view.scroll_active(direction, steps));
+            if !moved {
+                return Ok(false);
+            }
+            return self.sync_correction();
+        }
         let sign = if pending > 0 { 1.0 } else { -1.0 };
         let mut candidate = self.model.clone();
         let mut last_covered = self.last_covered_place;
@@ -264,13 +472,127 @@ impl PairMprController {
 
     pub(super) fn cycle_projection(&mut self) -> Result<MprProjection, PairViewError> {
         self.flush()?;
+        if let Some(correction) = self.correction.as_mut() {
+            correction.ui.view.cycle_projection();
+            return Ok(correction.ui.view.active_projection());
+        }
         let mut candidate = self.model.clone();
         let next = candidate.cycle_projection();
         self.commit_candidate(candidate)?;
         Ok(next)
     }
 
+    /// Plain `H`/`L` inside the correction triptych selects the neighbour
+    /// pane in the usual single-MPR order without wrapping or changing the
+    /// pair projection.
+    pub(super) fn select_correction_panel(&mut self, delta: i32) -> Result<bool, PairViewError> {
+        if self.correction.is_none() || delta == 0 {
+            return Ok(false);
+        }
+        self.flush()?;
+        let Some(correction) = self.correction.as_mut() else {
+            return Ok(false);
+        };
+        let current = correction.ui.view.active_projection();
+        let Some(target) = adjacent_projection(current, delta) else {
+            return Ok(false);
+        };
+        if current == target {
+            return Ok(false);
+        }
+        correction.ui.view.set_active_projection(target);
+        correction.ui.pointer_panel = Some(target);
+        Ok(true)
+    }
+
+    pub(super) fn activate_correction_panel(
+        &mut self,
+        projection: MprProjection,
+    ) -> Result<bool, PairViewError> {
+        if self.correction.is_none() {
+            return Ok(false);
+        }
+        self.flush()?;
+        let Some(correction) = self.correction.as_mut() else {
+            return Ok(false);
+        };
+        if correction.ui.view.active_projection() == projection {
+            return Ok(false);
+        }
+        correction.ui.view.set_active_projection(projection);
+        correction.ui.pointer_panel = Some(projection);
+        Ok(true)
+    }
+
+    /// Rotate around the active correction panel normal (R+H/L). Only the
+    /// active date's basis changes; the active plane and the neighbour stay
+    /// exact. A refused resample restores the last agreed correction view.
+    pub(super) fn rotate_correction(
+        &mut self,
+        direction: i32,
+        steps: u32,
+    ) -> Result<bool, PairViewError> {
+        if self.correction.is_none() || direction == 0 || steps == 0 {
+            return Ok(false);
+        }
+        self.flush()?;
+        let angle = f64::from(direction) * f64::from(steps);
+        let rotated = self
+            .correction
+            .as_mut()
+            .is_some_and(|correction| correction.ui.view.rotate_active(angle));
+        if !rotated {
+            return Ok(false);
+        }
+        self.sync_correction()
+    }
+
+    /// Reset the active correction date to its exact series basis (and its
+    /// usual snap along the active base normal); the neighbour is untouched.
+    pub(super) fn reset_correction_orientation(&mut self) -> Result<bool, PairViewError> {
+        if self.correction.is_none() {
+            return Ok(false);
+        }
+        self.flush()?;
+        let reset = self
+            .correction
+            .as_mut()
+            .is_some_and(|correction| correction.ui.view.reset_orientation());
+        if !reset {
+            return Ok(false);
+        }
+        self.sync_correction()
+    }
+
+    /// Move the correction crosshair by image pixels on the active panel's
+    /// axes. Only the active date point changes.
+    pub(super) fn move_correction_point(
+        &mut self,
+        column_delta: i32,
+        row_delta: i32,
+        steps: u32,
+    ) -> Result<bool, PairViewError> {
+        if self.correction.is_none() || (column_delta == 0 && row_delta == 0) || steps == 0 {
+            return Ok(false);
+        }
+        self.flush()?;
+        let factor = i32::try_from(steps).unwrap_or(i32::MAX);
+        let column = column_delta.saturating_mul(factor);
+        let row = row_delta.saturating_mul(factor);
+        let moved = self
+            .correction
+            .as_mut()
+            .is_some_and(|correction| correction.ui.view.move_in_plane_pixels(column, row));
+        if !moved {
+            return Ok(false);
+        }
+        self.sync_correction()
+    }
+
     pub(super) fn set_active_place(&mut self, place: PlaceId) -> Result<bool, PairViewError> {
+        if self.correction.is_some() {
+            return Ok(false);
+        }
         self.flush()?;
         if self.ui.view.active_place() == place {
             return Ok(false);
@@ -287,6 +609,16 @@ impl PairMprController {
     /// the same local displacement components.
     pub(super) fn jump_boundary(&mut self, last: bool) -> Result<bool, PairViewError> {
         self.flush()?;
+        if self.correction.is_some() {
+            let moved = self
+                .correction
+                .as_mut()
+                .is_some_and(|correction| correction.ui.view.jump_active_boundary(last));
+            if !moved {
+                return Ok(false);
+            }
+            return self.sync_correction();
+        }
         let origin = self
             .navigation_place(&self.model, self.last_covered_place)
             .ok_or(PairViewError::Model(PairError::UnknownPlace))?;
@@ -333,6 +665,9 @@ impl PairMprController {
         place: PlaceId,
         point_patient: [f64; 3],
     ) -> Result<bool, PairViewError> {
+        if self.correction.is_some() {
+            return Ok(false);
+        }
         self.flush()?;
         if !finite3(point_patient) {
             return Err(PairViewError::Model(PairError::NonFinite));
@@ -363,6 +698,9 @@ impl PairMprController {
         place: PlaceId,
         delta_basis_mm: [f64; 3],
     ) -> Result<bool, PairViewError> {
+        if self.correction.is_some() {
+            return Ok(false);
+        }
         self.flush()?;
         if !finite3(delta_basis_mm) {
             return Err(PairViewError::Model(PairError::NonFinite));
@@ -494,7 +832,11 @@ impl PairMprController {
     }
 
     pub(super) fn apply_window(&mut self, slot: WindowSlot, values: WindowValues) -> [bool; 2] {
-        self.ui.apply_window(slot, values)
+        let changed = self.ui.apply_window(slot, values);
+        if let Some(correction) = self.correction.as_mut() {
+            correction.ui.apply_window(slot, values);
+        }
+        changed
     }
 
     pub(super) fn window_slot(&self) -> WindowSlot {
@@ -506,10 +848,23 @@ impl PairMprController {
     }
 
     pub(super) fn set_crosshair_visible(&mut self, visible: bool) -> bool {
-        self.ui.set_crosshair_visible(visible)
+        let changed = self.ui.set_crosshair_visible(visible);
+        if let Some(correction) = self.correction.as_mut() {
+            correction.ui.set_crosshair_visible(visible);
+        }
+        changed
     }
 
     pub(super) fn crosshair_visible(&self) -> bool {
         self.ui.crosshair_visible()
+    }
+
+    pub(super) fn correction_crosshair_overlay(
+        &self,
+        projection: MprProjection,
+    ) -> Option<CrosshairOverlay> {
+        self.correction
+            .as_ref()
+            .and_then(|correction| correction.ui.crosshair_overlay(projection))
     }
 }

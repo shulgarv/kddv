@@ -60,11 +60,16 @@ pub(super) struct MprUi {
     last_valid_view: MprView,
     last_valid_layout: MprLayout,
     pub(super) budget_bytes: usize,
+    /// Controlled bytes owned outside this view that share the session budget
+    /// (for example the stationary date and retained pair panes).
+    reserved_bytes: usize,
     valid_state: bool,
     #[cfg(test)]
     pub(super) plane_builds: [u64; 3],
     #[cfg(test)]
     pub(super) texture_loads: [u64; 3],
+    #[cfg(test)]
+    pub(super) fail_sample_projection: Option<MprProjection>,
 }
 
 fn plane_display_size(geometry: &kddv_native::mpr::PlaneGeometry) -> (f64, f64) {
@@ -137,6 +142,12 @@ impl MprUi {
     ) -> Self {
         let mut view = MprView::from_source_pixel(volume, key, source_slice, center_pixel);
         view.set_active_projection(initial_projection);
+        Self::from_view(view, initial_layout, budget_bytes)
+    }
+
+    /// Temporary view over an already prepared physical target and basis (for
+    /// example the active date of a linked pair correction triptych).
+    pub(super) fn from_view(view: MprView, initial_layout: MprLayout, budget_bytes: usize) -> Self {
         let mut cameras = [Camera::default(); 3];
         for projection in MprProjection::ALL {
             if let Some(geometry) = view.plane_geometry(projection) {
@@ -157,12 +168,28 @@ impl MprUi {
             last_valid_view,
             last_valid_layout: initial_layout,
             budget_bytes,
+            reserved_bytes: 0,
             valid_state: false,
             #[cfg(test)]
             plane_builds: [0; 3],
             #[cfg(test)]
             texture_loads: [0; 3],
+            #[cfg(test)]
+            fail_sample_projection: None,
         }
+    }
+
+    pub(super) fn set_reserved_bytes(&mut self, bytes: usize) {
+        self.reserved_bytes = bytes;
+    }
+
+    /// Controlled bytes of only the currently shown panes.
+    pub(super) fn pane_bytes(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for pane in self.panes.iter().flatten() {
+            total = total.checked_add(pane.frame.image().bytes_used())?;
+        }
+        Some(total)
     }
 
     pub(super) fn visible_projections(&self) -> Vec<MprProjection> {
@@ -193,6 +220,11 @@ impl MprUi {
 
     pub(super) fn active_pane(&self) -> Option<&MprPane> {
         self.pane_for(self.active_projection())
+    }
+
+    pub(super) fn crosshair_overlay(&self, projection: MprProjection) -> Option<CrosshairOverlay> {
+        let pane = self.pane_for(projection)?;
+        mpr_crosshair_overlay(self, pane, projection)
     }
 
     /// Stable measurement key of one actually shown plane: study generation,
@@ -237,12 +269,15 @@ impl MprUi {
         let mut updated_keys = self.plane_keys;
         // Old panes (even hidden ones) stay alive until the entire batch commits.
         let mut peak = self
-            .panes
-            .iter()
-            .flatten()
-            .try_fold(self.view.volume.bytes_used(), |sum, pane| {
+            .view
+            .volume
+            .bytes_used()
+            .checked_add(self.reserved_bytes);
+        let mut peak = peak.and_then(|base| {
+            self.panes.iter().flatten().try_fold(base, |sum, pane| {
                 sum.checked_add(pane.frame.image().bytes_used())
-            });
+            })
+        });
         let mut planned = Vec::new();
         for projection in self.visible_projections() {
             let slot_index = projection.index();
@@ -277,6 +312,13 @@ impl MprUi {
         }
         let mut updates = Vec::with_capacity(planned.len());
         for (projection, plane) in planned {
+            #[cfg(test)]
+            if self.fail_sample_projection == Some(projection) {
+                return Err(self.sync_failure(format!(
+                    "Плоскость MPR: тестовый отказ {}",
+                    projection.name()
+                )));
+            }
             let slot_index = projection.index();
             let index = self.view.plane_index(projection);
             let Some(geometry) = self.view.plane_geometry(projection) else {

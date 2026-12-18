@@ -116,7 +116,7 @@ pub(super) struct PairUpdate {
 /// Refusal reasons of a pair view update. No error path mutates the published
 /// view: the first date, labels, focus, camera owners and measurement keys keep
 /// their previous values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PairViewError {
     PlacesMismatch,
     UnknownPlace(PlaceId),
@@ -130,13 +130,17 @@ pub(super) enum PairViewError {
         required_bytes: usize,
         budget_bytes: usize,
     },
+    Correction {
+        message: String,
+        preserved: bool,
+    },
     Overflow,
     Model(PairError),
     Sync(SyncError),
 }
 
 impl PairViewError {
-    pub(super) fn message(self) -> String {
+    pub(super) fn message(&self) -> String {
         match self {
             Self::PlacesMismatch => "Пара MPR: места дат не совпадают с моделью.".to_string(),
             Self::UnknownPlace(place) => {
@@ -162,10 +166,11 @@ impl PairViewError {
                 budget_bytes,
             } => MprLoadError::BudgetExceeded {
                 stage: BudgetStage::PlaneUpdate,
-                required_bytes,
-                budget_bytes,
+                required_bytes: *required_bytes,
+                budget_bytes: *budget_bytes,
             }
             .message(),
+            Self::Correction { message, .. } => message.clone(),
             Self::Overflow => MprLoadError::Overflow.message(),
             Self::Model(error) => error.message().to_string(),
             Self::Sync(error) => error.message().to_string(),
@@ -267,6 +272,16 @@ impl PairMprView {
     /// On any refusal neither date, its label, focus nor its shown measurement
     /// key changes.
     pub(super) fn apply_model(&mut self, model: &PairMpr) -> Result<PairUpdate, PairViewError> {
+        self.apply_model_retaining(model, 0)
+    }
+
+    /// Transactional pair update while additional controlled bytes (for
+    /// example the open correction triptych) stay alive until publication.
+    pub(super) fn apply_model_retaining(
+        &mut self,
+        model: &PairMpr,
+        retained_bytes: usize,
+    ) -> Result<PairUpdate, PairViewError> {
         if model.places() != [self.sides[0].place, self.sides[1].place] {
             return Err(PairViewError::PlacesMismatch);
         }
@@ -278,6 +293,9 @@ impl PairMprView {
                 .checked_add(side.volume.bytes_used())
                 .ok_or(PairViewError::Overflow)?;
         }
+        peak = peak
+            .checked_add(retained_bytes)
+            .ok_or(PairViewError::Overflow)?;
         for state in self.panes.iter().flatten() {
             if let PairPaneState::Ready(pane) = state {
                 peak = peak
@@ -411,6 +429,10 @@ impl PairMprView {
 
     pub(super) fn view_for(&self, place: PlaceId) -> Option<&MprView> {
         self.place_index(place).map(|index| &self.views[index])
+    }
+
+    pub(super) fn date(&self, place: PlaceId) -> Option<&PairViewDate> {
+        self.place_index(place).map(|index| &self.sides[index])
     }
 
     pub(super) fn shown_plane_key(&self, place: PlaceId) -> Option<FrameKey> {
@@ -636,7 +658,15 @@ impl PairMprUi {
     /// Transactional update from the physical model. A refusal leaves panes,
     /// labels, focus, cameras and textures exactly as before.
     pub(super) fn apply_model(&mut self, model: &PairMpr) -> Result<PairUpdate, PairViewError> {
-        let update = self.view.apply_model(model)?;
+        self.apply_model_retaining(model, 0)
+    }
+
+    pub(super) fn apply_model_retaining(
+        &mut self,
+        model: &PairMpr,
+        retained_bytes: usize,
+    ) -> Result<PairUpdate, PairViewError> {
+        let update = self.view.apply_model_retaining(model, retained_bytes)?;
         self.reconcile_after_update();
         Ok(update)
     }
