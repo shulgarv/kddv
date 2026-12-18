@@ -167,7 +167,7 @@ impl SyncSetupDraft {
         }
         SyncController::new(active, members).map_err(SetupError::Sync)?;
         let snapshots = PlaceId::ALL.map(|place| PlaceSnapshot::from_workspace(workspace, place));
-        let mut draft = Self {
+        let draft = Self {
             generation: workspace.generation(),
             leader: active,
             places,
@@ -359,10 +359,11 @@ impl SyncSetupDraft {
         }
         for place in PlaceId::ALL {
             let snapshot = self.snapshots[place.index()];
+            let restore_navigation = snapshot.matches_binding(workspace, place);
             let target = workspace.place_mut(place);
             *target.camera_mut() = snapshot.camera;
             target.set_camera_key(snapshot.camera_key);
-            if snapshot.matches_binding(workspace, place) {
+            if restore_navigation {
                 let session = target.session_mut();
                 session.restore_navigation_state(snapshot.requested, snapshot.out_of_coverage);
             }
