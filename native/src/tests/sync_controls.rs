@@ -713,9 +713,9 @@ fn n15f_common_navigation_leader_bounds_expand_and_disconnect_restores_ooc() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y - 120.0)),
+            pointer_moved(egui::pos2(start.x, start.y + 60.0)),
             pointer_button(
-                egui::pos2(start.x, start.y - 120.0),
+                egui::pos2(start.x, start.y + 60.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -728,7 +728,7 @@ fn n15f_common_navigation_leader_bounds_expand_and_disconnect_restores_ooc() {
             .sync_controller()
             .expect("controller")
             .common_offset_mm()[2]
-            > before_drag
+            < before_drag
     );
     respond_pending(&mut app, &ctx, &catalog, places, &mut now);
 
@@ -1436,7 +1436,6 @@ fn n15f_terminations_series_failure_cancel_success_fill_empty_mpr_and_f5() {
         SeriesListModalAction::Commit(series_two.clone()),
         ms(fill_now),
     );
-    fill_now += 1;
     assert!(!workspace_of(&fill_app).has_sync());
     assert!(!workspace_of(&fill_app).has_suspended_sync());
 

@@ -232,7 +232,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Связь: поправка активного места из меню (мышь и клавиатура)",
-        keys: "меню связи → Поправка; J/K, колесо, ЛКМ, Ctrl+H/J/K/L, средняя кнопка; Esc — готово",
+        keys: "меню связи: Поправка; J/K, колесо, ЛКМ, Ctrl+H/J/K/L, средняя кнопка; Esc — готово",
         keywords: "связь поправка меню мышь клавиатура готово esc глубина сдвиг",
     },
     HelpEntry {

@@ -5431,7 +5431,7 @@ impl eframe::App for KddvApp {
             if self.mpr.is_none() {
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Middle,
-                    egui::Id::new("kddv-sync-correction-banner"),
+                    egui::Id::unique("kddv-sync-correction-banner"),
                 ));
                 let text = format!(
                     "Поправка места {}: J/K, колесо или ЛКМ — глубина; Ctrl+H/J/K/L или средняя кнопка — сдвиг; Esc — готово",
