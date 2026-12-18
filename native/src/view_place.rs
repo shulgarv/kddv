@@ -356,6 +356,10 @@ impl KddvApp {
         };
         if changed {
             self.interrupt_holds_and_anchors(now);
+            if matches!(&self.state, ViewState::Directory(directory) if directory.workspace.has_sync())
+            {
+                self.sync_directory_now(now, None);
+            }
         }
         changed
     }
@@ -377,6 +381,10 @@ impl KddvApp {
         };
         if changed {
             self.interrupt_holds_and_anchors(now);
+            if matches!(&self.state, ViewState::Directory(directory) if directory.workspace.has_sync())
+            {
+                self.sync_directory_now(now, None);
+            }
         }
         changed
     }
@@ -398,6 +406,10 @@ impl KddvApp {
         };
         if changed {
             self.interrupt_holds_and_anchors(now);
+            if matches!(&self.state, ViewState::Directory(directory) if directory.workspace.has_sync())
+            {
+                self.sync_directory_now(now, None);
+            }
         }
         changed
     }

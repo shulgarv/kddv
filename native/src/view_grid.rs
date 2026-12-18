@@ -209,6 +209,9 @@ pub enum PlaceDisplay {
     Empty,
     Loading,
     Failed,
+    /// Assigned date/series is kept, but the linked target is outside its
+    /// depth coverage: no pixels, HU, tools or measurements are shown.
+    OutOfCoverage,
     Shown,
     /// The previously shown frame stays visible while a newer target is
     /// pending, refused or failed; labels keep describing the shown frame.
@@ -217,6 +220,9 @@ pub enum PlaceDisplay {
 
 impl PlaceDisplay {
     pub fn from_session(session: &Session) -> Self {
+        if session.is_out_of_coverage() {
+            return Self::OutOfCoverage;
+        }
         let error = session.error_message().is_some();
         if let Some(shown) = session.shown() {
             let pending =

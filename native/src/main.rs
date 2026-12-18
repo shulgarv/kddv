@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use kddv_native::camera::{self, Camera, CameraKey};
 use kddv_native::decode::{
-    checked_frame_pixels, DecodeDispatcher as DecodeWorker, DecodeFailure, SubmitOutcome,
-    WorkerResponse,
+    checked_frame_pixels, DecodeDispatcher as DecodeWorker, DecodeFailure, RequestAddress,
+    SubmitOutcome, WorkerResponse,
 };
 use kddv_native::dicom::LoadError;
 use kddv_native::frame::{
@@ -27,7 +27,9 @@ use kddv_native::open::{LoadedTarget, OpenPool, OpenProgressSnapshot};
 use kddv_native::picker::{self, ListPool, PickerActivate, PickerModel};
 use kddv_native::scroll::{ScrollTiming, ScrollTrace};
 use kddv_native::series::NO_SERIES_MESSAGE;
-use kddv_native::series_list::{study_count, SeriesKey, SeriesListModel, SeriesListTarget};
+use kddv_native::series_list::{
+    compact_series_label, study_count, SeriesKey, SeriesListModel, SeriesListTarget,
+};
 use kddv_native::session::{fits_texture, DecodeResponse, ResponseOutcome, Session};
 use kddv_native::settings::{self, DensityMetrics, SaveError, ViewerSettings};
 use kddv_native::thumbnail::{fit_rect_size, middle_frame_index, ThumbnailJob, Thumbnails};
@@ -877,6 +879,10 @@ impl KddvApp {
             ViewState::Synthetic(_) => Some("SYNTHETIC".to_string()),
             ViewState::Image(view) => Some(single_file_info_prefix(view.frame.image())),
             ViewState::Directory(directory) => {
+                if directory.session().is_out_of_coverage() {
+                    let series = directory.session().assigned_series()?;
+                    return compact_series_label(directory.workspace.catalog(), series);
+                }
                 let shown = directory.session().shown()?;
                 let view = directory.active_view()?;
                 Some(directory_info_prefix(
@@ -1975,6 +1981,9 @@ impl KddvApp {
 
     fn navigate_slice_requested(&mut self, delta: i32) -> i32 {
         if let ViewState::Directory(directory) = &mut self.state {
+            if let Some(moved) = directory.workspace.sync_step_from_active(delta) {
+                return moved;
+            }
             let session = directory.session_mut();
             let before = session.requested();
             session.navigate_slice(delta);
@@ -2200,10 +2209,55 @@ impl KddvApp {
 
     /// Submit every assigned place's current target if needed, updating trace
     /// counters for the active place's replaced or cancelled in-flight request.
+    /// Linked hidden places keep their required target but wait for display;
+    /// out-of-coverage places release pixels, work and budget immediately.
     fn sync_directory_now(&mut self, now: Duration, owner: Option<u64>) {
         let active_place = match &self.state {
             ViewState::Directory(directory) => directory.workspace.active(),
             _ => return,
+        };
+        let (expanded, sync_active) = match &self.state {
+            ViewState::Directory(directory) => (
+                directory.workspace.expanded(),
+                directory.workspace.has_sync(),
+            ),
+            _ => return,
+        };
+        let out_of_coverage: Vec<PlaceId> = match &self.state {
+            ViewState::Directory(directory) => PlaceId::ALL
+                .iter()
+                .copied()
+                .filter(|&place| {
+                    directory
+                        .workspace
+                        .place(place)
+                        .session()
+                        .is_out_of_coverage()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut active_ooc = false;
+        for place_id in out_of_coverage {
+            if place_id == active_place {
+                active_ooc = true;
+            }
+            if let Some(worker) = &self.decode_worker {
+                let _ = worker.cancel_place(place_id);
+                let _ = worker.clear_displayed(place_id);
+            }
+            if let ViewState::Directory(directory) = &mut self.state {
+                *directory.view_mut(place_id) = None;
+            }
+        }
+        if active_ooc {
+            self.active_tool = None;
+            self.tool_drag = None;
+        }
+        let decode_places: Vec<PlaceId> = if sync_active && expanded {
+            vec![active_place]
+        } else {
+            PlaceId::ALL.to_vec()
         };
         let mut active_old = None;
         let mut active_new_request = None;
@@ -2215,7 +2269,18 @@ impl KddvApp {
                 .place(active_place)
                 .session()
                 .outstanding_id();
-            for place_id in PlaceId::ALL {
+            for place_id in decode_places {
+                if directory
+                    .workspace
+                    .place(place_id)
+                    .session()
+                    .is_out_of_coverage()
+                {
+                    if place_id == active_place {
+                        active_outstanding_after = None;
+                    }
+                    continue;
+                }
                 let request = directory.workspace.place_mut(place_id).session_mut().sync();
                 if place_id == active_place {
                     active_new_request = request.as_ref().map(|request| request.id);
@@ -2240,6 +2305,13 @@ impl KddvApp {
         }
         for (place_id, request) in requests {
             let id = request.id;
+            let address = RequestAddress {
+                generation: request.generation,
+                place: place_id,
+                assignment_revision: request.assignment_revision,
+                request_id: request.id,
+                position: request.position,
+            };
             let outcome = self
                 .decode_worker
                 .as_ref()
@@ -2250,22 +2322,20 @@ impl KddvApp {
                         self.scroll_trace.request_issued(owner, id, now);
                     }
                 }
-                Some(SubmitOutcome::BudgetExceeded { .. }) => {
+                Some(SubmitOutcome::BudgetExceeded {
+                    address: refused, ..
+                }) => {
                     if let ViewState::Directory(directory) = &mut self.state {
-                        directory
+                        let _ = directory
                             .workspace
-                            .place_mut(place_id)
-                            .session_mut()
-                            .note_budget_refusal(DECODE_BUDGET_MESSAGE);
+                            .handle_address_budget_refusal(&refused, DECODE_BUDGET_MESSAGE);
                     }
                 }
                 Some(SubmitOutcome::Stopped) => {
                     if let ViewState::Directory(directory) = &mut self.state {
-                        directory
+                        let _ = directory
                             .workspace
-                            .place_mut(place_id)
-                            .session_mut()
-                            .note_budget_refusal(LoadError::Io.message());
+                            .handle_address_budget_refusal(&address, LoadError::Io.message());
                     }
                 }
                 Some(SubmitOutcome::StaleGeneration) => {}
@@ -3353,11 +3423,10 @@ impl KddvApp {
                                 .is_none_or(|worker| worker.can_replace_displayed(place, pixels));
                             if !fits {
                                 if let ViewState::Directory(directory) = &mut self.state {
-                                    directory
-                                        .workspace
-                                        .place_mut(place)
-                                        .session_mut()
-                                        .note_budget_refusal(DECODE_BUDGET_MESSAGE);
+                                    let _ = directory.workspace.handle_address_budget_refusal(
+                                        &address,
+                                        DECODE_BUDGET_MESSAGE,
+                                    );
                                 }
                                 if self.is_active_place(place) {
                                     self.scroll_trace.response(response_id, false, now);
@@ -3384,11 +3453,9 @@ impl KddvApp {
                 }
                 Err(DecodeFailure::Budget { .. }) => {
                     if let ViewState::Directory(directory) = &mut self.state {
-                        directory
+                        let _ = directory
                             .workspace
-                            .place_mut(place)
-                            .session_mut()
-                            .note_budget_refusal(DECODE_BUDGET_MESSAGE);
+                            .handle_address_budget_refusal(&address, DECODE_BUDGET_MESSAGE);
                     }
                     if self.is_active_place(place) {
                         self.scroll_trace.response(response_id, false, now);
@@ -4749,7 +4816,8 @@ impl eframe::App for KddvApp {
                         let grid_mode = layout != Layout::Single || directory.workspace.expanded();
                         let has_shown = directory.active_view().is_some()
                             && directory.session().shown().is_some();
-                        if grid_mode || has_shown {
+                        let out_of_coverage = directory.session().is_out_of_coverage();
+                        if grid_mode || has_shown || out_of_coverage {
                             let mut options = PlaceDrawOptions {
                                 show_info: self.show_info,
                                 compact_labels: grid_mode,

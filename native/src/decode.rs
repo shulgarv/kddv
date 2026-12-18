@@ -168,6 +168,8 @@ pub enum SubmitOutcome {
     StaleGeneration,
     Stopped,
     BudgetExceeded {
+        /// Exact request address whose admission was refused.
+        address: RequestAddress,
         required_bytes: usize,
         budget_bytes: usize,
     },
@@ -402,6 +404,7 @@ impl DecodeDispatcher {
             } else {
                 let Some(reserved) = in_flight_frame_cpu_bytes(pixels) else {
                     outcome = SubmitOutcome::BudgetExceeded {
+                        address: address.clone(),
                         required_bytes: usize::MAX,
                         budget_bytes: state.limits.total_bytes,
                     };
@@ -416,6 +419,7 @@ impl DecodeDispatcher {
                 if !fits {
                     let required_bytes = required.unwrap_or(usize::MAX);
                     outcome = SubmitOutcome::BudgetExceeded {
+                        address: address.clone(),
                         required_bytes,
                         budget_bytes: state.limits.total_bytes,
                     };
@@ -1307,7 +1311,8 @@ mod tests {
             dispatcher2.submit(PlaceId::ONE, request(0, 1, 1, pos, "A")),
             SubmitOutcome::BudgetExceeded {
                 required_bytes,
-                budget_bytes
+                budget_bytes,
+                ..
             } if required_bytes == exact && budget_bytes == exact - 1
         ));
         assert_eq!(dispatcher2.pending_len(), 0);

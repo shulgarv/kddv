@@ -13,6 +13,8 @@ use crate::dicom::LoadError;
 use crate::frame::{Image, WindowChoice, WindowLevels, WindowSlot, WindowValues};
 use crate::series::Catalog;
 use crate::session::{ResponseOutcome, Session};
+use crate::slice_geometry::SliceStack;
+use crate::sync::{StepOutcome, SyncController, SyncDirection, SyncError, SyncSliceTarget};
 
 /// Stable identity of one viewing place, independent from series numbers,
 /// layout slots and focus.
@@ -183,11 +185,51 @@ impl Place {
             .handle_address_response(address, result, max_texture_side, intermediate)
     }
 
+    /// Route one addressed budget refusal to this place. Another place's
+    /// refusal is stale and changes neither request, shown frame nor error.
+    pub fn handle_address_budget_refusal(
+        &mut self,
+        address: &RequestAddress,
+        message: &'static str,
+    ) -> bool {
+        if address.place != self.id {
+            return false;
+        }
+        self.session.handle_address_budget_refusal(address, message)
+    }
+
     fn reset_for_generation(&mut self, catalog: Arc<Catalog>, generation: u64) {
         self.session = Session::unassigned(catalog, generation);
         self.camera = Camera::default();
         self.camera_key = None;
         self.window = WindowChoice::default();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SyncBinding {
+    place: PlaceId,
+    series: usize,
+    assignment_revision: u64,
+}
+
+#[derive(Clone, Debug)]
+struct SyncGroup {
+    controller: SyncController,
+    bindings: Vec<SyncBinding>,
+    generation: u64,
+}
+
+impl SyncGroup {
+    fn is_valid(&self, generation: u64, places: &[Place; 4]) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.bindings.iter().all(|binding| {
+            let place = &places[binding.place.index()];
+            place.assignment_revision() == binding.assignment_revision
+                && place.session().assigned_series() == Some(binding.series)
+        }) && self.bindings.len() == self.controller.members().count()
     }
 }
 
@@ -201,6 +243,7 @@ pub struct Workspace {
     active: PlaceId,
     expanded: bool,
     places: [Place; 4],
+    sync: Option<SyncGroup>,
 }
 
 impl Workspace {
@@ -219,6 +262,7 @@ impl Workspace {
             active: PlaceId::ONE,
             expanded: false,
             places,
+            sync: None,
         }
     }
 
@@ -293,12 +337,211 @@ impl Workspace {
         intermediate: bool,
     ) -> ResponseOutcome {
         let place = address.place;
-        self.place_mut(place).handle_address_response(
+        let outcome = self.place_mut(place).handle_address_response(
             address,
             result,
             max_texture_side,
             intermediate,
-        )
+        );
+        if matches!(outcome, ResponseOutcome::Shown { .. })
+            && self.sync.is_some()
+            && !self
+                .sync
+                .as_ref()
+                .is_some_and(|group| group.is_valid(self.generation, &self.places))
+        {
+            self.sync = None;
+        }
+        outcome
+    }
+
+    /// Apply an addressed budget refusal only to the place and exact request
+    /// it names; stale refusals leave every place untouched.
+    pub fn handle_address_budget_refusal(
+        &mut self,
+        address: &RequestAddress,
+        message: &'static str,
+    ) -> bool {
+        self.place_mut(address.place)
+            .handle_address_budget_refusal(address, message)
+    }
+
+    /// True while a previously installed explicit synchronization group still
+    /// matches the current generation and participant assignments.
+    pub fn has_sync(&self) -> bool {
+        self.sync
+            .as_ref()
+            .is_some_and(|group| group.is_valid(self.generation, &self.places))
+    }
+
+    pub fn sync_controller(&self) -> Option<&SyncController> {
+        self.sync.as_ref().map(|group| &group.controller)
+    }
+
+    pub fn sync_controller_mut(&mut self) -> Option<&mut SyncController> {
+        self.sync.as_mut().map(|group| &mut group.controller)
+    }
+
+    pub fn clear_sync(&mut self) -> bool {
+        self.sync.take().is_some()
+    }
+
+    /// Install one explicit group built from the current assigned series
+    /// geometry and immediately apply its common target to all participants.
+    pub fn install_sync(&mut self, mut controller: SyncController) -> Result<(), SyncError> {
+        if controller.member(self.active).is_some() && controller.set_leader(self.active).is_err() {
+            return Err(SyncError::UnknownPlace);
+        }
+        let mut bindings = Vec::new();
+        for member in controller.members() {
+            let place = member.place();
+            let session = self.place(place).session();
+            let Some(series) = session.assigned_series() else {
+                return Err(SyncError::UnassignedPlace);
+            };
+            let series_ref = self
+                .catalog
+                .series
+                .get(series)
+                .ok_or(SyncError::UnassignedPlace)?;
+            let stack = SliceStack::from_series(series_ref).map_err(SyncError::Geometry)?;
+            if &stack != member.stack() {
+                return Err(SyncError::SeriesMismatch);
+            }
+            bindings.push(SyncBinding {
+                place,
+                series,
+                assignment_revision: session.assignment_revision(),
+            });
+        }
+        let group = SyncGroup {
+            controller,
+            bindings,
+            generation: self.generation,
+        };
+        group.controller.plan()?;
+        self.sync = Some(group);
+        self.apply_sync_plan();
+        Ok(())
+    }
+
+    /// Apply the controller's current plan to every participant session,
+    /// including hidden places during expansion. Returns whether any target
+    /// changed; invalid bindings or a non-finite target clear the group.
+    pub fn apply_sync_plan(&mut self) -> bool {
+        let updates = {
+            let Some(group) = self.sync.as_ref() else {
+                return false;
+            };
+            if !group.is_valid(self.generation, &self.places) {
+                None
+            } else {
+                group.controller.plan().ok().and_then(|plan| {
+                    let mut updates = Vec::with_capacity(plan.participants.len());
+                    for participant in &plan.participants {
+                        if !group
+                            .bindings
+                            .iter()
+                            .any(|binding| binding.place == participant.place)
+                        {
+                            return None;
+                        }
+                        let index = match participant.slice {
+                            SyncSliceTarget::Frame { index, .. } => Some(index),
+                            SyncSliceTarget::OutOfCoverage { .. } => None,
+                        };
+                        updates.push((participant.place, index));
+                    }
+                    Some(updates)
+                })
+            }
+        };
+        let Some(updates) = updates else {
+            self.sync = None;
+            return false;
+        };
+        let mut changed = false;
+        for (place, index) in updates {
+            let session = self.place_mut(place).session_mut();
+            changed |= match index {
+                Some(index) => session.set_sync_slice(index),
+                None => session.set_sync_out_of_coverage(),
+            };
+        }
+        changed
+    }
+
+    /// Step from the exact common target along the active member's real
+    /// planes. `None` means there is no active synchronized group/member and
+    /// the caller should use the independent place route.
+    pub fn sync_step_from_active(&mut self, delta: i32) -> Option<i32> {
+        if delta == 0 {
+            return None;
+        }
+        let active_member = {
+            let Some(group) = self.sync.as_ref() else {
+                return None;
+            };
+            if !group.is_valid(self.generation, &self.places) {
+                None
+            } else {
+                Some(group.controller.member(self.active).is_some())
+            }
+        };
+        match active_member {
+            None => {
+                self.sync = None;
+                return None;
+            }
+            Some(false) => return None,
+            Some(true) => {}
+        }
+        let mut failed = false;
+        let mut moved = 0i32;
+        let Some(group) = self.sync.as_mut() else {
+            return None;
+        };
+        if group.controller.set_leader(self.active).is_err() {
+            failed = true;
+        }
+        if !failed {
+            let direction = if delta > 0 {
+                SyncDirection::Next
+            } else {
+                SyncDirection::Previous
+            };
+            let sign = if delta > 0 { 1 } else { -1 };
+            for _ in 0..delta.unsigned_abs() {
+                match group.controller.step(direction) {
+                    Ok(StepOutcome::Moved { .. }) => moved += sign,
+                    Ok(StepOutcome::NoPlane) => break,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if failed {
+            self.sync = None;
+            return None;
+        }
+        if moved != 0 {
+            self.apply_sync_plan();
+            if self.sync.is_none() {
+                return None;
+            }
+        }
+        Some(moved)
+    }
+
+    fn sync_follow_focus(&mut self) {
+        let active = self.active;
+        if let Some(group) = self.sync.as_mut() {
+            if group.controller.member(active).is_some() {
+                let _ = group.controller.set_leader(active);
+            }
+        }
     }
 
     pub fn active_session(&self) -> &Session {
@@ -361,13 +604,21 @@ impl Workspace {
                 return false;
             }
             self.active = candidate;
+            self.sync_follow_focus();
             return true;
         }
         false
     }
 
     pub fn clear_place(&mut self, place: PlaceId) -> bool {
+        let was_member = self
+            .sync
+            .as_ref()
+            .is_some_and(|group| group.bindings.iter().any(|binding| binding.place == place));
         let cleared = self.place_mut(place).session_mut().clear_assignment();
+        if cleared && was_member {
+            self.sync = None;
+        }
         if cleared && place == self.active {
             self.collapse();
         }
@@ -384,6 +635,7 @@ impl Workspace {
         }
         self.layout = layout;
         self.expanded = false;
+        self.sync = None;
         true
     }
 
@@ -396,6 +648,7 @@ impl Workspace {
             return false;
         }
         self.active = place;
+        self.sync_follow_focus();
         true
     }
 
@@ -435,6 +688,7 @@ impl Workspace {
             return false;
         }
         self.active = next_place;
+        self.sync_follow_focus();
         true
     }
 
@@ -476,7 +730,8 @@ impl Workspace {
             return false;
         }
         let mut changed = false;
-        if self.layout != layout {
+        let layout_changed = self.layout != layout;
+        if layout_changed {
             self.layout = layout;
             changed = true;
         }
@@ -488,6 +743,12 @@ impl Workspace {
         if self.expanded != expanded {
             self.expanded = expanded;
             changed = true;
+        }
+        if layout_changed {
+            self.sync = None;
+        }
+        if changed {
+            self.sync_follow_focus();
         }
         changed
     }
@@ -505,6 +766,7 @@ impl Workspace {
         self.order = PlaceId::ALL;
         self.active = PlaceId::ONE;
         self.expanded = false;
+        self.sync = None;
         for place in &mut self.places {
             place.reset_for_generation(Arc::clone(&self.catalog), generation);
         }

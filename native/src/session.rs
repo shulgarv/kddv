@@ -77,6 +77,8 @@ struct Outstanding {
 #[derive(Clone, Debug)]
 struct AssignmentRollback {
     requested: Option<Position>,
+    assigned_series: Option<usize>,
+    out_of_coverage: bool,
     shown: Option<ShownFrame>,
     error: Option<(&'static str, Position)>,
 }
@@ -91,6 +93,8 @@ struct AssignmentRollback {
 pub struct Session {
     catalog: Arc<Catalog>,
     generation: u64,
+    assigned_series: Option<usize>,
+    out_of_coverage: bool,
     requested: Option<Position>,
     shown: Option<ShownFrame>,
     outstanding: Option<Outstanding>,
@@ -117,6 +121,8 @@ impl Session {
         Self {
             catalog,
             generation,
+            assigned_series: Some(0),
+            out_of_coverage: false,
             requested: Some(Position::default()),
             shown: None,
             outstanding: None,
@@ -133,6 +139,8 @@ impl Session {
         Self {
             catalog,
             generation,
+            assigned_series: None,
+            out_of_coverage: false,
             requested: None,
             shown: None,
             outstanding: None,
@@ -169,7 +177,14 @@ impl Session {
     }
 
     pub fn assigned_series(&self) -> Option<usize> {
-        self.requested.map(|position| position.series)
+        self.assigned_series
+    }
+
+    /// True when the place keeps its assigned date/series but the common
+    /// linked target is outside this series' depth coverage. It is neither
+    /// empty nor an error and has no requested slice index or shown pixels.
+    pub fn is_out_of_coverage(&self) -> bool {
+        self.out_of_coverage
     }
 
     /// Increments whenever the assigned/requested series changes or is
@@ -193,9 +208,11 @@ impl Session {
 
     /// Remove the assignment and any shown/requested identity of this place.
     pub(crate) fn clear_assignment(&mut self) -> bool {
-        if self.requested.is_none() {
+        if self.assigned_series.is_none() {
             return false;
         }
+        self.assigned_series = None;
+        self.out_of_coverage = false;
         self.requested = None;
         self.shown = None;
         self.outstanding = None;
@@ -243,14 +260,17 @@ impl Session {
     }
 
     fn set_requested(&mut self, position: Position) {
-        if self.requested != Some(position) {
+        let series_changed = self.assigned_series != Some(position.series);
+        if self.requested != Some(position) || self.out_of_coverage || series_changed {
             self.assignment_error = None;
-            if self.requested.map(|current| current.series) != Some(position.series) {
+            if series_changed {
                 self.assignment_revision += 1;
                 // A → B → A may happen before sync. Never reuse the first
                 // request across assignments, even at the same position.
                 self.outstanding = None;
             }
+            self.assigned_series = Some(position.series);
+            self.out_of_coverage = false;
             self.requested = Some(position);
             self.error = None;
         }
@@ -353,6 +373,50 @@ impl Session {
         self.error = None;
     }
 
+    /// Update the required real slice of the current assigned series from a
+    /// linked plan without changing the assignment revision. A rejected slice
+    /// index leaves the session untouched.
+    pub fn set_sync_slice(&mut self, slice: usize) -> bool {
+        let Some(series) = self.assigned_series else {
+            return false;
+        };
+        if slice >= self.series_frame_count(series) {
+            return false;
+        }
+        let next = Position { series, slice };
+        let changed = self.out_of_coverage || self.requested != Some(next);
+        if changed {
+            self.assignment_error = None;
+            self.out_of_coverage = false;
+            self.requested = Some(next);
+            self.error = None;
+        }
+        changed
+    }
+
+    /// Keep the date/series assignment but drop pixels, tools, pending work
+    /// and errors because the linked common target left depth coverage.
+    pub fn set_sync_out_of_coverage(&mut self) -> bool {
+        if self.assigned_series.is_none() {
+            return false;
+        }
+        let changed = !self.out_of_coverage
+            || self.requested.is_some()
+            || self.shown.is_some()
+            || self.outstanding.is_some()
+            || self.error.is_some()
+            || self.assignment_rollback.is_some()
+            || self.assignment_error.is_some();
+        self.out_of_coverage = true;
+        self.requested = None;
+        self.shown = None;
+        self.outstanding = None;
+        self.error = None;
+        self.assignment_rollback = None;
+        self.assignment_error = None;
+        changed
+    }
+
     fn select_series_index(&mut self, next: usize) -> bool {
         if self.catalog.series.is_empty() || next >= self.catalog.series.len() {
             return false;
@@ -376,11 +440,10 @@ impl Session {
         if delta == 0 || self.catalog.series.is_empty() {
             return false;
         }
-        let Some(current_position) = self.requested else {
+        let Some(current) = self.assigned_series else {
             return false;
         };
         let count = self.catalog.series.len();
-        let current = current_position.series;
         let next = (current as i64 + i64::from(delta)).clamp(0, (count - 1) as i64) as usize;
         self.select_series_index(next)
     }
@@ -420,9 +483,10 @@ impl Session {
         if self.assigned_series() == Some(index) {
             return false;
         }
-        let cancels_pending = self.assignment_rollback.as_ref().is_some_and(|rollback| {
-            rollback.requested.map(|position| position.series) == Some(index)
-        });
+        let cancels_pending = self
+            .assignment_rollback
+            .as_ref()
+            .is_some_and(|rollback| rollback.assigned_series == Some(index));
         if cancels_pending {
             // Choosing the committed series again cancels the pending
             // replacement without decoding it.
@@ -432,6 +496,8 @@ impl Session {
         if self.assignment_rollback.is_none() {
             self.assignment_rollback = Some(AssignmentRollback {
                 requested: self.requested,
+                assigned_series: self.assigned_series,
+                out_of_coverage: self.out_of_coverage,
                 shown: self.shown.clone(),
                 error: self.error,
             });
@@ -448,6 +514,10 @@ impl Session {
     /// already awaiting the same request. Only the last target is kept.
     pub fn sync(&mut self) -> Option<DecodeRequest> {
         if self.catalog.series.is_empty() {
+            return None;
+        }
+        if self.out_of_coverage {
+            self.outstanding = None;
             return None;
         }
         let Some(requested) = self.requested else {
@@ -594,6 +664,37 @@ impl Session {
         true
     }
 
+    /// Note a budget refusal only when it still addresses the outstanding
+    /// request, current generation/assignment and exact position. A late
+    /// refusal for a replaced target must not clear the new request or touch
+    /// the shown frame.
+    pub fn handle_address_budget_refusal(
+        &mut self,
+        address: &RequestAddress,
+        message: &'static str,
+    ) -> bool {
+        if address.generation != self.generation
+            || address.assignment_revision != self.assignment_revision
+            || self.out_of_coverage
+        {
+            return false;
+        }
+        let Some(requested) = self.requested else {
+            return false;
+        };
+        let Some(outstanding) = self.outstanding else {
+            return false;
+        };
+        if outstanding.id != address.request_id
+            || outstanding.assignment_revision != address.assignment_revision
+            || outstanding.position != address.position
+            || outstanding.position != requested
+        {
+            return false;
+        }
+        self.note_budget_refusal(message)
+    }
+
     /// Only during a held drag, present a successful intermediate frame under
     /// its own identity. The caller must sync the latest target afterwards.
     pub fn handle_drag_response(
@@ -686,6 +787,8 @@ impl Session {
             return;
         };
         self.requested = rollback.requested;
+        self.assigned_series = rollback.assigned_series;
+        self.out_of_coverage = rollback.out_of_coverage;
         self.shown = rollback.shown;
         self.error = rollback.error;
         self.outstanding = None;

@@ -486,6 +486,30 @@ pub(super) fn draw_directory_places(
         let shown = active_view.filter(|_| active_session.shown().is_some());
         if grid_mode {
             ui.horizontal(|ui| {
+                if active_session.is_out_of_coverage() {
+                    let prefix = options.info_prefix.map(str::to_owned).or_else(|| {
+                        active_session.assigned_series().and_then(|series| {
+                            compact_series_label(directory.workspace.catalog(), series)
+                        })
+                    });
+                    if let Some(prefix) = prefix {
+                        let response = ui.add(
+                            egui::Label::new(prefix)
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        if response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            if let Some(actions) = options.actions.as_mut() {
+                                actions.push(UiAction::OpenSeriesList);
+                            }
+                        }
+                    }
+                    ui.label("Вне диапазона");
+                    return;
+                }
                 let Some(view) = shown else {
                     ui.label("—");
                     return;
@@ -525,10 +549,21 @@ pub(super) fn draw_directory_places(
                 options.window_display,
                 options.actions.as_deref_mut(),
             );
+        } else if active_session.is_out_of_coverage() {
+            if let Some(prefix) = options.info_prefix {
+                ui.label(prefix);
+                ui.add_space(6.0);
+            }
         }
     }
 
     if !grid_mode {
+        if active_session.is_out_of_coverage() {
+            let available = ui.available_size();
+            let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+            draw_place_placeholder(ui, area, "Вне диапазона", false);
+            return outcome;
+        }
         if let Some(message) = active_session.error_message() {
             ui.label(message);
         }
@@ -672,6 +707,21 @@ pub(super) fn draw_directory_places(
                         .map(|message| format!("Ошибка: {message}"))
                         .unwrap_or_else(|| "Ошибка".to_string());
                     draw_place_placeholder(ui, cell, &message, true);
+                }
+                PlaceDisplay::OutOfCoverage => {
+                    if let Some(label) = session
+                        .assigned_series()
+                        .and_then(|series| compact_series_label(catalog, series))
+                    {
+                        let label_rect = draw_compact_label(ui, cell, &label);
+                        outcome.pointer_map.push_blocked(grid_rect_of(label_rect));
+                        if click_opens_series_list(ui, label_rect, place_id) {
+                            if let Some(actions) = options.actions.as_mut() {
+                                actions.push(UiAction::OpenSeriesListAt(place_id));
+                            }
+                        }
+                    }
+                    draw_place_placeholder(ui, cell, "Вне диапазона", false);
                 }
                 PlaceDisplay::Shown | PlaceDisplay::Replacing => {
                     draw_loading_placeholder(ui, cell);
