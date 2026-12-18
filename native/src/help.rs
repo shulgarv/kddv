@@ -159,7 +159,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Выбрать раскладку окон: 1 — одно, 2 — два рядом, 4 — сетка",
+        action: "Выбрать раскладку окон: 1 — одно, 2 — два рядом, 4 — сетка. Из MPR 1×1 выбор возвращает в 2D, Esc оставляет MPR",
         keys: "V, затем 1 / 2 / 4 или клик",
         keywords: "раскладка окна окно сетка одно два рядом выбор временный v 1 2 4 клик фон отмена",
     },
@@ -852,6 +852,9 @@ mod tests {
         assert!(actions("V")
             .iter()
             .any(|action| action.contains("раскладку окон")));
+        assert!(actions("MPR 1×1")
+            .iter()
+            .any(|action| action.contains("Esc оставляет MPR")));
         assert!(actions("раскладка окон")
             .iter()
             .any(|action| action.contains("раскладку окон")));

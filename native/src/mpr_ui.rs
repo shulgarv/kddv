@@ -760,7 +760,7 @@ impl KddvApp {
             self.handle_mpr_crosshair_key();
         }
         // Outside the 1×1 path, V explicitly leaves the temporary MPR and
-        // restores the saved grid context. In 1×1 the old commands stay as-is.
+        // restores the saved grid context. In 1×1 the chooser owns V.
         if plain_key_pressed_once(events, egui::Key::V)
             && self.mpr.is_some()
             && self.mpr_from_grid()
@@ -773,7 +773,7 @@ impl KddvApp {
     /// from a grid to the original 2D place, layout and expansion. The MPR
     /// volume cache is released so hidden volumes do not linger in the grid.
     pub(super) fn return_from_mpr_to_grid(&mut self) -> bool {
-        if self.mpr.is_none() || !self.mpr_from_grid() {
+        if self.mpr.is_none() || self.mpr_origin.is_none() {
             return false;
         }
         self.flush_mpr_target();

@@ -396,7 +396,7 @@ fn n14f_mpr_cancel_late_owner_change_refusal_and_f5_preserve_grid() {
 }
 
 #[test]
-fn n14f_single_window_mpr_keeps_old_commands_and_ignores_v_return() {
+fn n14f_single_mpr_v_preserves_on_cancel_and_switches_to_grid_on_choice() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([5, 4, 4]);
     let loader =
@@ -414,9 +414,21 @@ fn n14f_single_window_mpr_keeps_old_commands_and_ignores_v_return() {
     let before = app.mpr.as_ref().unwrap().view.active_projection();
     app.process_early_input(&[press(egui::Key::V, Some(egui::Key::V))], ms(20), &ctx);
     assert!(app.mpr.is_some());
+    assert!(app.view_route.chooser_open());
+    app.process_early_input(&[press(egui::Key::Escape, None)], ms(21), &ctx);
     assert!(!app.view_route.chooser_open());
     assert_eq!(app.mpr.as_ref().unwrap().view.active_projection(), before);
-    press_tab(&mut app, &ctx, 21);
+    press_tab(&mut app, &ctx, 22);
     assert_ne!(app.mpr.as_ref().unwrap().view.active_projection(), before);
     assert_eq!(app.mpr.as_ref().unwrap().view.key.series, 0);
+    app.process_early_input(&[press(egui::Key::V, Some(egui::Key::V))], ms(23), &ctx);
+    app.process_early_input(&[press(egui::Key::Num2, None)], ms(24), &ctx);
+    assert!(!app.view_route.chooser_open());
+    assert!(app.mpr.is_none());
+    assert!(app.mpr_origin.is_none());
+    assert_eq!(place_layout(&app), Layout::Pair);
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("expected directory");
+    };
+    assert_eq!(directory.session().assigned_series(), Some(0));
 }

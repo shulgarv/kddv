@@ -286,7 +286,7 @@ impl KddvApp {
 
     pub(super) fn open_layout_chooser(&mut self, now: Duration) -> bool {
         if !self.layout_commands_available()
-            || self.mpr.is_some()
+            || (self.mpr.is_some() && (self.mpr_origin.is_none() || self.mpr_from_grid()))
             || self.mpr_pending.is_some()
             || self.pair.is_some()
             || self.pair_pending.is_some()
@@ -400,6 +400,14 @@ impl KddvApp {
 
     pub(super) fn choose_layout(&mut self, layout: Layout, now: Duration) -> bool {
         if self.sync_setup.is_some() {
+            return false;
+        }
+        // Keep 1×1 MPR alive until a digit or mouse choice commits the change.
+        if self.mpr.is_some()
+            && (!self.view_route.chooser_open()
+                || self.mpr_from_grid()
+                || !self.return_from_mpr_to_grid())
+        {
             return false;
         }
         let changed = {
