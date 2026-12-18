@@ -12,10 +12,11 @@ use crate::decode::RequestAddress;
 use crate::dicom::LoadError;
 use crate::frame::{Image, WindowChoice, WindowLevels, WindowSlot, WindowValues};
 use crate::series::Catalog;
-use crate::session::{ResponseOutcome, Session};
+use crate::session::{Position, ResponseOutcome, Session};
 use crate::slice_geometry::SliceStack;
 use crate::sync::{
     StepOutcome, SyncController, SyncDirection, SyncError, SyncParticipantPlan, SyncSliceTarget,
+    PLANE_EQUALITY_TOLERANCE_MM,
 };
 use crate::sync_view::{self, SyncBaseline, SyncView};
 
@@ -237,6 +238,19 @@ impl SyncGroup {
     }
 }
 
+fn nearest_slice_for_depth(stack: &SliceStack, depth: f64) -> usize {
+    let mut best = 0usize;
+    let mut best_distance = f64::INFINITY;
+    for (index, plane) in stack.frames.iter().enumerate() {
+        let distance = (plane.depth_mm - depth).abs();
+        if distance.is_finite() && distance < best_distance {
+            best = index;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
 /// One open catalog: shared immutable data plus four independent places, a
 /// layout/order and the active focus.
 pub struct Workspace {
@@ -248,6 +262,10 @@ pub struct Workspace {
     expanded: bool,
     places: [Place; 4],
     sync: Option<SyncGroup>,
+    /// Valid group paused while one member's series replacement is decoding.
+    /// A failed/cancelled replacement restores it; success drops it after
+    /// restoring out-of-coverage companions to their real frames.
+    sync_suspended: Option<SyncGroup>,
 }
 
 impl Workspace {
@@ -267,6 +285,7 @@ impl Workspace {
             expanded: false,
             places,
             sync: None,
+            sync_suspended: None,
         }
     }
 
@@ -364,7 +383,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|group| group.is_valid(self.generation, &self.places))
         {
-            self.sync = None;
+            self.disconnect_sync();
         }
         outcome
     }
@@ -397,7 +416,160 @@ impl Workspace {
     }
 
     pub fn clear_sync(&mut self) -> bool {
+        self.sync_suspended = None;
         self.sync.take().is_some()
+    }
+
+    /// Explicitly end the group and return every out-of-coverage member to
+    /// an actual source frame so no window stays unavailable afterwards.
+    /// Cameras and W/C choices stay as they are.
+    pub fn disconnect_sync(&mut self) -> bool {
+        let suspended = self.sync_suspended.take();
+        let active = self.sync.take();
+        let had = active.is_some() || suspended.is_some();
+        for group in active.into_iter().chain(suspended) {
+            self.restore_group_coverage(&group);
+        }
+        had
+    }
+
+    fn restore_group_coverage(&mut self, group: &SyncGroup) {
+        let plan = group.controller.plan().ok();
+        for binding in &group.bindings {
+            let place = binding.place;
+            let session = self.places[place.index()].session_mut();
+            if !session.is_out_of_coverage() {
+                continue;
+            }
+            let slice = match (group.controller.member(place), plan.as_ref()) {
+                (Some(member), Some(plan)) => {
+                    let depth = plan
+                        .target(place)
+                        .map(|target| target.target_mm[2])
+                        .filter(|depth| depth.is_finite());
+                    depth.map_or(0, |depth| nearest_slice_for_depth(member.stack(), depth))
+                }
+                _ => 0,
+            };
+            let _ = session.restore_navigation_state(
+                Some(Position {
+                    series: binding.series,
+                    slice,
+                }),
+                false,
+            );
+        }
+    }
+
+    /// Pause a valid group while one member's grid series replacement decodes.
+    pub fn suspend_sync_for_assignment(&mut self, place: PlaceId) -> bool {
+        let Some(group) = self.sync.as_ref() else {
+            return false;
+        };
+        if !group.is_valid(self.generation, &self.places)
+            || !group.bindings.iter().any(|binding| binding.place == place)
+        {
+            return false;
+        }
+        if self.sync_suspended.is_some() {
+            return false;
+        }
+        self.sync_suspended = self.sync.take();
+        true
+    }
+
+    /// Restore a paused group after a cancelled or failed replacement, or
+    /// drop it after a successful one. Out-of-coverage companions are given
+    /// real frames when the group ends. Returns whether a paused group existed.
+    pub fn resolve_suspended_sync(&mut self, place: PlaceId) -> bool {
+        if self.sync_suspended.is_none() {
+            return false;
+        }
+        let (pending, assigned, revision) = {
+            let session = self.places[place.index()].session();
+            (
+                session.has_pending_assignment(),
+                session.assigned_series(),
+                session.assignment_revision(),
+            )
+        };
+        if pending {
+            return false;
+        }
+        let Some(mut group) = self.sync_suspended.take() else {
+            return false;
+        };
+        let keep = assigned.is_some_and(|series| {
+            group
+                .bindings
+                .iter()
+                .any(|binding| binding.place == place && binding.series == series)
+        });
+        if !keep {
+            self.restore_group_coverage(&group);
+            return true;
+        }
+        let Some(binding) = group
+            .bindings
+            .iter_mut()
+            .find(|binding| binding.place == place)
+        else {
+            self.restore_group_coverage(&group);
+            return true;
+        };
+        binding.assignment_revision = revision;
+        let others_valid = group.bindings.iter().all(|binding| {
+            let target = &self.places[binding.place.index()];
+            if binding.place == place {
+                target.session().assigned_series() == Some(binding.series)
+            } else {
+                target.assignment_revision() == binding.assignment_revision
+                    && target.session().assigned_series() == Some(binding.series)
+            }
+        });
+        if !others_valid {
+            self.restore_group_coverage(&group);
+            return true;
+        }
+        group.generation = self.generation;
+        self.sync = Some(group);
+        self.apply_sync_plan();
+        self.apply_sync_cameras();
+        true
+    }
+
+    /// Restore a paused group exactly as it was (used when a requested change
+    /// did not happen at all).
+    pub fn cancel_suspended_sync(&mut self, place: PlaceId) -> bool {
+        let (assigned, revision) = {
+            let session = self.places[place.index()].session();
+            (session.assigned_series(), session.assignment_revision())
+        };
+        let Some(mut group) = self.sync_suspended.take() else {
+            return false;
+        };
+        let Some(binding) = group
+            .bindings
+            .iter_mut()
+            .find(|binding| binding.place == place)
+        else {
+            self.restore_group_coverage(&group);
+            return true;
+        };
+        if assigned != Some(binding.series) {
+            self.restore_group_coverage(&group);
+            return true;
+        }
+        binding.assignment_revision = revision;
+        group.generation = self.generation;
+        self.sync = Some(group);
+        self.apply_sync_plan();
+        self.apply_sync_cameras();
+        true
+    }
+
+    pub fn has_suspended_sync(&self) -> bool {
+        self.sync_suspended.is_some()
     }
 
     /// Install one explicit group built from the current assigned series
@@ -452,6 +624,7 @@ impl Workspace {
             view,
         };
         group.controller.plan()?;
+        self.sync_suspended = None;
         self.sync = Some(group);
         let leader_window = self.place(leader).window_choice();
         for place in member_places {
@@ -912,9 +1085,34 @@ impl Workspace {
         changed
     }
 
+    /// Choose the series whose real planes drive common navigation. A
+    /// covering active member leads directly; an active member outside its
+    /// depth range hands leadership to the first covering member instead of
+    /// getting stuck. `None` means the group is invalid or lacks a member.
+    fn sync_navigation_leader(&self, active: PlaceId) -> Option<PlaceId> {
+        let group = self.sync.as_ref()?;
+        if !group.is_valid(self.generation, &self.places)
+            || group.controller.member(active).is_none()
+        {
+            return None;
+        }
+        let plan = group.controller.plan().ok()?;
+        if plan
+            .target(active)
+            .is_some_and(|target| matches!(target.slice, SyncSliceTarget::Frame { .. }))
+        {
+            return Some(active);
+        }
+        plan.participants
+            .iter()
+            .find(|participant| matches!(participant.slice, SyncSliceTarget::Frame { .. }))
+            .map(|participant| participant.place)
+    }
+
     /// Step from the exact common target along the active member's real
-    /// planes. `None` means there is no active synchronized group/member and
-    /// the caller should use the independent place route.
+    /// planes. An out-of-coverage active place may hand the lead to a
+    /// covering series. `None` means there is no active synchronized
+    /// group/member and the caller should use the independent place route.
     pub fn sync_step_from_active(&mut self, delta: i32) -> Option<i32> {
         if delta == 0 {
             return None;
@@ -937,12 +1135,15 @@ impl Workspace {
             Some(false) => return None,
             Some(true) => {}
         }
+        let Some(leader) = self.sync_navigation_leader(self.active) else {
+            return Some(0);
+        };
         let mut failed = false;
         let mut moved = 0i32;
         let Some(group) = self.sync.as_mut() else {
             return None;
         };
-        if group.controller.set_leader(self.active).is_err() {
+        if group.controller.set_leader(leader).is_err() {
             failed = true;
         }
         if !failed {
@@ -974,6 +1175,257 @@ impl Workspace {
             }
         }
         Some(moved)
+    }
+
+    /// Jump the common target to the active member's first/last real plane.
+    /// `None` means the independent place route owns this place.
+    pub fn sync_jump_boundary(&mut self, active: PlaceId, last: bool) -> Option<bool> {
+        let valid = self
+            .sync
+            .as_ref()
+            .is_some_and(|group| group.is_valid(self.generation, &self.places));
+        if !valid {
+            if self.sync.is_some() {
+                self.sync = None;
+            }
+            return None;
+        }
+        let (current_depth, chosen_depth, anchor_depth, correction_depth) = {
+            let group = self.sync.as_ref()?;
+            let member = group.controller.member(active)?;
+            let anchor = member.anchor().local_mm;
+            let correction = group.controller.correction_mm(active)?;
+            let offset = group.controller.common_offset_mm();
+            let target = anchor[2] + offset[2] + correction[2];
+            let stack = member.stack();
+            let index = if last { stack.len().checked_sub(1)? } else { 0 };
+            let chosen = stack.frame_depth(index)?;
+            (target, chosen, anchor[2], correction[2])
+        };
+        if (current_depth - chosen_depth).abs() <= PLANE_EQUALITY_TOLERANCE_MM {
+            return Some(false);
+        }
+        let new_common = chosen_depth - anchor_depth - correction_depth;
+        if !new_common.is_finite() {
+            return Some(false);
+        }
+        let group = self.sync.as_mut()?;
+        if group.controller.set_leader(active).is_err()
+            || group.controller.set_common_depth(new_common).is_err()
+        {
+            self.sync = None;
+            return None;
+        }
+        self.apply_sync_plan();
+        if self.sync.is_none() {
+            return None;
+        }
+        Some(true)
+    }
+
+    /// Frame count and the current or clamped edge index of an active linked
+    /// place for left-button drag thresholds, including out-of-coverage.
+    pub fn sync_slice_drag_context(&self, place: PlaceId) -> Option<(usize, usize)> {
+        let group = self.sync.as_ref()?;
+        if !group.is_valid(self.generation, &self.places) {
+            return None;
+        }
+        let member = group.controller.member(place)?;
+        let session = self.places[place.index()].session();
+        let series = session.assigned_series()?;
+        let count = session.series_frame_count(series);
+        if count == 0 {
+            return None;
+        }
+        let plan = group.controller.plan().ok()?;
+        let participant = plan.target(place)?;
+        let current = match participant.slice {
+            SyncSliceTarget::Frame { index, .. } => index.min(count - 1),
+            SyncSliceTarget::OutOfCoverage { .. } => {
+                let first = member.stack().frame_depth(0)?;
+                let last = member.stack().frame_depth(count - 1)?;
+                if participant.target_mm[2] < first {
+                    0
+                } else if participant.target_mm[2] > last {
+                    count - 1
+                } else {
+                    0
+                }
+            }
+        };
+        Some((count, current))
+    }
+
+    /// Per-place correction of the valid group, in local millimetres.
+    pub fn sync_correction_mm(&self, place: PlaceId) -> Option<[f64; 3]> {
+        let group = self.sync.as_ref()?;
+        if !group.is_valid(self.generation, &self.places) {
+            return None;
+        }
+        group.controller.correction_mm(place)
+    }
+
+    /// Move only this member's depth correction to its next/previous real
+    /// plane. Neighbours keep their exact targets; the returned value is the
+    /// signed number of moved steps, or `None` outside a valid group.
+    pub fn sync_adjust_depth(&mut self, place: PlaceId, delta: i32) -> Option<i32> {
+        let valid = {
+            let group = self.sync.as_ref()?;
+            group.is_valid(self.generation, &self.places)
+                && group.controller.member(place).is_some()
+        };
+        if !valid {
+            self.sync = None;
+            return None;
+        }
+        if delta == 0 {
+            return Some(0);
+        }
+        let sign = if delta > 0 { 1 } else { -1 };
+        let mut moved = 0i32;
+        for _ in 0..delta.unsigned_abs() {
+            let next = {
+                let Some(group) = self.sync.as_ref() else {
+                    break;
+                };
+                let Some(member) = group.controller.member(place) else {
+                    break;
+                };
+                let Some(correction) = group.controller.correction_mm(place) else {
+                    break;
+                };
+                let offset = group.controller.common_offset_mm();
+                let anchor = member.anchor().local_mm;
+                let target = anchor[2] + offset[2] + correction[2];
+                let stack = member.stack();
+                let Some(first) = stack.frame_depth(0) else {
+                    break;
+                };
+                let Some(last_index) = stack.len().checked_sub(1) else {
+                    break;
+                };
+                let Some(last) = stack.frame_depth(last_index) else {
+                    break;
+                };
+                let chosen =
+                    if delta > 0 {
+                        if target < first {
+                            Some(0)
+                        } else {
+                            stack.frames.iter().position(|plane| {
+                                plane.depth_mm > target + PLANE_EQUALITY_TOLERANCE_MM
+                            })
+                        }
+                    } else if target > last {
+                        Some(last_index)
+                    } else {
+                        stack.frames.iter().rposition(|plane| {
+                            plane.depth_mm < target - PLANE_EQUALITY_TOLERANCE_MM
+                        })
+                    };
+                let Some(index) = chosen else {
+                    break;
+                };
+                let Some(depth) = stack.frame_depth(index) else {
+                    break;
+                };
+                let mut updated = correction;
+                updated[2] = depth - anchor[2] - offset[2];
+                if !updated.iter().all(|value| value.is_finite()) {
+                    break;
+                }
+                updated
+            };
+            let Some(group) = self.sync.as_mut() else {
+                break;
+            };
+            if group.controller.set_correction(place, next).is_err() {
+                break;
+            }
+            moved += sign;
+        }
+        if moved != 0 {
+            self.apply_sync_plan();
+            self.apply_sync_cameras();
+        }
+        Some(moved)
+    }
+
+    /// Shift the active member's in-plane correction by screen points from
+    /// its current value (keyboard pan and wheel-free drags).
+    pub fn sync_adjust_shift_by_points(
+        &mut self,
+        place: PlaceId,
+        dx_points: f64,
+        dy_points: f64,
+    ) -> bool {
+        if !dx_points.is_finite() || !dy_points.is_finite() {
+            return false;
+        }
+        let Some(scale) = self.sync_view().map(SyncView::points_per_mm) else {
+            return false;
+        };
+        let Some(current) = self.sync_correction_mm(place) else {
+            return false;
+        };
+        let next = [
+            current[0] - dx_points / scale,
+            current[1] - dy_points / scale,
+            current[2],
+        ];
+        self.sync_set_correction(place, next)
+    }
+
+    /// Shift the active member's in-plane correction from a drag-start
+    /// baseline so repeated pointer moves do not accumulate rounding.
+    pub fn sync_shift_from_baseline(
+        &mut self,
+        place: PlaceId,
+        baseline: [f64; 3],
+        dx_points: f64,
+        dy_points: f64,
+    ) -> bool {
+        if !dx_points.is_finite()
+            || !dy_points.is_finite()
+            || !baseline.iter().all(|value| value.is_finite())
+        {
+            return false;
+        }
+        let Some(scale) = self.sync_view().map(SyncView::points_per_mm) else {
+            return false;
+        };
+        let next = [
+            baseline[0] - dx_points / scale,
+            baseline[1] - dy_points / scale,
+            baseline[2],
+        ];
+        self.sync_set_correction(place, next)
+    }
+
+    /// Set one member's full correction vector and refresh group cameras.
+    pub fn sync_set_correction(&mut self, place: PlaceId, correction: [f64; 3]) -> bool {
+        if !correction.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        {
+            let Some(group) = self.sync.as_ref() else {
+                return false;
+            };
+            if !group.is_valid(self.generation, &self.places)
+                || group.controller.member(place).is_none()
+                || group.controller.correction_mm(place) == Some(correction)
+            {
+                return false;
+            }
+        }
+        let Some(group) = self.sync.as_mut() else {
+            return false;
+        };
+        if group.controller.set_correction(place, correction).is_err() {
+            return false;
+        }
+        self.apply_sync_cameras();
+        true
     }
 
     fn sync_follow_focus(&mut self) {
@@ -1052,13 +1504,9 @@ impl Workspace {
     }
 
     pub fn clear_place(&mut self, place: PlaceId) -> bool {
-        let was_member = self
-            .sync
-            .as_ref()
-            .is_some_and(|group| group.bindings.iter().any(|binding| binding.place == place));
         let cleared = self.place_mut(place).session_mut().clear_assignment();
-        if cleared && was_member {
-            self.sync = None;
+        if cleared && (self.sync.is_some() || self.sync_suspended.is_some()) {
+            self.disconnect_sync();
         }
         if cleared && place == self.active {
             self.collapse();
@@ -1071,12 +1519,12 @@ impl Workspace {
         if self.layout == layout {
             return false;
         }
+        self.disconnect_sync();
         if !self.is_visible_in_layout(self.active, layout) {
             self.active = self.order[0];
         }
         self.layout = layout;
         self.expanded = false;
-        self.sync = None;
         true
     }
 
@@ -1186,7 +1634,7 @@ impl Workspace {
             changed = true;
         }
         if layout_changed {
-            self.sync = None;
+            self.disconnect_sync();
         }
         if changed {
             self.sync_follow_focus();
@@ -1208,6 +1656,7 @@ impl Workspace {
         self.active = PlaceId::ONE;
         self.expanded = false;
         self.sync = None;
+        self.sync_suspended = None;
         for place in &mut self.places {
             place.reset_for_generation(Arc::clone(&self.catalog), generation);
         }

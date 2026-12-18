@@ -16,6 +16,7 @@ mod measurements;
 mod mpr;
 mod series_list;
 mod sync;
+mod sync_controls;
 mod sync_linked;
 mod sync_setup;
 mod sync_view;

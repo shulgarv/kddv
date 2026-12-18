@@ -27,6 +27,7 @@ pub mod settings;
 pub mod slice_geometry;
 pub mod source;
 pub mod sync;
+pub mod sync_route;
 pub mod sync_setup;
 pub mod sync_view;
 pub mod thumbnail;

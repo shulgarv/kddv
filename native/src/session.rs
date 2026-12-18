@@ -193,6 +193,12 @@ impl Session {
         self.assignment_revision
     }
 
+    /// True while a transactional grid series replacement waits for its
+    /// first decode result and can still roll back to the shown series.
+    pub fn has_pending_assignment(&self) -> bool {
+        self.assignment_rollback.is_some()
+    }
+
     /// Assign a catalog series to this session/place. Repeating the currently
     /// assigned series is a no-op that keeps the requested slice.
     pub fn assign_series_index(&mut self, series: usize) -> bool {

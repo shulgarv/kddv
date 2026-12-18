@@ -61,6 +61,7 @@ pub(super) fn draw_series_list_modal(
     ctx: &egui::Context,
     dialog: &mut SeriesListDialog,
     shown_key: Option<&SeriesKey>,
+    link_warning: bool,
     thumbnails: &Thumbnails,
     thumbnail_textures: &mut HashMap<SeriesKey, egui::TextureHandle>,
 ) -> SeriesListModalOutput {
@@ -123,6 +124,13 @@ pub(super) fn draw_series_list_modal(
                     ui.label(format!("Всего серий: {total_rows}"));
                 });
             });
+            if link_warning {
+                ui.label(
+                    egui::RichText::new("Смена серии разорвёт связь с другими окнами")
+                        .small()
+                        .color(SETTINGS_ERROR_COLOR),
+                );
+            }
             ui.add_space(4.0);
             ui.spacing_mut().scroll.floating = true;
             let mut clicked: Option<SeriesKey> = None;

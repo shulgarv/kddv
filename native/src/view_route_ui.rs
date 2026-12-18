@@ -93,6 +93,14 @@ pub(super) fn draw_layout_chooser(
     ctx: &egui::Context,
     current: Layout,
 ) -> LayoutChooserModalAction {
+    draw_layout_chooser_with_link(ctx, current, false)
+}
+
+pub(super) fn draw_layout_chooser_with_link(
+    ctx: &egui::Context,
+    current: Layout,
+    linked: bool,
+) -> LayoutChooserModalAction {
     let screen = ctx.content_rect();
     let geometry = layout_chooser_geometry(screen);
     let pointer = ctx.input(|input| input.pointer.hover_pos());
@@ -118,12 +126,21 @@ pub(super) fn draw_layout_chooser(
                 egui::StrokeKind::Inside,
             );
             painter.text(
-                egui::pos2(geometry.panel.center().x, geometry.panel.min.y + 22.0),
+                egui::pos2(geometry.panel.center().x, geometry.panel.min.y + 18.0),
                 egui::Align2::CENTER_CENTER,
                 "Раскладка окон",
                 egui::FontId::proportional(15.0),
                 egui::Color32::from_gray(235),
             );
+            if linked {
+                painter.text(
+                    egui::pos2(geometry.panel.center().x, geometry.panel.min.y + 34.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Другая раскладка разорвёт связь",
+                    egui::FontId::proportional(10.5),
+                    SETTINGS_ERROR_COLOR,
+                );
+            }
             for (layout, rect) in geometry.buttons {
                 let id = egui::Id::unique(("kddv-layout-choice", layout_choice_label(layout)));
                 let response = ui.interact(rect, id, egui::Sense::click());

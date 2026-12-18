@@ -753,6 +753,7 @@ impl KddvApp {
     }
 
     fn start_mpr_request(&mut self, initial_projection: MprProjection, initial_layout: MprLayout) {
+        let linked_grid = matches!(&self.state, ViewState::Directory(directory) if directory.workspace.has_sync());
         match &self.state {
             ViewState::Synthetic(_) | ViewState::Image(_) => {
                 self.mpr_notice = Some(
@@ -805,8 +806,13 @@ impl KddvApp {
                     initial_layout,
                 });
                 self.mpr_origin = Some(origin);
-                self.mpr_notice = None;
+                self.mpr_notice =
+                    linked_grid.then(|| "Связь будет разорвана при входе в MPR.".to_string());
                 self.reset_gestures();
+                if linked_grid {
+                    self.sync_route.clear_correction();
+                    self.sync_alt_active = false;
+                }
             }
             ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => {
                 self.mpr_notice = Some("MPR недоступна: нет открытой серии.".to_string());
@@ -1176,7 +1182,7 @@ impl KddvApp {
         true
     }
 
-    pub(super) fn poll_mpr(&mut self, ctx: &egui::Context, _now: Duration) {
+    pub(super) fn poll_mpr(&mut self, ctx: &egui::Context, now: Duration) {
         let Some(outcome) = self
             .mpr_loader
             .as_ref()
@@ -1285,10 +1291,20 @@ impl KddvApp {
         }
         let camera = mpr.cameras[mpr.active_projection().index()];
         self.set_camera(camera);
+        let broke_link = match &mut self.state {
+            ViewState::Directory(directory) => directory.workspace.disconnect_sync(),
+            _ => false,
+        };
         self.mpr = Some(mpr);
         self.gestures.set_mpr_plane_mode(true);
         self.reset_gestures();
         self.mpr_notice = None;
+        if broke_link {
+            self.sync_route.reset();
+            self.sync_alt_held = false;
+            self.sync_alt_active = false;
+            self.sync_directory_now(now, None);
+        }
         self.flush_mpr_target();
         ctx.request_repaint();
     }

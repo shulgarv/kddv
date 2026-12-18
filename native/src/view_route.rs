@@ -30,6 +30,8 @@ pub enum PointerAction {
     AcceptAnchorSetup,
     /// Temporary button of the anchor placement draft cancels the draft.
     CancelAnchorSetup,
+    /// Compact link state in a place caption opens the temporary link menu.
+    OpenSyncMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

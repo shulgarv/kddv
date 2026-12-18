@@ -1,0 +1,1592 @@
+//! N15f link controls: temporary menu through keys and pointer, common
+//! navigation, per-place correction, explicit link endings and MPR boundaries
+//! through real egui events.
+
+use super::common::*;
+use crate::*;
+use kddv_native::decode::{DecodeFailure, RequestAddress, WorkerResponse};
+use kddv_native::dicom::LoadError;
+use kddv_native::mpr_load::{FrameReader, MprLoader};
+use kddv_native::series::{Catalog, FrameRef, Series};
+use kddv_native::slice_geometry::SliceStack;
+use kddv_native::source::FrameSource;
+use kddv_native::sync::{SyncController, SyncMember, SyncSliceTarget};
+use kddv_native::sync_route::{LinkStatus, SyncMenuAction};
+use kddv_native::view_route::{PointerAction, PointerRegionKind};
+use kddv_native::workspace::{Layout, PlaceId, Workspace};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+struct Spec {
+    frames: usize,
+    step: f64,
+    spacing: [f64; 2],
+    columns: usize,
+    rows: usize,
+    first: [f64; 3],
+    anchor_slice: usize,
+    anchor_pixel: [f64; 2],
+}
+
+fn specs() -> [Spec; 4] {
+    [
+        Spec {
+            frames: 9,
+            step: 1.25,
+            spacing: [1.0, 1.0],
+            columns: 16,
+            rows: 16,
+            first: [2.0, -13.0, -5.0],
+            anchor_slice: 4,
+            anchor_pixel: [10.0, 5.0],
+        },
+        Spec {
+            frames: 7,
+            step: 2.0,
+            spacing: [1.5, 1.25],
+            columns: 24,
+            rows: 16,
+            first: [4.5, -24.5, -6.0],
+            anchor_slice: 3,
+            anchor_pixel: [6.0, 11.0],
+        },
+        Spec {
+            frames: 11,
+            step: 1.5,
+            spacing: [0.8, 1.2],
+            columns: 20,
+            rows: 20,
+            first: [-3.6, -13.6, -7.5],
+            anchor_slice: 5,
+            anchor_pixel: [13.0, 7.0],
+        },
+        Spec {
+            frames: 3,
+            step: 2.5,
+            spacing: [1.25, 0.75],
+            columns: 16,
+            rows: 20,
+            first: [9.0, -25.5, -2.5],
+            anchor_slice: 1,
+            anchor_pixel: [4.0, 14.0],
+        },
+    ]
+}
+
+fn series(index: usize) -> Series {
+    let spec = specs()[index];
+    let frames = (0..spec.frames)
+        .map(|slice| {
+            let z = spec.first[2] + slice as f64 * spec.step;
+            let path = PathBuf::from(format!("n15f-{index}-{slice}.dcm"));
+            FrameRef {
+                path: path.clone(),
+                source: FrameSource::File(path),
+                sop_instance_uid: format!("n15f.{index}.{slice}"),
+                instance_number: Some(slice as i64 + 1),
+                projection_mm: z,
+                position: [spec.first[0], spec.first[1], z],
+                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                pixel_spacing: spec.spacing,
+                rows: spec.rows,
+                columns: spec.columns,
+            }
+        })
+        .collect();
+    Series {
+        study_instance_uid: if index < 2 {
+            "study.20240115".into()
+        } else {
+            "study.20240220".into()
+        },
+        series_instance_uid: format!("series.n15f.{index}"),
+        series_number: Some(if index % 2 == 0 { 1 } else { 2 }),
+        frames,
+        ..Series::default()
+    }
+}
+
+fn catalog() -> Catalog {
+    Catalog {
+        series: (0..4).map(series).collect(),
+        skipped: 0,
+        sources_total: 1,
+        sources_failed: 0,
+    }
+}
+
+fn image_for(catalog: &Catalog, series_index: usize, slice: usize) -> frame::Image {
+    let frame = &catalog.series[series_index].frames[slice];
+    let value = series_index as f64 * 1000.0 + slice as f64;
+    frame::Image::new(
+        frame.columns,
+        frame.rows,
+        frame.pixel_spacing,
+        vec![value; frame.columns * frame.rows],
+    )
+    .expect("valid sync control image")
+    .with_instance_number(Some(slice as i64 + 1))
+}
+
+fn setup_app(
+    catalog: &Catalog,
+    places: &[PlaceId],
+    layout: Layout,
+    active: PlaceId,
+    initial_slices: [usize; 4],
+) -> KddvApp {
+    let mut app = directory_app_with_series(&[1]);
+    let mut workspace = Workspace::new(app.generation, catalog.clone());
+    if layout != Layout::Single {
+        assert!(workspace.set_layout(layout));
+    }
+    for &place in places {
+        let series_index = place.index();
+        assert!(workspace.assign_series(place, series_index));
+        let slice = initial_slices[place.index()];
+        if slice != 0 {
+            assert!(workspace
+                .place_mut(place)
+                .session_mut()
+                .restore_navigation_state(
+                    Some(kddv_native::session::Position {
+                        series: series_index,
+                        slice,
+                    }),
+                    false,
+                ));
+        }
+    }
+    if workspace.active() != active {
+        assert!(workspace.focus_place(active));
+    }
+    if let ViewState::Directory(directory) = &mut app.state {
+        directory.workspace = workspace;
+        directory.shown = None;
+        directory.other_views = [None, None, None];
+    }
+    app.sync_directory_now(ms(0), None);
+    app
+}
+
+fn pending_address(app: &KddvApp, place: PlaceId) -> RequestAddress {
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    let session = directory.workspace.place(place).session();
+    let position = session.requested().expect("requested position");
+    let request_id = session.outstanding_id().expect("outstanding request");
+    RequestAddress {
+        generation: session.generation(),
+        place,
+        assignment_revision: session.assignment_revision(),
+        request_id,
+        position,
+    }
+}
+
+fn respond_ok(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    catalog: &Catalog,
+    place: PlaceId,
+    now: &mut u64,
+) {
+    let address = pending_address(app, place);
+    let image = image_for(catalog, address.position.series, address.position.slice);
+    app.finish_worker_response(
+        ctx,
+        ms(*now),
+        WorkerResponse {
+            address,
+            result: Ok(image),
+        },
+    );
+    *now += 1;
+}
+
+fn respond_error(app: &mut KddvApp, ctx: &egui::Context, place: PlaceId, now: &mut u64) {
+    let address = pending_address(app, place);
+    app.finish_worker_response(
+        ctx,
+        ms(*now),
+        WorkerResponse {
+            address,
+            result: Err(DecodeFailure::Load(LoadError::Corrupt)),
+        },
+    );
+    *now += 1;
+}
+
+fn respond_pending(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    catalog: &Catalog,
+    places: &[PlaceId],
+    now: &mut u64,
+) {
+    for &place in places {
+        let pending = match &app.state {
+            ViewState::Directory(directory) => {
+                let session = directory.workspace.place(place).session();
+                session.outstanding_id().is_some() && !session.is_out_of_coverage()
+            }
+            _ => false,
+        };
+        if pending {
+            respond_ok(app, ctx, catalog, place, now);
+        }
+    }
+}
+
+fn active_place(app: &KddvApp) -> PlaceId {
+    match &app.state {
+        ViewState::Directory(directory) => directory.workspace.active(),
+        _ => panic!("not directory"),
+    }
+}
+
+fn workspace_of(app: &KddvApp) -> &Workspace {
+    match &app.state {
+        ViewState::Directory(directory) => &directory.workspace,
+        _ => panic!("not directory"),
+    }
+}
+
+fn camera_of(app: &KddvApp, place: PlaceId) -> Camera {
+    workspace_of(app).place(place).camera()
+}
+
+fn requested_slice(app: &KddvApp, place: PlaceId) -> Option<usize> {
+    workspace_of(app)
+        .place(place)
+        .session()
+        .requested()
+        .map(|position| position.slice)
+}
+
+fn shown_slice(app: &KddvApp, place: PlaceId) -> Option<usize> {
+    workspace_of(app)
+        .place(place)
+        .session()
+        .shown()
+        .map(|shown| shown.position.slice)
+}
+
+fn is_out_of_coverage(app: &KddvApp, place: PlaceId) -> bool {
+    workspace_of(app)
+        .place(place)
+        .session()
+        .is_out_of_coverage()
+}
+
+fn build_controller(catalog: &Catalog, places: &[PlaceId]) -> SyncController {
+    let specs = specs();
+    let members = places
+        .iter()
+        .map(|&place| {
+            let spec = specs[place.index()];
+            let stack =
+                SliceStack::from_series(&catalog.series[place.index()]).expect("series stack");
+            SyncMember::new(place, stack, spec.anchor_slice, spec.anchor_pixel)
+                .expect("sync member")
+        })
+        .collect();
+    SyncController::new(places[0], members).expect("sync controller")
+}
+
+fn install_link(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    catalog: &Catalog,
+    places: &[PlaceId],
+    scale: f64,
+    now: &mut u64,
+) {
+    let controller = build_controller(catalog, places);
+    if let ViewState::Directory(directory) = &mut app.state {
+        directory
+            .workspace
+            .install_sync_with_scale(controller, Some(scale))
+            .expect("install sync view");
+    }
+    let slot = app.window_slot();
+    let values = app.current_window_values();
+    app.apply_window_to_views(slot, values);
+    app.sync_directory_now(ms(*now), None);
+    *now += 1;
+    respond_pending(app, ctx, catalog, places, now);
+}
+
+fn render_grid(ctx: &egui::Context, app: &mut KddvApp, screen: egui::Vec2) {
+    let show_info = app.show_info;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+        ..Default::default()
+    };
+    let tool_overlay = ToolOverlay::default();
+    let window_display = "тест".to_string();
+    let mut outcome: Option<PlacesDrawOutcome> = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        let mut options = PlaceDrawOptions {
+            show_info,
+            compact_labels: true,
+            show_zoom_frame: false,
+            overlay: &tool_overlay,
+            anchor_setup: None,
+            overlays: None,
+            info_prefix: None,
+            window_display: &window_display,
+            actions: None,
+        };
+        outcome = Some(draw_directory_places(ui, directory, &mut options));
+    });
+    output.textures_delta.clear();
+    let outcome = outcome.expect("places drawn");
+    let (layout, expanded) = match &app.state {
+        ViewState::Directory(directory) => {
+            (directory.workspace.layout(), directory.workspace.expanded())
+        }
+        _ => panic!("not directory"),
+    };
+    app.view_geometry = outcome.active_geometry;
+    app.view_geometries = outcome.geometries;
+    app.view_geometry_layout = Some(layout);
+    app.view_geometry_expanded = expanded;
+    app.view_place_rects = outcome.rects;
+    app.pointer_map = outcome.pointer_map;
+}
+
+fn set_place_camera_to_pixel(app: &mut KddvApp, place: PlaceId, pixel: [f64; 2]) {
+    let geometry = app.view_geometries[place.index()].expect("place view geometry");
+    let (spacing, display_width, display_height) = {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        let session = directory.workspace.place(place).session();
+        let series_index = session.assigned_series().expect("series");
+        let position = session.requested().expect("requested");
+        let frame = &directory.workspace.catalog().series[series_index].frames[position.slice];
+        (
+            frame.pixel_spacing,
+            frame.columns as f64 * frame.pixel_spacing[1],
+            frame.rows as f64 * frame.pixel_spacing[0],
+        )
+    };
+    assert!(close(geometry.image_width, display_width));
+    assert!(close(geometry.image_height, display_height));
+    let viewport_width = geometry.viewport_width();
+    let viewport_height = geometry.viewport_height();
+    let mut camera = camera_of(app, place);
+    let scale = camera
+        .scale(
+            viewport_width,
+            viewport_height,
+            geometry.image_width,
+            geometry.image_height,
+        )
+        .expect("camera scale");
+    let desired = kddv_native::measure::pixel_to_physical(pixel, spacing);
+    let center = camera.center();
+    camera.pan_by_points(
+        (center[0] - desired[0]) * scale,
+        (center[1] - desired[1]) * scale,
+        geometry.image_width,
+        geometry.image_height,
+        viewport_width,
+        viewport_height,
+    );
+    assert!(close(camera.center()[0], desired[0]));
+    assert!(close(camera.center()[1], desired[1]));
+    let ViewState::Directory(directory) = &mut app.state else {
+        panic!("not directory");
+    };
+    *directory.workspace.place_mut(place).camera_mut() = camera;
+}
+
+fn tap(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, now: &mut u64) {
+    app.process_early_input(&[press(key, Some(key)), release_key(key)], ms(*now), ctx);
+    *now += 1;
+}
+
+fn screen_rect() -> egui::Rect {
+    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))
+}
+
+fn grid_rect_to_egui(rect: kddv_native::view_grid::GridRect) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(rect.min_x as f32, rect.min_y as f32),
+        egui::pos2(rect.max_x as f32, rect.max_y as f32),
+    )
+}
+
+fn action_rect(app: &KddvApp, action: PointerAction) -> Option<egui::Rect> {
+    app.pointer_map
+        .regions()
+        .iter()
+        .find_map(|region| match region.kind {
+            PointerRegionKind::Action(kind) if kind == action => {
+                Some(grid_rect_to_egui(region.rect))
+            }
+            _ => None,
+        })
+}
+
+fn click_pos(app: &mut KddvApp, ctx: &egui::Context, pos: egui::Pos2, now: &mut u64) {
+    app.process_early_input(
+        &[
+            pointer_moved(pos),
+            pointer_button(pos, egui::PointerButton::Primary, true),
+        ],
+        ms(*now),
+        ctx,
+    );
+    *now += 1;
+    app.process_early_input(
+        &[pointer_button(pos, egui::PointerButton::Primary, false)],
+        ms(*now),
+        ctx,
+    );
+    *now += 1;
+}
+
+fn menu_click_action(
+    ctx: &egui::Context,
+    app: &KddvApp,
+    wanted: SyncMenuAction,
+) -> Option<SyncMenuAction> {
+    let screen = screen_rect();
+    let caption = match &app.state {
+        ViewState::Directory(directory) => {
+            LinkStatus::from_workspace(&directory.workspace).caption()
+        }
+        _ => "Связь: нет".to_string(),
+    };
+    let state = app.sync_route.menu().clone();
+    let pos = sync_menu_button_center(screen, &state, wanted)?;
+    let frames = [
+        Vec::new(),
+        vec![pointer_moved(pos)],
+        vec![
+            pointer_moved(pos),
+            pointer_button(pos, egui::PointerButton::Primary, true),
+        ],
+        vec![
+            pointer_moved(pos),
+            pointer_button(pos, egui::PointerButton::Primary, false),
+        ],
+    ];
+    let mut action = None;
+    for events in frames {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let step = draw_sync_menu(ui.ctx(), &state, &caption);
+                if step.is_some() {
+                    action = step;
+                }
+            },
+        );
+        output.textures_delta.clear();
+    }
+    action
+}
+
+fn keyboard_alt_key(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    now: &mut u64,
+) {
+    let events = [
+        egui::Event::ModifiersChanged(modifiers),
+        key_event(key, Some(key), true, modifiers),
+        key_event(key, Some(key), false, modifiers),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ];
+    app.process_early_input(&events, ms(*now), ctx);
+    *now += 1;
+}
+
+fn loader_for(catalog: &Catalog, fail: bool) -> MprLoader {
+    let catalog = catalog.clone();
+    let reader: FrameReader = Arc::new(move |frame: &FrameRef, _cancel| {
+        if fail {
+            return Err(LoadError::Corrupt);
+        }
+        for (series_index, series) in catalog.series.iter().enumerate() {
+            if let Some(slice) = series
+                .frames
+                .iter()
+                .position(|candidate| candidate.sop_instance_uid == frame.sop_instance_uid)
+            {
+                return Ok(image_for(&catalog, series_index, slice));
+            }
+        }
+        Err(LoadError::Corrupt)
+    });
+    MprLoader::spawn_with_reader("kddv-test-n15f-mpr", || {}, reader).expect("mpr loader")
+}
+
+fn wait_for_mpr(app: &mut KddvApp, ctx: &egui::Context) -> bool {
+    for step in 0..600 {
+        app.poll_mpr(ctx, ms(100 + step));
+        if app.mpr.is_some() || app.mpr_pending.is_none() {
+            return app.mpr.is_some();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+#[test]
+fn n15f_menu_both_ways_setup_replace_cancel_and_disconnect() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let initial = [specs[0].anchor_slice, specs[1].anchor_slice, 0, 0];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    assert!(!workspace_of(&app).has_sync());
+    assert!(workspace_of(&app).sync_controller().is_none());
+
+    // Click on the compact link state opens the same menu as C.
+    let badge = action_rect(&app, PointerAction::OpenSyncMenu).expect("link state badge");
+    click_pos(&mut app, &ctx, badge.center(), &mut now);
+    assert!(app.sync_route.menu_is_open());
+    assert_eq!(
+        app.sync_route.menu().actions(),
+        &[SyncMenuAction::SetAnchors, SyncMenuAction::Cancel]
+    );
+    assert!(app.series_list_modal.is_none());
+    assert!(!workspace_of(&app).expanded());
+    assert_eq!(active_place(&app), PlaceId::ONE);
+    tap(&mut app, &ctx, egui::Key::Escape, &mut now);
+    assert!(!app.sync_route.menu_is_open());
+
+    // C opens the menu; Enter starts anchor placement and does not also
+    // commit a tool or expand a place.
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    assert!(app.sync_route.menu_is_open());
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(!app.sync_route.menu_is_open());
+    assert!(app.sync_setup.is_some());
+    assert!(!workspace_of(&app).expanded());
+    assert!(app.active_tool.is_none());
+    set_place_camera_to_pixel(&mut app, PlaceId::ONE, specs[0].anchor_pixel);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert_eq!(
+        app.sync_setup.as_ref().expect("draft").current_place(),
+        PlaceId::TWO
+    );
+    assert!(!workspace_of(&app).has_sync());
+    set_place_camera_to_pixel(&mut app, PlaceId::TWO, specs[1].anchor_pixel);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(app.sync_setup.is_none());
+    assert!(workspace_of(&app).has_sync());
+    let original_controller = workspace_of(&app)
+        .sync_controller()
+        .expect("installed")
+        .clone();
+    assert_eq!(original_controller.members().count(), 2);
+    assert_eq!(active_place(&app), PlaceId::ONE);
+
+    // Replacing anchors starts from the menu and keeps the old group until
+    // the last point; Esc on the second step restores everything.
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    assert_eq!(
+        app.sync_route.menu().actions(),
+        &[
+            SyncMenuAction::SetAnchors,
+            SyncMenuAction::Disconnect,
+            SyncMenuAction::Correction,
+            SyncMenuAction::Cancel
+        ]
+    );
+    let replace =
+        menu_click_action(&ctx, &app, SyncMenuAction::SetAnchors).expect("replace action");
+    assert_eq!(replace, SyncMenuAction::SetAnchors);
+    app.apply_sync_menu_action(replace, ms(now));
+    now += 1;
+    assert!(app.sync_setup.is_some());
+    assert_eq!(
+        workspace_of(&app).sync_controller(),
+        Some(&original_controller)
+    );
+    set_place_camera_to_pixel(&mut app, PlaceId::ONE, [5.0, 5.0]);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert_eq!(
+        app.sync_setup.as_ref().expect("draft").current_place(),
+        PlaceId::TWO
+    );
+    tap(&mut app, &ctx, egui::Key::Escape, &mut now);
+    assert!(app.sync_setup.is_none());
+    assert_eq!(
+        workspace_of(&app).sync_controller(),
+        Some(&original_controller)
+    );
+    assert_eq!(active_place(&app), PlaceId::ONE);
+
+    // Cancel from the mouse menu keeps the group.
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    let cancel = menu_click_action(&ctx, &app, SyncMenuAction::Cancel).expect("cancel action");
+    app.apply_sync_menu_action(cancel, ms(now));
+    now += 1;
+    assert!(!app.sync_route.menu_is_open());
+    assert_eq!(
+        workspace_of(&app).sync_controller(),
+        Some(&original_controller)
+    );
+
+    // Keyboard Disconnect ends the group without a mouse.
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    tap(&mut app, &ctx, egui::Key::J, &mut now);
+    assert_eq!(app.sync_route.menu().focus_index(), 1);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(!app.sync_route.menu_is_open());
+    assert!(!workspace_of(&app).has_sync());
+    assert!(!workspace_of(&app).has_suspended_sync());
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+}
+
+#[test]
+fn n15f_common_navigation_leader_bounds_expand_and_disconnect_restores_ooc() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &PlaceId::ALL[..];
+    let initial = [
+        specs[0].anchor_slice,
+        specs[1].anchor_slice,
+        specs[2].anchor_slice,
+        specs[3].anchor_slice,
+    ];
+    let mut app = setup_app(&catalog, places, Layout::Grid, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    install_link(&mut app, &ctx, &catalog, places, 5.0, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+
+    // Wheel, keys and LMB drag all move the common target.
+    let before = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .common_offset_mm();
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(now), &ctx);
+    now += 1;
+    let after_wheel = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .common_offset_mm();
+    assert!(after_wheel[2] > before[2]);
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    let before_key = after_wheel[2];
+    tap(&mut app, &ctx, egui::Key::K, &mut now);
+    let after_key = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .common_offset_mm()[2];
+    assert!(after_key > before_key);
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    let geometry = app.view_geometries[PlaceId::ONE.index()].expect("geometry");
+    let start = geometry.area.center();
+    let before_drag = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .common_offset_mm()[2];
+    app.process_pointer_events(
+        &[
+            pointer_button(start, egui::PointerButton::Primary, true),
+            pointer_moved(egui::pos2(start.x, start.y - 120.0)),
+            pointer_button(
+                egui::pos2(start.x, start.y - 120.0),
+                egui::PointerButton::Primary,
+                false,
+            ),
+        ],
+        ms(now),
+    );
+    now += 1;
+    assert!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .common_offset_mm()[2]
+            > before_drag
+    );
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    // Camera and W/C stay common without changing preset definitions.
+    let scale_before = camera_of(&app, PlaceId::ONE)
+        .physical_scale()
+        .expect("scale");
+    app.process_early_input(
+        &[
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                true,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                true,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::J,
+                Some(egui::Key::J),
+                false,
+                egui::Modifiers::NONE,
+            ),
+            key_event(
+                egui::Key::Z,
+                Some(egui::Key::Z),
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ],
+        ms(now),
+        &ctx,
+    );
+    now += 1;
+    let scale_one = camera_of(&app, PlaceId::ONE)
+        .physical_scale()
+        .expect("scale one");
+    assert!(scale_one > scale_before);
+    for &place in places {
+        assert!(close(
+            camera_of(&app, place).physical_scale().expect("scale"),
+            scale_one
+        ));
+    }
+    let levels_before = app.window_levels.clone();
+    tap(&mut app, &ctx, egui::Key::Num2, &mut now);
+    for &place in places {
+        assert_eq!(
+            workspace_of(&app).place(place).window_choice().preset(),
+            WindowSlot::Two
+        );
+    }
+    let custom = WindowValues::new(1234, 77).expect("custom window");
+    assert!(app.apply_manual_window(custom));
+    for &place in places {
+        assert_eq!(
+            workspace_of(&app).place(place).window_choice().manual(),
+            Some(custom)
+        );
+    }
+    assert_eq!(app.window_levels, levels_before);
+
+    // Jump to last plane through Shift+G and first through gg.
+    let shift_g = key_event(
+        egui::Key::G,
+        Some(egui::Key::G),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_g], ms(now), &ctx);
+    now += 1;
+    let last_depth = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .plan()
+        .expect("plan")
+        .target(PlaceId::ONE)
+        .expect("target")
+        .target_mm[2];
+    assert!(close(last_depth, specs[0].first[2] + 8.0 * specs[0].step));
+    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(now), &ctx);
+    now += 1;
+    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(now), &ctx);
+    now += 1;
+    let first_depth = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .plan()
+        .expect("plan")
+        .target(PlaceId::ONE)
+        .expect("target")
+        .target_mm[2];
+    assert!(close(first_depth, specs[0].first[2]));
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    // Move the long leader past the short place so it goes out of range,
+    // focus it, and continue with the covering series as leader.
+    for _ in 0..7 {
+        tap(&mut app, &ctx, egui::Key::K, &mut now);
+    }
+    assert!(is_out_of_coverage(&app, PlaceId::FOUR));
+    assert_eq!(workspace_of(&app).active(), PlaceId::ONE);
+    for _ in 0..3 {
+        tap(&mut app, &ctx, egui::Key::L, &mut now);
+    }
+    assert_eq!(active_place(&app), PlaceId::FOUR);
+    assert!(workspace_of(&app).has_sync());
+    let leader_before = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .leader();
+    let depth_before = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .common_offset_mm()[2];
+    tap(&mut app, &ctx, egui::Key::K, &mut now);
+    assert!(is_out_of_coverage(&app, PlaceId::FOUR));
+    let controller = workspace_of(&app).sync_controller().expect("controller");
+    assert_ne!(controller.leader(), leader_before);
+    assert_ne!(controller.leader(), PlaceId::FOUR);
+    assert!(controller.common_offset_mm()[2] > depth_before);
+
+    // Expansion and focus changes keep the link and update hidden targets.
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(workspace_of(&app).expanded());
+    assert!(workspace_of(&app).has_sync());
+    let hidden_before = (
+        requested_slice(&app, PlaceId::ONE),
+        requested_slice(&app, PlaceId::TWO),
+        requested_slice(&app, PlaceId::THREE),
+    );
+    tap(&mut app, &ctx, egui::Key::J, &mut now);
+    assert!(workspace_of(&app).expanded());
+    assert!(workspace_of(&app).has_sync());
+    let hidden_after = (
+        requested_slice(&app, PlaceId::ONE),
+        requested_slice(&app, PlaceId::TWO),
+        requested_slice(&app, PlaceId::THREE),
+    );
+    assert_ne!(hidden_before, hidden_after);
+    let plan = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .plan()
+        .expect("plan");
+    for place in [PlaceId::ONE, PlaceId::TWO, PlaceId::THREE, PlaceId::FOUR] {
+        let target = plan.target(place).expect("target");
+        if let SyncSliceTarget::Frame { index, .. } = target.slice {
+            assert_eq!(requested_slice(&app, place), Some(index));
+        }
+    }
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(!workspace_of(&app).expanded());
+    assert!(workspace_of(&app).has_sync());
+
+    // Double click on a cell expands it while the link survives.
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    let rect = app
+        .view_place_rects
+        .as_ref()
+        .and_then(|rects| rects.rect(PlaceId::TWO))
+        .expect("place rect");
+    let center = egui::pos2(
+        ((rect.min_x + rect.max_x) * 0.5) as f32,
+        ((rect.min_y + rect.max_y) * 0.5) as f32,
+    );
+    let click = [
+        pointer_button(center, egui::PointerButton::Primary, true),
+        pointer_button(center, egui::PointerButton::Primary, false),
+    ];
+    app.process_pointer_events(&click, ms(now));
+    now += 1;
+    app.process_pointer_events(&click, ms(now));
+    now += 1;
+    assert!(workspace_of(&app).expanded());
+    assert_eq!(active_place(&app), PlaceId::TWO);
+    assert!(workspace_of(&app).has_sync());
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(!workspace_of(&app).expanded());
+
+    // Make the short place out of range, then disconnect from the menu:
+    // it must return to a real frame and scroll independently.
+    for _ in 0..4 {
+        if active_place(&app) == PlaceId::ONE {
+            break;
+        }
+        tap(&mut app, &ctx, egui::Key::L, &mut now);
+    }
+    assert_eq!(active_place(&app), PlaceId::ONE);
+    for _ in 0..5 {
+        tap(&mut app, &ctx, egui::Key::K, &mut now);
+    }
+    assert!(is_out_of_coverage(&app, PlaceId::FOUR));
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    assert_eq!(active_place(&app), PlaceId::ONE);
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    tap(&mut app, &ctx, egui::Key::J, &mut now);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(!workspace_of(&app).has_sync());
+    assert!(!is_out_of_coverage(&app, PlaceId::FOUR));
+    let restored = workspace_of(&app)
+        .place(PlaceId::FOUR)
+        .session()
+        .requested()
+        .expect("real frame restored");
+    assert_eq!(restored.series, 3);
+    assert!(restored.slice < specs[3].frames);
+    respond_pending(
+        &mut app,
+        &ctx,
+        &catalog,
+        &[PlaceId::ONE, PlaceId::FOUR][..],
+        &mut now,
+    );
+    assert_eq!(shown_slice(&app, PlaceId::FOUR), Some(restored.slice));
+
+    // Independent scrolling after disconnect moves only the active place.
+    let one_before = requested_slice(&app, PlaceId::ONE);
+    for _ in 0..3 {
+        if active_place(&app) == PlaceId::FOUR {
+            break;
+        }
+        tap(&mut app, &ctx, egui::Key::L, &mut now);
+    }
+    assert_eq!(active_place(&app), PlaceId::FOUR);
+    let four_before = requested_slice(&app, PlaceId::FOUR);
+    tap(&mut app, &ctx, egui::Key::J, &mut now);
+    assert_ne!(requested_slice(&app, PlaceId::FOUR), four_before);
+    assert_eq!(requested_slice(&app, PlaceId::ONE), one_before);
+}
+
+#[test]
+fn n15f_correction_modifier_latch_neighbors_focus_loss_and_tool_guard() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let initial = [specs[0].anchor_slice, specs[1].anchor_slice, 0, 0];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    install_link(&mut app, &ctx, &catalog, places, 5.0, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+
+    let two_camera = camera_of(&app, PlaceId::TWO);
+    let two_target = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .plan()
+        .expect("plan")
+        .target(PlaceId::TWO)
+        .expect("target")
+        .target_mm;
+    keyboard_alt_key(&mut app, &ctx, egui::Key::J, egui::Modifiers::ALT, &mut now);
+    let correction_one = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .correction_mm(PlaceId::ONE)
+        .expect("correction");
+    assert!(correction_one[2] < -1.0);
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::TWO),
+        Some([0.0; 3])
+    );
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .plan()
+            .expect("plan")
+            .target(PlaceId::TWO)
+            .expect("target")
+            .target_mm,
+        two_target
+    );
+    assert_eq!(camera_of(&app, PlaceId::TWO), two_camera);
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    // Releasing Alt keeps the correction; K with Alt walks back to the anchor.
+    assert!(close(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::ONE)
+            .expect("correction")[2],
+        -specs[0].step
+    ));
+    keyboard_alt_key(&mut app, &ctx, egui::Key::K, egui::Modifiers::ALT, &mut now);
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::ONE),
+        Some([0.0; 3])
+    );
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::TWO),
+        Some([0.0; 3])
+    );
+
+    // Alt+wheel changes depth only for the active place.
+    app.process_early_input(
+        &[
+            egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+            wheel(1.0, egui::Modifiers::ALT),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ],
+        ms(now),
+        &ctx,
+    );
+    now += 1;
+    assert!(close(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::ONE)
+            .expect("correction")[2],
+        specs[0].step
+    ));
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::TWO),
+        Some([0.0; 3])
+    );
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    // Alt+LMB drag changes depth only for the active place.
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    let geometry = app.view_geometries[PlaceId::ONE.index()].expect("geometry");
+    let start = geometry.area.center();
+    let moved = egui::pos2(start.x, start.y - 120.0);
+    let drag_depth = [
+        egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+        pointer_button_with_modifiers(
+            start,
+            egui::PointerButton::Primary,
+            true,
+            egui::Modifiers::ALT,
+        ),
+        pointer_moved(moved),
+        pointer_button_with_modifiers(
+            moved,
+            egui::PointerButton::Primary,
+            false,
+            egui::Modifiers::ALT,
+        ),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ];
+    let before_drag = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .correction_mm(PlaceId::ONE)
+        .expect("correction");
+    app.process_pointer_events(&drag_depth, ms(now));
+    now += 1;
+    let after_drag = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .correction_mm(PlaceId::ONE)
+        .expect("correction");
+    assert!(after_drag[2] > before_drag[2]);
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::TWO),
+        Some([0.0; 3])
+    );
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    // Alt+Ctrl+H shifts the active place in-plane, leaving the neighbor's
+    // camera and target untouched.
+    let two_camera = camera_of(&app, PlaceId::TWO);
+    let two_target = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .plan()
+        .expect("plan")
+        .target(PlaceId::TWO)
+        .expect("target")
+        .target_mm;
+    keyboard_alt_key(
+        &mut app,
+        &ctx,
+        egui::Key::H,
+        egui::Modifiers::ALT | egui::Modifiers::CTRL,
+        &mut now,
+    );
+    let shifted = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .correction_mm(PlaceId::ONE)
+        .expect("correction");
+    assert!(shifted[0] > 0.0);
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::TWO),
+        Some([0.0; 3])
+    );
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .plan()
+            .expect("plan")
+            .target(PlaceId::TWO)
+            .expect("target")
+            .target_mm,
+        two_target
+    );
+    assert_eq!(camera_of(&app, PlaceId::TWO), two_camera);
+
+    // Alt+middle drag shifts only the active place from its drag baseline.
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    let geometry = app.view_geometries[PlaceId::ONE.index()].expect("geometry");
+    let start = geometry.area.center();
+    let moved = egui::pos2(start.x + 50.0, start.y);
+    let base = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .correction_mm(PlaceId::ONE)
+        .expect("correction");
+    app.process_pointer_events(
+        &[
+            egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+            pointer_button_with_modifiers(
+                start,
+                egui::PointerButton::Middle,
+                true,
+                egui::Modifiers::ALT,
+            ),
+            pointer_moved(moved),
+            pointer_button_with_modifiers(
+                moved,
+                egui::PointerButton::Middle,
+                false,
+                egui::Modifiers::ALT,
+            ),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ],
+        ms(now),
+    );
+    now += 1;
+    let shifted_middle = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .correction_mm(PlaceId::ONE)
+        .expect("correction");
+    assert!(close(shifted_middle[0], base[0] - 50.0 / 5.0));
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::TWO),
+        Some([0.0; 3])
+    );
+
+    // Focus loss cancels a live correction capture and clears the held state,
+    // without losing the saved correction.
+    let saved_correction = shifted_middle;
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    let geometry = app.view_geometries[PlaceId::ONE.index()].expect("geometry");
+    let start = geometry.area.center();
+    app.process_pointer_events(
+        &[
+            egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+            pointer_button_with_modifiers(
+                start,
+                egui::PointerButton::Middle,
+                true,
+                egui::Modifiers::ALT,
+            ),
+        ],
+        ms(now),
+    );
+    assert!(matches!(
+        app.pointer_gesture,
+        Some(PointerGesture::CorrectionShift { .. })
+    ));
+    assert!(app.view_route.captured().is_some());
+    app.process_pointer_events(&[egui::Event::WindowFocused(false)], ms(now));
+    now += 1;
+    assert!(app.pointer_gesture.is_none());
+    assert_eq!(app.view_route.captured(), None);
+    assert!(!app.sync_alt_held);
+    assert!(!app.sync_alt_active);
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::ONE),
+        Some(saved_correction)
+    );
+
+    // The menu correction latch is the mouse/keyboard path without Alt.
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    tap(&mut app, &ctx, egui::Key::J, &mut now);
+    tap(&mut app, &ctx, egui::Key::J, &mut now);
+    assert_eq!(app.sync_route.menu().focus_index(), 2);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(!app.sync_route.menu_is_open());
+    assert_eq!(app.sync_route.correction_latched(), Some(PlaceId::ONE));
+    let depth_before_latch = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .correction_mm(PlaceId::ONE)
+        .expect("correction")[2];
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(now), &ctx);
+    now += 1;
+    assert!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::ONE)
+            .expect("correction")[2]
+            > depth_before_latch
+    );
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::TWO),
+        Some([0.0; 3])
+    );
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    let geometry = app.view_geometries[PlaceId::ONE.index()].expect("geometry");
+    let start = geometry.area.center();
+    let latch_base = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .correction_mm(PlaceId::ONE)
+        .expect("correction");
+    app.process_pointer_events(
+        &[
+            pointer_button(start, egui::PointerButton::Middle, true),
+            pointer_moved(egui::pos2(start.x + 30.0, start.y)),
+            pointer_button(
+                egui::pos2(start.x + 30.0, start.y),
+                egui::PointerButton::Middle,
+                false,
+            ),
+        ],
+        ms(now),
+    );
+    now += 1;
+    assert!(close(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::ONE)
+            .expect("correction")[0],
+        latch_base[0] - 30.0 / 5.0
+    ));
+    assert_eq!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .correction_mm(PlaceId::TWO),
+        Some([0.0; 3])
+    );
+
+    // Esc ends the latch; a plain wheel step becomes a common move again.
+    let common_before = workspace_of(&app)
+        .sync_controller()
+        .expect("controller")
+        .common_offset_mm()[2];
+    tap(&mut app, &ctx, egui::Key::Escape, &mut now);
+    assert_eq!(app.sync_route.correction_latched(), None);
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(now), &ctx);
+    now += 1;
+    assert!(
+        workspace_of(&app)
+            .sync_controller()
+            .expect("controller")
+            .common_offset_mm()[2]
+            > common_before
+    );
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    // An active measurement tool keeps C and clicks away from the link menu.
+    app.process_early_input(
+        &[key_event(
+            egui::Key::D,
+            Some(egui::Key::D),
+            true,
+            egui::Modifiers::SHIFT,
+        )],
+        ms(now),
+        &ctx,
+    );
+    now += 1;
+    assert!(app.active_tool.is_some());
+    tap(&mut app, &ctx, egui::Key::C, &mut now);
+    assert!(!app.sync_route.menu_is_open());
+    assert!(app.active_tool.is_some());
+    assert!(workspace_of(&app).has_sync());
+}
+
+#[test]
+fn n15f_terminations_series_failure_cancel_success_fill_empty_mpr_and_f5() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let specs = specs();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let initial = [specs[0].anchor_slice, specs[1].anchor_slice, 0, 0];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    install_link(&mut app, &ctx, &catalog, places, 5.0, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+
+    // Series change on a member: failed replacement restores the same group.
+    let original_controller = workspace_of(&app)
+        .sync_controller()
+        .expect("installed")
+        .clone();
+    app.open_series_list_for(PlaceId::TWO, ms(now));
+    now += 1;
+    assert!(app.link_warning_for_place(PlaceId::TWO));
+    let series_two = SeriesKey::new(&catalog.series[2]);
+    app.apply_series_list_action(SeriesListModalAction::Commit(series_two.clone()), ms(now));
+    now += 1;
+    assert!(!workspace_of(&app).has_sync());
+    assert!(workspace_of(&app).has_suspended_sync());
+    assert!(margin_pending(&app, PlaceId::TWO));
+    respond_error(&mut app, &ctx, PlaceId::TWO, &mut now);
+    assert!(workspace_of(&app).has_sync());
+    assert_eq!(
+        workspace_of(&app).sync_controller(),
+        Some(&original_controller)
+    );
+    assert_eq!(
+        workspace_of(&app)
+            .place(PlaceId::TWO)
+            .session()
+            .assigned_series(),
+        Some(1)
+    );
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+
+    // Cancelling a pending replacement by choosing the shown series restores
+    // the group immediately, without a decode.
+    app.open_series_list_for(PlaceId::TWO, ms(now));
+    now += 1;
+    app.apply_series_list_action(SeriesListModalAction::Commit(series_two.clone()), ms(now));
+    now += 1;
+    assert!(!workspace_of(&app).has_sync());
+    assert!(workspace_of(&app).has_suspended_sync());
+    let original_key = SeriesKey::new(&catalog.series[1]);
+    app.open_series_list_for(PlaceId::TWO, ms(now));
+    now += 1;
+    app.apply_series_list_action(SeriesListModalAction::Commit(original_key), ms(now));
+    now += 1;
+    assert!(workspace_of(&app).has_sync());
+    assert!(!workspace_of(&app).has_suspended_sync());
+    assert_eq!(
+        workspace_of(&app).sync_controller(),
+        Some(&original_controller)
+    );
+
+    // Successful replacement explicitly ends the group.
+    app.open_series_list_for(PlaceId::TWO, ms(now));
+    now += 1;
+    app.apply_series_list_action(SeriesListModalAction::Commit(series_two.clone()), ms(now));
+    now += 1;
+    assert!(!workspace_of(&app).has_sync());
+    assert!(workspace_of(&app).has_suspended_sync());
+    respond_ok(&mut app, &ctx, &catalog, PlaceId::TWO, &mut now);
+    assert!(!workspace_of(&app).has_sync());
+    assert!(!workspace_of(&app).has_suspended_sync());
+    assert_eq!(
+        workspace_of(&app)
+            .place(PlaceId::TWO)
+            .session()
+            .assigned_series(),
+        Some(2)
+    );
+    assert!(shown_slice(&app, PlaceId::TWO).is_some());
+
+    // Filling an empty place changes grid composition and ends the group.
+    let mut fill_app = setup_app(&catalog, places, Layout::Grid, PlaceId::ONE, initial);
+    let mut fill_now = 1u64;
+    respond_pending(&mut fill_app, &ctx, &catalog, places, &mut fill_now);
+    install_link(&mut fill_app, &ctx, &catalog, places, 5.0, &mut fill_now);
+    fill_app.open_series_list_for(PlaceId::THREE, ms(fill_now));
+    fill_now += 1;
+    assert!(fill_app.link_warning_for_place(PlaceId::THREE));
+    fill_app.apply_series_list_action(
+        SeriesListModalAction::Commit(series_two.clone()),
+        ms(fill_now),
+    );
+    fill_now += 1;
+    assert!(!workspace_of(&fill_app).has_sync());
+    assert!(!workspace_of(&fill_app).has_suspended_sync());
+
+    // Layout change through V ends the link and restores availability.
+    let mut layout_app = setup_app(&catalog, places, Layout::Grid, PlaceId::ONE, initial);
+    let mut layout_now = 1u64;
+    respond_pending(&mut layout_app, &ctx, &catalog, places, &mut layout_now);
+    install_link(
+        &mut layout_app,
+        &ctx,
+        &catalog,
+        places,
+        5.0,
+        &mut layout_now,
+    );
+    tap(&mut layout_app, &ctx, egui::Key::V, &mut layout_now);
+    assert!(layout_app.view_route.chooser_open());
+    tap(&mut layout_app, &ctx, egui::Key::Num2, &mut layout_now);
+    assert_eq!(workspace_of(&layout_app).layout(), Layout::Pair);
+    assert!(!workspace_of(&layout_app).has_sync());
+    assert!(!layout_app.view_route.chooser_open());
+
+    // MPR: pending notice and cancel keep the link; a failed preparation
+    // keeps it; a successful single MPR ends it and restores out-of-range
+    // companions; Tab/M/C inside MPR keep their MPR meanings.
+    let grid_places = &PlaceId::ALL[..];
+    let grid_initial = [
+        specs[0].anchor_slice,
+        specs[1].anchor_slice,
+        specs[2].anchor_slice,
+        specs[3].anchor_slice,
+    ];
+    let linked_short = &[PlaceId::ONE, PlaceId::FOUR][..];
+    let mut mpr_app = setup_app(
+        &catalog,
+        grid_places,
+        Layout::Grid,
+        PlaceId::ONE,
+        grid_initial,
+    );
+    let mut mpr_now = 1u64;
+    respond_pending(&mut mpr_app, &ctx, &catalog, grid_places, &mut mpr_now);
+    install_link(
+        &mut mpr_app,
+        &ctx,
+        &catalog,
+        linked_short,
+        5.0,
+        &mut mpr_now,
+    );
+    for _ in 0..3 {
+        tap(&mut mpr_app, &ctx, egui::Key::K, &mut mpr_now);
+        respond_pending(&mut mpr_app, &ctx, &catalog, grid_places, &mut mpr_now);
+    }
+    assert!(is_out_of_coverage(&mpr_app, PlaceId::FOUR));
+    mpr_app.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut mpr_app, &ctx, egui::Key::Tab, &mut mpr_now);
+    assert!(mpr_app.mpr_pending.is_some());
+    assert!(mpr_app
+        .mpr_notice
+        .as_deref()
+        .is_some_and(|text| text.contains("разорвана")));
+    assert!(workspace_of(&mpr_app).has_sync());
+    tap(&mut mpr_app, &ctx, egui::Key::Escape, &mut mpr_now);
+    assert!(mpr_app.mpr_pending.is_none());
+    assert!(mpr_app.mpr_notice.is_none());
+    assert!(workspace_of(&mpr_app).has_sync());
+
+    mpr_app.mpr_loader = Some(loader_for(&catalog, true));
+    tap(&mut mpr_app, &ctx, egui::Key::Tab, &mut mpr_now);
+    assert!(!wait_for_mpr(&mut mpr_app, &ctx));
+    assert!(mpr_app.mpr.is_none());
+    assert!(mpr_app
+        .mpr_notice
+        .as_deref()
+        .is_some_and(|text| text.contains("MPR недоступна")));
+    assert!(workspace_of(&mpr_app).has_sync());
+    assert!(is_out_of_coverage(&mpr_app, PlaceId::FOUR));
+
+    mpr_app.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut mpr_app, &ctx, egui::Key::Tab, &mut mpr_now);
+    assert!(wait_for_mpr(&mut mpr_app, &ctx));
+    assert!(mpr_app.mpr.is_some());
+    assert!(!workspace_of(&mpr_app).has_sync());
+    assert!(!mpr_app.sync_route.menu_is_open());
+    assert!(!is_out_of_coverage(&mpr_app, PlaceId::FOUR));
+    let restored = workspace_of(&mpr_app)
+        .place(PlaceId::FOUR)
+        .session()
+        .requested()
+        .expect("short place restored");
+    respond_pending(
+        &mut mpr_app,
+        &ctx,
+        &catalog,
+        &[PlaceId::FOUR][..],
+        &mut mpr_now,
+    );
+    assert_eq!(shown_slice(&mpr_app, PlaceId::FOUR), Some(restored.slice));
+
+    let crosshair_before = mpr_app.mpr.as_ref().expect("mpr").crosshair_visible;
+    tap(&mut mpr_app, &ctx, egui::Key::C, &mut mpr_now);
+    assert!(!mpr_app.sync_route.menu_is_open());
+    assert_eq!(
+        mpr_app.mpr.as_ref().expect("mpr").crosshair_visible,
+        !crosshair_before
+    );
+    let projection_before = mpr_app.mpr.as_ref().expect("mpr").view.active_projection();
+    tap(&mut mpr_app, &ctx, egui::Key::Tab, &mut mpr_now);
+    assert_ne!(
+        mpr_app.mpr.as_ref().expect("mpr").view.active_projection(),
+        projection_before
+    );
+    tap(&mut mpr_app, &ctx, egui::Key::M, &mut mpr_now);
+    assert!(mpr_app.mpr.as_ref().expect("mpr").layout.is_triptych());
+
+    // Modals over the link menu close it; F5 resets the link and menu.
+    let mut menu_app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
+    let mut menu_now = 1u64;
+    respond_pending(&mut menu_app, &ctx, &catalog, places, &mut menu_now);
+    render_grid(&ctx, &mut menu_app, egui::vec2(1000.0, 700.0));
+    install_link(&mut menu_app, &ctx, &catalog, places, 5.0, &mut menu_now);
+    tap(&mut menu_app, &ctx, egui::Key::C, &mut menu_now);
+    assert!(menu_app.sync_route.menu_is_open());
+    tap(&mut menu_app, &ctx, egui::Key::F1, &mut menu_now);
+    assert!(menu_app.help_modal.is_some());
+    assert!(!menu_app.sync_route.menu_is_open());
+    tap(&mut menu_app, &ctx, egui::Key::Escape, &mut menu_now);
+    assert!(menu_app.help_modal.is_none());
+    tap(&mut menu_app, &ctx, egui::Key::C, &mut menu_now);
+    assert!(menu_app.sync_route.menu_is_open());
+    tap(&mut menu_app, &ctx, egui::Key::F12, &mut menu_now);
+    assert!(menu_app.settings_modal.is_some());
+    assert!(!menu_app.sync_route.menu_is_open());
+    tap(&mut menu_app, &ctx, egui::Key::Escape, &mut menu_now);
+    tap(&mut menu_app, &ctx, egui::Key::C, &mut menu_now);
+    assert!(menu_app.sync_route.menu_is_open());
+    let generation_before = menu_app.generation;
+    tap(&mut menu_app, &ctx, egui::Key::F5, &mut menu_now);
+    assert!(matches!(menu_app.state, ViewState::Picker));
+    assert_eq!(menu_app.generation, generation_before + 1);
+    assert!(!menu_app.sync_route.menu_is_open());
+    assert_eq!(menu_app.sync_route.correction_latched(), None);
+    assert!(!menu_app.sync_alt_held);
+}
+
+fn margin_pending(app: &KddvApp, place: PlaceId) -> bool {
+    workspace_of(app)
+        .place(place)
+        .session()
+        .outstanding_id()
+        .is_some()
+}

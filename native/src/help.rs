@@ -201,6 +201,48 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
+        action: "Связь окон: открыть временное меню связи",
+        keys: "C / клик по состоянию связи в подписи",
+        keywords: "связь синхронизация меню окна c клик подпись состояние разъединить ориентиры поправка",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Меню связи: задать/заменить ориентиры, разъединить, поправка, отмена",
+        keys: "J/K, Enter / клик, Esc",
+        keywords: "связь меню ориентиры заменить задать разъединить отменить поправка j k enter клик esc",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Связь: общие J/K, колесо, ЛКМ, масштаб, сдвиг и W/C; вне диапазона ведущей становится покрывающая серия",
+        keys: "J/K, колесо, ЛКМ, Z, Space, W",
+        keywords: "связь синхронизация общие срезы колесо лкм масштаб сдвиг w/c вне диапазона ведущая покрывающая серия",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Связь: править глубину только активного места (удерживайте Alt)",
+        keys: "Alt+J/K, Alt+колесо, Alt+ЛКМ",
+        keywords: "связь поправка глубина активное место alt удержание колесо лкм",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Связь: править сдвиг только активного места (удерживайте Alt)",
+        keys: "Alt+Ctrl+H/J/K/L, Alt+средняя кнопка",
+        keywords: "связь поправка сдвиг активное место alt ctrl h j k l средняя кнопка",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Связь: поправка активного места из меню (мышь и клавиатура)",
+        keys: "меню связи → Поправка; J/K, колесо, ЛКМ, Ctrl+H/J/K/L, средняя кнопка; Esc — готово",
+        keywords: "связь поправка меню мышь клавиатура готово esc глубина сдвиг",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Связь: смена раскладки, серии участника, заполнение пустого места или вход в MPR разрывают связь",
+        keys: "V, S, Tab, M",
+        keywords: "связь разрыв разорвут разорвёт раскладка серия участник пустое место mpr v s tab m",
+    },
+    HelpEntry {
+        section: SECTION_SERIES,
         action: "Клик переводит фокус в окно под курсором, наведение не меняет фокус",
         keys: "Мышь",
         keywords: "мышь клик фокус окно место рамка наведение переход соседнее",
@@ -732,6 +774,22 @@ mod tests {
                 "{query:?}"
             );
         }
+        for query in ["меню связи", "разъединить", "поправка", "Alt+J/K"]
+        {
+            assert!(
+                actions(query).iter().any(|action| action.contains("Связь")),
+                "{query:?}"
+            );
+        }
+        assert!(actions("Alt+J/K")
+            .iter()
+            .any(|action| action.contains("глубину только активного")));
+        assert!(actions("средняя кнопка")
+            .iter()
+            .any(|action| action.contains("сдвиг только активного")));
+        assert!(actions("разорвут связь")
+            .iter()
+            .any(|action| action.contains("разрывают связь")));
         assert!(actions("V")
             .iter()
             .any(|action| action.contains("раскладку окон")));

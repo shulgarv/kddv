@@ -257,6 +257,8 @@ impl KddvApp {
     /// A target/layout change, modal or focus loss interrupts held actions and
     /// anchors so they cannot migrate to another window.
     pub(super) fn interrupt_holds_and_anchors(&mut self, now: Duration) {
+        self.sync_route.clear_correction();
+        self.sync_alt_active = false;
         let was_slice = self.gestures.is_slice_active();
         self.gestures.cancel_holds();
         if was_slice {
@@ -312,11 +314,13 @@ impl KddvApp {
         if !self.view_route.chooser_open() {
             return;
         }
-        let current = match &self.state {
-            ViewState::Directory(directory) => directory.workspace.layout(),
-            _ => Layout::Single,
+        let (current, linked) = match &self.state {
+            ViewState::Directory(directory) => {
+                (directory.workspace.layout(), directory.workspace.has_sync())
+            }
+            _ => (Layout::Single, false),
         };
-        let action = crate::view_route_ui::draw_layout_chooser(ctx, current);
+        let action = crate::view_route_ui::draw_layout_chooser_with_link(ctx, current, linked);
         self.apply_layout_chooser_action(action, now);
     }
 
@@ -401,6 +405,11 @@ impl KddvApp {
         };
         if changed {
             self.interrupt_holds_and_anchors(now);
+            self.sync_route.reset();
+            self.sync_alt_held = false;
+            if matches!(self.state, ViewState::Directory(_)) {
+                self.sync_directory_now(now, None);
+            }
         }
         changed
     }
@@ -587,7 +596,16 @@ impl KddvApp {
         if modifiers.any() {
             return GridPointerRoute::Pass;
         }
-        if self.pointer_region_at(point).is_some() {
+        if let Some(region) = self.pointer_region_at(point) {
+            if matches!(
+                region.kind,
+                PointerRegionKind::Action(PointerAction::OpenSyncMenu)
+            ) {
+                if button == egui::PointerButton::Primary {
+                    let _ = self.open_sync_menu(now);
+                }
+                return GridPointerRoute::Consumed;
+            }
             return GridPointerRoute::Consumed;
         }
         if self.pointer_gesture.is_some() || self.view_route.captured().is_some() {
@@ -677,6 +695,8 @@ impl KddvApp {
         let target = dialog.target;
         let mut grid_assignment = false;
         let mut focus_target = None;
+        let mut link_ended = false;
+        let mut suspended_assignment = false;
         let changed = match &mut self.state {
             ViewState::Directory(directory) => {
                 if directory.workspace.generation() != target.generation {
@@ -699,6 +719,33 @@ impl KddvApp {
                 let grid_mode =
                     !mpr_owner && (directory.workspace.layout() != Layout::Single || expanded);
                 let was_empty = !directory.workspace.place(place).is_filled();
+                let composition_change = grid_mode
+                    && was_empty
+                    && (directory.workspace.has_sync() || directory.workspace.has_suspended_sync());
+                let mut suspended = false;
+                if grid_mode {
+                    if !was_empty
+                        && directory.workspace.has_sync()
+                        && directory.workspace.sync_is_member(place)
+                    {
+                        let same_series = directory
+                            .workspace
+                            .place(place)
+                            .session()
+                            .assigned_series()
+                            .is_some_and(|index| {
+                                directory.workspace.catalog().series.get(index).is_some_and(
+                                    |series| {
+                                        series.study_instance_uid == key.study_instance_uid
+                                            && series.series_instance_uid == key.series_instance_uid
+                                    },
+                                )
+                            });
+                        if !same_series {
+                            suspended = directory.workspace.suspend_sync_for_assignment(place);
+                        }
+                    }
+                }
                 let changed = if grid_mode {
                     directory.workspace.assign_series_key_transactional(
                         place,
@@ -714,9 +761,21 @@ impl KddvApp {
                 };
                 if changed {
                     grid_assignment = grid_mode;
+                    if suspended {
+                        suspended_assignment = true;
+                    }
+                    if composition_change {
+                        // Filling an empty place changes the grid composition:
+                        // end the old explicit group only after the change
+                        // succeeded, so a refusal leaves it intact.
+                        directory.workspace.disconnect_sync();
+                        link_ended = true;
+                    }
                     if grid_mode && !expanded && was_empty {
                         focus_target = Some(place);
                     }
+                } else if suspended {
+                    directory.workspace.cancel_suspended_sync(place);
                 }
                 changed
             }
@@ -725,11 +784,17 @@ impl KddvApp {
         if !changed {
             return;
         }
+        if link_ended || suspended_assignment {
+            self.sync_route.reset();
+            self.sync_alt_held = false;
+            self.sync_alt_active = false;
+        }
         if grid_assignment {
             if let Some(worker) = &self.decode_worker {
                 let _ = worker.cancel_place(target.place);
             }
             self.sync_directory_now(now, None);
+            self.resolve_sync_after_outcome(target.place, now);
             if let Some(place) = focus_target {
                 if let ViewState::Directory(directory) = &mut self.state {
                     directory.workspace.focus_next_free_after(place);

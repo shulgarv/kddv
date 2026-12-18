@@ -135,6 +135,9 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         mpr_notice: None,
         mpr_origin: None,
         sync_setup: None,
+        sync_route: SyncRoute::new(),
+        sync_alt_held: false,
+        sync_alt_active: false,
     }
 }
 
