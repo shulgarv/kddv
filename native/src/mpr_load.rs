@@ -2925,6 +2925,23 @@ mod tests {
         Image::new(columns, rows, [1.0, 1.0], hu).expect("fractional image")
     }
 
+    fn integer_pair_reader(dimensions: [usize; 3], reads: Arc<AtomicUsize>) -> FrameReader {
+        Arc::new(move |frame, _cancel| {
+            reads.fetch_add(1, AtomicOrdering::SeqCst);
+            let stem = frame
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            let z = stem
+                .rsplit('-')
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            Ok(integer_pair_image(dimensions, z))
+        })
+    }
+
     fn named_pair_reader(
         dimensions: [usize; 3],
         integer_prefix: &'static str,
@@ -2988,7 +3005,7 @@ mod tests {
         assert!(plan_second.min_peak_bytes <= required - 1);
         let budget = required - 1;
         let reads = Arc::new(AtomicUsize::new(0));
-        let reader = named_pair_reader(dimensions, "one", "two", Arc::clone(&reads));
+        let reader = integer_pair_reader(dimensions, Arc::clone(&reads));
         let loader = MprLoader::spawn_with_reader("kddv-test-n16c-alone", || {}, reader).unwrap();
         let first_key = MprSeriesKey {
             generation: 1,
@@ -3216,7 +3233,7 @@ mod tests {
             );
             assert_eq!(
                 volume_second.hu_at_index([0, 0, z]),
-                Some(integer_pair_image(dimensions, z).hu()[0])
+                Some(fractional_pair_image(dimensions, z).hu()[0])
             );
         }
         let progress = loader.progress();

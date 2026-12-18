@@ -227,7 +227,7 @@ fn live_places(workspace: &Workspace) -> [PairMprPlace; 2] {
 #[test]
 fn n16c_pair_load_failure_and_success_keep_original_sync_link_unchanged() {
     let pair = reference_pair();
-    let mut workspace = workspace_with_linked_pair(&pair);
+    let workspace = workspace_with_linked_pair(&pair);
     let before = PairMpr::from_sync(
         workspace.sync_controller().expect("sync controller"),
         MprProjection::Coronal,

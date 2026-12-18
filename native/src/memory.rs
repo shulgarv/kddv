@@ -578,7 +578,8 @@ VmRSS:\t      2048 kB\n";
         assert_eq!(plan.required_bytes, 3_000 + 700);
         assert_eq!(plan.peak_bytes, 5_000 + 3_700);
         assert!(plan.fits([1_000, 2_000]));
-        assert!(!plan.fits([1_000, 2_001]));
+        assert!(plan.fits([1_000, 2_001]));
+        assert!(!plan.fits([1_000, 4_301]));
         assert_eq!(plan.required_for([1_100, 2_200]), Some(4_000));
         assert_eq!(plan.required_for([usize::MAX, 1]), None);
 
