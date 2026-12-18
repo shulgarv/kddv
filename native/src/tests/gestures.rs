@@ -130,6 +130,32 @@ fn zoom_and_pan_key_parsing_uses_physical_positions() {
 }
 
 #[test]
+fn held_q_pans_until_release_or_focus_loss_without_scrolling() {
+    let mut app = directory_app(8);
+    install_viewer_geometry(&mut app, 300.0, 400.0);
+    let before = app.camera();
+    let q = egui::Key::Q;
+    let j = egui::Key::J;
+    dispatch_viewer_events(&mut app, &[press(q, Some(q))], ms(0));
+    dispatch_viewer_events(&mut app, &[press(j, Some(j))], ms(1));
+    assert_ne!(app.camera(), before);
+    assert_eq!(requested_position(&app).slice, 0);
+    dispatch_viewer_events(
+        &mut app,
+        &[key_event(q, Some(q), false, egui::Modifiers::NONE)],
+        ms(2),
+    );
+    assert!(!app.gestures.q_held());
+    assert!(!app.gestures.is_slice_active());
+    dispatch_viewer_events(
+        &mut app,
+        &[press(q, Some(q)), egui::Event::WindowFocused(false)],
+        ms(3),
+    );
+    assert!(!app.gestures.q_held());
+}
+
+#[test]
 fn z_and_ctrl_gestures_change_camera_but_never_slices_or_trace() {
     let mut app = directory_app(8);
     install_viewer_geometry(&mut app, 300.0, 400.0);
@@ -733,7 +759,7 @@ fn gg_and_shift_g_jump_boundaries_in_one_request_and_keep_view_state() {
     assert_eq!(outstanding_id(&app), Some(initial_id));
     assert!(app.scroll_trace.flush().is_empty());
 
-    // A second G exactly 700 ms later jumps to the first slice in one
+    // A second G exactly 700 ms later jumps to the last slice in one
     // Session request, without stepping through the interim slices.
     let (changed, owner) = dispatch_viewer_events(
         &mut app,
@@ -742,14 +768,14 @@ fn gg_and_shift_g_jump_boundaries_in_one_request_and_keep_view_state() {
     );
     assert!(changed);
     assert!(owner.is_none());
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 4);
     assert_eq!(outstanding_id(&app), Some(initial_id + 1));
     assert_eq!(app.camera(), camera);
     assert_eq!(app.window_slot(), WindowSlot::Two);
     assert!(!app.show_info);
     assert!(!app.gestures.is_active());
 
-    // Shift+G jumps to the last slice immediately and replaces the one
+    // Shift+G jumps to the first slice immediately and replaces the one
     // in-flight request with one more.
     let (changed, _) = dispatch_viewer_events(
         &mut app,
@@ -762,7 +788,7 @@ fn gg_and_shift_g_jump_boundaries_in_one_request_and_keep_view_state() {
         ms(900),
     );
     assert!(changed);
-    assert_eq!(requested_position(&app).slice, 4);
+    assert_eq!(requested_position(&app).slice, 0);
     assert_eq!(outstanding_id(&app), Some(initial_id + 2));
     complete_directory_decode(&mut app);
     assert_eq!(outstanding_id(&app), None);
@@ -779,7 +805,7 @@ fn gg_and_shift_g_jump_boundaries_in_one_request_and_keep_view_state() {
     );
     assert!(!changed);
     assert_eq!(outstanding_id(&app), None);
-    assert_eq!(requested_position(&app).slice, 4);
+    assert_eq!(requested_position(&app).slice, 0);
     assert_eq!(app.camera(), camera);
     assert_eq!(app.window_slot(), WindowSlot::Two);
     assert!(!app.show_info);
@@ -829,7 +855,7 @@ fn gg_expires_after_window_ignores_repeat_and_physical_layout() {
         ms(800),
     );
     assert!(changed);
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 5);
 
     // A repeat never counts as the second press.
     let mut app = directory_app(6);
@@ -848,7 +874,7 @@ fn gg_expires_after_window_ignores_repeat_and_physical_layout() {
         ms(200),
     );
     assert!(changed);
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 5);
 
     // A standalone repeat does not start a pair either.
     let mut app = directory_app(6);
@@ -884,7 +910,7 @@ fn gg_respects_pointer_order_within_one_frame() {
         assert_eq!(app.gg_prefix, Some(ms(10)));
         dispatch_viewer_events(&mut app, &[g], ms(50));
         assert_eq!(app.gg_prefix, None);
-        assert_eq!(requested_position(&app).slice, 0);
+        assert_eq!(requested_position(&app).slice, 7);
     }
 }
 
@@ -904,7 +930,7 @@ fn gg_prefix_breaks_on_other_key_wheel_click_focus_series_and_modal() {
     assert!(!changed);
     assert_eq!(requested_position(&app).slice, 4);
     dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 5);
 
     // Wheel.
     let mut app = directory_app(6);
@@ -918,7 +944,7 @@ fn gg_prefix_breaks_on_other_key_wheel_click_focus_series_and_modal() {
     assert!(!changed);
     assert_eq!(requested_position(&app).slice, 4);
     dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 5);
 
     // Click.
     let mut app = directory_app(6);
@@ -939,7 +965,7 @@ fn gg_prefix_breaks_on_other_key_wheel_click_focus_series_and_modal() {
     assert!(!changed);
     assert_eq!(requested_position(&app).slice, 3);
     dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 5);
 
     // Focus loss.
     let mut app = directory_app(6);
@@ -952,7 +978,7 @@ fn gg_prefix_breaks_on_other_key_wheel_click_focus_series_and_modal() {
     assert!(!changed);
     assert_eq!(requested_position(&app).slice, 3);
     dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 5);
 
     // Series switch resets the prefix; a later pair works in the new series.
     let mut app = directory_app_with_series(&[5, 4]);
@@ -980,7 +1006,7 @@ fn gg_prefix_breaks_on_other_key_wheel_click_focus_series_and_modal() {
     let (changed, _) = dispatch_viewer_events(&mut app, &[g.clone()], ms(30));
     assert!(changed);
     assert_eq!(requested_position(&app).series, 1);
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 3);
 
     // Modal opening resets the prefix and blocks g/G while open.
     let ctx = egui::Context::default();
@@ -1017,7 +1043,7 @@ fn gg_prefix_breaks_on_other_key_wheel_click_focus_series_and_modal() {
         assert_eq!(requested_position(&app).slice, 3);
         app.process_early_input(&[g.clone()], ms(50), &ctx);
         app.sync_directory_now(ms(50), None);
-        assert_eq!(requested_position(&app).slice, 0);
+        assert_eq!(requested_position(&app).slice, 5);
     }
 }
 
@@ -1066,7 +1092,7 @@ fn gg_on_single_slice_single_file_and_unfinished_request_does_not_flood() {
     assert!(changed);
     let new_id = outstanding_id(&app).expect("boundary request");
     assert_eq!(new_id, old_id + 1);
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 5);
     let image = kddv_native::frame::Image::new(2, 2, [1.0, 1.0], vec![1.0; 4]).unwrap();
     if let ViewState::Directory(directory) = &mut app.state {
         let stale = directory.session_mut().handle_response(
@@ -1088,7 +1114,7 @@ fn gg_on_single_slice_single_file_and_unfinished_request_does_not_flood() {
         );
         assert!(matches!(
             shown,
-            ResponseOutcome::Shown { position, .. } if position == kddv_native::session::Position { series: 0, slice: 0 }
+            ResponseOutcome::Shown { position, .. } if position == kddv_native::session::Position { series: 0, slice: 5 }
         ));
         // A late old frame cannot replace the shown target.
         let stale = directory.session_mut().handle_response(
@@ -1105,7 +1131,7 @@ fn gg_on_single_slice_single_file_and_unfinished_request_does_not_flood() {
                 .session()
                 .shown()
                 .map(|shown| shown.position.slice),
-            Some(0)
+            Some(5)
         );
     }
 
@@ -1138,7 +1164,7 @@ fn gg_on_single_slice_single_file_and_unfinished_request_does_not_flood() {
             8192,
         );
         assert!(matches!(stale, ResponseOutcome::Stale));
-        assert_eq!(directory.session().requested_position().slice, 0);
+        assert_eq!(directory.session().requested_position().slice, 5);
         assert!(directory.session().error_message().is_some());
     }
 }
@@ -1179,7 +1205,7 @@ fn gg_jump_cancels_autoscroll_and_pointer_capture_and_finishes_trace() {
     let (changed, _) =
         dispatch_viewer_events(&mut app, &[press(egui::Key::G, Some(egui::Key::G))], ms(20));
     assert!(changed);
-    assert_eq!(requested_position(&app).slice, 0);
+    assert_eq!(requested_position(&app).slice, 7);
     assert!(!app.gestures.is_active());
     assert!(app.gestures.next_due().is_none());
     assert!(app.pointer_gesture.is_none());

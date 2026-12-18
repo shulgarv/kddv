@@ -528,7 +528,7 @@ pub(super) fn draw_scroll_settings_modal(
                     if ui
                         .checkbox(
                             &mut dialog.invert_pan,
-                            "Инвертировать Ctrl+H/J/K/L",
+                            "Инвертировать Q+H/J/K/L (или Ctrl)",
                         )
                         .changed()
                     {

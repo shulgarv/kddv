@@ -243,18 +243,10 @@ fn n10a_axial_navigation_updates_source_im_session_and_returns_same_frame() {
         ],
         ms(11),
     );
-    // Drag upward from the last slice cannot move, then jump to first with gg.
+    // Drag upward from the last slice cannot move, then jump to first with Shift+G.
     app.process_pointer_events(
         &[pointer_button(end, egui::PointerButton::Primary, false)],
         ms(12),
-    );
-    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(20), &ctx);
-    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(30), &ctx);
-    let first = app.mpr.as_ref().unwrap().view.nearest_voxel();
-    assert_eq!(first, [initial[0], initial[1], 0]);
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Аксиал 1/4 · Исх. срез 1/4 · Im 4")
     );
     let shift_g = key_event(
         egui::Key::G,
@@ -262,7 +254,15 @@ fn n10a_axial_navigation_updates_source_im_session_and_returns_same_frame() {
         true,
         egui::Modifiers::SHIFT,
     );
-    app.process_early_input(&[shift_g], ms(40), &ctx);
+    app.process_early_input(&[shift_g], ms(20), &ctx);
+    let first = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    assert_eq!(first, [initial[0], initial[1], 0]);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 1/4 · Исх. срез 1/4 · Im 4")
+    );
+    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(30), &ctx);
+    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(40), &ctx);
     assert_eq!(
         app.mpr.as_ref().unwrap().view.nearest_voxel(),
         [initial[0], initial[1], 3]

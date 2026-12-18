@@ -3935,6 +3935,7 @@ fn window_slot_from_events(events: &[egui::Event]) -> Option<WindowSlot> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewerEvent {
+    PanModifier(bool),
     Press {
         key: ViewerKey,
         shift: bool,
@@ -4049,6 +4050,13 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                 modifiers,
             } => {
                 let effective_key = physical_key.or(Some(*key));
+                if effective_key == Some(egui::Key::Q) {
+                    if !*repeat && (!*pressed || (!ctrl_modifier(*modifiers) && !modifiers.mac_cmd))
+                    {
+                        parsed.push(ViewerEvent::PanModifier(*pressed));
+                    }
+                    continue;
+                }
                 if effective_key == Some(egui::Key::G) {
                     if *repeat || !*pressed {
                         continue;
@@ -4523,7 +4531,7 @@ impl eframe::App for KddvApp {
                     egui::Id::unique("kddv-sync-correction-banner"),
                 ));
                 let text = format!(
-                    "Поправка места {}: J/K, колесо или ЛКМ — глубина; Ctrl+H/J/K/L или средняя кнопка — сдвиг; Esc — готово",
+                    "Поправка места {}: J/K, колесо или ЛКМ — глубина; Q+H/J/K/L или средняя кнопка — сдвиг; Esc — готово",
                     place.number()
                 );
                 let galley = painter.layout(

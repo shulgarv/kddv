@@ -749,16 +749,16 @@ fn setup_boundary_commands_only_move_the_current_place() {
     app.start_sync_anchor_setup(ms(2)).expect("setup");
     let other = requested(&app, PlaceId::TWO);
     let g = egui::Key::G;
+    let mut now = 3;
+    tap(&mut app, &ctx, g, &mut now);
+    tap(&mut app, &ctx, g, &mut now);
+    assert_eq!(requested(&app, PlaceId::ONE).unwrap().slice, 8);
+    respond_ok(&mut app, &ctx, &catalog, PlaceId::ONE, &mut now);
     app.process_early_input(
         &[key_event(g, Some(g), true, egui::Modifiers::SHIFT)],
-        ms(3),
+        ms(now),
         &ctx,
     );
-    assert_eq!(requested(&app, PlaceId::ONE).unwrap().slice, 8);
-    let mut now = 4;
-    respond_ok(&mut app, &ctx, &catalog, PlaceId::ONE, &mut now);
-    tap(&mut app, &ctx, g, &mut now);
-    tap(&mut app, &ctx, g, &mut now);
     assert_eq!(requested(&app, PlaceId::ONE).unwrap().slice, 0);
     assert_eq!(requested(&app, PlaceId::TWO), other);
 }
@@ -858,23 +858,29 @@ fn n15d_zoom_resize_wheel_pan_and_temporary_accept_button() {
     assert_eq!(requested(&app, PlaceId::TWO).expect("requested").slice, 0);
     respond_ok(&mut app, &ctx, &catalog, current, &mut now);
 
-    // Ctrl+J pans only the active setup place; its neighbour is unchanged.
+    // Q+J pans only the active setup place; its neighbour is unchanged.
     let neighbor_before_pan = camera_of(&app, PlaceId::TWO);
     let camera_before_pan = camera_of(&app, current);
     let pan_events = [
+        press(egui::Key::Q, Some(egui::Key::Q)),
         key_event(
             egui::Key::J,
             Some(egui::Key::J),
             true,
-            egui::Modifiers::CTRL,
+            egui::Modifiers::NONE,
         ),
         key_event(
             egui::Key::J,
             Some(egui::Key::J),
             false,
-            egui::Modifiers::CTRL,
+            egui::Modifiers::NONE,
         ),
-        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        key_event(
+            egui::Key::Q,
+            Some(egui::Key::Q),
+            false,
+            egui::Modifiers::NONE,
+        ),
     ];
     app.process_early_input(&pan_events, ms(now), &ctx);
     now += 1;

@@ -268,7 +268,8 @@ impl KddvApp {
         viewer_events.retain(|event| {
             matches!(
                 event,
-                ViewerEvent::Modifiers { .. }
+                ViewerEvent::PanModifier(_)
+                    | ViewerEvent::Modifiers { .. }
                     | ViewerEvent::Press { .. }
                     | ViewerEvent::Release(_)
                     | ViewerEvent::GKey { .. }

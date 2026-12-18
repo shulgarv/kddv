@@ -73,6 +73,7 @@ pub struct GestureStep {
 
 pub struct GestureController {
     machine: HoldMachine<ViewerKey, GestureAction>,
+    q_held: bool,
     z_held: bool,
     r_held: bool,
     shift_held: bool,
@@ -94,6 +95,7 @@ impl GestureController {
     pub fn new(timing: ScrollTiming) -> Self {
         Self {
             machine: HoldMachine::new(timing),
+            q_held: false,
             z_held: false,
             r_held: false,
             shift_held: false,
@@ -170,6 +172,17 @@ impl GestureController {
         self.mpr_plane_mode
     }
 
+    pub fn q_held(&self) -> bool {
+        self.q_held
+    }
+
+    pub fn set_q_held(&mut self, held: bool) {
+        if self.q_held != held {
+            self.machine.clear_gesture();
+            self.q_held = held;
+        }
+    }
+
     pub fn z_held(&self) -> bool {
         self.z_held
     }
@@ -190,11 +203,13 @@ impl GestureController {
     /// state (Z, Ctrl and A) for the next press. Releasing the old keys later
     /// cannot resume a gesture.
     pub fn cancel_holds(&mut self) {
+        self.q_held = false;
         self.machine.clear_gesture();
     }
 
     pub fn reset(&mut self) {
         self.machine.reset();
+        self.q_held = false;
         self.z_held = false;
         self.r_held = false;
         self.shift_held = false;

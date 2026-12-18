@@ -11,6 +11,14 @@ impl KddvApp {
         let directory_view = matches!(self.state, ViewState::Directory(_));
         for event in events {
             match *event {
+                ViewerEvent::PanModifier(held) => {
+                    self.gg_prefix = None;
+                    let was_slice = self.gestures.is_slice_active();
+                    self.gestures.set_q_held(held);
+                    if was_slice && !self.gestures.is_slice_active() {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                }
                 ViewerEvent::Modifiers {
                     shift,
                     ctrl,
@@ -22,7 +30,7 @@ impl KddvApp {
                     self.gestures.handle(
                         GestureInput::Modifiers {
                             shift,
-                            ctrl,
+                            ctrl: ctrl || self.gestures.q_held(),
                             blocked,
                         },
                         now,
@@ -37,6 +45,7 @@ impl KddvApp {
                     ctrl,
                     blocked,
                 } => {
+                    let ctrl = ctrl || self.gestures.q_held();
                     // Any other key press breaks a pending `g` prefix.
                     self.gg_prefix = None;
                     if self
@@ -331,6 +340,7 @@ impl KddvApp {
                     blocked,
                 } => {
                     if ctrl
+                        || self.gestures.q_held()
                         || blocked
                         || self.gestures.z_held()
                         || !matches!(self.state, ViewState::Directory(_))
@@ -346,61 +356,28 @@ impl KddvApp {
                         if was_slice {
                             self.scroll_trace.end_hold(now, true);
                         }
-                        if shift {
-                            self.gg_prefix = None;
-                            if self.mpr_jump_boundary(true) {
-                                changed = true;
-                                owner = None;
-                            }
-                            continue;
-                        }
-                        if let Some(start) = self.gg_prefix {
-                            if now.checked_sub(start).is_some_and(|elapsed| {
-                                elapsed <= Duration::from_millis(GG_PAIR_WINDOW_MS)
-                            }) {
-                                self.gg_prefix = None;
-                                if self.mpr_jump_boundary(false) {
-                                    changed = true;
-                                    owner = None;
-                                }
-                            } else {
-                                self.gg_prefix = Some(now);
-                            }
-                        } else {
-                            self.gg_prefix = Some(now);
-                        }
-                        continue;
                     }
-                    if shift {
-                        // Shift+G jumps to the last slice immediately.
-                        self.gg_prefix = None;
-                        if self.jump_to_slice_boundary(true, now) {
-                            if self.active_tool.is_some() {
-                                self.reset_gestures();
-                            }
-                            changed = true;
-                            owner = None;
-                        }
-                        continue;
-                    }
-                    if let Some(start) = self.gg_prefix {
-                        if now.checked_sub(start).is_some_and(|elapsed| {
+                    // gg goes to the high-index end, Shift+G to the low end.
+                    let paired = self.gg_prefix.take().is_some_and(|start| {
+                        now.checked_sub(start).is_some_and(|elapsed| {
                             elapsed <= Duration::from_millis(GG_PAIR_WINDOW_MS)
-                        }) {
-                            self.gg_prefix = None;
-                            if self.jump_to_slice_boundary(false, now) {
-                                if self.active_tool.is_some() {
-                                    self.reset_gestures();
-                                }
-                                changed = true;
-                                owner = None;
-                            }
-                        } else {
-                            // Expired pair: this G starts a new pair.
-                            self.gg_prefix = Some(now);
-                        }
-                    } else {
+                        })
+                    });
+                    if !shift && !paired {
                         self.gg_prefix = Some(now);
+                        continue;
+                    }
+                    let jumped = if self.mpr.is_some() {
+                        self.mpr_jump_boundary(!shift)
+                    } else {
+                        self.jump_to_slice_boundary(!shift, now)
+                    };
+                    if jumped {
+                        if self.mpr.is_none() && self.active_tool.is_some() {
+                            self.reset_gestures();
+                        }
+                        changed = true;
+                        owner = None;
                     }
                 }
             }

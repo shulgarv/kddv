@@ -105,15 +105,15 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Перейти на первый срез (два G подряд)",
-        keys: "gg",
-        keywords: "серия серии срезы начало начало серии начало срезов первый первый срез первый срез серии g gg переход jump first beginning start",
+        action: "Перейти на первый срез",
+        keys: "Shift+G",
+        keywords: "серия серии срезы начало начало серии начало срезов первый первый срез первый срез серии g shift+g переход jump first beginning start",
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Перейти на последний срез",
-        keys: "Shift+G",
-        keywords: "серия серии срезы конец конец серии конец срезов последний последний срез последний срез серии g shift+g переход jump last end",
+        action: "Перейти на последний срез (два G подряд)",
+        keys: "gg",
+        keywords: "серия серии срезы конец конец серии конец срезов последний последний срез последний срез серии g gg переход jump last end",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -190,14 +190,14 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Настройка ориентиров: листать срезы текущего окна",
-        keys: "J/K, колесо или ЛКМ; gg — начало, Shift+G — конец",
+        keys: "J/K, колесо или ЛКМ; gg — последний срез, Shift+G — первый",
         keywords: "связь ориентир листать срезы текущее окно j k колесо лкм",
     },
     HelpEntry {
         section: SECTION_SERIES,
         action: "Настройка ориентиров: точно двигать снимок под прицел (шаг клавиатуры уменьшен вчетверо) и масштабировать от центра",
-        keys: "Ctrl+H/J/K/L, средняя/правая кнопка, Z+J/K, + / -",
-        keywords: "связь ориентир сдвиг снимок прицел масштаб центр ctrl+h ctrl+j ctrl+k ctrl+l мышь z j k",
+        keys: "Q+H/J/K/L, средняя/правая кнопка, Z+J/K, + / -",
+        keywords: "связь ориентир сдвиг снимок прицел масштаб центр q+h q+j q+k q+l ctrl+h ctrl+j ctrl+k ctrl+l мышь z j k",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -226,13 +226,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Связь: править сдвиг только активного места (удерживайте Alt)",
-        keys: "Alt+Ctrl+H/J/K/L, Alt+средняя кнопка",
+        keys: "Alt+Q+H/J/K/L (или Alt+Ctrl+H/J/K/L), Alt+средняя кнопка",
         keywords: "связь поправка сдвиг активное место alt ctrl h j k l средняя кнопка",
     },
     HelpEntry {
         section: SECTION_SERIES,
         action: "Связь: поправка активного места из меню (мышь и клавиатура)",
-        keys: "меню связи: Поправка; J/K, колесо, ЛКМ, Ctrl+H/J/K/L, средняя кнопка; Esc — готово",
+        keys: "меню связи: Поправка; J/K, колесо, ЛКМ, Q+H/J/K/L, средняя кнопка; Esc — готово",
         keywords: "связь поправка меню мышь клавиатура готово esc глубина сдвиг",
     },
     HelpEntry {
@@ -329,30 +329,30 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Сдвинуть изображение влево",
-        keys: "Ctrl+H",
+        keys: "Q+H или Ctrl+H",
         keywords: "панорамирование сдвиг pan move left ctrl h",
     },
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Сдвинуть изображение вниз",
-        keys: "Ctrl+J",
+        keys: "Q+J или Ctrl+J",
         keywords: "панорамирование сдвиг pan move down ctrl j",
     },
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Сдвинуть изображение вверх",
-        keys: "Ctrl+K",
+        keys: "Q+K или Ctrl+K",
         keywords: "панорамирование сдвиг pan move up ctrl k",
     },
     HelpEntry {
         section: SECTION_ZOOM,
         action: "Сдвинуть изображение вправо",
-        keys: "Ctrl+L",
+        keys: "Q+L или Ctrl+L",
         keywords: "панорамирование сдвиг pan move right ctrl l",
     },
     HelpEntry {
         section: SECTION_ZOOM,
-        action: "Инверсия клавиатурного панорамирования Ctrl+H/J/K/L",
+        action: "Инверсия клавиатурного панорамирования Q+H/J/K/L (или Ctrl)",
         keys: "F12",
         keywords: "инверсия инвертировать панорамирование pan invert ctrl h j k l настройки f12",
     },
@@ -778,6 +778,8 @@ mod tests {
             ("gg", "Настройка ориентиров"),
             ("Shift+G", "Настройка ориентиров"),
             ("прицел", "вчетверо"),
+            ("Q+H", "влево"),
+            ("Q+J", "Настройка ориентиров"),
             ("цепочки", "меню связи"),
             ("наклоне", "приблизительную"),
             ("угол", "максимальный угол"),
@@ -1040,7 +1042,7 @@ mod tests {
         assert!(actions("drag")
             .iter()
             .any(|action| action.contains("перетаскиванием ЛКМ")));
-        for query in ["начало", "первый", "gg"] {
+        for query in ["начало", "первый", "Shift+G"] {
             assert!(
                 actions(query)
                     .iter()
@@ -1048,7 +1050,7 @@ mod tests {
                 "{query:?}"
             );
         }
-        for query in ["конец", "последний", "Shift+G"] {
+        for query in ["конец", "последний", "gg"] {
             assert!(
                 actions(query)
                     .iter()

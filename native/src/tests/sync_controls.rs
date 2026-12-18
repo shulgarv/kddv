@@ -874,14 +874,10 @@ fn n15f_common_navigation_leader_bounds_expand_and_disconnect_restores_ooc() {
     }
     assert_eq!(app.window_levels, levels_before);
 
-    // Jump to last plane through Shift+G and first through gg.
-    let shift_g = key_event(
-        egui::Key::G,
-        Some(egui::Key::G),
-        true,
-        egui::Modifiers::SHIFT,
-    );
-    app.process_early_input(&[shift_g], ms(now), &ctx);
+    // Jump to last plane through gg and first through Shift+G.
+    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(now), &ctx);
+    now += 1;
+    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(now), &ctx);
     now += 1;
     let last_depth = workspace_of(&app)
         .sync_controller()
@@ -892,9 +888,13 @@ fn n15f_common_navigation_leader_bounds_expand_and_disconnect_restores_ooc() {
         .expect("target")
         .target_mm[2];
     assert!(close(last_depth, 8.0 * specs[0].step));
-    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(now), &ctx);
-    now += 1;
-    app.process_early_input(&[press(egui::Key::G, Some(egui::Key::G))], ms(now), &ctx);
+    let shift_g = key_event(
+        egui::Key::G,
+        Some(egui::Key::G),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    app.process_early_input(&[shift_g], ms(now), &ctx);
     now += 1;
     let first_depth = workspace_of(&app)
         .sync_controller()
