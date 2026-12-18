@@ -2,6 +2,7 @@
 
 use super::common::*;
 use crate::*;
+use kddv_native::cancel::CancelFlag;
 use kddv_native::picker::{list_directory, Entry};
 use kddv_native::series::StudyDate;
 use std::path::Path;
