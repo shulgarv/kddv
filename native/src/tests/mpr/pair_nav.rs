@@ -293,7 +293,6 @@ fn n16e_common_navigation_uses_active_covering_or_neighbour_and_restores_short_d
         .is_some_and(PairPaneState::out_of_coverage));
     assert!(!out.place_in_coverage(PlaceId::TWO));
     assert!(out.place_in_coverage(PlaceId::ONE));
-    let out_points = points(&out);
     assert!(out.scroll(1, 1));
     assert!(out.flush().expect("neighbour-led step"));
     close(
@@ -309,10 +308,20 @@ fn n16e_common_navigation_uses_active_covering_or_neighbour_and_restores_short_d
     assert!(out.place_in_coverage(PlaceId::TWO));
     assert!(out.ui.view.shown_plane_key(PlaceId::TWO).is_some());
     assert!(!out.ui.view.pane(PlaceId::TWO).unwrap().out_of_coverage());
+    // After restoration the active short date covers the target again, so
+    // the reverse step now uses its own 2 mm step rather than the neighbour's.
     out.scroll(-1, 1);
-    out.flush().expect("back out of coverage");
-    close3(points(&out)[0], out_points[0], "older back at out_low");
-    close3(points(&out)[1], out_points[1], "newer back at out_low");
+    out.flush().expect("reverse with restored active date");
+    close(
+        out.model().point_local(PlaceId::ONE).unwrap()[2],
+        landmark("out_low").older.local_mm[2] + 1.25 - 2.0,
+        "older after restored active reverse",
+    );
+    close(
+        out.model().point_local(PlaceId::TWO).unwrap()[2],
+        landmark("out_low").newer.local_mm[2] + 1.25 - 2.0,
+        "newer after restored active reverse",
+    );
     assert!(out.ui.view.pane(PlaceId::TWO).unwrap().out_of_coverage());
 }
 
@@ -404,9 +413,22 @@ fn n16e_shared_scale_pan_windows_crosshair_and_point_selection() {
         side.older.local_mm,
         "selected point older",
     );
+    // Manual correspondence applies the selected date's local components in
+    // each date's own basis; it does not copy patient coordinates between
+    // rotated grids.
+    let selected_delta = [
+        side.older.local_mm[0] - landmark("anchor").older.local_mm[0],
+        side.older.local_mm[1] - landmark("anchor").older.local_mm[1],
+        side.older.local_mm[2] - landmark("anchor").older.local_mm[2],
+    ];
+    let expected_newer = [
+        landmark("anchor").newer.local_mm[0] + selected_delta[0],
+        landmark("anchor").newer.local_mm[1] + selected_delta[1],
+        landmark("anchor").newer.local_mm[2] + selected_delta[2],
+    ];
     close3(
         controller.model().point_local(PlaceId::TWO).unwrap(),
-        side.newer.local_mm,
+        expected_newer,
         "selected point newer",
     );
     for (index, place) in [PlaceId::ONE, PlaceId::TWO].iter().enumerate() {
