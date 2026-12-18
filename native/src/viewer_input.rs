@@ -1,6 +1,454 @@
 use super::*;
 
 impl KddvApp {
+    /// Handle keys that must be decided before egui draws: F1 and F12 own the
+    /// modal frames (including their opening and closing frames), so no input
+    /// leaks to the picker or viewer underneath. F12 opens the settings modal,
+    /// F1 opens help; they never stack and Esc closes only the open modal.
+    pub(super) fn process_early_input(
+        &mut self,
+        events: &[egui::Event],
+        now: Duration,
+        ctx: &egui::Context,
+    ) -> EarlyInput {
+        let f1 = key_pressed_once(events, egui::Key::F1);
+        let f12 = key_pressed_once(events, egui::Key::F12);
+        let f2 = key_pressed_once(events, egui::Key::F2);
+        let f5 = key_pressed_once(events, egui::Key::F5);
+        let escape = key_pressed_once(events, egui::Key::Escape);
+        let enter = key_pressed_once(events, egui::Key::Enter);
+        if let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) {
+            self.last_pointer_pos = Some([f64::from(pos.x), f64::from(pos.y)]);
+        }
+        self.discard_stale_sync_setup();
+        if self.sync_setup.is_some() {
+            return self.handle_sync_anchor_setup_input(events, f5, escape, enter, now, ctx);
+        }
+
+        if self.series_list_modal.is_some() {
+            if f5 {
+                self.return_to_picker(ctx);
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
+            if escape {
+                self.series_list_modal = None;
+                self.cancel_thumbnail_work();
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
+            for input in series_list_inputs_from_events(events) {
+                if self.series_list_modal.is_none() {
+                    break;
+                }
+                match input {
+                    SeriesListInput::Move(delta) => {
+                        if let Some(dialog) = self.series_list_modal.as_mut() {
+                            dialog.move_focus(delta);
+                        }
+                    }
+                    SeriesListInput::Commit => {
+                        let key = self
+                            .series_list_modal
+                            .as_ref()
+                            .and_then(SeriesListDialog::focused_key);
+                        if let Some(key) = key {
+                            self.commit_series_list(&key, now);
+                        }
+                    }
+                }
+            }
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
+        }
+
+        if self.help_modal.is_some() {
+            if escape || f1 {
+                self.close_help(ctx);
+            }
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
+        }
+
+        if self.settings_modal.is_some() {
+            if escape || f12 {
+                self.settings_modal = None;
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
+            // Enter is applied after the modal has been drawn, so digits or
+            // edits arriving in the same UI frame are already in the draft.
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: enter,
+                apply_windows: false,
+            };
+        }
+
+        if self.windows_modal.is_some() {
+            if escape || f2 {
+                self.close_windows_dialog(ctx);
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
+            // Apply after drawing so the last edit in this frame is included.
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: enter,
+            };
+        }
+
+        if f1 && self.can_open_help() {
+            self.open_help(now);
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
+        }
+
+        if f12 && self.can_open_scroll_settings() {
+            self.open_scroll_settings(now);
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
+        }
+
+        if f2 && self.can_open_windows() {
+            self.open_windows_dialog(now);
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
+        }
+
+        if let Some(early) = self.handle_layout_chooser_early_input(events, f5, escape, now, ctx) {
+            return early;
+        }
+        if let Some(early) = self.handle_sync_menu_early_input(events, f5, escape, enter, now, ctx)
+        {
+            return early;
+        }
+        if escape && self.sync_route.correction_latched().is_some() {
+            self.sync_route.clear_correction();
+            self.interrupt_holds_and_anchors(now);
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
+        }
+
+        if escape {
+            if self.cancel_mpr_preparation() {
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
+            if self.active_tool.is_some() {
+                // First Esc cancels the temporary measurement and never also
+                // closes the application.
+                self.reset_gestures();
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
+        }
+
+        let initial_picker = matches!(self.state, ViewState::Picker);
+        if initial_picker {
+            let inputs = picker_inputs_from_events(events);
+            for input in inputs {
+                if !matches!(self.state, ViewState::Picker) {
+                    break;
+                }
+                self.apply_picker_input(input);
+            }
+        } else {
+            if f5 {
+                self.return_to_picker(ctx);
+            } else {
+                if unmodified_key_pressed_once(events, egui::Key::S) && self.can_open_series_list()
+                {
+                    self.open_series_list(now);
+                    return EarlyInput {
+                        blocking: true,
+                        close_window: false,
+                        apply_settings: false,
+                        apply_windows: false,
+                    };
+                }
+                if let Some(early) = self.open_layout_chooser_early_input(events, now) {
+                    return early;
+                }
+                if let Some(early) = self.open_sync_menu_early_input(events, now) {
+                    return early;
+                }
+                if let Some(slot) = window_slot_from_events(events) {
+                    // W/C slot changes re-render shown frames, so finish any
+                    // deferred MPR target first.
+                    self.flush_mpr_target();
+                    self.set_window_slot(slot);
+                }
+                if matches!(
+                    self.state,
+                    ViewState::Synthetic(_) | ViewState::Image(_) | ViewState::Directory(_)
+                ) {
+                    if events.iter().any(|event| matches!(event,
+                        egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers }
+                        if modifiers.is_none() && physical_key.unwrap_or(*key) == egui::Key::I
+                    )) {
+                        self.show_info = !self.show_info;
+                    }
+                    self.handle_mpr_shortcuts(events);
+                    // Pointer and held-W state are processed before key/wheel
+                    // gestures so the same frame cannot both start a mouse
+                    // gesture and correct W/C, or scroll with the wheel while
+                    // W owns the mouse.
+                    self.process_pointer_events(events, now);
+                    let viewer_events = if ctx.memory(|memory| memory.focused().is_some()) {
+                        let filtered: Vec<egui::Event> = events
+                            .iter()
+                            .filter(|event| {
+                                !matches!(
+                                    event,
+                                    egui::Event::Key {
+                                        key,
+                                        physical_key,
+                                        ..
+                                    } if physical_key.unwrap_or(*key) == egui::Key::Delete
+                                )
+                            })
+                            .cloned()
+                            .collect();
+                        parsed_viewer_events(&filtered)
+                    } else {
+                        parsed_viewer_events(events)
+                    };
+                    let (changed, owner) = self.process_viewer_events(&viewer_events, now);
+                    // Apply the final MPR target of this update once, before
+                    // the aligned source slice is checked or anything is drawn.
+                    if self.mpr.is_some() {
+                        self.flush_mpr_target();
+                    }
+                    if changed && matches!(self.state, ViewState::Directory(_)) {
+                        let wheel = viewer_events
+                            .iter()
+                            .any(|e| matches!(e, ViewerEvent::WheelSlice(_)));
+                        self.sync_directory_targets(now, owner, wheel);
+                    }
+                }
+            }
+        }
+        EarlyInput::none()
+    }
+
+    pub(super) fn apply_slice_step(&mut self, direction: i32, steps: u32) -> (bool, Option<u64>) {
+        let delta = direction.saturating_mul(steps as i32);
+        let moved = self.navigate_slice_requested(delta);
+        if moved == 0 {
+            return (false, None);
+        }
+        let actual = moved.unsigned_abs();
+        let owner = self
+            .scroll_trace
+            .record_step(actual, actual.saturating_sub(1));
+        (true, owner)
+    }
+
+    /// Automatic repeating steps run after a ready decode response has been
+    /// shown. While a slice decode is in flight no timer repaint is scheduled,
+    /// so slow decoding is not flooded with target changes or replacement
+    /// requests; camera gestures do not wait for the decoder.
+    pub(super) fn auto_scroll_step(&mut self, now: Duration) -> Option<Duration> {
+        if !self.gestures.is_active() {
+            return None;
+        }
+        let Some(action) = self.gestures.active_action() else {
+            return None;
+        };
+        match action {
+            GestureAction::Slice(_) => {
+                let (is_directory, ready) = if self.mpr.is_some() {
+                    (true, true)
+                } else {
+                    match &self.state {
+                        ViewState::Directory(directory) => {
+                            (true, !directory.session().is_loading())
+                        }
+                        _ => (false, false),
+                    }
+                };
+                if !is_directory {
+                    let was_slice = self.gestures.is_slice_active();
+                    self.gestures.reset();
+                    if was_slice {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                    return None;
+                }
+                if !ready {
+                    return None;
+                }
+            }
+            GestureAction::Zoom(_) | GestureAction::Pan(..) => {
+                if !self.has_viewer_image() {
+                    self.gestures.reset();
+                    return None;
+                }
+            }
+            GestureAction::Tool(..) => {
+                if !self.has_viewer_image() || !self.active_tool_on_shown_frame() {
+                    self.reset_gestures();
+                    return None;
+                }
+            }
+            GestureAction::MovePoint(..) | GestureAction::Rotate(..) => {
+                if self.mpr.is_none() {
+                    self.gestures.reset();
+                    return None;
+                }
+            }
+        }
+        let Some(step) = self.gestures.poll(now) else {
+            return self.gestures.next_due().map(|due| due.saturating_sub(now));
+        };
+        match step.action {
+            GestureAction::Slice(direction) => {
+                if let Some(place) = self.sync_correction_place() {
+                    let delta = direction.saturating_mul(step.steps as i32);
+                    if self.adjust_correction_depth(place, delta) == 0 {
+                        let was_slice = self.gestures.is_slice_active();
+                        self.gestures.clear_active();
+                        if was_slice {
+                            self.scroll_trace.end_hold(now, true);
+                        }
+                        return None;
+                    }
+                    self.sync_directory_now(now, None);
+                    let loading = match &self.state {
+                        ViewState::Directory(directory) => directory.session().is_loading(),
+                        _ => false,
+                    };
+                    if loading {
+                        return None;
+                    }
+                    return self.gestures.next_due().map(|due| due.saturating_sub(now));
+                }
+                if self.mpr.is_some() {
+                    if !self.mpr_scroll(direction, step.steps) {
+                        let was_slice = self.gestures.is_slice_active();
+                        self.gestures.clear_active();
+                        if was_slice {
+                            self.scroll_trace.end_hold(now, true);
+                        }
+                        return None;
+                    }
+                    return self.gestures.next_due().map(|due| due.saturating_sub(now));
+                }
+                let cross_tool = self
+                    .active_tool
+                    .is_some_and(|tool| tool.kind == ToolKind::CrossRuler);
+                let (moved, step_owner) = self.apply_slice_step(direction, step.steps);
+                if !moved {
+                    let was_slice = self.gestures.is_slice_active();
+                    self.gestures.clear_active();
+                    if was_slice {
+                        self.scroll_trace.end_hold(now, true);
+                    }
+                    return None;
+                }
+                if cross_tool {
+                    self.preserve_cross_scroll = true;
+                }
+                self.sync_directory_now(now, step_owner);
+                let loading = match &self.state {
+                    ViewState::Directory(directory) => directory.session().is_loading(),
+                    _ => false,
+                };
+                if loading {
+                    None
+                } else {
+                    self.gestures.next_due().map(|due| due.saturating_sub(now))
+                }
+            }
+            GestureAction::Tool(key, shift) => {
+                if !self.apply_tool_action(key, shift, step.steps) {
+                    self.gestures.clear_active();
+                    return None;
+                }
+                self.gestures.next_due().map(|due| due.saturating_sub(now))
+            }
+            GestureAction::MovePoint(dx, dy) => {
+                if !self.mpr_move_plane(dx, dy, step.steps) {
+                    self.gestures.clear_active();
+                    return None;
+                }
+                self.gestures.next_due().map(|due| due.saturating_sub(now))
+            }
+            GestureAction::Rotate(direction) => {
+                if !self.mpr_rotate(direction, step.steps) {
+                    self.gestures.clear_active();
+                    return None;
+                }
+                self.gestures.next_due().map(|due| due.saturating_sub(now))
+            }
+            action => {
+                if !self.apply_camera_action(action, step.steps) {
+                    self.gestures.clear_active();
+                    return None;
+                }
+                self.gestures.next_due().map(|due| due.saturating_sub(now))
+            }
+        }
+    }
+
     pub(super) fn process_viewer_events(
         &mut self,
         events: &[ViewerEvent],
