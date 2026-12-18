@@ -795,10 +795,8 @@ fn evaluate_pixel(
             process_covered_interval(&frames, start, end, sampler, p0, normal, &mut accumulator);
         }
     } else {
-        let first_depth = stack.frames.first()?.depth_mm;
-        let last_depth = stack.frames.last()?.depth_mm;
-        let min_depth = first_depth - SAMPLE_EXACT_TOLERANCE_MM;
-        let max_depth = last_depth + SAMPLE_EXACT_TOLERANCE_MM;
+        let min_depth = stack.frames.first()?.depth_mm;
+        let max_depth = stack.frames.last()?.depth_mm;
         let first_s = (min_depth - depth0) / depth_slope;
         let last_s = (max_depth - depth0) / depth_slope;
         if !first_s.is_finite() || !last_s.is_finite() {
