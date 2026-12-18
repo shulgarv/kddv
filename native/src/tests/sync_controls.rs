@@ -194,6 +194,16 @@ fn respond_ok(
     now: &mut u64,
 ) {
     let address = pending_address(app, place);
+    respond_at(app, ctx, catalog, address, now);
+}
+
+fn respond_at(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    catalog: &Catalog,
+    address: RequestAddress,
+    now: &mut u64,
+) {
     let image = image_for(catalog, address.position.series, address.position.slice);
     app.finish_worker_response(
         ctx,
@@ -701,13 +711,18 @@ fn linked_wheel_keeps_one_useful_frame_and_drag_survives_camera_update() {
     render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
     install_link(&mut app, &ctx, &catalog, places, 5.0, &mut now);
     let place = PlaceId::ONE;
-    for _ in 0..2 {
-        app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(now), &ctx);
-        now += 1;
-    }
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(now), &ctx);
+    now += 1;
+    // Capture the submitted position before the next wheel event changes requested().
+    let first = pending_address(&app, place);
+    assert_eq!(first.position.slice, 5);
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(now), &ctx);
+    now += 1;
     assert_eq!(requested_slice(&app, place), Some(6));
-    assert_eq!(pending_address(&app, place).position.slice, 5);
-    respond_ok(&mut app, &ctx, &catalog, place, &mut now);
+    let session = workspace_of(&app).place(place).session();
+    assert_eq!(session.outstanding_id(), Some(first.request_id));
+    assert!(session.pending_on_drag_path());
+    respond_at(&mut app, &ctx, &catalog, first, &mut now);
     assert_eq!(shown_slice(&app, place), Some(5));
     assert_eq!(pending_address(&app, place).position.slice, 6);
     app.pointer_gesture = Some(PointerGesture::Scroll {
