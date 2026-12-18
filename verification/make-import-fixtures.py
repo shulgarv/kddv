@@ -124,8 +124,8 @@ for study_name, suffix, date, specs in (
             ('two', 2, 'Synthetic sync older two', 2, 24, 16, [1.5, 1.25], (6, 11), 3, 2.0, 7),
         )),
         ('newer', '.31', '20240220', (
-            ('one', 3, 'Synthetic sync newer one', 3, 20, 20, [0.8, 1.2], (13, 7), 5, 1.5, 11),
-            ('two', 4, 'Synthetic sync newer two', 4, 16, 20, [1.25, 0.75], (4, 14), 1, 2.5, 3),
+            ('one', 1, 'Synthetic sync newer one', 3, 20, 20, [0.8, 1.2], (13, 7), 5, 1.5, 11),
+            ('two', 2, 'Synthetic sync newer two', 4, 16, 20, [1.25, 0.75], (4, 14), 1, 2.5, 3),
         ))):
     study_uid = f'1.2.826.0.1.3680043.10.543.9{suffix}'
     for tag, number, description, series_id, columns, rows, spacing, pixel, ref, step, count in specs:
