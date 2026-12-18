@@ -1216,6 +1216,10 @@ impl KddvApp {
     }
 
     pub(super) fn start_tool(&mut self, kind: ToolKind, now: Duration) -> bool {
+        if let Some(message) = self.mpr.as_ref().and_then(MprUi::slab_measurement_refusal) {
+            self.mpr_notice = Some(message);
+            return false;
+        }
         let Some((key, spacing, columns, rows)) = self.current_image_meta() else {
             return false;
         };

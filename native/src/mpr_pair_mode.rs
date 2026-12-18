@@ -891,7 +891,10 @@ impl KddvApp {
             }
             PointerAction::AcceptAnchorSetup
             | PointerAction::CancelAnchorSetup
-            | PointerAction::OpenSyncMenu => {
+            | PointerAction::OpenSyncMenu
+            | PointerAction::OpenMprSlabMenu
+            | PointerAction::MprSlabThicknessDown
+            | PointerAction::MprSlabThicknessUp => {
                 let _ = now;
                 false
             }

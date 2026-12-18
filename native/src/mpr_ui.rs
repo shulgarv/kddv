@@ -3,10 +3,17 @@
 //! Pure geometry, loading and navigation live in the library modules.
 
 use super::*;
+use kddv_native::cancel::CancelFlag;
 use kddv_native::mpr::PlaneKind;
 use kddv_native::mpr_load::{BudgetStage, MprLoadError};
 use kddv_native::mpr_orientation::{ObliquePlane, PlaneGeometryKey};
-use kddv_native::mpr_view::{adjacent_projection, MprLayout};
+use kddv_native::mpr_slab::{SlabError, SlabProjection, SlabSpec};
+use kddv_native::mpr_view::{
+    adjacent_projection, adjusted_slab_thickness, slab_spec_label, stepped_slab_thickness_preset,
+    MprLayout, MprSlabMode,
+};
+use kddv_native::pool::LatestPool;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MprPending {
@@ -38,6 +45,9 @@ pub(super) struct MprPane {
     pub(super) plane: Option<ObliquePlane>,
     /// Quantized real geometry identity used instead of a bare plane index.
     pub(super) geometry_key: Option<PlaneGeometryKey>,
+    /// Shown slab result identity; `None` for the unchanged ordinary plane.
+    /// The visible label reads this result, never only the requested view.
+    pub(super) slab: Option<SlabSpec>,
     pub(super) frame: FrameState,
     pub(super) texture: Option<egui::TextureHandle>,
     pub(super) texture_dirty: bool,
@@ -54,6 +64,189 @@ struct MprDisplayBackup {
     plane_keys: [Option<PlaneGeometryKey>; 3],
     valid_state: bool,
     panes: [Option<Option<MprPane>>; 3],
+}
+
+/// Stable identity of a thick-slab calculation: shown projections with their
+/// actual quantized geometry plus the projection kind and thickness. A late
+/// answer with another key can never publish into the current view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MprSlabRequestKey {
+    pub(super) visible: [Option<(MprProjection, PlaneGeometryKey)>; 3],
+    pub(super) projection: SlabProjection,
+    pub(super) thickness_bits: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct MprSlabPlaneRequest {
+    pub(super) projection: MprProjection,
+    pub(super) index: usize,
+    pub(super) geometry: kddv_native::mpr::PlaneGeometry,
+    pub(super) plane: ObliquePlane,
+}
+
+#[derive(Clone)]
+pub(super) struct MprSlabRequest {
+    pub(super) key: MprSlabRequestKey,
+    pub(super) volume: Arc<kddv_native::mpr::MprVolume>,
+    pub(super) slab: SlabSpec,
+    pub(super) planes: Vec<MprSlabPlaneRequest>,
+    pub(super) budget_bytes: usize,
+    #[cfg(test)]
+    pub(super) delay_ms: u64,
+    #[cfg(test)]
+    pub(super) fail: bool,
+}
+
+pub(super) struct MprSlabPlaneResponse {
+    pub(super) projection: MprProjection,
+    pub(super) index: usize,
+    pub(super) geometry: kddv_native::mpr::PlaneGeometry,
+    pub(super) plane: ObliquePlane,
+    pub(super) image: frame::Image,
+}
+
+pub(super) struct MprSlabResponse {
+    pub(super) key: MprSlabRequestKey,
+    pub(super) slab: SlabSpec,
+    pub(super) result: Result<Vec<MprSlabPlaneResponse>, SlabError>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MprSlabPending {
+    pub(super) id: u64,
+    pub(super) key: MprSlabRequestKey,
+}
+
+/// Temporary thick-slab selector dialog. Values are a draft until Enter or
+/// the Apply button commits them as the requested mode and thickness.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MprSlabDialog {
+    pub(super) mode: MprSlabMode,
+    pub(super) thickness_text: String,
+    pub(super) error: Option<&'static str>,
+}
+
+pub(super) fn format_slab_input(value: f64) -> String {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    if !rounded.is_finite() {
+        return String::new();
+    }
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        let mut text = format!("{rounded:.3}");
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+        text
+    }
+}
+
+impl MprSlabDialog {
+    pub(super) fn from_view(view: &MprView) -> Self {
+        Self {
+            mode: view.slab_mode(),
+            thickness_text: format_slab_input(view.slab_thickness_mm()),
+            error: None,
+        }
+    }
+
+    pub(super) fn thickness_mm(&self) -> Option<f64> {
+        let value = kddv_native::settings::parse_decimal(&self.thickness_text)?;
+        (value > 0.0 && value <= kddv_native::mpr_slab::MAX_SLAB_THICKNESS_MM).then_some(value)
+    }
+
+    pub(super) fn set_thickness(&mut self, value: f64) {
+        self.thickness_text = format_slab_input(value);
+        self.error = None;
+    }
+}
+
+fn mib_ceil(bytes: usize) -> usize {
+    const MIB: usize = 1024 * 1024;
+    bytes.div_ceil(MIB)
+}
+
+fn mib_floor(bytes: usize) -> usize {
+    const MIB: usize = 1024 * 1024;
+    bytes / MIB
+}
+
+fn slab_failure_message(error: SlabError) -> String {
+    match error {
+        SlabError::BudgetExceeded {
+            required_bytes,
+            budget_bytes,
+        } => format!(
+            "Толстый слой: нужно не менее {} МиБ, бюджет {} МиБ.",
+            mib_ceil(required_bytes),
+            mib_floor(budget_bytes)
+        ),
+        other => format!("Толстый слой: {}", other.message()),
+    }
+}
+
+fn run_slab_request(request: &MprSlabRequest, cancel: &CancelFlag) -> Option<MprSlabResponse> {
+    #[cfg(test)]
+    if request.delay_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(request.delay_ms));
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    #[cfg(test)]
+    if request.fail {
+        return Some(MprSlabResponse {
+            key: request.key,
+            slab: request.slab,
+            result: Err(SlabError::AllocationFailed),
+        });
+    }
+    let mut results = Vec::with_capacity(request.planes.len());
+    for plane in &request.planes {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let spec = plane.plane.spec();
+        let sampled = match request.volume.sample_slab_plane_spec(
+            &spec,
+            request.slab,
+            request.budget_bytes,
+            cancel,
+        ) {
+            Ok(sampled) => sampled,
+            Err(SlabError::Cancelled) => return None,
+            Err(error) => {
+                return Some(MprSlabResponse {
+                    key: request.key,
+                    slab: request.slab,
+                    result: Err(error),
+                })
+            }
+        };
+        let Some(image) = sampled.into_image() else {
+            return Some(MprSlabResponse {
+                key: request.key,
+                slab: request.slab,
+                result: Err(SlabError::InvalidPlane),
+            });
+        };
+        results.push(MprSlabPlaneResponse {
+            projection: plane.projection,
+            index: plane.index,
+            geometry: plane.geometry,
+            plane: plane.plane.clone(),
+            image,
+        });
+    }
+    Some(MprSlabResponse {
+        key: request.key,
+        slab: request.slab,
+        result: Ok(results),
+    })
 }
 
 pub(super) struct MprUi {
@@ -78,12 +271,22 @@ pub(super) struct MprUi {
     valid_state: bool,
     texture_limit: usize,
     display_backup: Option<MprDisplayBackup>,
+    slab_pool: Option<LatestPool<MprSlabRequest, MprSlabResponse>>,
+    slab_pending: Option<MprSlabPending>,
+    slab_next_id: u64,
+    pub(super) slab_dialog: Option<MprSlabDialog>,
     #[cfg(test)]
     pub(super) plane_builds: [u64; 3],
     #[cfg(test)]
     pub(super) texture_loads: [u64; 3],
     #[cfg(test)]
     pub(super) fail_sample_projection: Option<MprProjection>,
+    #[cfg(test)]
+    pub(super) slab_jobs_submitted: u64,
+    #[cfg(test)]
+    pub(super) slab_delay_ms: u64,
+    #[cfg(test)]
+    pub(super) slab_fail_next: bool,
 }
 
 fn plane_display_size(geometry: &kddv_native::mpr::PlaneGeometry) -> (f64, f64) {
@@ -113,6 +316,7 @@ impl MprPane {
             geometry,
             plane: None,
             geometry_key: None,
+            slab: None,
             frame: FrameState::from_image_with_window(image, slot, values),
             texture: previous_texture,
             texture_dirty: true,
@@ -125,6 +329,7 @@ impl MprPane {
         index: usize,
         geometry: kddv_native::mpr::PlaneGeometry,
         plane: ObliquePlane,
+        slab: Option<SlabSpec>,
         image: frame::Image,
         slot: WindowSlot,
         values: WindowValues,
@@ -137,6 +342,7 @@ impl MprPane {
             geometry,
             plane: Some(plane),
             geometry_key,
+            slab,
             frame: FrameState::from_image_with_window(image, slot, values),
             texture: previous_texture,
             texture_dirty: true,
@@ -187,12 +393,22 @@ impl MprUi {
             valid_state: false,
             texture_limit: usize::MAX,
             display_backup: None,
+            slab_pool: None,
+            slab_pending: None,
+            slab_next_id: 0,
+            slab_dialog: None,
             #[cfg(test)]
             plane_builds: [0; 3],
             #[cfg(test)]
             texture_loads: [0; 3],
             #[cfg(test)]
             fail_sample_projection: None,
+            #[cfg(test)]
+            slab_jobs_submitted: 0,
+            #[cfg(test)]
+            slab_delay_ms: 0,
+            #[cfg(test)]
+            slab_fail_next: false,
         }
     }
 
@@ -277,11 +493,49 @@ impl MprUi {
         mpr_crosshair_overlay(self, pane, projection)
     }
 
+    /// Visible label for one panel: the ordinary geometry label plus the
+    /// shown slab result identity, never only the pending requested state.
+    pub(super) fn pane_label(&self, projection: MprProjection) -> String {
+        let mut label = self.view.projection_label(projection);
+        if let Some(slab) = self.pane_for(projection).and_then(|pane| pane.slab) {
+            label.push_str(" · ");
+            label.push_str(&slab_spec_label(slab));
+        }
+        label
+    }
+
+    pub(super) fn shown_slab_spec(&self) -> Option<SlabSpec> {
+        self.active_pane().and_then(|pane| pane.slab)
+    }
+
+    pub(super) fn info_prefix(&self, frames: &[kddv_native::series::FrameRef]) -> String {
+        let mut info = self.view.info_prefix(frames);
+        if let Some(slab) = self.shown_slab_spec() {
+            info.push_str(" · ");
+            info.push_str(&slab_spec_label(slab));
+        }
+        info
+    }
+
+    pub(super) fn slab_measurement_refusal(&self) -> Option<String> {
+        let slab = self.shown_slab_spec()?;
+        let mode = match slab.projection {
+            SlabProjection::Average => MprSlabMode::Average,
+            SlabProjection::Mip => MprSlabMode::Mip,
+        };
+        Some(format!(
+            "Измерения недоступны на слое {} ({}); вернитесь к обычному срезу (N).",
+            slab_spec_label(slab),
+            mode.ray_value_name()
+        ))
+    }
+
     /// Stable measurement key of one actually shown plane: study generation,
-    /// series and the quantized `PlaneGeometryKey` of its pane.
+    /// series, quantized `PlaneGeometryKey` and, for a slab result, its mode
+    /// and thickness. A pending request never changes this key.
     pub(super) fn frame_key_for(&self, projection: MprProjection) -> Option<FrameKey> {
-        let geometry = self
-            .pane_for(projection)
+        let pane = self.pane_for(projection);
+        let geometry = pane
             .and_then(|pane| {
                 pane.geometry_key
                     .or_else(|| pane.plane.as_ref().map(ObliquePlane::identity))
@@ -292,11 +546,27 @@ impl MprUi {
                     .ok()
                     .map(|plane| plane.identity())
             })?;
-        Some(FrameKey::Mpr {
-            generation: self.view.key.generation,
-            series: self.view.key.series,
-            geometry,
+        let slab = pane.map_or_else(|| self.view.slab_spec(), |pane| pane.slab);
+        let generation = self.view.key.generation;
+        let series = self.view.key.series;
+        Some(match slab {
+            Some(slab) => FrameKey::MprSlab {
+                generation,
+                series,
+                geometry,
+                projection: slab.projection,
+                thickness_bits: slab.thickness_mm.to_bits(),
+            },
+            None => FrameKey::Mpr {
+                generation,
+                series,
+                geometry,
+            },
         })
+    }
+
+    pub(super) fn slab_pending(&self) -> bool {
+        self.slab_pending.is_some()
     }
 
     fn sync_failure(&mut self, message: String) -> MprSyncFailure {
@@ -308,6 +578,301 @@ impl MprUi {
         MprSyncFailure { message, preserved }
     }
 
+    fn cancel_slab_pending(&mut self) {
+        if self.slab_pending.take().is_some() {
+            self.slab_next_id = self.slab_next_id.wrapping_add(1).max(1);
+            if let Some(pool) = self.slab_pool.as_ref() {
+                pool.reset(self.slab_next_id);
+            }
+        }
+    }
+
+    fn planned_slab_planes(
+        &self,
+        slab: SlabSpec,
+    ) -> Result<(MprSlabRequestKey, Vec<MprSlabPlaneRequest>), String> {
+        let mut visible = [None; 3];
+        let mut planes = Vec::new();
+        for projection in self.visible_projections() {
+            let plane = self
+                .view
+                .oblique_plane(projection)
+                .map_err(|error| format!("Плоскость MPR: {}", error.message()))?;
+            let geometry_key = plane.identity();
+            let Some(geometry) = self.view.plane_geometry(projection) else {
+                return Err("Плоскость MPR вне объёма".to_string());
+            };
+            let index = self.view.plane_index(projection);
+            visible[projection.index()] = Some((projection, geometry_key));
+            planes.push(MprSlabPlaneRequest {
+                projection,
+                index,
+                geometry,
+                plane,
+            });
+        }
+        let key = MprSlabRequestKey {
+            visible,
+            projection: slab.projection,
+            thickness_bits: slab.thickness_mm.to_bits(),
+        };
+        Ok((key, planes))
+    }
+
+    fn sync_slab_frames(&mut self, slab: SlabSpec) -> Result<(), MprSyncFailure> {
+        let (key, planes) = match self.planned_slab_planes(slab) {
+            Ok(planned) => planned,
+            Err(message) => return Err(self.sync_failure(message)),
+        };
+        let all_shown = planes.iter().all(|plane| {
+            let Some(pane) = self.panes[plane.projection.index()].as_ref() else {
+                return false;
+            };
+            pane.projection == plane.projection
+                && pane.geometry_key == Some(plane.plane.identity())
+                && pane.slab == Some(slab)
+        });
+        if all_shown {
+            self.cancel_slab_pending();
+            for plane in &planes {
+                self.plane_keys[plane.projection.index()] = Some(plane.plane.identity());
+            }
+            self.last_valid_view = self.view.clone();
+            self.last_valid_layout = self.layout;
+            self.valid_state = true;
+            return Ok(());
+        }
+        if self
+            .slab_pending
+            .as_ref()
+            .is_some_and(|pending| pending.key == key)
+        {
+            return Ok(());
+        }
+        for plane in &planes {
+            if !fits_texture(
+                plane.geometry.columns,
+                plane.geometry.rows,
+                self.texture_limit,
+            ) {
+                return Err(
+                    self.sync_failure("Размер плоскости MPR превышает лимит GPU".to_string())
+                );
+            }
+        }
+        let peak = self
+            .view
+            .volume
+            .bytes_used()
+            .checked_add(self.reserved_bytes);
+        let mut peak = peak.and_then(|base| {
+            self.panes.iter().flatten().try_fold(base, |sum, pane| {
+                sum.checked_add(pane.frame.image().bytes_used())
+            })
+        });
+        for plane in &planes {
+            peak = peak.and_then(|sum| sum.checked_add(plane.plane.sample_bytes()?));
+        }
+        let Some(required_bytes) = peak else {
+            return Err(self.sync_failure(MprLoadError::Overflow.message()));
+        };
+        if required_bytes > self.budget_bytes {
+            let error = MprLoadError::BudgetExceeded {
+                stage: BudgetStage::PlaneUpdate,
+                required_bytes,
+                budget_bytes: self.budget_bytes,
+            };
+            return Err(self.sync_failure(error.message()));
+        }
+        if self.slab_pool.is_none() {
+            let job: kddv_native::pool::JobFn<MprSlabRequest, MprSlabResponse> =
+                Arc::new(run_slab_request);
+            self.slab_pool = LatestPool::spawn("kddv-mpr-slab", 1, || {}, job);
+        }
+        let Some(pool) = self.slab_pool.as_ref() else {
+            return Err(self.sync_failure("Не удалось запустить расчёт толстого слоя.".to_string()));
+        };
+        self.slab_next_id = self.slab_next_id.wrapping_add(1).max(1);
+        let id = self.slab_next_id;
+        let request = MprSlabRequest {
+            key,
+            volume: Arc::clone(&self.view.volume),
+            slab,
+            planes,
+            budget_bytes: self.budget_bytes,
+            #[cfg(test)]
+            delay_ms: self.slab_delay_ms,
+            #[cfg(test)]
+            fail: std::mem::replace(&mut self.slab_fail_next, false),
+        };
+        pool.submit(id, request);
+        self.slab_pending = Some(MprSlabPending { id, key });
+        #[cfg(test)]
+        {
+            self.slab_jobs_submitted += 1;
+        }
+        Ok(())
+    }
+
+    fn publish_slab_panes(
+        &mut self,
+        responses: Vec<MprSlabPlaneResponse>,
+        slab: SlabSpec,
+        slot: WindowSlot,
+        values: WindowValues,
+    ) -> Option<MprSyncFailure> {
+        let visible = self.visible_projections();
+        if responses.len() != visible.len() {
+            return Some(
+                self.sync_failure("Толстый слой: не все плоскости подготовлены.".to_string()),
+            );
+        }
+        for response in &responses {
+            if !fits_texture(
+                response.geometry.columns,
+                response.geometry.rows,
+                self.texture_limit,
+            ) {
+                return Some(
+                    self.sync_failure("Размер плоскости MPR превышает лимит GPU".to_string()),
+                );
+            }
+        }
+        let peak = self
+            .view
+            .volume
+            .bytes_used()
+            .checked_add(self.reserved_bytes);
+        let mut peak = peak.and_then(|base| {
+            self.panes.iter().flatten().try_fold(base, |sum, pane| {
+                sum.checked_add(pane.frame.image().bytes_used())
+            })
+        });
+        for response in &responses {
+            peak = peak.and_then(|sum| sum.checked_add(response.image.bytes_used()));
+        }
+        let Some(required_bytes) = peak else {
+            return Some(self.sync_failure(MprLoadError::Overflow.message()));
+        };
+        if required_bytes > self.budget_bytes {
+            let error = MprLoadError::BudgetExceeded {
+                stage: BudgetStage::PlaneUpdate,
+                required_bytes,
+                budget_bytes: self.budget_bytes,
+            };
+            return Some(self.sync_failure(error.message()));
+        }
+        let mut updates: [Option<MprPane>; 3] = [None, None, None];
+        for response in responses {
+            let index = response.projection.index();
+            if !visible.contains(&response.projection) || updates[index].is_some() {
+                return Some(
+                    self.sync_failure("Толстый слой: неожиданный набор плоскостей.".to_string()),
+                );
+            }
+            let previous_texture = self.panes[index].as_ref().and_then(|old| {
+                if old.projection == response.projection
+                    && old.frame.image().columns() == response.image.columns()
+                    && old.frame.image().rows() == response.image.rows()
+                {
+                    old.texture.clone()
+                } else {
+                    None
+                }
+            });
+            updates[index] = Some(MprPane::from_plane(
+                response.projection,
+                response.index,
+                response.geometry,
+                response.plane,
+                Some(slab),
+                response.image,
+                slot,
+                values,
+                previous_texture,
+            ));
+        }
+        if visible
+            .iter()
+            .any(|projection| updates[projection.index()].is_none())
+        {
+            return Some(
+                self.sync_failure("Толстый слой: не все плоскости подготовлены.".to_string()),
+            );
+        }
+        let previous_view = self.last_valid_view.clone();
+        let previous_layout = self.last_valid_layout;
+        let previous_keys = self.plane_keys;
+        let previous_valid = self.valid_state;
+        let mut old_panes: [Option<Option<MprPane>>; 3] = [None, None, None];
+        let mut updated_keys = self.plane_keys;
+        for projection in &visible {
+            let index = projection.index();
+            old_panes[index] = Some(self.panes[index].take());
+            updated_keys[index] = updates[index].as_ref().and_then(|pane| pane.geometry_key);
+        }
+        self.display_backup = Some(MprDisplayBackup {
+            view: previous_view,
+            layout: previous_layout,
+            plane_keys: previous_keys,
+            valid_state: previous_valid,
+            panes: old_panes,
+        });
+        for projection in &visible {
+            let index = projection.index();
+            if let Some(pane) = updates[index].take() {
+                #[cfg(test)]
+                {
+                    self.plane_builds[index] += 1;
+                }
+                self.panes[index] = Some(pane);
+            }
+        }
+        self.plane_keys = updated_keys;
+        self.last_valid_view = self.view.clone();
+        self.last_valid_layout = self.layout;
+        self.valid_state = true;
+        None
+    }
+
+    /// Apply a completed slab request. A late or mismatched answer is ignored;
+    /// a failure rolls the requested view back to the last accepted one.
+    pub(super) fn poll_slab(
+        &mut self,
+        slot: WindowSlot,
+        values: WindowValues,
+    ) -> Option<MprSyncFailure> {
+        let (id, response) = self.slab_pool.as_ref()?.take_result()?;
+        let pending = self.slab_pending?;
+        if pending.id != id || pending.key != response.key {
+            return None;
+        }
+        let Some(slab) = self.view.slab_spec() else {
+            self.slab_pending = None;
+            return None;
+        };
+        if slab != response.slab {
+            self.slab_pending = None;
+            return None;
+        }
+        let current_key = match self.planned_slab_planes(slab) {
+            Ok((key, _)) => key,
+            Err(message) => {
+                self.slab_pending = None;
+                return Some(self.sync_failure(message));
+            }
+        };
+        if current_key != pending.key {
+            self.slab_pending = None;
+            return None;
+        }
+        self.slab_pending = None;
+        match response.result {
+            Ok(planes) => self.publish_slab_panes(planes, slab, slot, values),
+            Err(error) => Some(self.sync_failure(slab_failure_message(error))),
+        }
+    }
+
     /// Bring visible panes to the last requested MPR state. The update is
     /// transactional: if any plane cannot be built, no pane changes and a
     /// previously valid view is rolled back to its last consistent geometry.
@@ -316,6 +881,10 @@ impl MprUi {
         slot: WindowSlot,
         values: WindowValues,
     ) -> Result<(), MprSyncFailure> {
+        if let Some(slab) = self.view.slab_spec() {
+            return self.sync_slab_frames(slab);
+        }
+        self.cancel_slab_pending();
         let mut updated_keys = self.plane_keys;
         // Old panes (even hidden ones) stay alive until the entire batch commits.
         let peak = self
@@ -340,7 +909,11 @@ impl MprUi {
             let key = plane.identity();
             updated_keys[slot_index] = Some(key);
             let needs = match &self.panes[slot_index] {
-                Some(pane) => pane.projection != projection || pane.geometry_key != Some(key),
+                Some(pane) => {
+                    pane.projection != projection
+                        || pane.geometry_key != Some(key)
+                        || pane.slab.is_some()
+                }
                 None => true,
             };
             if !needs {
@@ -396,6 +969,7 @@ impl MprUi {
                 index,
                 geometry,
                 plane,
+                None,
                 image,
                 slot,
                 values,
@@ -556,7 +1130,7 @@ impl MprUi {
     }
 }
 
-fn plain_key_pressed_once(events: &[egui::Event], wanted: egui::Key) -> bool {
+pub(super) fn plain_key_pressed_once(events: &[egui::Event], wanted: egui::Key) -> bool {
     events.iter().any(|event| {
         matches!(
             event,
@@ -653,7 +1227,7 @@ impl KddvApp {
             .catalog()
             .series
             .get(mpr.view.key.series)?;
-        Some(series.with_info(mpr.view.info_prefix(&series.frames)))
+        Some(series.with_info(mpr.info_prefix(&series.frames)))
     }
 
     fn clear_2d_after_mpr_fallback(&mut self, owner: PlaceId) {
@@ -961,6 +1535,153 @@ impl KddvApp {
         // volume load from ordinary 2D and does not touch point, cameras or W/C.
         if let Some(mpr) = self.mpr.as_mut() {
             mpr.crosshair_visible = !mpr.crosshair_visible;
+        }
+    }
+
+    /// Open the temporary single-MPR slab selector. Opening stops active
+    /// gestures without changing the shown result until Apply/Enter.
+    pub(super) fn open_mpr_slab_dialog(&mut self, now: Duration) -> bool {
+        if self.mpr.is_none() || self.pair.is_some() || self.pair_pending.is_some() {
+            return false;
+        }
+        let dialog = self
+            .mpr
+            .as_ref()
+            .map(|mpr| MprSlabDialog::from_view(&mpr.view))?;
+        self.stop_gestures_for_modal(now);
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.slab_dialog = Some(dialog);
+        }
+        true
+    }
+
+    pub(super) fn cancel_mpr_slab_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.slab_dialog = None;
+        }
+        ctx.memory_mut(|memory| memory.surrender_focus(mpr_slab_thickness_id()));
+    }
+
+    pub(super) fn draw_and_apply_mpr_slab_dialog(&mut self, ctx: &egui::Context) {
+        let action = {
+            let Some(mpr) = self.mpr.as_mut() else {
+                return;
+            };
+            let Some(dialog) = mpr.slab_dialog.as_mut() else {
+                return;
+            };
+            draw_mpr_slab_modal(ctx, dialog)
+        };
+        match action {
+            MprSlabModalAction::None => {}
+            MprSlabModalAction::Cancel => self.cancel_mpr_slab_dialog(ctx),
+            MprSlabModalAction::Apply => {
+                let _ = self.commit_mpr_slab_dialog();
+            }
+        }
+    }
+
+    /// Commit the dialog draft. Invalid thickness keeps the dialog open with
+    /// an error; a valid choice preserves point, cameras, W/C and scroll step.
+    pub(super) fn commit_mpr_slab_dialog(&mut self) -> bool {
+        let Some(dialog) = self.mpr.as_ref().and_then(|mpr| mpr.slab_dialog.clone()) else {
+            return false;
+        };
+        let Some(thickness) = dialog.thickness_mm() else {
+            if let Some(mpr) = self.mpr.as_mut() {
+                if let Some(draft) = mpr.slab_dialog.as_mut() {
+                    draft.error = Some("Толщина слоя: число больше 0 и не больше 100 мм.");
+                }
+            }
+            return false;
+        };
+        let mut changed = false;
+        if let Some(mpr) = self.mpr.as_mut() {
+            changed |= mpr.view.set_slab_mode(dialog.mode);
+            if let Ok(updated) = mpr.view.set_slab_thickness_mm(thickness) {
+                changed |= updated;
+            }
+            mpr.slab_dialog = None;
+        }
+        if changed {
+            self.reset_gestures();
+            self.mpr_notice = None;
+        }
+        self.flush_mpr_target();
+        true
+    }
+
+    pub(super) fn set_mpr_slab_mode(&mut self, mode: MprSlabMode) -> bool {
+        let changed = self
+            .mpr
+            .as_mut()
+            .is_some_and(|mpr| mpr.view.set_slab_mode(mode));
+        if changed {
+            self.reset_gestures();
+            self.mpr_notice = None;
+            self.flush_mpr_target();
+        }
+        changed
+    }
+
+    pub(super) fn step_mpr_slab_thickness_preset(&mut self, direction: i32) -> bool {
+        let changed = self
+            .mpr
+            .as_mut()
+            .is_some_and(|mpr| mpr.view.step_slab_thickness_preset(direction));
+        if changed {
+            self.mpr_notice = None;
+            self.flush_mpr_target();
+        }
+        changed
+    }
+
+    pub(super) fn adjust_mpr_slab_thickness(&mut self, direction: i32, steps: u32) -> bool {
+        let changed = self
+            .mpr
+            .as_mut()
+            .is_some_and(|mpr| mpr.view.adjust_slab_thickness(direction, steps));
+        if changed {
+            self.mpr_notice = None;
+            self.flush_mpr_target();
+        }
+        changed
+    }
+
+    pub(super) fn apply_mpr_slab_pointer_action(
+        &mut self,
+        action: PointerAction,
+        now: Duration,
+    ) -> bool {
+        match action {
+            PointerAction::OpenMprSlabMenu => return self.open_mpr_slab_dialog(now),
+            PointerAction::MprSlabThicknessDown => {
+                self.adjust_mpr_slab_thickness(-1, 1);
+                return true;
+            }
+            PointerAction::MprSlabThicknessUp => {
+                self.adjust_mpr_slab_thickness(1, 1);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    pub(super) fn poll_mpr_slab(&mut self) {
+        let (slot, values) = (self.window_slot(), self.current_window_values());
+        let result = self
+            .mpr
+            .as_mut()
+            .and_then(|mpr| mpr.poll_slab(slot, values));
+        if let Some(failure) = result {
+            self.mpr_notice = Some(failure.message);
+            if failure.preserved {
+                self.gestures.cancel_holds();
+                self.restore_mpr_view_controls();
+                self.sync_mpr_session();
+            } else {
+                self.fail_mpr_to_2d(self.mpr_notice.take().unwrap_or_default());
+            }
         }
     }
 
@@ -1410,6 +2131,7 @@ impl KddvApp {
     pub(super) fn poll_mpr(&mut self, ctx: &egui::Context, now: Duration) {
         let max_side = ctx.input(|input| input.max_texture_side);
         self.sync_mpr_texture_limits(max_side);
+        self.poll_mpr_slab();
         let Some(outcome) = self
             .mpr_loader
             .as_ref()
@@ -1609,6 +2331,344 @@ pub(super) fn draw_return_to_2d_action(
     Some(rect)
 }
 
+pub(super) fn mpr_slab_thickness_id() -> egui::Id {
+    egui::Id::unique("kddv-mpr-slab-thickness")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MprSlabModalAction {
+    None,
+    Cancel,
+    Apply,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MprSlabModalGeometry {
+    pub(super) panel: egui::Rect,
+    pub(super) mode_buttons: [(MprSlabMode, egui::Rect); 3],
+    pub(super) thickness_field: egui::Rect,
+    pub(super) thickness_down: egui::Rect,
+    pub(super) thickness_up: egui::Rect,
+    pub(super) preset_buttons: [(f64, egui::Rect); 7],
+    pub(super) apply_button: egui::Rect,
+    pub(super) cancel_button: egui::Rect,
+}
+
+/// Deterministic geometry so keyboard choices, mouse clicks and tests share
+/// the same selector rectangles.
+pub(super) fn mpr_slab_modal_geometry(screen: egui::Rect) -> MprSlabModalGeometry {
+    let width = (screen.width() - 32.0).clamp(300.0, 380.0);
+    let height = 300.0_f32.min(screen.height().max(0.0));
+    let panel = egui::Rect::from_center_size(screen.center(), egui::vec2(width, height));
+    let pad = 14.0;
+    let inner_x = panel.min.x + pad;
+    let inner_w = (panel.width() - pad * 2.0).max(1.0);
+    let gap = 6.0;
+    let mode_w = (inner_w - gap * 2.0).max(1.0) / 3.0;
+    let mode_top = panel.min.y + 54.0;
+    let mode_buttons = [
+        (MprSlabMode::Normal, 0usize),
+        (MprSlabMode::Average, 1),
+        (MprSlabMode::Mip, 2),
+    ]
+    .map(|(mode, index)| {
+        (
+            mode,
+            egui::Rect::from_min_size(
+                egui::pos2(inner_x + index as f32 * (mode_w + gap), mode_top),
+                egui::vec2(mode_w, 34.0),
+            ),
+        )
+    });
+    let thickness_top = panel.min.y + 132.0;
+    let step_w = 28.0;
+    let field_w = (inner_w - 92.0 - 2.0 * step_w - 2.0 * 4.0).max(60.0);
+    let thickness_field = egui::Rect::from_min_size(
+        egui::pos2(inner_x + 92.0, thickness_top),
+        egui::vec2(field_w, 30.0),
+    );
+    let thickness_down = egui::Rect::from_min_size(
+        egui::pos2(thickness_field.max.x + 4.0, thickness_top),
+        egui::vec2(step_w, 30.0),
+    );
+    let thickness_up = egui::Rect::from_min_size(
+        egui::pos2(thickness_down.max.x + 4.0, thickness_top),
+        egui::vec2(step_w, 30.0),
+    );
+    let preset_top = panel.min.y + 184.0;
+    let preset_gap = 4.0;
+    let preset_w = (inner_w - preset_gap * 6.0).max(1.0) / 7.0;
+    let preset_buttons: [(f64, egui::Rect); 7] = kddv_native::mpr_view::SLAB_THICKNESS_PRESETS_MM
+        .into_iter()
+        .enumerate()
+        .map(|(index, preset)| {
+            (
+                preset,
+                egui::Rect::from_min_size(
+                    egui::pos2(inner_x + index as f32 * (preset_w + preset_gap), preset_top),
+                    egui::vec2(preset_w, 28.0),
+                ),
+            )
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!());
+    let button_gap = 8.0;
+    let button_w = (inner_w - button_gap).max(1.0) / 2.0;
+    let button_top = panel.max.y - 44.0;
+    let cancel_button =
+        egui::Rect::from_min_size(egui::pos2(inner_x, button_top), egui::vec2(button_w, 34.0));
+    let apply_button = egui::Rect::from_min_size(
+        egui::pos2(inner_x + button_w + button_gap, button_top),
+        egui::vec2(button_w, 34.0),
+    );
+    MprSlabModalGeometry {
+        panel,
+        mode_buttons,
+        thickness_field,
+        thickness_down,
+        thickness_up,
+        preset_buttons,
+        apply_button,
+        cancel_button,
+    }
+}
+
+pub(super) fn draw_mpr_slab_modal(
+    ctx: &egui::Context,
+    dialog: &mut MprSlabDialog,
+) -> MprSlabModalAction {
+    let screen = ctx.content_rect();
+    let geometry = mpr_slab_modal_geometry(screen);
+    let pointer = ctx.input(|input| input.pointer.hover_pos());
+    let mut action = MprSlabModalAction::None;
+    egui::Area::new(egui::Id::unique("kddv-mpr-slab-modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let (backdrop, backdrop_response) =
+                ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            let painter = ui.painter().with_clip_rect(backdrop);
+            painter.rect_filled(
+                backdrop,
+                egui::CornerRadius::same(0),
+                egui::Color32::from_black_alpha(110),
+            );
+            painter.rect_filled(geometry.panel, 8.0, LOADER_BACKGROUND);
+            painter.rect_stroke(
+                geometry.panel,
+                8.0,
+                egui::Stroke::new(1.0, primary_with_alpha(0.55)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                egui::pos2(geometry.panel.center().x, geometry.panel.min.y + 20.0),
+                egui::Align2::CENTER_CENTER,
+                "Толстый слой MPR",
+                egui::FontId::proportional(15.0),
+                egui::Color32::from_gray(235),
+            );
+            painter.text(
+                egui::pos2(geometry.panel.center().x, geometry.panel.min.y + 38.0),
+                egui::Align2::CENTER_CENTER,
+                "Подпись панели показывает готовый результат",
+                egui::FontId::proportional(10.5),
+                egui::Color32::from_gray(180),
+            );
+            for (index, (mode, rect)) in geometry.mode_buttons.into_iter().enumerate() {
+                let response = ui.interact(
+                    rect,
+                    egui::Id::unique(("kddv-mpr-slab-mode", index)),
+                    egui::Sense::click(),
+                );
+                let hovered = response.hovered();
+                painter.rect_filled(
+                    rect,
+                    4.0,
+                    if hovered {
+                        egui::Color32::from_rgb(57, 71, 66)
+                    } else {
+                        PICKER_BUTTON_BG
+                    },
+                );
+                if mode == dialog.mode {
+                    painter.rect_stroke(
+                        rect,
+                        4.0,
+                        egui::Stroke::new(1.0, LOADER_PRIMARY),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{} — {}", index + 1, mode.title()),
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::from_gray(235),
+                );
+                if response.clicked() {
+                    dialog.mode = mode;
+                    dialog.error = None;
+                }
+            }
+            painter.text(
+                egui::pos2(
+                    geometry.panel.min.x + 14.0,
+                    geometry.thickness_field.center().y,
+                ),
+                egui::Align2::LEFT_CENTER,
+                "Толщина, мм",
+                egui::FontId::proportional(12.0),
+                egui::Color32::from_gray(220),
+            );
+            let field = ui.put(
+                geometry.thickness_field,
+                egui::TextEdit::singleline(&mut dialog.thickness_text)
+                    .id(mpr_slab_thickness_id())
+                    .desired_width(geometry.thickness_field.width()),
+            );
+            if field.changed() {
+                dialog.error = None;
+            }
+            let step_button =
+                |ui: &egui::Ui, rect: egui::Rect, id: (&str, u8), label: &str| -> bool {
+                    let response = ui.interact(rect, egui::Id::unique(id), egui::Sense::click());
+                    paint_compact_action(ui, rect, label, response.hovered());
+                    response.clicked()
+                };
+            let current_thickness = dialog
+                .thickness_mm()
+                .unwrap_or(kddv_native::mpr_view::DEFAULT_SLAB_THICKNESS_MM);
+            if step_button(ui, geometry.thickness_down, ("kddv-mpr-slab-step", 0), "−") {
+                dialog.set_thickness(adjusted_slab_thickness(current_thickness, -1, 1));
+            }
+            if step_button(ui, geometry.thickness_up, ("kddv-mpr-slab-step", 1), "+") {
+                dialog.set_thickness(adjusted_slab_thickness(current_thickness, 1, 1));
+            }
+            for (index, (preset, rect)) in geometry.preset_buttons.into_iter().enumerate() {
+                let response = ui.interact(
+                    rect,
+                    egui::Id::unique(("kddv-mpr-slab-preset", index)),
+                    egui::Sense::click(),
+                );
+                let selected = dialog
+                    .thickness_mm()
+                    .is_some_and(|value| (value - preset).abs() < 1e-9);
+                painter.rect_filled(
+                    rect,
+                    4.0,
+                    if response.hovered() {
+                        egui::Color32::from_rgb(57, 71, 66)
+                    } else {
+                        PICKER_BUTTON_BG
+                    },
+                );
+                if selected {
+                    painter.rect_stroke(
+                        rect,
+                        4.0,
+                        egui::Stroke::new(1.0, LOADER_PRIMARY),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format_slab_input(preset),
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_gray(235),
+                );
+                if response.clicked() {
+                    dialog.set_thickness(preset);
+                }
+            }
+            if let Some(error) = dialog.error {
+                painter.text(
+                    egui::pos2(geometry.panel.min.x + 14.0, geometry.panel.min.y + 220.0),
+                    egui::Align2::LEFT_TOP,
+                    error,
+                    egui::FontId::proportional(11.5),
+                    SETTINGS_ERROR_COLOR,
+                );
+            }
+            for (rect, id, label, chosen) in [
+                (
+                    geometry.cancel_button,
+                    ("kddv-mpr-slab-button", 0u8),
+                    "Отмена (Esc)",
+                    MprSlabModalAction::Cancel,
+                ),
+                (
+                    geometry.apply_button,
+                    ("kddv-mpr-slab-button", 1u8),
+                    "Применить (Enter)",
+                    MprSlabModalAction::Apply,
+                ),
+            ] {
+                let response = ui.interact(rect, egui::Id::unique(id), egui::Sense::click());
+                paint_compact_action(ui, rect, label, response.hovered());
+                if response.clicked() {
+                    action = chosen;
+                }
+            }
+            if action == MprSlabModalAction::None && backdrop_response.clicked() {
+                let outside = pointer.is_some_and(|pos| !geometry.panel.contains(pos));
+                if outside {
+                    action = MprSlabModalAction::Cancel;
+                }
+            }
+        });
+    action
+}
+
+/// Compact mouse controls of single-MPR slab selection: open the selector
+/// and adjust the exact thickness by 0.5 mm. Slice wheel/drag stay unchanged.
+pub(super) fn draw_mpr_slab_toolbar(
+    ui: &egui::Ui,
+    area: egui::Rect,
+    pointer_map: &mut PointerMap,
+    reserve_2d: bool,
+) {
+    if !area.width().is_finite()
+        || !area.height().is_finite()
+        || area.width() < 80.0
+        || area.height() < 32.0
+    {
+        return;
+    }
+    let specs: [(&str, PointerAction, f32); 3] = [
+        ("Слой", PointerAction::OpenMprSlabMenu, 42.0),
+        ("−", PointerAction::MprSlabThicknessDown, 24.0),
+        ("+", PointerAction::MprSlabThicknessUp, 24.0),
+    ];
+    let gap = 4.0;
+    let total = specs.iter().map(|(_, _, width)| *width).sum::<f32>()
+        + gap * (specs.len().saturating_sub(1) as f32);
+    let right = area.max.x - 6.0 - if reserve_2d { 48.0 + gap } else { 0.0 };
+    let mut x = right - total;
+    if x < area.min.x + 6.0 {
+        return;
+    }
+    let y = area.min.y + 6.0;
+    let hover = ui.input(|input| input.pointer.hover_pos());
+    for (label, action, width) in specs {
+        let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, 22.0));
+        let hovered = hover.is_some_and(|pos| rect.contains(pos));
+        paint_compact_action(ui, rect, label, hovered);
+        pointer_map.push_action(
+            kddv_native::view_grid::GridRect::new(
+                f64::from(rect.min.x),
+                f64::from(rect.min.y),
+                f64::from(rect.max.x),
+                f64::from(rect.max.y),
+            ),
+            action,
+        );
+        x += width + gap;
+    }
+}
+
 pub(super) fn draw_mpr_pane(
     ui: &mut egui::Ui,
     mpr: &MprUi,
@@ -1728,7 +2788,7 @@ pub(super) fn draw_mpr_triptych(
         let Some(pane) = mpr.pane_for(projection) else {
             continue;
         };
-        let label = mpr.view.projection_label(projection);
+        let label = mpr.pane_label(projection);
         let crosshair = mpr_crosshair_overlay(mpr, pane, projection);
         let drawn = draw_mpr_panel(
             ui,

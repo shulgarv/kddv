@@ -634,17 +634,26 @@ impl KddvApp {
                 return GridPointerRoute::Pass;
             }
             if let Some(region) = self.pointer_region_at(point) {
-                if matches!(
-                    region.kind,
-                    PointerRegionKind::Action(PointerAction::ReturnTo2D)
-                ) {
-                    if button == egui::PointerButton::Primary {
-                        self.return_from_mpr_to_grid();
+                match region.kind {
+                    PointerRegionKind::Action(PointerAction::ReturnTo2D) => {
+                        if button == egui::PointerButton::Primary {
+                            self.return_from_mpr_to_grid();
+                        }
+                        return GridPointerRoute::Consumed;
                     }
-                    return GridPointerRoute::Consumed;
-                }
-                if matches!(region.kind, PointerRegionKind::Blocked) {
-                    return GridPointerRoute::Consumed;
+                    PointerRegionKind::Action(
+                        action @ (PointerAction::OpenMprSlabMenu
+                        | PointerAction::MprSlabThicknessDown
+                        | PointerAction::MprSlabThicknessUp),
+                    ) => {
+                        if button == egui::PointerButton::Primary {
+                            self.apply_mpr_slab_pointer_action(action, now);
+                        }
+                        return GridPointerRoute::Consumed;
+                    }
+                    PointerRegionKind::Action(_) | PointerRegionKind::Blocked => {
+                        return GridPointerRoute::Consumed;
+                    }
                 }
             }
             return GridPointerRoute::Pass;

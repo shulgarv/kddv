@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::frame::Image;
 use crate::mpr_orientation::PlaneGeometryKey;
+use crate::mpr_slab::SlabProjection;
 
 /// Continuous position in image pixel-centre coordinates.
 pub type PixelPoint = [f64; 2];
@@ -33,6 +34,16 @@ pub enum FrameKey {
         series: usize,
         geometry: PlaneGeometryKey,
     },
+    /// Thick-slab projection result. Its identity includes the physical plane,
+    /// projection kind and thickness so a slab never aliases the original
+    /// plane's measurements or another slab thickness.
+    MprSlab {
+        generation: u64,
+        series: usize,
+        geometry: PlaneGeometryKey,
+        projection: SlabProjection,
+        thickness_bits: u64,
+    },
 }
 
 impl FrameKey {
@@ -40,9 +51,17 @@ impl FrameKey {
     /// grid (oblique MPR or sampled reconstruction), not an original frame.
     pub fn is_interpolated(self) -> bool {
         match self {
-            Self::Mpr { geometry, .. } => geometry.is_interpolated(),
+            Self::Mpr { geometry, .. } | Self::MprSlab { geometry, .. } => {
+                geometry.is_interpolated()
+            }
             Self::Synthetic | Self::File(_) | Self::Series { .. } => false,
         }
+    }
+
+    /// True for a thick-slab Average/MIP result rather than an original or
+    /// resliced plane. Measurements are hidden and refused on such frames.
+    pub fn is_slab(self) -> bool {
+        matches!(self, Self::MprSlab { .. })
     }
 }
 

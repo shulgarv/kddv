@@ -3170,6 +3170,14 @@ impl eframe::App for KddvApp {
                                     );
                                 }
                             }
+                            if let Some(geometry) = drawn_geometry {
+                                draw_mpr_slab_toolbar(
+                                    ui,
+                                    geometry.area,
+                                    &mut place_pointer_map,
+                                    mpr_return_available,
+                                );
+                            }
                         } else if let Some(pane) = mpr.active_pane() {
                             if self.show_info {
                                 draw_info_frame(
@@ -3192,6 +3200,14 @@ impl eframe::App for KddvApp {
                                         &mut place_pointer_map,
                                     );
                                 }
+                            }
+                            if let Some(geometry) = drawn.geometry {
+                                draw_mpr_slab_toolbar(
+                                    ui,
+                                    geometry.area,
+                                    &mut place_pointer_map,
+                                    mpr_return_available,
+                                );
                             }
                         }
                     } else {
@@ -3329,6 +3345,7 @@ impl eframe::App for KddvApp {
         let series_list_action = self.draw_series_list(&ctx);
         self.apply_series_list_action(series_list_action, now);
         self.draw_and_apply_layout_chooser(&ctx, now);
+        self.draw_and_apply_mpr_slab_dialog(&ctx);
         self.draw_and_apply_sync_menu(&ctx, now);
         if let (Some(place), Some(geometry)) =
             (self.sync_route.correction_latched(), drawn_geometry)
@@ -3404,6 +3421,9 @@ impl eframe::App for KddvApp {
         let pointer_down = ctx.input(|input| input.pointer.any_down());
         self.update_cursor_idle(&ctx, now, &events, focused, pointer_down);
         if loader_animating && self.loader_visual.is_some() {
+            ctx.request_repaint_after(LOADER_REPAINT);
+        }
+        if self.mpr.as_ref().is_some_and(MprUi::slab_pending) {
             ctx.request_repaint_after(LOADER_REPAINT);
         }
         if self.gestures.is_active() {

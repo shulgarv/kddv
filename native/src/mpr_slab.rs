@@ -19,7 +19,7 @@ use crate::slice_geometry::{
 pub const MAX_SLAB_THICKNESS_MM: f64 = 100.0;
 
 /// Projection used to collapse the covered part of a thick slab ray.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SlabProjection {
     /// Length-weighted mean HU over covered ray sections.
     Average,

@@ -9,6 +9,7 @@ use crate::frame::Image;
 use crate::mpr::{MprVolume, PlaneGeometry, PlaneKind, SampleError};
 use crate::mpr_load::MprSeriesKey;
 use crate::mpr_orientation::{MovementRanges, MprOrientation, ObliquePlane, PixelLine, PlaneAxes};
+use crate::mpr_slab::{SlabError, SlabProjection, SlabSpec, MAX_SLAB_THICKNESS_MM};
 use crate::series::FrameRef;
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -121,6 +122,127 @@ pub fn previous_projection(projection: MprProjection) -> MprProjection {
     }
 }
 
+/// One selection of the single-MPR thick-slab mode. The ordinary plane path
+/// stays the default; thickness is kept separately from the mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MprSlabMode {
+    Normal,
+    Average,
+    Mip,
+}
+
+impl MprSlabMode {
+    pub const ALL: [Self; 3] = [Self::Normal, Self::Average, Self::Mip];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Normal => "Обычный срез",
+            Self::Average => "Среднее",
+            Self::Mip => "MIP",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Normal => "Обычный",
+            Self::Average => "Среднее",
+            Self::Mip => "MIP",
+        }
+    }
+
+    pub fn ray_value_name(self) -> &'static str {
+        match self {
+            Self::Normal => "значение исходного среза",
+            Self::Average => "среднее по лучу",
+            Self::Mip => "максимум по лучу",
+        }
+    }
+
+    pub fn projection(self) -> Option<SlabProjection> {
+        match self {
+            Self::Normal => None,
+            Self::Average => Some(SlabProjection::Average),
+            Self::Mip => Some(SlabProjection::Mip),
+        }
+    }
+
+    pub fn is_slab(self) -> bool {
+        self.projection().is_some()
+    }
+}
+
+/// Quick thickness presets offered by the single-MPR slab selector, in mm.
+pub const SLAB_THICKNESS_PRESETS_MM: [f64; 7] = [3.0, 5.0, 10.0, 20.0, 30.0, 50.0, 100.0];
+/// Default thickness kept separately from the mode.
+pub const DEFAULT_SLAB_THICKNESS_MM: f64 = 10.0;
+/// Exact adjustment step in the slab menu and mouse buttons, in mm.
+pub const SLAB_THICKNESS_EXACT_STEP_MM: f64 = 0.5;
+
+/// Format a thickness for the visible result label without trailing zeros.
+pub fn slab_thickness_label(thickness_mm: f64) -> String {
+    let rounded = (thickness_mm * 1000.0).round() / 1000.0;
+    if !rounded.is_finite() {
+        return "— мм".to_string();
+    }
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("{} мм", rounded.round() as i64)
+    } else {
+        let mut text = format!("{rounded:.3}");
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+        format!("{text} мм")
+    }
+}
+
+/// Visible result suffix, for example `MIP · 10 мм` or `Среднее · 7.5 мм`.
+pub fn slab_spec_label(spec: SlabSpec) -> String {
+    let mode = match spec.projection {
+        SlabProjection::Average => "Среднее",
+        SlabProjection::Mip => "MIP",
+    };
+    format!("{mode} · {}", slab_thickness_label(spec.thickness_mm))
+}
+
+/// Next/previous quick preset strictly above/below `current`. Unknown custom
+/// values move to the nearest preset in that direction; boundaries clamp.
+pub fn stepped_slab_thickness_preset(current: f64, direction: i32) -> f64 {
+    if direction > 0 {
+        for preset in SLAB_THICKNESS_PRESETS_MM {
+            if preset > current + 1e-9 {
+                return preset;
+            }
+        }
+        SLAB_THICKNESS_PRESETS_MM[SLAB_THICKNESS_PRESETS_MM.len() - 1]
+    } else if direction < 0 {
+        for preset in SLAB_THICKNESS_PRESETS_MM.iter().rev() {
+            if *preset < current - 1e-9 {
+                return *preset;
+            }
+        }
+        SLAB_THICKNESS_PRESETS_MM[0]
+    } else {
+        current
+    }
+}
+
+/// Exact thickness adjusted by whole 0.5 mm steps, clamped to the supported
+/// positive range up to 100 mm inclusive.
+pub fn adjusted_slab_thickness(current: f64, direction: i32, steps: u32) -> f64 {
+    if direction == 0 || steps == 0 || !current.is_finite() {
+        return current;
+    }
+    let delta = f64::from(direction) * f64::from(steps) * SLAB_THICKNESS_EXACT_STEP_MM;
+    let next = ((current + delta) * 1000.0).round() / 1000.0;
+    let minimum = current
+        .min(SLAB_THICKNESS_EXACT_STEP_MM)
+        .max(f64::MIN_POSITIVE);
+    next.clamp(minimum, MAX_SLAB_THICKNESS_MM)
+}
+
 /// One MPR session: one volume, one common patient point and one active
 /// projection. The point is derived from a voxel centre so orthogonal planes
 /// intersect at whole integer indices without interpolation.
@@ -131,6 +253,8 @@ pub struct MprView {
     point_patient: [f64; 3],
     active: MprProjection,
     orientation: Option<MprOrientation>,
+    slab_mode: MprSlabMode,
+    slab_thickness_mm: f64,
 }
 
 impl MprView {
@@ -142,6 +266,7 @@ impl MprView {
             && self.point_patient == other.point_patient
             && self.active == other.active
             && self.orientation == other.orientation
+            && self.slab_spec() == other.slab_spec()
     }
 
     /// Create from the nearest voxel to the chosen source position. The
@@ -173,6 +298,8 @@ impl MprView {
             point_patient,
             active: MprProjection::Axial,
             orientation,
+            slab_mode: MprSlabMode::Normal,
+            slab_thickness_mm: DEFAULT_SLAB_THICKNESS_MM,
         }
     }
 
@@ -225,11 +352,73 @@ impl MprView {
             point_patient,
             active: active_projection,
             orientation: Some(orientation),
+            slab_mode: MprSlabMode::Normal,
+            slab_thickness_mm: DEFAULT_SLAB_THICKNESS_MM,
         })
     }
 
     pub fn active_projection(&self) -> MprProjection {
         self.active
+    }
+
+    pub fn slab_mode(&self) -> MprSlabMode {
+        self.slab_mode
+    }
+
+    pub fn slab_thickness_mm(&self) -> f64 {
+        self.slab_thickness_mm
+    }
+
+    /// Requested slab calculation; `None` means the unchanged ordinary path.
+    pub fn slab_spec(&self) -> Option<SlabSpec> {
+        self.slab_mode.projection().map(|projection| SlabSpec {
+            projection,
+            thickness_mm: self.slab_thickness_mm,
+        })
+    }
+
+    /// Change only the slab mode; the common point, cameras, W/C and the
+    /// navigation step stay untouched.
+    pub fn set_slab_mode(&mut self, mode: MprSlabMode) -> bool {
+        if self.slab_mode == mode {
+            return false;
+        }
+        self.slab_mode = mode;
+        true
+    }
+
+    /// Store a separate thickness used by Average/MIP. Ordinary mode keeps it
+    /// for the next slab selection without changing the ordinary plane path.
+    pub fn set_slab_thickness_mm(&mut self, thickness_mm: f64) -> Result<bool, SlabError> {
+        if !thickness_mm.is_finite() || !(thickness_mm > 0.0) {
+            return Err(SlabError::InvalidThickness);
+        }
+        if thickness_mm > MAX_SLAB_THICKNESS_MM {
+            return Err(SlabError::ThicknessTooLarge);
+        }
+        if self.slab_thickness_mm == thickness_mm {
+            return Ok(false);
+        }
+        self.slab_thickness_mm = thickness_mm;
+        Ok(true)
+    }
+
+    pub fn step_slab_thickness_preset(&mut self, direction: i32) -> bool {
+        let next = stepped_slab_thickness_preset(self.slab_thickness_mm, direction);
+        if next == self.slab_thickness_mm {
+            return false;
+        }
+        self.slab_thickness_mm = next;
+        true
+    }
+
+    pub fn adjust_slab_thickness(&mut self, direction: i32, steps: u32) -> bool {
+        let next = adjusted_slab_thickness(self.slab_thickness_mm, direction, steps);
+        if next == self.slab_thickness_mm {
+            return false;
+        }
+        self.slab_thickness_mm = next;
+        true
     }
 
     pub fn set_active_projection(&mut self, projection: MprProjection) {

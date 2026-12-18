@@ -1,6 +1,149 @@
 use super::*;
+use kddv_native::mpr_view::{
+    adjusted_slab_thickness, stepped_slab_thickness_preset, MprSlabMode, DEFAULT_SLAB_THICKNESS_MM,
+};
+
+fn apply_slab_dialog_keys(events: &[egui::Event], dialog: &mut MprSlabDialog) -> bool {
+    let mut changed = false;
+    let current_thickness =
+        |dialog: &MprSlabDialog| dialog.thickness_mm().unwrap_or(DEFAULT_SLAB_THICKNESS_MM);
+    for event in events {
+        let egui::Event::Key {
+            key,
+            physical_key,
+            pressed,
+            repeat,
+            modifiers,
+        } = event
+        else {
+            continue;
+        };
+        if !*pressed || *repeat || modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+            continue;
+        }
+        let effective = physical_key.unwrap_or(*key);
+        match effective {
+            egui::Key::Num1 => {
+                dialog.mode = MprSlabMode::Normal;
+                dialog.error = None;
+                changed = true;
+            }
+            egui::Key::Num2 => {
+                dialog.mode = MprSlabMode::Average;
+                dialog.error = None;
+                changed = true;
+            }
+            egui::Key::Num3 => {
+                dialog.mode = MprSlabMode::Mip;
+                dialog.error = None;
+                changed = true;
+            }
+            egui::Key::Comma => {
+                let current = current_thickness(dialog);
+                dialog.set_thickness(stepped_slab_thickness_preset(current, -1));
+                changed = true;
+            }
+            egui::Key::Period => {
+                let current = current_thickness(dialog);
+                dialog.set_thickness(stepped_slab_thickness_preset(current, 1));
+                changed = true;
+            }
+            egui::Key::Minus => {
+                let current = current_thickness(dialog);
+                dialog.set_thickness(adjusted_slab_thickness(current, -1, 1));
+                changed = true;
+            }
+            egui::Key::Plus | egui::Key::Equals => {
+                let current = current_thickness(dialog);
+                dialog.set_thickness(adjusted_slab_thickness(current, 1, 1));
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
 
 impl KddvApp {
+    pub(super) fn handle_mpr_slab_dialog_early_input(
+        &mut self,
+        events: &[egui::Event],
+        f5: bool,
+        escape: bool,
+        enter: bool,
+        ctx: &egui::Context,
+    ) -> Option<EarlyInput> {
+        if self
+            .mpr
+            .as_ref()
+            .and_then(|mpr| mpr.slab_dialog.as_ref())
+            .is_none()
+        {
+            return None;
+        }
+        if f5 {
+            self.cancel_mpr_slab_dialog(ctx);
+            return None;
+        }
+        let blocking = EarlyInput {
+            blocking: true,
+            close_window: false,
+            apply_settings: false,
+            apply_windows: false,
+        };
+        if escape {
+            self.cancel_mpr_slab_dialog(ctx);
+            return Some(blocking);
+        }
+        let text_focused = ctx.memory(|memory| memory.focused().is_some());
+        if !text_focused {
+            if let Some(dialog) = self.mpr.as_mut().and_then(|mpr| mpr.slab_dialog.as_mut()) {
+                apply_slab_dialog_keys(events, dialog);
+            }
+        }
+        if enter {
+            let _ = self.commit_mpr_slab_dialog();
+            return Some(blocking);
+        }
+        Some(blocking)
+    }
+
+    /// Single-MPR slab shortcuts: X opens the temporary selector, N returns
+    /// to the ordinary slice in one action, comma/period step quick presets.
+    /// Slice navigation and thickness are independent.
+    pub(super) fn handle_mpr_slab_early_shortcuts(
+        &mut self,
+        events: &[egui::Event],
+        now: Duration,
+    ) -> bool {
+        if self.mpr.is_none()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+            || self
+                .mpr
+                .as_ref()
+                .is_some_and(|mpr| mpr.slab_dialog.is_some())
+        {
+            return false;
+        }
+        if plain_key_pressed_once(events, egui::Key::X) {
+            return self.open_mpr_slab_dialog(now);
+        }
+        if plain_key_pressed_once(events, egui::Key::N) {
+            let _ = self.set_mpr_slab_mode(MprSlabMode::Normal);
+            return true;
+        }
+        if plain_key_pressed_once(events, egui::Key::Comma) {
+            let _ = self.step_mpr_slab_thickness_preset(-1);
+            return true;
+        }
+        if plain_key_pressed_once(events, egui::Key::Period) {
+            let _ = self.step_mpr_slab_thickness_preset(1);
+            return true;
+        }
+        false
+    }
+
     /// Handle keys that must be decided before egui draws: F1 and F12 own the
     /// modal frames (including their opening and closing frames), so no input
     /// leaks to the picker or viewer underneath. F12 opens the settings modal,
@@ -157,12 +300,24 @@ impl KddvApp {
             };
         }
 
+        if let Some(early) = self.handle_mpr_slab_dialog_early_input(events, f5, escape, enter, ctx)
+        {
+            return early;
+        }
         if let Some(early) = self.handle_layout_chooser_early_input(events, f5, escape, now, ctx) {
             return early;
         }
         if let Some(early) = self.handle_sync_menu_early_input(events, f5, escape, enter, now, ctx)
         {
             return early;
+        }
+        if self.handle_mpr_slab_early_shortcuts(events, now) {
+            return EarlyInput {
+                blocking: true,
+                close_window: false,
+                apply_settings: false,
+                apply_windows: false,
+            };
         }
         if escape && self.sync_route.correction_latched().is_some() {
             self.sync_route.clear_correction();
