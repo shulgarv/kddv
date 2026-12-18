@@ -161,7 +161,7 @@ fn linked_app(
     app
 }
 
-fn wait_idle(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) -> bool {
+pub(super) fn wait_idle(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) -> bool {
     for _ in 0..5000 {
         app.poll_decode(ctx, ms(*now));
         *now += 1;
@@ -811,10 +811,18 @@ fn n15c_real_dispatcher_stress_f5_and_budget_stay_bounded() {
         panic!("not directory");
     };
     assert!(directory.workspace.has_sync());
-    assert!(PlaceId::ALL.iter().all(|&place| {
-        let (assigned, _, _, ooc) = session_state(&app, place);
-        assigned == Some(place.index()) && !ooc
-    }));
+    sample(&app, &mut peaks);
+    for place in PlaceId::ALL {
+        assert_eq!(
+            session_state(&app, place),
+            (Some(place.index()), Some(0), Some(0), false)
+        );
+        assert_eq!(place_hu(&app, place), Some((100 * place.index()) as f64));
+    }
+    println!(
+        "N15G_STRESS pending={} results={} views={} textures={} cpu_bytes={} limit_bytes={}",
+        peaks.pending, peaks.results, peaks.views, peaks.textures, peaks.used, peaks.limit
+    );
 
     // F5 during a new linked request cancels work and clears the group/views.
     viewer_tap(&mut app, egui::Key::K, &mut now);

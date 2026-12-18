@@ -241,7 +241,7 @@ fn camera_key_of(app: &KddvApp, place: PlaceId) -> Option<CameraKey> {
     }
 }
 
-fn render_grid(ctx: &egui::Context, app: &mut KddvApp, screen: egui::Vec2) {
+pub(super) fn render_grid(ctx: &egui::Context, app: &mut KddvApp, screen: egui::Vec2) {
     let overlay = app.sync_setup.as_ref().map(|setup| AnchorSetupOverlay {
         place: setup.current_place(),
         step: setup.current_index(),
@@ -322,7 +322,7 @@ fn navigate_current_to(
     respond_ok(app, ctx, catalog, place, now);
 }
 
-fn action_rect(app: &KddvApp, action: PointerAction) -> Option<egui::Rect> {
+pub(super) fn action_rect(app: &KddvApp, action: PointerAction) -> Option<egui::Rect> {
     app.pointer_map
         .regions()
         .iter()

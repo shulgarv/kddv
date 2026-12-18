@@ -210,11 +210,11 @@ fn view_count(app: &KddvApp) -> usize {
     }
 }
 
-fn screen_vec() -> egui::Vec2 {
+pub(super) fn screen_vec() -> egui::Vec2 {
     egui::vec2(900.0, 720.0)
 }
 
-fn screen_rect() -> egui::Rect {
+pub(super) fn screen_rect() -> egui::Rect {
     egui::Rect::from_min_size(egui::Pos2::ZERO, screen_vec())
 }
 
@@ -222,6 +222,15 @@ fn render_places_events(
     ctx: &egui::Context,
     app: &mut KddvApp,
     events: Vec<egui::Event>,
+) -> (PlacesDrawOutcome, egui::FullOutput) {
+    render_grid_actions(ctx, app, events, &mut Vec::new())
+}
+
+pub(super) fn render_grid_actions(
+    ctx: &egui::Context,
+    app: &mut KddvApp,
+    events: Vec<egui::Event>,
+    actions: &mut Vec<UiAction>,
 ) -> (PlacesDrawOutcome, egui::FullOutput) {
     let input = egui::RawInput {
         screen_rect: Some(screen_rect()),
@@ -231,7 +240,6 @@ fn render_places_events(
     let overlay = ToolOverlay::default();
     let window_display = "тест".to_string();
     let mut outcome = None;
-    let mut actions = Vec::new();
     let mut output = ctx.run_ui(input, |ui| {
         let ViewState::Directory(directory) = &app.state else {
             panic!("not directory");
@@ -245,7 +253,7 @@ fn render_places_events(
             overlays: None,
             info_prefix: None,
             window_display: &window_display,
-            actions: Some(&mut actions),
+            actions: Some(&mut *actions),
         };
         outcome = Some(draw_directory_places(ui, directory, &mut options));
     });
@@ -270,7 +278,7 @@ fn install_rendered_places(app: &mut KddvApp, outcome: &PlacesDrawOutcome) {
     app.pointer_map = outcome.pointer_map.clone();
 }
 
-fn grid_center(app: &KddvApp, place: PlaceId) -> egui::Pos2 {
+pub(super) fn grid_center(app: &KddvApp, place: PlaceId) -> egui::Pos2 {
     let rect = app
         .view_place_rects
         .as_ref()
@@ -324,7 +332,7 @@ fn tap_key(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, now: &mut u64
     *now += 1;
 }
 
-fn click_pos(app: &mut KddvApp, ctx: &egui::Context, pos: egui::Pos2, now: &mut u64) {
+pub(super) fn click_pos(app: &mut KddvApp, ctx: &egui::Context, pos: egui::Pos2, now: &mut u64) {
     app.process_early_input(
         &[
             pointer_moved(pos),
@@ -342,7 +350,7 @@ fn click_pos(app: &mut KddvApp, ctx: &egui::Context, pos: egui::Pos2, now: &mut 
     *now += 1;
 }
 
-fn wait_for_open(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) {
+pub(super) fn wait_for_open(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         app.poll_open(ctx);
@@ -440,7 +448,12 @@ fn focus_place(
     }
 }
 
-fn mouse_choose_layout(app: &mut KddvApp, ctx: &egui::Context, target: Layout, now: &mut u64) {
+pub(super) fn mouse_choose_layout(
+    app: &mut KddvApp,
+    ctx: &egui::Context,
+    target: Layout,
+    now: &mut u64,
+) {
     render_places_events(ctx, app, Vec::new());
     tap_key(app, ctx, egui::Key::V, now);
     assert!(app.view_route.chooser_open());

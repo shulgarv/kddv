@@ -22,7 +22,7 @@ pub(super) fn draw_picker(
     });
     ui.label(
         egui::RichText::new(
-            "↑/↓ или J/K — выбор · Space — отметить · Ctrl+клик — отметить · Enter — открыть выбранное/набор · Ctrl+Enter — войти в папку · Delete — снять все · Backspace — наверх · 1 — файл/ZIP · 2 — текущая папка · Esc — выход",
+            "↑/↓ или J/K — выбор · Space — отметить · Ctrl+клик — отметить · Enter — открыть выбранное/набор · Ctrl+Enter — войти в папку · Delete — снять все · Backspace — наверх · 1 — файл/ZIP · 2 — текущая папка",
         )
         .small()
         .weak(),

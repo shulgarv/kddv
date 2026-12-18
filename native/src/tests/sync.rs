@@ -6,6 +6,8 @@ use kddv_native::slice_geometry::SliceStack;
 use kddv_native::zip::index_archive;
 use std::path::PathBuf;
 
+mod acceptance;
+
 const LANDMARK_MM: [f64; 3] = [12.0, -8.0, 0.0];
 const CROSS_HU: f64 = 5000.0;
 

@@ -313,7 +313,7 @@ fn click_pos(app: &mut KddvApp, ctx: &egui::Context, pos: egui::Pos2, now: &mut 
     *now += 1;
 }
 
-fn menu_click_action(
+pub(super) fn menu_click_action(
     ctx: &egui::Context,
     app: &KddvApp,
     wanted: SyncMenuAction,

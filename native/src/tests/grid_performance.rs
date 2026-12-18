@@ -226,3 +226,77 @@ fn n14g_scroll_prep_timing() {
         );
     }
 }
+
+// Input, physical plan, publication of already decoded frames, overlay preparation.
+// Synthetic image construction, egui draining and result checks stay outside timing.
+#[test]
+#[ignore = "release N15g linked 2D batch preparation"]
+fn n15g_linked_batch_timing() {
+    use super::sync_common::{pending_address, shown_slice, tap, workspace_of};
+    use kddv_native::decode::WorkerResponse;
+    use kddv_native::sync::{SyncController, SyncMember};
+
+    for layout in [Layout::Pair, Layout::Grid] {
+        let ctx = egui::Context::default();
+        let mut app = probe_app(&ctx, layout);
+        let places = &PlaceId::ALL[..layout.visible_count()];
+        let members = places
+            .iter()
+            .map(|&place| {
+                let series = &workspace_of(&app).catalog().series[place.index()];
+                SyncMember::from_series(place, series, 0, [255.5, 255.5]).unwrap()
+            })
+            .collect();
+        let controller = SyncController::new(PlaceId::ONE, members).unwrap();
+        let ViewState::Directory(directory) = &mut app.state else {
+            unreachable!()
+        };
+        directory
+            .workspace
+            .install_sync_with_scale(controller, Some(1.0))
+            .unwrap();
+        let mut times = Vec::with_capacity(crate::timing::RUNS);
+        let mut now = 100;
+        for sample in 0..crate::timing::RUNS {
+            let slice = 1 - sample % 2;
+            let images: Vec<_> = places
+                .iter()
+                .map(|p| probe_image(p.index(), slice))
+                .collect();
+            let key = if slice == 1 {
+                egui::Key::K
+            } else {
+                egui::Key::J
+            };
+            let started = std::time::Instant::now();
+            tap(&mut app, &ctx, key, &mut now);
+            for (&place, image) in places.iter().zip(images) {
+                let address = pending_address(&app, place);
+                app.finish_worker_response(
+                    &ctx,
+                    ms(now),
+                    WorkerResponse {
+                        address,
+                        result: Ok(image),
+                    },
+                );
+                now += 1;
+            }
+            let overlays = app.prepare_directory_overlays();
+            times.push(started.elapsed().as_micros());
+            assert_eq!(
+                overlays.iter().filter(|o| !o.fixed.is_empty()).count(),
+                places.len()
+            );
+            for &place in places {
+                assert_eq!(shown_slice(&app, place), Some(slice));
+            }
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        }
+        println!(
+            "N15G_BATCH linked={} frame=512x512 stage=prepared_hu_to_overlays decode=no gpu=no {}",
+            places.len(),
+            crate::timing::summary(&times)
+        );
+    }
+}

@@ -57,7 +57,7 @@ def run(mode, root, *, details=False):
         result.check_returncode()
     for line in result.stdout.splitlines():
         if line.startswith("test result:") or (
-            details and line.startswith(("N11", "N12", "N14"))
+            details and line.startswith(("N11", "N12", "N14", "N15"))
         ):
             print(line)
 
