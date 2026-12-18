@@ -281,19 +281,6 @@ fn grid_center(app: &KddvApp, place: PlaceId) -> egui::Pos2 {
     )
 }
 
-fn action_center(app: &KddvApp, action: PointerAction) -> egui::Pos2 {
-    let region = app
-        .pointer_map
-        .regions()
-        .iter()
-        .find(|region| matches!(region.kind, PointerRegionKind::Action(found) if found == action))
-        .expect("action region");
-    egui::pos2(
-        ((region.rect.min_x + region.rect.max_x) * 0.5) as f32,
-        ((region.rect.min_y + region.rect.max_y) * 0.5) as f32,
-    )
-}
-
 fn chooser_click(
     ctx: &egui::Context,
     screen: egui::Rect,
@@ -454,8 +441,7 @@ fn focus_place(
 
 fn mouse_choose_layout(app: &mut KddvApp, ctx: &egui::Context, target: Layout, now: &mut u64) {
     render_places_events(ctx, app, Vec::new());
-    let icon = action_center(app, PointerAction::OpenLayoutChooser);
-    click_pos(app, ctx, icon, now);
+    tap_key(app, ctx, egui::Key::V, now);
     assert!(app.view_route.chooser_open());
     let screen = screen_rect();
     let geometry = layout_chooser_geometry(screen);
@@ -844,18 +830,12 @@ fn assert_target_zoom_space_and_measurement(
     assert!(overlays[PlaceId::ONE.index()].fixed.is_empty());
 }
 
-fn mouse_click_compact(
-    app: &mut KddvApp,
-    ctx: &egui::Context,
-    place: PlaceId,
-    action: PointerAction,
-    now: &mut u64,
-) {
+fn double_click_image(app: &mut KddvApp, ctx: &egui::Context, place: PlaceId, now: &mut u64) {
     render_places_events(ctx, app, Vec::new());
     let center = grid_center(app, place);
-    render_places_events(ctx, app, vec![pointer_moved(center)]);
-    let target = action_center(app, action);
-    click_pos(app, ctx, target, now);
+    *now += 400;
+    click_pos(app, ctx, center, now);
+    click_pos(app, ctx, center, now);
 }
 
 fn mouse_return_from_mpr(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) {
@@ -931,13 +911,7 @@ fn assert_expand_mpr_and_collapse(
     focus_place(app, ctx, route, PlaceId::TWO, now);
     match route {
         AcceptanceRoute::Keyboard => tap_key(app, ctx, egui::Key::Enter, now),
-        AcceptanceRoute::Mouse => mouse_click_compact(
-            app,
-            ctx,
-            PlaceId::TWO,
-            PointerAction::ExpandPlace(PlaceId::TWO),
-            now,
-        ),
+        AcceptanceRoute::Mouse => double_click_image(app, ctx, PlaceId::TWO, now),
     }
     assert!(place_expanded(app));
     assert_eq!(active_place(app), PlaceId::TWO);
@@ -965,9 +939,7 @@ fn assert_expand_mpr_and_collapse(
 
     match route {
         AcceptanceRoute::Keyboard => tap_key(app, ctx, egui::Key::Enter, now),
-        AcceptanceRoute::Mouse => {
-            mouse_click_compact(app, ctx, PlaceId::TWO, PointerAction::ToggleExpand, now)
-        }
+        AcceptanceRoute::Mouse => double_click_image(app, ctx, PlaceId::TWO, now),
     }
     assert!(!place_expanded(app));
     assert_eq!(active_place(app), PlaceId::TWO);

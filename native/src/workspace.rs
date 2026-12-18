@@ -374,20 +374,13 @@ impl Workspace {
         cleared
     }
 
-    /// Change the visible layout without touching assignments, navigation,
-    /// cameras or windows. When shrinking, an active place that would fall
-    /// outside the visible prefix swaps with the last remaining place. Hidden
-    /// places stay in the saved order and return when the layout expands.
+    /// Layouts show a fixed prefix of the grid; hiding a place never moves it.
     pub fn set_layout(&mut self, layout: Layout) -> bool {
-        if layout == self.layout {
+        if self.layout == layout {
             return false;
         }
-        let visible_count = layout.visible_count();
-        if let Some(active_slot) = self.order.iter().position(|&place| place == self.active) {
-            if active_slot >= visible_count {
-                let last_remaining = visible_count - 1;
-                self.order.swap(active_slot, last_remaining);
-            }
+        if !self.is_visible_in_layout(self.active, layout) {
+            self.active = self.order[0];
         }
         self.layout = layout;
         self.expanded = false;
@@ -584,61 +577,29 @@ mod tests {
     }
 
     #[test]
-    fn layout_transition_table_keeps_active_visible_and_preserves_saved_places() {
-        // (from, active, to) -> expected active slot in the visible prefix.
-        let cases = [
-            (
-                Layout::Grid,
-                PlaceId::FOUR,
-                Layout::Pair,
-                PlaceId::FOUR,
-                1usize,
-            ),
-            (
-                Layout::Grid,
-                PlaceId::FOUR,
-                Layout::Single,
-                PlaceId::FOUR,
-                0,
-            ),
-            (
-                Layout::Grid,
-                PlaceId::THREE,
-                Layout::Pair,
-                PlaceId::THREE,
-                1,
-            ),
-            (
-                Layout::Grid,
-                PlaceId::THREE,
-                Layout::Single,
-                PlaceId::THREE,
-                0,
-            ),
-            (Layout::Grid, PlaceId::TWO, Layout::Single, PlaceId::TWO, 0),
-            (Layout::Pair, PlaceId::TWO, Layout::Single, PlaceId::TWO, 0),
-        ];
-        for (from, active, to, expected_active, expected_slot) in cases {
+    fn shrinking_keeps_visible_focus_or_returns_to_first_without_reordering() {
+        for active in PlaceId::ALL {
             let mut workspace = workspace();
-            assert_eq!(workspace.layout(), Layout::Single);
-            assert!(workspace.set_layout(from));
-            assert!(workspace.focus_place(active));
-            assert!(workspace.set_layout(to));
-            assert_eq!(workspace.active(), expected_active, "{from:?}->{to:?}");
-            let slot = workspace
-                .visible()
-                .iter()
-                .position(|&place| place == expected_active)
-                .expect("active stays visible");
-            assert_eq!(slot, expected_slot, "{from:?}->{to:?}");
-
-            // Hidden places are kept, and expanding returns all four.
             assert!(workspace.set_layout(Layout::Grid));
-            assert_eq!(workspace.visible().len(), 4);
-            assert_eq!(workspace.order().len(), 4);
-            let mut sorted = workspace.order();
-            sorted.sort();
-            assert_eq!(sorted, PlaceId::ALL);
+            workspace.focus_place(active);
+            assert!(workspace.set_layout(Layout::Pair));
+            assert_eq!(workspace.visible(), &[PlaceId::ONE, PlaceId::TWO]);
+            assert_eq!(
+                workspace.active(),
+                if active == PlaceId::TWO {
+                    active
+                } else {
+                    PlaceId::ONE
+                }
+            );
+            assert!(workspace.set_layout(Layout::Grid));
+            assert_eq!(workspace.visible(), &PlaceId::ALL);
+            workspace.focus_place(active);
+            assert!(workspace.set_layout(Layout::Single));
+            assert_eq!(workspace.visible(), &[PlaceId::ONE]);
+            assert_eq!(workspace.active(), PlaceId::ONE);
+            assert!(workspace.set_layout(Layout::Grid));
+            assert_eq!(workspace.order(), PlaceId::ALL);
         }
     }
 
@@ -659,23 +620,29 @@ mod tests {
     }
 
     #[test]
-    fn shrinking_swaps_only_the_active_place_with_last_remaining() {
+    fn shrinking_from_fourth_keeps_window_presets_in_their_rows() {
         let mut workspace = workspace();
         assert!(workspace.set_layout(Layout::Grid));
+        for id in PlaceId::ALL {
+            assert!(workspace.assign_series(id, 0));
+            workspace.place_mut(id).set_preset(if id.index() < 2 {
+                WindowSlot::Two
+            } else {
+                WindowSlot::Three
+            });
+        }
         assert!(workspace.focus_place(PlaceId::FOUR));
-        assert!(workspace.set_layout(Layout::Pair));
-        assert_eq!(
-            workspace.order(),
-            [PlaceId::ONE, PlaceId::FOUR, PlaceId::THREE, PlaceId::TWO]
-        );
-        assert_eq!(workspace.visible(), &[PlaceId::ONE, PlaceId::FOUR]);
-        assert_eq!(workspace.active(), PlaceId::FOUR);
-        // Expanding restores hidden places in their saved order.
-        assert!(workspace.set_layout(Layout::Grid));
-        assert_eq!(
-            workspace.order(),
-            [PlaceId::ONE, PlaceId::FOUR, PlaceId::THREE, PlaceId::TWO]
-        );
+        for layout in [Layout::Pair, Layout::Grid] {
+            assert!(workspace.set_layout(layout));
+            for (index, &id) in workspace.visible().iter().enumerate() {
+                let expected = if index < 2 {
+                    WindowSlot::Two
+                } else {
+                    WindowSlot::Three
+                };
+                assert_eq!(workspace.place(id).window_choice().preset(), expected);
+            }
+        }
     }
 
     #[test]

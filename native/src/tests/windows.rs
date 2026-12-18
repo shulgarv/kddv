@@ -225,7 +225,7 @@ fn windows_modal_blocks_viewer_and_picker_input_and_never_stacks() {
         press(egui::Key::F1, Some(egui::Key::F1)),
         press(egui::Key::F12, Some(egui::Key::F12)),
         press(egui::Key::F5, Some(egui::Key::F5)),
-        wheel(-1.0, egui::Modifiers::NONE),
+        wheel(1.0, egui::Modifiers::NONE),
         pointer_button(centre, egui::PointerButton::Secondary, true),
         pointer_moved(egui::pos2(centre.x, centre.y - 100.0)),
     ];
@@ -820,7 +820,7 @@ fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
     );
 
     let slice_with_w = requested_position(&app).slice;
-    let early = app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(5), &ctx);
+    let early = app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(5), &ctx);
     assert!(!early.blocking);
     assert_eq!(requested_position(&app).slice, slice_with_w);
     assert_eq!(app.camera(), camera_before_buttons);
@@ -829,7 +829,7 @@ fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
     // continue to work; none changes W/C.
     app.process_pointer_events(&[w_release_on_physical_key()], ms(6));
     let values_after_w = app.current_window_values();
-    let early = app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(7), &ctx);
+    let early = app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(7), &ctx);
     assert!(!early.blocking);
     assert_eq!(requested_position(&app).slice, slice_with_w + 1);
     assert_eq!(app.current_window_values(), values_after_w);
@@ -854,9 +854,9 @@ fn w_held_owns_mouse_buttons_and_wheel_and_cancels_started_capture() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 100.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 100.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 100.0),
+                egui::pos2(start.x, start.y - 100.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -1015,9 +1015,9 @@ fn without_w_mouse_gestures_and_shift_lmb_leave_window_unchanged() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 100.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 100.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 100.0),
+                egui::pos2(start.x, start.y - 100.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -1025,7 +1025,7 @@ fn without_w_mouse_gestures_and_shift_lmb_leave_window_unchanged() {
         ms(3),
     );
     assert_eq!(requested_position(&app).slice, 1);
-    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(4), &ctx);
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(4), &ctx);
     assert_eq!(requested_position(&app).slice, 2);
     assert_eq!(app.current_window_values(), values);
     assert!(app.manual_window().is_none());
@@ -1105,7 +1105,7 @@ fn w_gesture_is_unavailable_without_frame_and_resets_on_focus_f5_series_and_moda
             pointer_moved(egui::pos2(start.x + 100.0, start.y + 100.0)),
             pointer_button(start, egui::PointerButton::Secondary, true),
             pointer_moved(egui::pos2(start.x + 100.0, start.y - 100.0)),
-            wheel(-1.0, egui::Modifiers::NONE),
+            wheel(1.0, egui::Modifiers::NONE),
             press(egui::Key::K, Some(egui::Key::K)),
         ];
         let early = app.process_early_input(&blocked, ms(at + 5), &ctx);

@@ -29,7 +29,7 @@ fn n11a_large_synthetic_batch_builds_and_timing() {
         let mut y = start.y;
         // 20 moves × 4 points = 80 points, 40 steps.
         for _ in 0..20 {
-            y += 4.0 * direction;
+            y -= 4.0 * direction;
             events.push(pointer_moved(egui::pos2(start.x, y)));
         }
         reset_mpr_counts(&mut app);
@@ -879,7 +879,7 @@ fn run_n12d_2d_route(
         let events: Vec<egui::Event> = if input == "drag" {
             let mut batch = Vec::with_capacity(4);
             for _ in 0..4 {
-                y += direction as f32 * (threshold as f32 / 4.0);
+                y -= direction as f32 * (threshold as f32 / 4.0);
                 batch.push(pointer_moved(egui::pos2(start.x, y)));
             }
             batch
@@ -1170,7 +1170,7 @@ fn run_n12d_mpr_route(
         let events: Vec<egui::Event> = if input == "drag" {
             let mut batch = Vec::with_capacity(4);
             for _ in 0..4 {
-                y += direction as f32 * (threshold as f32 / 4.0);
+                y -= direction as f32 * (threshold as f32 / 4.0);
                 batch.push(pointer_moved(egui::pos2(start.x, y)));
             }
             batch

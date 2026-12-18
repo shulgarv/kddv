@@ -79,8 +79,8 @@ const WINDOW_NAME_ERROR: &str = "Название: 1-40 символов, одн
 const WINDOW_WIDTH_ERROR: &str = "Ширина W: целое число 1-32000.";
 const WINDOW_CENTER_ERROR: &str = "Центр C: целое число от -32000 до 32000.";
 // KDDV holds Z frame highlight: hsl(42 95% 60%) from app-config.js.
-const MIDDLE_DOUBLE_CLICK_MS: u64 = 300;
-const MIDDLE_CLICK_MAX_DIST: f32 = 6.0;
+const DOUBLE_CLICK_MS: u64 = 300;
+const CLICK_MAX_DIST: f32 = 6.0;
 /// Two physical G presses within this monotonic interval jump to the first
 /// slice; later presses start a new pair. No timer or repaint is scheduled.
 const GG_PAIR_WINDOW_MS: u64 = 700;
@@ -556,6 +556,7 @@ struct KddvApp {
     ellipse_cache: HashMap<EllipseCacheKey, EllipseStats>,
     pointer_gesture: Option<PointerGesture>,
     last_middle_click: Option<MiddleClick>,
+    grid_click: view_place::GridClick,
     gg_prefix: Option<Duration>,
     scroll_trace: ScrollTrace,
     viewer_settings: ViewerSettings,
@@ -654,6 +655,7 @@ impl KddvApp {
             ellipse_cache: HashMap::new(),
             pointer_gesture: None,
             last_middle_click: None,
+            grid_click: Default::default(),
             gg_prefix: None,
             scroll_trace: ScrollTrace::new(scroll_trace_enabled),
             viewer_settings,
@@ -752,6 +754,7 @@ impl KddvApp {
         self.preserve_cross_scroll = false;
         self.pointer_gesture = None;
         self.last_middle_click = None;
+        self.grid_click = Default::default();
         self.gg_prefix = None;
         self.reset_w_gesture();
         self.view_route.end_capture();
@@ -2028,7 +2031,7 @@ impl KddvApp {
         last_y: f64,
         remainder: f64,
     ) -> bool {
-        let dy = pointer_y - last_y;
+        let dy = last_y - pointer_y;
         let Some((slice_count, current_slice)) = self.slice_drag_context() else {
             self.pointer_gesture = None;
             return false;
@@ -2640,6 +2643,7 @@ impl KddvApp {
         let mut geometry = self.active_view_geometry();
         let mut slice_changed = false;
         for event in events {
+            self.track_grid_click(event);
             match event {
                 egui::Event::Key {
                     key,
@@ -2706,6 +2710,7 @@ impl KddvApp {
                     if *pressed {
                         match self.route_grid_pointer_press(*pos, *button, *modifiers, now) {
                             GridPointerRoute::Consumed => {
+                                self.grid_click = Default::default();
                                 self.pointer_gesture = None;
                                 self.tool_drag = None;
                                 self.last_middle_click = None;
@@ -2812,6 +2817,13 @@ impl KddvApp {
                                 && geometry.area.contains(*pos)
                                 && self.slice_drag_context().is_some()
                             {
+                                if self.mpr.is_none() && self.mpr_pending.is_none() {
+                                    if let Some(place) =
+                                        self.place_at_pointer([pos.x.into(), pos.y.into()])
+                                    {
+                                        self.grid_click.begin(place, *pos, now);
+                                    }
+                                }
                                 self.pointer_gesture = Some(PointerGesture::Scroll {
                                     last_y: f64::from(pos.y),
                                     remainder: 0.0,
@@ -2827,6 +2839,12 @@ impl KddvApp {
                             ) {
                                 self.pointer_gesture = None;
                                 self.tool_drag = None;
+                                if self.grid_click.release(*pos, now)
+                                    && self.toggle_view_expand(now)
+                                {
+                                    self.reset_view_geometry();
+                                    break;
+                                }
                             }
                             self.mpr_clear_pointer_panel();
                             self.end_pointer_capture();
@@ -2855,8 +2873,8 @@ impl KddvApp {
                             let double = in_area
                                 && self.last_middle_click.is_some_and(|last| {
                                     now.saturating_sub(last.at)
-                                        <= Duration::from_millis(MIDDLE_DOUBLE_CLICK_MS)
-                                        && last.pos.distance(*pos) <= MIDDLE_CLICK_MAX_DIST
+                                        <= Duration::from_millis(DOUBLE_CLICK_MS)
+                                        && last.pos.distance(*pos) <= CLICK_MAX_DIST
                                 });
                             if !in_area {
                                 self.last_middle_click = None;
@@ -2877,7 +2895,7 @@ impl KddvApp {
                             {
                                 let dx = f64::from(pos.x) - start_pointer[0];
                                 let dy = f64::from(pos.y) - start_pointer[1];
-                                if dx.hypot(dy) <= f64::from(MIDDLE_CLICK_MAX_DIST)
+                                if dx.hypot(dy) <= f64::from(CLICK_MAX_DIST)
                                     && geometry.area.contains(*pos)
                                 {
                                     self.last_middle_click =
@@ -2977,6 +2995,7 @@ impl KddvApp {
                         }
                         PointerGesture::Scroll { last_y, remainder } => {
                             if self.apply_slice_drag_move(pointer[1], geometry, last_y, remainder) {
+                                self.grid_click = Default::default();
                                 slice_changed = true;
                             }
                         }
@@ -4195,10 +4214,8 @@ fn draw_info_frame(
     prefix: Option<&str>,
     window_display: &str,
     actions: Option<&mut Vec<UiAction>>,
-    grid_button: bool,
-) -> Option<egui::Rect> {
+) {
     let image = frame.image();
-    let mut grid_icon = None;
     ui.horizontal_wrapped(|ui| {
         if let Some(prefix) = prefix {
             if let Some(actions) = actions {
@@ -4209,12 +4226,8 @@ fn draw_info_frame(
         }
         ui.label(format!("W/C {window_display}"));
         ui.label(format!("{}×{}", image.columns(), image.rows()));
-        if grid_button {
-            grid_icon = draw_grid_icon_button(ui);
-        }
     });
     ui.add_space(6.0);
-    grid_icon
 }
 
 fn change_study_button(ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
@@ -4484,7 +4497,7 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                 delta, modifiers, ..
             } => {
                 if delta.y != 0.0 && modifiers.is_none() {
-                    let direction = if delta.y < 0.0 { 1 } else { -1 };
+                    let direction = if delta.y > 0.0 { 1 } else { -1 };
                     parsed.push(ViewerEvent::WheelSlice(direction));
                 } else if *delta != egui::Vec2::ZERO {
                     parsed.push(ViewerEvent::BreakGg);
@@ -4650,13 +4663,12 @@ impl eframe::App for KddvApp {
                 }
                 ViewState::Synthetic(view) | ViewState::Image(view) => {
                     if self.show_info {
-                        let _ = draw_info_frame(
+                        draw_info_frame(
                             ui,
                             &view.frame,
                             info_prefix.as_deref(),
                             &window_display,
                             None,
-                            false,
                         );
                     }
                     let drawn = draw_image(ui, view, &camera, show_zoom_frame, &single_overlay);
@@ -4710,13 +4722,12 @@ impl eframe::App for KddvApp {
                             }
                         } else if let Some(pane) = mpr.active_pane() {
                             if self.show_info {
-                                let _ = draw_info_frame(
+                                draw_info_frame(
                                     ui,
                                     &pane.frame,
                                     info_prefix.as_deref(),
                                     &window_display,
                                     Some(&mut ui_actions),
-                                    false,
                                 );
                             }
                             let drawn =

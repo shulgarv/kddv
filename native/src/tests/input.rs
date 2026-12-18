@@ -279,13 +279,13 @@ fn shift_period_and_comma_switch_series_without_extra_modifiers() {
 }
 
 #[test]
-fn wheel_down_is_next_slice_and_wheel_up_is_previous() {
+fn wheel_up_is_next_slice_and_wheel_down_is_previous() {
     assert_eq!(
-        parsed_viewer_events(&[wheel(-1.0, egui::Modifiers::NONE)]),
+        parsed_viewer_events(&[wheel(1.0, egui::Modifiers::NONE)]),
         vec![ViewerEvent::WheelSlice(1)]
     );
     assert_eq!(
-        parsed_viewer_events(&[wheel(1.0, egui::Modifiers::NONE)]),
+        parsed_viewer_events(&[wheel(-1.0, egui::Modifiers::NONE)]),
         vec![ViewerEvent::WheelSlice(-1)]
     );
     assert_eq!(

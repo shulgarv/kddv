@@ -86,61 +86,6 @@ pub(super) fn layout_chooser_geometry(screen: egui::Rect) -> LayoutChooserGeomet
     }
 }
 
-fn paint_grid_icon(ui: &egui::Ui, rect: egui::Rect, hovered: bool) {
-    let painter = ui.painter().with_clip_rect(rect);
-    let background = if hovered {
-        egui::Color32::from_rgb(57, 71, 66)
-    } else {
-        egui::Color32::from_black_alpha(150)
-    };
-    painter.rect_filled(rect, 3.0, background);
-    let color = egui::Color32::from_gray(if hovered { 250 } else { 215 });
-    let inner = rect.shrink(5.0);
-    if inner.width() <= 2.0 || inner.height() <= 2.0 {
-        return;
-    }
-    let gap = 2.0;
-    let cell = egui::vec2((inner.width() - gap) * 0.5, (inner.height() - gap) * 0.5);
-    let stroke = egui::Stroke::new(1.2, color);
-    for (left, top) in [
-        (inner.min.x, inner.min.y),
-        (inner.min.x + cell.x + gap, inner.min.y),
-        (inner.min.x, inner.min.y + cell.y + gap),
-        (inner.min.x + cell.x + gap, inner.min.y + cell.y + gap),
-    ] {
-        painter.rect_stroke(
-            egui::Rect::from_min_size(egui::pos2(left, top), cell),
-            0.0,
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-    }
-}
-
-/// Compact grid icon allocated in the snapshot line. The click itself is
-/// routed by [`kddv_native::view_route::PointerAction::OpenLayoutChooser`].
-pub(super) fn draw_grid_icon_button(ui: &mut egui::Ui) -> Option<egui::Rect> {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(22.0, 18.0), egui::Sense::hover());
-    if !rect.width().is_finite() || !rect.height().is_finite() || rect.width() <= 0.0 {
-        return None;
-    }
-    paint_grid_icon(ui, rect, response.hovered());
-    Some(rect)
-}
-
-/// Same compact icon painted over the content area when the snapshot line is
-/// hidden. It stays reachable without detailed information.
-pub(super) fn draw_grid_icon_at(ui: &egui::Ui, rect: egui::Rect) -> Option<egui::Rect> {
-    if !rect.width().is_finite() || !rect.height().is_finite() || rect.width() <= 0.0 {
-        return None;
-    }
-    let hovered = ui
-        .input(|input| input.pointer.hover_pos())
-        .is_some_and(|pos| rect.contains(pos));
-    paint_grid_icon(ui, rect, hovered);
-    Some(rect)
-}
-
 /// Temporary layout chooser. It blocks the viewer while open and returns one
 /// action: a chosen layout or cancellation by Esc/background (Esc is handled
 /// earlier in the input phase).

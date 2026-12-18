@@ -12,6 +12,48 @@ pub(super) enum GridPointerRoute {
     Consumed,
 }
 
+/// Only two short, stationary image clicks count. A drag, including a
+/// reversal back to the press point, must never expand a place.
+#[derive(Default)]
+pub(super) struct GridClick {
+    press: Option<(PlaceId, egui::Pos2, Duration)>,
+    previous: Option<(PlaceId, egui::Pos2, Duration)>,
+}
+
+impl GridClick {
+    pub(super) fn begin(&mut self, place: PlaceId, pos: egui::Pos2, now: Duration) {
+        self.press = Some((place, pos, now));
+    }
+
+    pub(super) fn moved(&mut self, pos: egui::Pos2) {
+        if self
+            .press
+            .is_some_and(|(_, start, _)| start.distance(pos) > CLICK_MAX_DIST)
+        {
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn release(&mut self, pos: egui::Pos2, now: Duration) -> bool {
+        self.moved(pos);
+        let Some((place, _, start)) = self.press.take() else {
+            return false;
+        };
+        let limit = Duration::from_millis(DOUBLE_CLICK_MS);
+        if now.saturating_sub(start) > limit {
+            self.previous = None;
+            return false;
+        }
+        if self.previous.take().is_some_and(|(id, point, at)| {
+            id == place && now.saturating_sub(at) <= limit && point.distance(pos) <= CLICK_MAX_DIST
+        }) {
+            return true;
+        }
+        self.previous = Some((place, pos, now));
+        false
+    }
+}
+
 impl KddvApp {
     pub(super) fn camera(&self) -> Camera {
         match &self.state {
@@ -164,6 +206,7 @@ impl KddvApp {
         self.pointer_gesture = None;
         self.tool_drag = None;
         self.last_middle_click = None;
+        self.grid_click = Default::default();
         self.preserve_cross_scroll = false;
         self.gg_prefix = None;
         self.reset_w_gesture();
@@ -359,12 +402,6 @@ impl KddvApp {
         changed
     }
 
-    pub(super) fn expand_view_place(&mut self, place: PlaceId, now: Duration) -> bool {
-        let focused = self.focus_view_place(place, now);
-        let expanded = self.toggle_view_expand(now);
-        focused || expanded
-    }
-
     pub(super) fn activate_place_under_pointer(&mut self, now: Duration) -> bool {
         if !self.layout_commands_available()
             || self.mpr.is_some()
@@ -383,8 +420,28 @@ impl KddvApp {
         self.focus_view_place(place, now)
     }
 
-    /// Route one pointer press in a visible grid through the recorded compact
-    /// controls or to the place under the pointer. Modals, tools, MPR and
+    pub(super) fn track_grid_click(&mut self, event: &egui::Event) {
+        match event {
+            egui::Event::PointerMoved(pos) => self.grid_click.moved(*pos),
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                modifiers,
+                ..
+            } if modifiers.is_none()
+                && !self.w_held
+                && self.active_tool.is_none()
+                && self.mpr.is_none()
+                && self.mpr_pending.is_none() => {}
+            egui::Event::PointerButton { .. }
+            | egui::Event::PointerGone
+            | egui::Event::MouseWheel { .. }
+            | egui::Event::Key { pressed: true, .. }
+            | egui::Event::WindowFocused(false) => self.grid_click = Default::default(),
+            _ => {}
+        }
+    }
+
+    /// Route a press to a control or the place under it. Modals, tools, MPR and
     /// modifiers take priority over grid routing.
     pub(super) fn route_grid_pointer_press(
         &mut self,
@@ -420,30 +477,8 @@ impl KddvApp {
         if modifiers.any() {
             return GridPointerRoute::Pass;
         }
-        if let Some(region) = self.pointer_region_at(point) {
-            match region.kind {
-                PointerRegionKind::Blocked => return GridPointerRoute::Consumed,
-                PointerRegionKind::Action(action) => {
-                    if button == egui::PointerButton::Primary {
-                        match action {
-                            PointerAction::FocusStep(delta) => {
-                                self.step_view_focus(delta, now);
-                            }
-                            PointerAction::ExpandPlace(place) => {
-                                self.expand_view_place(place, now);
-                            }
-                            PointerAction::ToggleExpand => {
-                                self.toggle_view_expand(now);
-                            }
-                            PointerAction::OpenLayoutChooser => {
-                                self.open_layout_chooser(now);
-                            }
-                            PointerAction::ReturnTo2D => {}
-                        }
-                    }
-                    return GridPointerRoute::Consumed;
-                }
-            }
+        if self.pointer_region_at(point).is_some() {
+            return GridPointerRoute::Consumed;
         }
         if self.pointer_gesture.is_some() || self.view_route.captured().is_some() {
             return GridPointerRoute::Pass;

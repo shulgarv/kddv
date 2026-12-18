@@ -454,7 +454,7 @@ fn n11k_triptych_and_single_share_rotated_hu_lines_labels_and_local_moves() {
         .oblique_plane(MprProjection::Axial)
         .unwrap();
     let point_before_wheel = trip.mpr.as_ref().unwrap().view.point_patient();
-    trip.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(41), &ctx);
+    trip.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(41), &ctx);
     let point_after_wheel = trip.mpr.as_ref().unwrap().view.point_patient();
     let delta_wheel = [
         point_after_wheel[0] - point_before_wheel[0],
@@ -487,7 +487,7 @@ fn n11k_triptych_and_single_share_rotated_hu_lines_labels_and_local_moves() {
         .view
         .plane_dimension(MprProjection::Axial);
     let threshold = slice_drag_threshold(f64::from(geometry.area.height()), slice_count) as f32;
-    let end = start + egui::vec2(0.0, threshold + 2.0);
+    let end = start - egui::vec2(0.0, threshold + 2.0);
     let point_before_drag = trip.mpr.as_ref().unwrap().view.point_patient();
     trip.process_pointer_events(
         &[

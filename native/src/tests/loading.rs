@@ -101,19 +101,19 @@ fn slice_drag_threshold_and_remainder_match_ohif_example() {
         Some(PointerGesture::Scroll { .. })
     ));
     // +6, +6: one step and remainder 2; +18 adds two steps.
-    app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 6.0))], ms(1));
+    app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y - 6.0))], ms(1));
     assert_eq!(requested_position(&app).slice, 0);
     assert!(matches!(
         app.pointer_gesture,
         Some(PointerGesture::Scroll { remainder, .. }) if close(remainder, 6.0)
     ));
-    app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 12.0))], ms(2));
+    app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y - 12.0))], ms(2));
     assert_eq!(requested_position(&app).slice, 1);
     assert!(matches!(
         app.pointer_gesture,
         Some(PointerGesture::Scroll { remainder, .. }) if close(remainder, 2.0)
     ));
-    app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 30.0))], ms(3));
+    app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y - 30.0))], ms(3));
     assert_eq!(requested_position(&app).slice, 3);
     assert!(matches!(
         app.pointer_gesture,
@@ -121,9 +121,9 @@ fn slice_drag_threshold_and_remainder_match_ohif_example() {
     ));
     app.process_pointer_events(
         &[
-            pointer_moved(egui::pos2(start.x, start.y + 30.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 30.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 30.0),
+                egui::pos2(start.x, start.y - 30.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -152,11 +152,11 @@ fn slice_drag_path_splitting_and_reversal_use_one_request_per_frame() {
     for step in 1..=40 {
         events.push(pointer_moved(egui::pos2(
             start.x,
-            start.y + f32::from(step as u16) * 2.5,
+            start.y - f32::from(step as u16) * 2.5,
         )));
     }
     events.push(pointer_button(
-        egui::pos2(start.x, start.y + 100.0),
+        egui::pos2(start.x, start.y - 100.0),
         egui::PointerButton::Primary,
         false,
     ));
@@ -179,9 +179,9 @@ fn slice_drag_path_splitting_and_reversal_use_one_request_per_frame() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 6.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 6.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 6.0),
+                egui::pos2(start.x, start.y - 6.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -192,10 +192,10 @@ fn slice_drag_path_splitting_and_reversal_use_one_request_per_frame() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y - 6.0)),
-            pointer_moved(egui::pos2(start.x, start.y - 12.0)),
+            pointer_moved(egui::pos2(start.x, start.y + 6.0)),
+            pointer_moved(egui::pos2(start.x, start.y + 12.0)),
             pointer_button(
-                egui::pos2(start.x, start.y - 12.0),
+                egui::pos2(start.x, start.y + 12.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -222,9 +222,9 @@ fn slice_drag_bounds_keep_no_debt_and_reverse_after_one_threshold() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 6.0)),
-            pointer_moved(egui::pos2(start.x, start.y + 12.0)),
-            pointer_moved(egui::pos2(start.x, start.y + 27.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 6.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 12.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 27.0)),
         ],
         ms(0),
     );
@@ -234,13 +234,13 @@ fn slice_drag_bounds_keep_no_debt_and_reverse_after_one_threshold() {
         Some(PointerGesture::Scroll { remainder, .. }) if close(remainder, 0.0)
     ));
     // Reversing after dragging beyond the last slice takes one threshold.
-    app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y + 7.0))], ms(1));
+    app.process_pointer_events(&[pointer_moved(egui::pos2(start.x, start.y - 7.0))], ms(1));
     assert_eq!(requested_position(&app).slice, 8);
     app.process_pointer_events(
         &[
-            pointer_moved(egui::pos2(start.x, start.y + 7.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 7.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 7.0),
+                egui::pos2(start.x, start.y - 7.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -256,9 +256,9 @@ fn slice_drag_bounds_keep_no_debt_and_reverse_after_one_threshold() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y - 6.0)),
-            pointer_moved(egui::pos2(start.x, start.y - 27.0)),
-            pointer_moved(egui::pos2(start.x, start.y - 7.0)),
+            pointer_moved(egui::pos2(start.x, start.y + 6.0)),
+            pointer_moved(egui::pos2(start.x, start.y + 27.0)),
+            pointer_moved(egui::pos2(start.x, start.y + 7.0)),
         ],
         ms(3),
     );
@@ -276,16 +276,16 @@ fn slice_drag_minimum_step_single_slice_and_single_file() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 1.5)),
+            pointer_moved(egui::pos2(start.x, start.y - 1.5)),
         ],
         ms(0),
     );
     assert_eq!(requested_position(&app).slice, 0);
     app.process_pointer_events(
         &[
-            pointer_moved(egui::pos2(start.x, start.y + 2.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 2.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 2.0),
+                egui::pos2(start.x, start.y - 2.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -306,9 +306,9 @@ fn slice_drag_minimum_step_single_slice_and_single_file() {
     one_slice.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 200.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 200.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 200.0),
+                egui::pos2(start.x, start.y - 200.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -336,9 +336,9 @@ fn slice_drag_minimum_step_single_slice_and_single_file() {
     single.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 500.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 500.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 500.0),
+                egui::pos2(start.x, start.y - 500.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -372,7 +372,7 @@ fn fast_drag_shows_progress_without_chasing_every_pointer_event() {
     install_viewer_geometry(&mut app, 300.0, 400.0);
     set_view_area_height(&mut app, 640.0);
     let start = drag_start(&app);
-    let pos = |slice: u32| start + egui::vec2(0.0, slice as f32 * 10.0);
+    let pos = |slice: u32| start - egui::vec2(0.0, slice as f32 * 10.0);
     app.process_pointer_events(
         &[pointer_button(start, egui::PointerButton::Primary, true)],
         ms(2),
@@ -419,10 +419,10 @@ fn slice_drag_starts_from_requested_frame_and_replaces_pending_request() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 12.0)),
-            pointer_moved(egui::pos2(start.x, start.y + 40.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 12.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 40.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 40.0),
+                egui::pos2(start.x, start.y - 40.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -447,10 +447,10 @@ fn slice_drag_starts_from_requested_frame_and_replaces_pending_request() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 10.0)),
-            pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 10.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 10.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 10.0),
+                egui::pos2(start.x, start.y - 10.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -501,9 +501,9 @@ fn slice_drag_rejects_modifiers_panels_and_resets_capture() {
         app.process_pointer_events(
             &[
                 pointer_button_with_modifiers(start, egui::PointerButton::Primary, true, modifiers),
-                pointer_moved(egui::pos2(start.x, start.y + 100.0)),
+                pointer_moved(egui::pos2(start.x, start.y - 100.0)),
                 pointer_button_with_modifiers(
-                    egui::pos2(start.x, start.y + 100.0),
+                    egui::pos2(start.x, start.y - 100.0),
                     egui::PointerButton::Primary,
                     false,
                     modifiers,
@@ -530,7 +530,7 @@ fn slice_drag_rejects_modifiers_panels_and_resets_capture() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 10.0)),
         ],
         ms(2),
     );
@@ -538,7 +538,7 @@ fn slice_drag_rejects_modifiers_panels_and_resets_capture() {
     assert!(app.pointer_gesture.is_some());
     app.process_pointer_events(
         &[pointer_button(
-            egui::pos2(start.x, start.y + 400.0),
+            egui::pos2(start.x, start.y - 400.0),
             egui::PointerButton::Primary,
             false,
         )],
@@ -546,7 +546,7 @@ fn slice_drag_rejects_modifiers_panels_and_resets_capture() {
     );
     assert!(app.pointer_gesture.is_none());
     app.process_pointer_events(
-        &[pointer_moved(egui::pos2(start.x, start.y + 500.0))],
+        &[pointer_moved(egui::pos2(start.x, start.y - 500.0))],
         ms(4),
     );
     assert_eq!(requested_position(&app).slice, slice_before + 1);
@@ -559,7 +559,7 @@ fn slice_drag_rejects_modifiers_panels_and_resets_capture() {
         app.process_pointer_events(
             &[
                 pointer_button(start, egui::PointerButton::Primary, true),
-                pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+                pointer_moved(egui::pos2(start.x, start.y - 10.0)),
             ],
             ms(at),
         );
@@ -568,7 +568,7 @@ fn slice_drag_rejects_modifiers_panels_and_resets_capture() {
         app.process_pointer_events(&[reset_event], ms(at));
         assert!(app.pointer_gesture.is_none());
         app.process_pointer_events(
-            &[pointer_moved(egui::pos2(start.x, start.y + 100.0))],
+            &[pointer_moved(egui::pos2(start.x, start.y - 100.0))],
             ms(at),
         );
         assert_eq!(requested_position(&app).slice, len_before);
@@ -586,7 +586,7 @@ fn slice_drag_rejects_modifiers_panels_and_resets_capture() {
         app.process_pointer_events(
             &[
                 pointer_button(start, egui::PointerButton::Primary, true),
-                pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+                pointer_moved(egui::pos2(start.x, start.y - 10.0)),
             ],
             ms(at),
         );
@@ -618,9 +618,9 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 10.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 10.0),
+                egui::pos2(start.x, start.y - 10.0),
                 egui::PointerButton::Primary,
                 false,
             ),
@@ -666,7 +666,7 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 10.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 10.0)),
         ],
         ms(3),
     );
@@ -706,9 +706,9 @@ fn slice_drag_does_not_touch_camera_and_left_drag_resets_on_series_change() {
     pending.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),
-            pointer_moved(egui::pos2(start.x, start.y + 100.0)),
+            pointer_moved(egui::pos2(start.x, start.y - 100.0)),
             pointer_button(
-                egui::pos2(start.x, start.y + 100.0),
+                egui::pos2(start.x, start.y - 100.0),
                 egui::PointerButton::Primary,
                 false,
             ),

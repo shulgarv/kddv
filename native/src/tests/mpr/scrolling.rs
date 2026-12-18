@@ -22,7 +22,7 @@ fn n11a_pointer_batch_matches_keys_and_split_packets_with_one_plane_build() {
                 events.push(pointer_button(start, egui::PointerButton::Primary, true));
             }
             for _ in 0..count {
-                y += step;
+                y -= step;
                 events.push(pointer_moved(egui::pos2(start.x, y)));
             }
             reset_mpr_counts(&mut app);
@@ -122,11 +122,11 @@ fn n11a_return_to_shown_plane_in_one_packet_builds_nothing() {
     ];
     let mut y = start.y;
     for _ in 0..12 {
-        y += step;
+        y -= step;
         events.push(pointer_moved(egui::pos2(start.x, y)));
     }
     for _ in 0..12 {
-        y -= step;
+        y += step;
         events.push(pointer_moved(egui::pos2(start.x, y)));
     }
     events.push(pointer_button(
@@ -172,7 +172,7 @@ fn n11a_boundary_reversal_keeps_no_debt_and_matches_split_packets() {
                 events.push(pointer_button(start, egui::PointerButton::Primary, true));
             }
             for _ in 0..count {
-                y += dys[cursor];
+                y -= dys[cursor];
                 cursor += 1;
                 events.push(pointer_moved(egui::pos2(start.x, y)));
             }
@@ -236,7 +236,7 @@ fn n11a_triptych_batch_builds_only_changed_panel_and_keeps_pointer_capture() {
     ];
     let mut y = start.y;
     for _ in 0..20 {
-        y += step;
+        y -= step;
         events.push(pointer_moved(egui::pos2(coronal_center.x, y)));
     }
     reset_mpr_counts(&mut app);
@@ -298,7 +298,7 @@ fn n11a_restore_gesture_panel_works_for_all_three_columns_with_one_build() {
         let mut y = start.y;
         let mut events = Vec::new();
         for _ in 0..8 {
-            y += per_move;
+            y -= per_move;
             events.push(pointer_moved(egui::pos2(start.x, y)));
         }
         reset_mpr_counts(&mut app);
@@ -348,7 +348,7 @@ fn n11a_release_and_focus_loss_commit_final_step_and_ignore_later_moves() {
         pointer_button(start, egui::PointerButton::Primary, true),
     ];
     for _ in 0..8 {
-        y += step;
+        y -= step;
         events.push(pointer_moved(egui::pos2(start.x, y)));
     }
     reset_mpr_counts(&mut app);
@@ -373,7 +373,7 @@ fn n11a_release_and_focus_loss_commit_final_step_and_ignore_later_moves() {
 
     reset_mpr_counts(&mut app);
     app.process_early_input(
-        &[pointer_moved(egui::pos2(start.x, y + 10.0 * threshold))],
+        &[pointer_moved(egui::pos2(start.x, y - 10.0 * threshold))],
         ms(3),
         &ctx,
     );
@@ -383,10 +383,10 @@ fn n11a_release_and_focus_loss_commit_final_step_and_ignore_later_moves() {
     let mut y2 = start.y;
     let mut focus_events = vec![pointer_button(start, egui::PointerButton::Primary, true)];
     for _ in 0..8 {
-        y2 += step;
+        y2 -= step;
         focus_events.push(pointer_moved(egui::pos2(start.x, y2)));
     }
-    y2 += step * 4.0;
+    y2 -= step * 4.0;
     focus_events.push(pointer_moved(egui::pos2(start.x, y2)));
     focus_events.push(egui::Event::WindowFocused(false));
     reset_mpr_counts(&mut app);
@@ -397,7 +397,7 @@ fn n11a_release_and_focus_loss_commit_final_step_and_ignore_later_moves() {
     assert!(app.pointer_gesture.is_none());
     reset_mpr_counts(&mut app);
     app.process_early_input(
-        &[pointer_moved(egui::pos2(start.x, y2 + 10.0 * threshold))],
+        &[pointer_moved(egui::pos2(start.x, y2 - 10.0 * threshold))],
         ms(5),
         &ctx,
     );
@@ -421,7 +421,7 @@ fn n11a_tool_command_flushes_pending_drag_and_f5_cancels_deferred_target() {
         pointer_button(start, egui::PointerButton::Primary, true),
     ];
     for _ in 0..8 {
-        y += step;
+        y -= step;
         events.push(pointer_moved(egui::pos2(start.x, y)));
     }
     events.push(press(egui::Key::D, Some(egui::Key::D)));
@@ -544,7 +544,7 @@ fn n12d_2d_drag_and_keys_scroll_same_route_and_final_frame() {
             let events: Vec<egui::Event> = if input == "drag" {
                 let mut batch = Vec::with_capacity(4);
                 for _ in 0..4 {
-                    y += direction as f32 * (threshold as f32 / 4.0);
+                    y -= direction as f32 * (threshold as f32 / 4.0);
                     batch.push(pointer_moved(egui::pos2(start.x, y)));
                 }
                 batch
@@ -744,7 +744,7 @@ fn n12d_mpr_drag_and_keys_scroll_same_route_for_layouts_and_oblique() {
                     let events: Vec<egui::Event> = if input == "drag" {
                         let mut batch = Vec::with_capacity(4);
                         for _ in 0..4 {
-                            y += direction as f32 * (threshold as f32 / 4.0);
+                            y -= direction as f32 * (threshold as f32 / 4.0);
                             batch.push(pointer_moved(egui::pos2(start.x, y)));
                         }
                         batch

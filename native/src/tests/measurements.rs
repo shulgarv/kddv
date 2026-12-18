@@ -1776,7 +1776,7 @@ fn n10r1_start_is_not_carried_to_another_frame_and_d_e_unchanged() {
         app.active_tool.expect("armed").draft,
         ToolDraft::RulerPending
     ));
-    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(5), &ctx);
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(5), &ctx);
     assert!(app.active_tool.is_none());
     complete_pending_directory_frame(&mut app, &ctx, ms(6));
     assert_eq!(
@@ -2626,7 +2626,7 @@ fn n11i0_ellipse_stats_cache_updates_when_frame_changes_to_masked() {
     assert!(!stats0.is_partial_coverage());
     assert_eq!(stats0.covered_pixels, stats0.inside_pixels);
 
-    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(1), &ctx);
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(1), &ctx);
     let masked = masked_test_image(32, 32, [1.0, 1.0], |column, row| {
         (9..=12).contains(&column) && (8..=11).contains(&row) && (column + row) % 2 == 0
     });
@@ -2640,7 +2640,7 @@ fn n11i0_ellipse_stats_cache_updates_when_frame_changes_to_masked() {
     assert!(stats1.covered_pixels < stats1.inside_pixels);
     assert!(stats1.count < stats0.count);
 
-    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(3), &ctx);
+    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(3), &ctx);
     complete_pending_directory_frame(&mut app, &ctx, ms(4));
     assert_eq!(app.current_frame_key(), Some(key0));
     let stats0_again = app.prepare_tool_overlay().fixed[0]

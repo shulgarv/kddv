@@ -23,10 +23,6 @@ pub fn layout_for_choice_key(number: u8) -> Option<Layout> {
 /// Compact pointer action recorded near a frame or in the snapshot line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerAction {
-    FocusStep(i32),
-    ExpandPlace(PlaceId),
-    ToggleExpand,
-    OpenLayoutChooser,
     /// Explicit return from the temporary single-series MPR opened from a grid
     /// back to the original 2D grid context.
     ReturnTo2D,
@@ -178,7 +174,7 @@ impl ViewRoute {
         workspace.focus_place(place)
     }
 
-    /// Enter or a compact frame control expands the active filled place or
+    /// Enter or an image double-click expands the active filled place or
     /// returns to the grid keeping the last shown place active.
     pub fn toggle_expand(&mut self, workspace: &mut Workspace) -> bool {
         if self.chooser_open {
@@ -300,8 +296,8 @@ mod tests {
         assert!(workspace.set_layout(Layout::Single));
         assert!(!route.focus_step(&mut workspace, 1));
         assert!(!route.focus_step(&mut workspace, -1));
-        assert_eq!(workspace.active(), PlaceId::FOUR);
-        assert_eq!(workspace.visible(), &[PlaceId::FOUR]);
+        assert_eq!(workspace.active(), PlaceId::ONE);
+        assert_eq!(workspace.visible(), &[PlaceId::ONE]);
         // Only the visible place can be focused by a click.
         assert!(!route.focus_place(&mut workspace, PlaceId::TWO));
         assert!(!route.focus_step(&mut workspace, 1));
@@ -352,10 +348,10 @@ mod tests {
         let cell = GridRect::new(0.0, 0.0, 100.0, 100.0);
         let button = GridRect::new(80.0, 10.0, 96.0, 28.0);
         map.push_blocked(cell);
-        map.push_action(button, PointerAction::FocusStep(1));
+        map.push_action(button, PointerAction::ReturnTo2D);
         assert_eq!(
             map.at([88.0, 18.0]).map(|region| region.kind),
-            Some(PointerRegionKind::Action(PointerAction::FocusStep(1)))
+            Some(PointerRegionKind::Action(PointerAction::ReturnTo2D))
         );
         assert_eq!(
             map.at([10.0, 10.0]).map(|region| region.kind),

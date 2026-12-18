@@ -116,6 +116,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         ellipse_cache: HashMap::new(),
         pointer_gesture: None,
         last_middle_click: None,
+        grid_click: Default::default(),
         gg_prefix: None,
         scroll_trace: ScrollTrace::new(true),
         viewer_settings: ViewerSettings::default(),

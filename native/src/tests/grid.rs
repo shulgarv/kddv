@@ -1138,19 +1138,6 @@ fn grid_center(app: &KddvApp, place: PlaceId) -> egui::Pos2 {
     )
 }
 
-fn action_center(app: &KddvApp, action: PointerAction) -> egui::Pos2 {
-    let region = app
-        .pointer_map
-        .regions()
-        .iter()
-        .find(|region| matches!(region.kind, PointerRegionKind::Action(found) if found == action))
-        .expect("action region");
-    egui::pos2(
-        ((region.rect.min_x + region.rect.max_x) * 0.5) as f32,
-        ((region.rect.min_y + region.rect.max_y) * 0.5) as f32,
-    )
-}
-
 fn active_place(app: &KddvApp) -> PlaceId {
     let ViewState::Directory(directory) = &app.state else {
         panic!("not directory");
@@ -1333,7 +1320,7 @@ fn n14e_layout_chooser_keys_presets_and_mouse_share_one_route() {
 }
 
 #[test]
-fn n14e_focus_expand_and_mouse_compact_actions_match_keyboard() {
+fn n14e_focus_and_double_click_match_keyboard() {
     let ctx = egui::Context::default();
     let mut app = grid_app(&[2, 2]);
     if let ViewState::Directory(directory) = &mut app.state {
@@ -1393,7 +1380,7 @@ fn n14e_focus_expand_and_mouse_compact_actions_match_keyboard() {
     app.process_early_input(&enter, ms(10), &ctx);
     assert!(!place_expanded(&app));
 
-    // Mouse click focuses and compact frame actions use the same route.
+    // A single click focuses without expanding.
     let screen = egui::vec2(900.0, 700.0);
     render_places_events(&ctx, &mut app, screen, false, Vec::new());
     let two_center = grid_center(&app, PlaceId::TWO);
@@ -1416,7 +1403,7 @@ fn n14e_focus_expand_and_mouse_compact_actions_match_keyboard() {
     );
     assert_eq!(active_place(&app), PlaceId::TWO);
 
-    // Hover alone never changes focus, even over a compact frame control.
+    // Hover alone never changes focus.
     let one_center = grid_center(&app, PlaceId::ONE);
     render_places_events(
         &ctx,
@@ -1437,75 +1424,30 @@ fn n14e_focus_expand_and_mouse_compact_actions_match_keyboard() {
         false,
         vec![pointer_moved(one_center)],
     );
-    let expand = action_center(&app, PointerAction::ExpandPlace(PlaceId::ONE));
-    app.process_early_input(
-        &[
-            pointer_moved(expand),
-            pointer_button(expand, egui::PointerButton::Primary, true),
-        ],
-        ms(14),
-        &ctx,
-    );
-    assert_eq!(active_place(&app), PlaceId::ONE);
-    assert!(place_expanded(&app));
-    // One event is one action: the release does not repeat or scroll.
-    app.process_early_input(
-        &[pointer_button(expand, egui::PointerButton::Primary, false)],
-        ms(15),
-        &ctx,
-    );
+    let click = |app: &mut KddvApp, pos, time| {
+        app.process_early_input(
+            &[
+                pointer_button(pos, egui::PointerButton::Primary, true),
+                pointer_button(pos, egui::PointerButton::Primary, false),
+            ],
+            ms(time),
+            &ctx,
+        );
+    };
+    click(&mut app, one_center, 14);
+    assert!(!place_expanded(&app));
+    click(&mut app, one_center, 15);
     assert!(place_expanded(&app));
     assert_eq!(place_requested(&app, PlaceId::ONE), Some((0, 0)));
-
-    // Expanded return action collapses keeping focus.
-    let active_center = grid_center(&app, PlaceId::ONE);
-    render_places_events(
-        &ctx,
-        &mut app,
-        screen,
-        false,
-        vec![pointer_moved(active_center)],
-    );
-    let collapse = action_center(&app, PointerAction::ToggleExpand);
-    app.process_early_input(
-        &[
-            pointer_moved(collapse),
-            pointer_button(collapse, egui::PointerButton::Primary, true),
-        ],
-        ms(16),
-        &ctx,
-    );
-    app.process_early_input(
-        &[pointer_button(
-            collapse,
-            egui::PointerButton::Primary,
-            false,
-        )],
-        ms(17),
-        &ctx,
-    );
+    render_places_events(&ctx, &mut app, screen, false, Vec::new());
+    let center = grid_center(&app, PlaceId::ONE);
+    click(&mut app, center, 16);
+    assert!(place_expanded(&app));
+    click(&mut app, center, 17);
     assert!(!place_expanded(&app));
     assert_eq!(active_place(&app), PlaceId::ONE);
-
-    // Mouse transition action and keyboard H/L produce the same focus cycle.
     render_places_events(&ctx, &mut app, screen, false, Vec::new());
-    let one_center = grid_center(&app, PlaceId::ONE);
-    render_places_events(
-        &ctx,
-        &mut app,
-        screen,
-        false,
-        vec![pointer_moved(one_center)],
-    );
-    let next = action_center(&app, PointerAction::FocusStep(1));
-    app.process_early_input(
-        &[
-            pointer_moved(next),
-            pointer_button(next, egui::PointerButton::Primary, true),
-        ],
-        ms(18),
-        &ctx,
-    );
+    click(&mut app, two_center, 18);
     assert_eq!(active_place(&app), PlaceId::TWO);
     app.process_early_input(&h, ms(19), &ctx);
     assert_eq!(active_place(&app), PlaceId::ONE);
@@ -1653,10 +1595,7 @@ fn n14e_wheel_gesture_capture_label_click_and_focus_loss() {
 
     // Wheel over an inactive place activates it and scrolls only that place.
     app.process_early_input(
-        &[
-            pointer_moved(two_center),
-            wheel(-1.0, egui::Modifiers::NONE),
-        ],
+        &[pointer_moved(two_center), wheel(1.0, egui::Modifiers::NONE)],
         ms(2),
         &ctx,
     );
@@ -1707,7 +1646,7 @@ fn n14e_wheel_gesture_capture_label_click_and_focus_loss() {
     assert_eq!(active_place(&app), PlaceId::ONE);
     assert_eq!(app.view_route.captured(), Some(PlaceId::ONE));
     app.process_early_input(
-        &[pointer_moved(egui::pos2(two_center.x, two_center.y + 80.0))],
+        &[pointer_moved(egui::pos2(two_center.x, two_center.y - 80.0))],
         ms(6),
         &ctx,
     );
@@ -1715,10 +1654,7 @@ fn n14e_wheel_gesture_capture_label_click_and_focus_loss() {
     assert_eq!(place_requested(&app, PlaceId::ONE), Some((0, 1)));
     assert_eq!(place_requested(&app, PlaceId::TWO), Some((1, 1)));
     app.process_early_input(
-        &[
-            pointer_moved(two_center),
-            wheel(-1.0, egui::Modifiers::NONE),
-        ],
+        &[pointer_moved(two_center), wheel(1.0, egui::Modifiers::NONE)],
         ms(7),
         &ctx,
     );
@@ -2168,7 +2104,41 @@ fn n14f_f2_f12_settings_keep_neighbor_selected_mode_and_manual_window() {
 }
 
 #[test]
-fn n14f_1x1_grid_icon_and_layout_command_reach_the_chooser() {
+fn grid_header_does_not_move_images_when_focusing_an_empty_place() {
+    let ctx = egui::Context::default();
+    let mut app = grid_app(&[2]);
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::ONE,
+        image(16, 16, [1.0, 1.0], 0.0, 1),
+        ms(0),
+    );
+    let screen = egui::vec2(900.0, 700.0);
+    render_places_events(&ctx, &mut app, screen, true, Vec::new());
+    let center = grid_center(&app, PlaceId::ONE);
+    assert!(app.focus_view_place(PlaceId::TWO, ms(1)));
+    render_places_events(&ctx, &mut app, screen, true, Vec::new());
+    assert_eq!(grid_center(&app, PlaceId::ONE), center);
+}
+
+#[test]
+fn grid_click_rejects_drags_slow_clicks_and_different_places() {
+    let mut click = view_place::GridClick::default();
+    let p = egui::pos2(10.0, 10.0);
+    click.begin(PlaceId::ONE, p, ms(0));
+    click.moved(egui::pos2(30.0, 10.0));
+    assert!(!click.release(p, ms(10)));
+    for (id, t) in [(PlaceId::ONE, 20), (PlaceId::TWO, 30), (PlaceId::TWO, 500)] {
+        click.begin(id, p, ms(t));
+        assert!(!click.release(p, ms(t + 1)));
+    }
+    click.begin(PlaceId::TWO, p, ms(520));
+    assert!(click.release(p, ms(530)));
+}
+
+#[test]
+fn n14f_1x1_only_v_opens_layout_chooser() {
     let ctx = egui::Context::default();
     let mut app = directory_app(1);
     show_place(
@@ -2180,26 +2150,8 @@ fn n14f_1x1_grid_icon_and_layout_command_reach_the_chooser() {
     );
     let screen = egui::vec2(600.0, 480.0);
     render_places_events(&ctx, &mut app, screen, false, Vec::new());
-    assert!(app.pointer_map.regions().iter().any(|region| matches!(
-        region.kind,
-        PointerRegionKind::Action(PointerAction::OpenLayoutChooser)
-    )));
-    let icon = action_center(&app, PointerAction::OpenLayoutChooser);
-    app.process_early_input(
-        &[
-            pointer_moved(icon),
-            pointer_button(icon, egui::PointerButton::Primary, true),
-        ],
-        ms(1),
-        &ctx,
-    );
-    assert!(app.view_route.chooser_open());
+    assert!(app.pointer_map.regions().is_empty());
     assert_eq!(place_layout(&app), Layout::Single);
-    app.process_early_input(
-        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
-        ms(2),
-        &ctx,
-    );
     assert!(!app.view_route.chooser_open());
     let v = [press(egui::Key::V, Some(egui::Key::V))];
     let early = app.process_early_input(&v, ms(3), &ctx);

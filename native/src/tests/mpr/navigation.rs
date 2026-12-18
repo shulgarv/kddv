@@ -214,12 +214,12 @@ fn n10a_axial_navigation_updates_source_im_session_and_returns_same_frame() {
         Some("Аксиал 3/4 · Исх. срез 3/4 · Im 2")
     );
     // Wheel moves to the last slice, and the boundary stops.
-    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(9), &ctx);
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(9), &ctx);
     assert_eq!(
         app.mpr.as_ref().unwrap().view.nearest_voxel(),
         [initial[0], initial[1], 3]
     );
-    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(10), &ctx);
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(10), &ctx);
     assert_eq!(
         app.mpr.as_ref().unwrap().view.nearest_voxel(),
         [initial[0], initial[1], 3]
@@ -232,7 +232,7 @@ fn n10a_axial_navigation_updates_source_im_session_and_returns_same_frame() {
     let geometry = app.view_geometry.unwrap();
     let start = geometry.area.min + egui::vec2(300.0, 300.0);
     let threshold = slice_drag_threshold(geometry.area.height() as f64, 4) as f32;
-    let end = start + egui::vec2(0.0, threshold + 2.0);
+    let end = start - egui::vec2(0.0, threshold + 2.0);
     app.process_pointer_events(
         &[
             pointer_button(start, egui::PointerButton::Primary, true),

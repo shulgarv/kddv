@@ -88,18 +88,18 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Следующий срез колесом мыши",
-        keys: "Колесо вниз",
-        keywords: "мышь колесо срезы следующий wheel down scroll",
+        keys: "Колесо вверх",
+        keywords: "мышь колесо срезы следующий wheel up scroll",
     },
     HelpEntry {
         section: SECTION_SERIES,
         action: "Предыдущий срез колесом мыши",
-        keys: "Колесо вверх",
-        keywords: "мышь колесо срезы предыдущий wheel up scroll",
+        keys: "Колесо вниз",
+        keywords: "мышь колесо срезы предыдущий wheel down scroll",
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Листать срезы перетаскиванием ЛКМ вверх или вниз",
+        action: "Листать срезы перетаскиванием ЛКМ вверх — следующий, вниз — предыдущий",
         keys: "Тянуть ЛКМ",
         keywords: "мышь лкм левая кнопка перетаскивание листание срезы drag scroll left button primary тянуть вверх вниз",
     },
@@ -165,12 +165,6 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Открыть выбор раскладки значком сетки в строке снимка",
-        keys: "Мышь",
-        keywords: "мышь значок сетки раскладка окна строка снимка подробности информация доступный",
-    },
-    HelpEntry {
-        section: SECTION_SERIES,
         action: "Переключить фокус между видимыми окнами (H — назад, L — вперёд)",
         keys: "H / L",
         keywords: "фокус окно окна место сетка места видимые пустые h l циклически переключить раскрытие возврат",
@@ -178,14 +172,14 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Раскрыть активное окно или вернуть сетку",
-        keys: "Enter / компактное действие у рамки",
-        keywords: "раскрыть раскрытие вернуть вернуться сетка enter компактное действие рамка наведение фокус последнее",
+        keys: "Enter / двойной клик ЛКМ по изображению",
+        keywords: "раскрыть раскрытие вернуть вернуться сетка enter двойной клик лкм мышь фокус последнее",
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Окно под курсором: клик для фокуса, компактные действия у рамки при наведении",
+        action: "Клик переводит фокус в окно под курсором, наведение не меняет фокус",
         keys: "Мышь",
-        keywords: "мышь клик фокус окно место рамка наведение компактные действия раскрытие возврат переход соседнее",
+        keywords: "мышь клик фокус окно место рамка наведение переход соседнее",
     },
     HelpEntry {
         section: SECTION_SERIES,
@@ -712,9 +706,19 @@ mod tests {
         assert!(actions("раскладка окон")
             .iter()
             .any(|action| action.contains("раскладку окон")));
-        assert!(actions("значок сетки")
+        assert!(actions("значок сетки").is_empty());
+        assert!(actions("двойной клик ЛКМ")
             .iter()
-            .any(|action| action.contains("значком сетки")));
+            .any(|a| a.contains("Раскрыть активное окно")));
+        assert!(actions("колесо вверх")
+            .iter()
+            .any(|a| a.contains("Следующий срез")));
+        assert!(actions("колесо вниз")
+            .iter()
+            .any(|a| a.contains("Предыдущий срез")));
+        assert!(actions("ЛКМ вверх")
+            .iter()
+            .any(|a| a.contains("вверх — следующий")));
         assert!(actions("фокус между окнами")
             .iter()
             .any(|action| action.contains("фокус между видимыми")));
@@ -723,7 +727,7 @@ mod tests {
             .any(|action| action.contains("Раскрыть активное окно")));
         assert!(actions("рамка наведение")
             .iter()
-            .any(|action| action.contains("компактные действия у рамки")));
+            .any(|action| action.contains("наведение не меняет фокус")));
         assert!(actions("захват")
             .iter()
             .any(|action| action.contains("захват не переходит")));
