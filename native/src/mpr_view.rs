@@ -134,6 +134,16 @@ pub struct MprView {
 }
 
 impl MprView {
+    /// Compare display state without walking the HU buffers on every flush.
+    /// A separately loaded volume is a replacement even if its voxels match.
+    pub fn same_display_state(&self, other: &Self) -> bool {
+        self.key == other.key
+            && Arc::ptr_eq(&self.volume, &other.volume)
+            && self.point_patient == other.point_patient
+            && self.active == other.active
+            && self.orientation == other.orientation
+    }
+
     /// Create from the nearest voxel to the chosen source position. The
     /// point is clamped to the volume and stored in patient coordinates.
     pub fn from_voxel(volume: Arc<MprVolume>, key: MprSeriesKey, voxel: [usize; 3]) -> Self {
@@ -819,6 +829,34 @@ mod tests {
             }
         }
         Arc::new(MprVolume::new(geometry, hu).unwrap())
+    }
+
+    #[test]
+    fn display_state_uses_volume_identity_and_tracks_view_changes() {
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        let view = MprView::from_voxel(volume([3; 3]), key, [1; 3]);
+        assert!(view.same_display_state(&view.clone()));
+
+        let mut replacement = view.clone();
+        replacement.volume = volume([3; 3]);
+        assert_eq!(view, replacement);
+        assert!(!view.same_display_state(&replacement));
+
+        let mut changed = view.clone();
+        changed.key.generation += 1;
+        assert!(!view.same_display_state(&changed));
+        let mut changed = view.clone();
+        changed.point_patient[0] += 1.0;
+        assert!(!view.same_display_state(&changed));
+        let mut changed = view.clone();
+        changed.cycle_projection();
+        assert!(!view.same_display_state(&changed));
+        let mut changed = view.clone();
+        assert!(changed.rotate_active(1.0));
+        assert!(!view.same_display_state(&changed));
     }
 
     fn frames(count: usize, reverse_instance: bool) -> Vec<FrameRef> {

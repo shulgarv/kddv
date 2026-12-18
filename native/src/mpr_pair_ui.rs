@@ -449,7 +449,11 @@ impl PairMprView {
         if exceeds_limit {
             return Err(PairViewError::TextureLimit);
         }
-        let display_changed = reuse.iter().any(|reused| !*reused) || draft_views != self.views;
+        let display_changed = reuse.iter().any(|reused| !*reused)
+            || draft_views
+                .iter()
+                .zip(&self.views)
+                .any(|(draft, current)| !draft.same_display_state(current));
         let had_panes = self.panes.iter().any(|state| state.is_some());
         if had_panes {
             if display_changed {

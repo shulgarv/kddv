@@ -81,6 +81,9 @@ fn n17f_single_mpr_texture_refusal_keeps_previous_view_and_retries() {
     let before_step_slice = requested_position(&app).slice;
     app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(20), &ctx);
     app.process_early_input(&[release_key(egui::Key::K)], ms(21), &ctx);
+    assert_ne!(app.current_frame_key(), before_step_key);
+    app.flush_mpr_target();
+    app.flush_mpr_target();
     ctx.input_mut(|input| input.max_texture_side = 2);
     app.ensure_mpr_textures(&ctx);
     ctx.input_mut(|input| input.max_texture_side = 8192);

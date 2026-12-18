@@ -917,8 +917,16 @@ fn n17f_pair_texture_limit_refuses_second_pane_and_keeps_previous_pair() {
         .expect("previous textures stay valid");
     assert_eq!(pair_ui.texture_loads, loads_before);
 
-    // Retry after restoring the texture limit succeeds for both dates.
+    // Reapplying a prepared target must not overwrite the rollback snapshot.
     pair_ui.set_texture_limit(8192);
+    pair_ui.apply_model(&target).expect("prepare target");
+    let repeated = pair_ui.apply_model(&target).expect("repeat target");
+    assert_eq!(repeated.sampled, [false, false]);
+    assert!(pair_ui.rollback_display());
+    assert_eq!(pair_ui.view.shown_plane_keys(), keys_before);
+    assert_eq!(pair_ui.labels(), labels_before);
+
+    // Retry after restoring the texture limit succeeds for both dates.
     let update = pair_ui.apply_model(&target).expect("target fits again");
     assert_eq!(update.sampled, [true, true]);
     pair_ui

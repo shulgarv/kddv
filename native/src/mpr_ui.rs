@@ -427,7 +427,7 @@ impl MprUi {
         }
         let changed = !updates.is_empty()
             || self.layout != self.last_valid_layout
-            || self.view != self.last_valid_view
+            || !self.view.same_display_state(&self.last_valid_view)
             || updated_keys != self.plane_keys;
         if changed {
             let previous_view = self.last_valid_view.clone();
