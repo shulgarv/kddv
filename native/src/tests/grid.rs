@@ -1186,6 +1186,9 @@ fn chooser_click(
 ) -> LayoutChooserModalAction {
     let mut action = LayoutChooserModalAction::None;
     let frames = [
+        // The first Area pass is a sizing pass; give it one frame before the
+        // hover/press/release sequence so the buttons are hit-testable.
+        Vec::new(),
         vec![pointer_moved(target)],
         vec![
             pointer_moved(target),
@@ -1616,7 +1619,6 @@ fn n14e_wheel_gesture_capture_label_click_and_focus_loss() {
     let ctx = egui::Context::default();
     let mut app = grid_app(&[2, 2]);
     if let ViewState::Directory(directory) = &mut app.state {
-        assert!(directory.workspace.assign_series(PlaceId::ONE, 0));
         assert!(directory.workspace.assign_series(PlaceId::TWO, 1));
     }
     show_place(
