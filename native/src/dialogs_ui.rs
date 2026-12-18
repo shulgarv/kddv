@@ -51,7 +51,7 @@ pub(super) fn help_clear_id() -> egui::Id {
 }
 
 pub(super) fn help_topic_id(topic: help::HelpTopic) -> egui::Id {
-    egui::Id::new(("kddv-help-topic", topic))
+    egui::Id::unique(("kddv-help-topic", topic))
 }
 
 impl KddvApp {

@@ -1300,6 +1300,7 @@ fn help_starts_with_current_screen_topic() {
     });
     assert_eq!(app.initial_help_topic(), help::HelpTopic::Measurement);
     app.active_tool = None;
+    install_viewer_geometry(&mut app, 300.0, 400.0);
     let f1 = [press(egui::Key::F1, Some(egui::Key::F1))];
     app.process_early_input(&f1, ms(1), &ctx);
     assert_eq!(
@@ -1332,6 +1333,7 @@ fn help_topic_clicks_and_search_reset_navigation() {
     let ctx = egui::Context::default();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 720.0));
     let mut app = directory_app(4);
+    install_viewer_geometry(&mut app, 300.0, 400.0);
     app.process_early_input(&[press(egui::Key::F1, Some(egui::Key::F1))], ms(0), &ctx);
     assert_eq!(
         app.help_modal.as_ref().expect("help").topic,
@@ -1382,6 +1384,7 @@ fn help_topic_clicks_and_search_reset_navigation() {
         .expect("measurement tab rendered")
         .rect;
     let center = topic_rect.center();
+    draw(vec![pointer_moved(center)], &mut app);
     draw(
         vec![
             pointer_moved(center),
@@ -1390,7 +1393,10 @@ fn help_topic_clicks_and_search_reset_navigation() {
         &mut app,
     );
     draw(
-        vec![pointer_button(center, egui::PointerButton::Primary, false)],
+        vec![
+            pointer_moved(center),
+            pointer_button(center, egui::PointerButton::Primary, false),
+        ],
         &mut app,
     );
     {
@@ -1422,6 +1428,7 @@ fn help_topic_clicks_and_search_reset_navigation() {
         .expect("clear button rendered")
         .rect;
     let clear_center = clear_rect.center();
+    draw(vec![pointer_moved(clear_center)], &mut app);
     draw(
         vec![
             pointer_moved(clear_center),
@@ -1430,11 +1437,10 @@ fn help_topic_clicks_and_search_reset_navigation() {
         &mut app,
     );
     draw(
-        vec![pointer_button(
-            clear_center,
-            egui::PointerButton::Primary,
-            false,
-        )],
+        vec![
+            pointer_moved(clear_center),
+            pointer_button(clear_center, egui::PointerButton::Primary, false),
+        ],
         &mut app,
     );
     {
