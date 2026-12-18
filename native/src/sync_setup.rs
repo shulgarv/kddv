@@ -15,6 +15,7 @@ use crate::workspace::{Layout, PlaceId, Workspace};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupError {
     Unavailable,
+    ConfirmTilt,
     GridRequired,
     ActiveEmpty,
     GroupSize,
@@ -33,6 +34,7 @@ pub enum SetupError {
 impl SetupError {
     pub fn message(self) -> &'static str {
         match self {
+            Self::ConfirmTilt => "Наклон до 5°. Вдали от ориентира уровни могут расходиться.",
             Self::Unavailable => "Настройка ориентиров сейчас недоступна.",
             Self::GridRequired => {
                 "Настройка ориентиров доступна только в сетке из двух или четырёх окон."
@@ -110,6 +112,7 @@ struct FrameMeta {
 /// One temporary anchor placement session over the current grid.
 #[derive(Debug, PartialEq)]
 pub struct SyncSetupDraft {
+    approximate: bool,
     generation: u64,
     leader: PlaceId,
     places: Vec<PlaceId>,
@@ -124,6 +127,13 @@ impl SyncSetupDraft {
     /// starting. The filled visible places are visited cyclically from the
     /// active filled place, skipping empty places.
     pub fn begin(workspace: &mut Workspace) -> Result<Self, SetupError> {
+        Self::begin_with_confirmation(workspace, false)
+    }
+
+    pub fn begin_with_confirmation(
+        workspace: &mut Workspace,
+        confirmed: bool,
+    ) -> Result<Self, SetupError> {
         if workspace.layout() == Layout::Single || workspace.expanded() {
             return Err(SetupError::GridRequired);
         }
@@ -165,9 +175,15 @@ impl SyncSetupDraft {
                 SyncMember::from_series(place, series, 0, [0.0, 0.0]).map_err(SetupError::Sync)?;
             members.push(member);
         }
-        SyncController::new(active, members).map_err(SetupError::Sync)?;
+        let approximate = SyncController::with_axis_policy(active, members, true)
+            .map_err(SetupError::Sync)?
+            .is_approximate();
+        if approximate && !confirmed {
+            return Err(SetupError::ConfirmTilt);
+        }
         let snapshots = PlaceId::ALL.map(|place| PlaceSnapshot::from_workspace(workspace, place));
         let draft = Self {
+            approximate,
             generation: workspace.generation(),
             leader: active,
             places,
@@ -347,7 +363,8 @@ impl SyncSetupDraft {
                 .map_err(SetupError::Sync)?;
             members.push(member);
         }
-        SyncController::new(self.leader, members).map_err(SetupError::Sync)
+        SyncController::with_axis_policy(self.leader, members, self.approximate)
+            .map_err(SetupError::Sync)
     }
 
     /// Restore saved positions, cameras and focus. An installed link was never

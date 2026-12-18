@@ -77,7 +77,9 @@ impl SyncError {
             Self::Geometry(error) => error.message(),
             Self::NonFinite => "Нечисловые координаты, точка или смещение связи.",
             Self::InvalidFrame => "Кадр ориентира отсутствует в серии.",
-            Self::IncompatibleAxes => "Оси серий не совпадают или развёрнуты: связь невозможна.",
+            Self::IncompatibleAxes => {
+                "Оси развёрнуты или различаются более чем на 5°. Связь недоступна."
+            }
         }
     }
 }
@@ -287,6 +289,7 @@ struct Participant {
 /// Library-only physical synchronization model of one explicit place group.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SyncController {
+    approximate: bool,
     participants: Vec<Participant>,
     leader: PlaceId,
     common_offset_mm: [f64; 3],
@@ -308,6 +311,18 @@ impl SyncController {
     /// Build a group of 2-4 unique places. Origins, slice steps, image sizes
     /// and pixel spacings may differ; only local axis directions must agree.
     pub fn new(leader: PlaceId, members: Vec<SyncMember>) -> Result<Self, SyncError> {
+        Self::with_axis_policy(leader, members, false)
+    }
+
+    pub fn is_approximate(&self) -> bool {
+        self.approximate
+    }
+
+    pub(crate) fn with_axis_policy(
+        leader: PlaceId,
+        members: Vec<SyncMember>,
+        allow_tilt: bool,
+    ) -> Result<Self, SyncError> {
         if !(MIN_MEMBERS..=MAX_MEMBERS).contains(&members.len()) {
             return Err(SyncError::GroupSize);
         }
@@ -336,11 +351,31 @@ impl SyncController {
                 reference.stack.normal,
             )
         };
-        if members
+        let approximate = members
             .iter()
-            .any(|member| !axes_compatible(&member.stack, reference_axes))
-        {
-            return Err(SyncError::IncompatibleAxes);
+            .any(|m| !axes_compatible(&m.stack, reference_axes));
+        if approximate {
+            if !allow_tilt {
+                return Err(SyncError::IncompatibleAxes);
+            }
+            // Compare every pair, not just against a leader between two extremes.
+            // No rotation is applied: navigation stays in each stack's local axes.
+            let min_cos = 5.0_f64.to_radians().cos();
+            for (i, member) in members.iter().enumerate() {
+                let a = &member.stack;
+                for other in &members[..i] {
+                    let b = &other.stack;
+                    for (u, v) in [
+                        (a.axis_column, b.axis_column),
+                        (a.axis_row, b.axis_row),
+                        (a.normal, b.normal),
+                    ] {
+                        if dot(u, v) < min_cos * norm(u) * norm(v) {
+                            return Err(SyncError::IncompatibleAxes);
+                        }
+                    }
+                }
+            }
         }
         let mut participants: Vec<Participant> = members
             .into_iter()
@@ -351,6 +386,7 @@ impl SyncController {
             .collect();
         participants.sort_by_key(|participant| participant.member.place);
         Ok(Self {
+            approximate,
             participants,
             leader,
             common_offset_mm: [0.0; 3],
@@ -1450,6 +1486,28 @@ mod tests {
             SyncError::IncompatibleAxes
         );
 
+        for (angle, accepted) in [(4.9_f64, true), (5.1, false), (90.0, false), (180.0, false)] {
+            let (s, c) = angle.to_radians().sin_cos();
+            let stack = make_stack(
+                "tilt",
+                [0.0; 3],
+                &[0.0, 1.0, 2.0],
+                [c, s, 0.0, -s, c, 0.0],
+                [1.0; 2],
+                5,
+                5,
+            );
+            let other = SyncMember::new(PlaceId::TWO, stack, 1, [0.0; 2]).unwrap();
+            let pair = vec![base.clone(), other];
+            assert!(SyncController::new(PlaceId::ONE, pair.clone()).is_err());
+            let result = SyncController::with_axis_policy(PlaceId::ONE, pair, true);
+            assert_eq!(result.is_ok(), accepted);
+            if let Ok(mut link) = result {
+                assert!(link.is_approximate());
+                link.step(SyncDirection::Next).unwrap();
+                assert_eq!(link.common_offset_mm()[2], 1.0);
+            }
+        }
         let flipped_stack = make_stack(
             "axes-flip",
             [0.0, 0.0, 0.0],

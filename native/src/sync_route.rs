@@ -11,6 +11,7 @@ use crate::workspace::{PlaceId, Workspace};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncMenuAction {
     SetAnchors,
+    ConfirmTilt,
     Disconnect,
     Correction,
     Cancel,
@@ -19,6 +20,7 @@ pub enum SyncMenuAction {
 impl SyncMenuAction {
     pub fn label(self, replace: bool) -> &'static str {
         match self {
+            Self::ConfirmTilt => "Связать приблизительно",
             Self::SetAnchors if replace => "Заменить ориентиры",
             Self::SetAnchors => "Задать ориентиры",
             Self::Disconnect => "Разъединить",
@@ -110,6 +112,7 @@ pub struct LinkMemberStatus {
 /// Compact description of who is linked and which places carry a correction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkStatus {
+    pub approximate: bool,
     pub linked: bool,
     pub members: Vec<LinkMemberStatus>,
 }
@@ -122,12 +125,14 @@ impl LinkStatus {
     pub fn from_workspace(workspace: &Workspace) -> Self {
         if !workspace.has_sync() {
             return Self {
+                approximate: false,
                 linked: false,
                 members: Vec::new(),
             };
         }
         let Some(controller) = workspace.sync_controller() else {
             return Self {
+                approximate: false,
                 linked: false,
                 members: Vec::new(),
             };
@@ -143,6 +148,7 @@ impl LinkStatus {
             .collect();
         members.sort_by_key(|member| member.place);
         Self {
+            approximate: controller.is_approximate(),
             linked: !members.is_empty(),
             members,
         }
@@ -163,7 +169,12 @@ impl LinkStatus {
             .filter(|member| corrected(member.correction_mm))
             .map(|member| member.place.number().to_string())
             .collect();
-        let mut text = format!("Связь: {}", places.join(","));
+        let label = if self.approximate {
+            "Приблизительная связь"
+        } else {
+            "Связь"
+        };
+        let mut text = format!("{label}: {}", places.join(","));
         if !corrections.is_empty() {
             text.push_str(&format!(" · поправка: {}", corrections.join(",")));
         }
@@ -257,6 +268,11 @@ impl SyncRoute {
             return None;
         }
         self.menu.focus()
+    }
+
+    pub fn offer_approximate_link(&mut self) {
+        self.menu.actions = vec![SyncMenuAction::Cancel, SyncMenuAction::ConfirmTilt];
+        self.menu.focus = 0;
     }
 
     pub fn menu_set_error(&mut self, message: &'static str) {

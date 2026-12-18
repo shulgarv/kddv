@@ -402,32 +402,51 @@ fn draw_compact_link_badge(
     ui: &egui::Ui,
     cell: egui::Rect,
     origin: egui::Pos2,
-    caption: &str,
-    detail: Option<&str>,
+    linked: bool,
+    approximate: bool,
+    corrected: bool,
 ) -> egui::Rect {
     let painter = ui.painter().with_clip_rect(cell);
-    let color = egui::Color32::from_gray(225);
-    let detail_color = LOADER_PRIMARY;
-    let font = egui::FontId::proportional(11.0);
-    let wrap = (cell.width() - 12.0).clamp(1.0, 260.0);
-    let main = painter.layout(caption.to_owned(), font.clone(), color, wrap);
-    let detail_galley =
-        detail.map(|line| painter.layout(line.to_owned(), font, detail_color, wrap));
-    let pad = 3.0;
-    let gap = 2.0;
-    let mut size = main.size();
-    if let Some(galley) = &detail_galley {
-        size.y += gap + galley.size().y;
-        size.x = size.x.max(galley.size().x);
+    let rect = egui::Rect::from_min_size(
+        origin,
+        egui::vec2(if approximate { 42.0 } else { 28.0 }, 22.0),
+    );
+    painter.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(180));
+    let color = if linked {
+        LOADER_PRIMARY
+    } else {
+        egui::Color32::from_gray(180)
+    };
+    let stroke = egui::Stroke::new(1.7, color);
+    let center = origin + egui::vec2(14.0, 11.0);
+    for sign in [-1.0, 1.0] {
+        let offset = if linked { 5.0 } else { 6.5 };
+        let ring = egui::Rect::from_center_size(
+            center + egui::vec2(sign * offset, 0.0),
+            egui::vec2(10.0, 8.0),
+        );
+        painter.rect_stroke(ring, 4.0, stroke, egui::StrokeKind::Inside);
     }
-    let rect = egui::Rect::from_min_size(origin, size + egui::vec2(pad * 2.0, pad * 2.0));
-    painter.rect_filled(rect, 2.0, egui::Color32::from_black_alpha(170));
-    painter.galley(origin + egui::vec2(pad, pad), main, color);
-    if let Some(galley) = detail_galley {
-        let y = origin.y + pad + size.y - galley.size().y;
-        painter.galley(egui::pos2(origin.x + pad, y), galley, detail_color);
+    if linked {
+        let d = egui::vec2(5.0, 0.0);
+        painter.line_segment([center - d, center + d], stroke);
+    } else {
+        let d = egui::vec2(3.0, -8.0);
+        painter.line_segment([center - d, center + d], stroke);
     }
-    rect
+    if approximate {
+        painter.text(
+            center + egui::vec2(20.0, 0.0),
+            egui::Align2::CENTER_CENTER,
+            "≈",
+            egui::FontId::proportional(17.0),
+            egui::Color32::YELLOW,
+        );
+    }
+    if corrected {
+        painter.circle_filled(origin + egui::vec2(24.0, 4.0), 2.0, egui::Color32::WHITE);
+    }
+    rect.intersect(cell)
 }
 
 fn click_opens_series_list(ui: &egui::Ui, rect: egui::Rect, place_id: PlaceId) -> bool {
@@ -635,7 +654,6 @@ pub(super) fn draw_directory_places(
         pointer_map: PointerMap::default(),
     };
     let link_status = LinkStatus::from_workspace(&directory.workspace);
-    let link_caption = link_status.caption();
 
     // Keep the header row in place when focus moves to an empty or loading cell.
     if options.show_info {
@@ -664,12 +682,10 @@ pub(super) fn draw_directory_places(
                         }
                     }
                     ui.label("Вне диапазона");
-                    ui.label(link_caption.clone());
                     return;
                 }
                 let Some(view) = shown else {
                     ui.label("—");
-                    ui.label(link_caption.clone());
                     return;
                 };
                 if let Some(prefix) = options.info_prefix {
@@ -697,7 +713,6 @@ pub(super) fn draw_directory_places(
                     ))
                     .truncate(),
                 );
-                ui.label(link_caption.clone());
             });
             ui.add_space(6.0);
         } else if let Some(view) = shown {
@@ -896,9 +911,15 @@ pub(super) fn draw_directory_places(
             }
         }
         if options.compact_labels {
-            let detail = link_status.correction_detail(place_id);
-            let badge =
-                draw_compact_link_badge(ui, cell, link_origin, &link_caption, detail.as_deref());
+            let linked = link_status.members.iter().any(|m| m.place == place_id);
+            let badge = draw_compact_link_badge(
+                ui,
+                cell,
+                link_origin,
+                linked,
+                linked && link_status.approximate,
+                link_status.is_corrected(place_id),
+            );
             outcome
                 .pointer_map
                 .push_action(grid_rect_of(badge), PointerAction::OpenSyncMenu);

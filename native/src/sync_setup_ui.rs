@@ -11,6 +11,14 @@ fn setup_pixel_matches(a: [f64; 2], b: [f64; 2]) -> bool {
 impl KddvApp {
     /// Entry for the temporary anchor setup from the link menu or tests.
     pub(super) fn start_sync_anchor_setup(&mut self, now: Duration) -> Result<(), SetupError> {
+        self.start_anchor_draft(now, false)
+    }
+
+    pub(super) fn start_anchor_draft(
+        &mut self,
+        now: Duration,
+        confirmed: bool,
+    ) -> Result<(), SetupError> {
         if self.mpr.is_some()
             || self.mpr_pending.is_some()
             || self.active_tool.is_some()
@@ -32,7 +40,7 @@ impl KddvApp {
             if directory.workspace.has_suspended_sync() {
                 return Err(SetupError::Unavailable);
             }
-            SyncSetupDraft::begin(&mut directory.workspace)?
+            SyncSetupDraft::begin_with_confirmation(&mut directory.workspace, confirmed)?
         };
         self.sync_setup = Some(draft);
         self.sync_route.close_menu();

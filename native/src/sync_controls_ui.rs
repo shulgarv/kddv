@@ -139,14 +139,30 @@ impl KddvApp {
             SyncMenuAction::Cancel => {
                 self.sync_route.close_menu();
             }
-            SyncMenuAction::SetAnchors => {
+            SyncMenuAction::SetAnchors | SyncMenuAction::ConfirmTilt => {
                 self.sync_route.menu_clear_error();
-                match self.start_sync_anchor_setup(now) {
+                let result = if action == SyncMenuAction::ConfirmTilt {
+                    if !self
+                        .sync_route
+                        .menu()
+                        .actions()
+                        .contains(&SyncMenuAction::ConfirmTilt)
+                    {
+                        return;
+                    }
+                    self.start_anchor_draft(now, true)
+                } else {
+                    self.start_sync_anchor_setup(now)
+                };
+                match result {
                     Ok(()) => {
                         self.sync_route.close_menu();
                         self.sync_route.clear_correction();
                     }
                     Err(error) => {
+                        if error == kddv_native::sync_setup::SetupError::ConfirmTilt {
+                            self.sync_route.offer_approximate_link();
+                        }
                         self.sync_route.menu_set_error(error.message());
                     }
                 }
