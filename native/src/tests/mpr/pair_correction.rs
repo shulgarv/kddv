@@ -729,7 +729,9 @@ fn n16f_reset_crosshair_and_measurement_keys() {
         controller.ui.view.shown_plane_key(PlaceId::ONE),
         Some(reset_key)
     );
-    assert_ne!(comparison_key, reset_key);
+    // Reset returns to the same source axial plane (the in-plane point is
+    // not part of the plane geometry key), so its measurement key is stable.
+    assert_eq!(comparison_key, reset_key);
     assert_neighbor_unchanged(
         &controller,
         neighbor,
@@ -788,23 +790,28 @@ fn n16f_memory_boundary_and_refusal_keep_last_agreed_view_with_retry() {
     );
     let pair_peak = probe.ui.view.current_peak_bytes().expect("pair peak bytes");
     assert!(probe.open_correction().expect("probe open"));
-    let open_peak = pair_peak
-        .checked_add(
-            probe
-                .correction
-                .as_ref()
-                .unwrap()
-                .pane_bytes()
-                .expect("correction pane bytes"),
-        )
-        .expect("open peak");
+    let mut correction_peak = 0usize;
+    for projection in MprProjection::ALL {
+        let bytes = probe
+            .correction
+            .as_ref()
+            .unwrap()
+            .ui
+            .view
+            .oblique_plane(projection)
+            .expect("probe correction plane")
+            .sample_bytes()
+            .expect("probe sample bytes");
+        correction_peak = correction_peak.checked_add(bytes).expect("sample sum");
+    }
+    let open_peak = pair_peak.checked_add(correction_peak).expect("open peak");
     assert!(open_peak > pair_peak);
     let open_keys = probe.correction_plane_keys();
     let open_point = probe.correction_point_patient();
     let open_frames = probe.correction.as_ref().unwrap().frames();
 
-    // Tight budget fits the pair and opening the triptych, but not a resent
-    // rotation replacement while the old correction panes are still alive.
+    // Tight budget fits the pair and opening the triptych, but not a scroll
+    // replacement of all three planes while the old panes are still alive.
     let mut tight = controller_at(
         &pair,
         dates.clone(),
@@ -817,9 +824,10 @@ fn n16f_memory_boundary_and_refusal_keep_last_agreed_view_with_retry() {
     let builds_before = tight.correction.as_ref().unwrap().ui.plane_builds;
     let model_before = tight.model().clone();
     let pair_keys_before = tight.ui.view.shown_plane_keys();
+    assert!(tight.scroll(1, 1));
     let error = tight
-        .rotate_correction(1, 10)
-        .expect_err("rotation over memory budget");
+        .flush()
+        .expect_err("scroll replacement over memory budget");
     assert!(
         error.message().contains("Бюджет MPR"),
         "{}",
