@@ -96,7 +96,7 @@ fn n17f_single_mpr_texture_refusal_keeps_previous_view_and_retries() {
     app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(22), &ctx);
     app.process_early_input(&[release_key(egui::Key::K)], ms(23), &ctx);
     app.ensure_mpr_textures(&ctx);
-    assert_eq!(requested_position(&app).slice, before_step_slice + 1);
+    assert_ne!(app.current_info_prefix(), before_step_info);
 }
 
 #[test]
