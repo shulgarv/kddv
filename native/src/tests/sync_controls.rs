@@ -663,6 +663,42 @@ fn n15f_menu_both_ways_setup_replace_cancel_and_disconnect() {
 }
 
 #[test]
+fn linked_wheel_keeps_one_useful_frame_and_drag_survives_camera_update() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, [4, 3, 5, 1]);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    install_link(&mut app, &ctx, &catalog, places, 5.0, &mut now);
+    let place = PlaceId::ONE;
+    for _ in 0..2 {
+        app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(now), &ctx);
+        now += 1;
+    }
+    assert_eq!(requested_slice(&app, place), Some(6));
+    assert_eq!(pending_address(&app, place).position.slice, 5);
+    respond_ok(&mut app, &ctx, &catalog, place, &mut now);
+    assert_eq!(shown_slice(&app, place), Some(5));
+    assert_eq!(pending_address(&app, place).position.slice, 6);
+    app.pointer_gesture = Some(PointerGesture::Scroll {
+        last_y: 120.0,
+        remainder: 1.0,
+    });
+    if let ViewState::Directory(directory) = &mut app.state {
+        // Simulate camera reprojection due to a shifted origin.
+        *directory.workspace.place_mut(place).camera_mut() = Camera::default();
+    }
+    respond_ok(&mut app, &ctx, &catalog, place, &mut now);
+    assert_eq!(shown_slice(&app, place), Some(6));
+    assert!(matches!(
+        app.pointer_gesture,
+        Some(PointerGesture::Scroll { .. })
+    ));
+}
+
+#[test]
 fn n15f_common_navigation_leader_bounds_expand_and_disconnect_restores_ooc() {
     let ctx = egui::Context::default();
     let catalog = catalog();

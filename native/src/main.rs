@@ -1015,11 +1015,13 @@ impl KddvApp {
             && matches!(&self.state, ViewState::Directory(directory)
                 if directory.workspace.sync_is_member(place)
                     && directory.workspace.sync_view().is_some());
+        let mut same_linked_series = false;
         let changed = if let ViewState::Directory(directory) = &mut self.state {
             if linked_route {
                 let cameras_changed = directory.workspace.apply_sync_cameras();
                 let target = directory.workspace.place_mut(place);
                 let key_changed = target.camera_key() != Some(key);
+                same_linked_series = !key_changed;
                 if key_changed {
                     target.set_camera_key(Some(key));
                 }
@@ -1037,7 +1039,13 @@ impl KddvApp {
         } else {
             false
         };
-        if changed && active == Some(place) {
+        // A new plane (including a neighbour's) may change the linked camera,
+        // but the ongoing depth drag only depends on the viewport height.
+        let depth_drag = matches!(
+            self.pointer_gesture,
+            Some(PointerGesture::Scroll { .. } | PointerGesture::CorrectionScroll { .. })
+        );
+        if changed && active == Some(place) && !(same_linked_series && depth_drag) {
             self.pointer_gesture = None;
         }
         changed
@@ -1977,7 +1985,10 @@ impl KddvApp {
                         self.flush_mpr_target();
                     }
                     if changed && matches!(self.state, ViewState::Directory(_)) {
-                        self.sync_directory_now(now, owner);
+                        let wheel = viewer_events
+                            .iter()
+                            .any(|e| matches!(e, ViewerEvent::WheelSlice(_)));
+                        self.sync_directory_targets(now, owner, wheel);
                     }
                 }
             }
@@ -2466,6 +2477,10 @@ impl KddvApp {
     /// Linked hidden places keep their required target but wait for display;
     /// out-of-coverage places release pixels, work and budget immediately.
     fn sync_directory_now(&mut self, now: Duration, owner: Option<u64>) {
+        self.sync_directory_targets(now, owner, false);
+    }
+
+    fn sync_directory_targets(&mut self, now: Duration, owner: Option<u64>, wheel: bool) {
         let active_place = match &self.state {
             ViewState::Directory(directory) => directory.workspace.active(),
             _ => return,
@@ -2535,7 +2550,20 @@ impl KddvApp {
                     }
                     continue;
                 }
-                let request = directory.workspace.place_mut(place_id).session_mut().sync();
+                // Continuous wheel input can outrun the shared decoder. Keep one
+                // useful intermediate per member, never a request past a reversal.
+                let keep = wheel
+                    && directory.workspace.sync_is_member(place_id)
+                    && directory
+                        .workspace
+                        .place(place_id)
+                        .session()
+                        .pending_on_drag_path();
+                let request = if keep {
+                    None
+                } else {
+                    directory.workspace.place_mut(place_id).session_mut().sync()
+                };
                 if place_id == active_place {
                     active_new_request = request.as_ref().map(|request| request.id);
                     active_outstanding_after = directory
@@ -2925,7 +2953,7 @@ impl KddvApp {
         let place = address.place;
         let response_id = address.request_id;
         let max_side = ctx.input(|input| input.max_texture_side);
-        let (slot, values, deferred, dragging) = match &self.state {
+        let (slot, values, deferred, allow_intermediate) = match &self.state {
             ViewState::Directory(directory) => {
                 let target = directory.workspace.place(place);
                 let choice = target.window_choice();
@@ -2933,7 +2961,8 @@ impl KddvApp {
                     choice.preset(),
                     choice.values(&self.window_levels),
                     target.session().pending_on_drag_path(),
-                    matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. })),
+                    directory.workspace.sync_is_member(place)
+                        || matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. })),
                 )
             }
             _ => return,
@@ -2958,11 +2987,14 @@ impl KddvApp {
                                     self.scroll_trace.response(response_id, false, now);
                                 }
                                 self.resolve_sync_after_outcome(place, now);
+                                if deferred {
+                                    self.sync_directory_now(now, None);
+                                }
                                 return;
                             }
                         }
                     }
-                    let intermediate = deferred && dragging;
+                    let intermediate = deferred && allow_intermediate;
                     match &mut self.state {
                         ViewState::Directory(directory) => directory
                             .workspace
@@ -2988,6 +3020,9 @@ impl KddvApp {
                         self.scroll_trace.response(response_id, false, now);
                     }
                     self.resolve_sync_after_outcome(place, now);
+                    if deferred {
+                        self.sync_directory_now(now, None);
+                    }
                     return;
                 }
             };
