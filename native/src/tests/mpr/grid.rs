@@ -501,8 +501,8 @@ fn n17g_single_opening_rejects_late_result_after_context_change() {
     assert!(app.mpr_pending.is_some());
     app.process_early_input(
         &[key_event(
-            egui::Key::Period,
-            Some(egui::Key::Period),
+            egui::Key::Comma,
+            Some(egui::Key::Comma),
             true,
             egui::Modifiers::SHIFT,
         )],
