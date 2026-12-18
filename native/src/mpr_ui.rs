@@ -9,8 +9,7 @@ use kddv_native::mpr_load::{BudgetStage, MprLoadError};
 use kddv_native::mpr_orientation::{ObliquePlane, PlaneGeometryKey};
 use kddv_native::mpr_slab::{SlabError, SlabProjection, SlabSpec};
 use kddv_native::mpr_view::{
-    adjacent_projection, adjusted_slab_thickness, slab_spec_label, stepped_slab_thickness_preset,
-    MprLayout, MprSlabMode,
+    adjacent_projection, adjusted_slab_thickness, slab_spec_label, MprLayout, MprSlabMode,
 };
 use kddv_native::pool::LatestPool;
 use std::sync::Arc;
@@ -1544,10 +1543,13 @@ impl KddvApp {
         if self.mpr.is_none() || self.pair.is_some() || self.pair_pending.is_some() {
             return false;
         }
-        let dialog = self
+        let Some(dialog) = self
             .mpr
             .as_ref()
-            .map(|mpr| MprSlabDialog::from_view(&mpr.view))?;
+            .map(|mpr| MprSlabDialog::from_view(&mpr.view))
+        else {
+            return false;
+        };
         self.stop_gestures_for_modal(now);
         if let Some(mpr) = self.mpr.as_mut() {
             mpr.slab_dialog = Some(dialog);
@@ -1680,7 +1682,8 @@ impl KddvApp {
                 self.restore_mpr_view_controls();
                 self.sync_mpr_session();
             } else {
-                self.fail_mpr_to_2d(self.mpr_notice.take().unwrap_or_default());
+                let message = self.mpr_notice.take().unwrap_or_default();
+                self.fail_mpr_to_2d(message);
             }
         }
     }

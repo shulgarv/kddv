@@ -217,7 +217,6 @@ fn n17i_oblique_geometry_uses_new_normal_and_preserves_orientation() {
 
     // Changing the active projection recalculates along the new plane normal.
     press_key(&mut app, &ctx, egui::Key::Tab, at);
-    at += 1;
     wait_for_slab(&mut app, &ctx);
     let mpr = app.mpr.as_ref().unwrap();
     assert_ne!(mpr.view.active_projection(), MprProjection::Coronal);
@@ -267,7 +266,6 @@ fn n17i_thickness_scroll_reverse_and_late_response_keep_latest_result() {
     // Thickness change while scrolling, then reverse before the result lands.
     app.mpr.as_mut().unwrap().slab_delay_ms = 40;
     press_key(&mut app, &ctx, egui::Key::Period, at);
-    at += 1;
     assert!(app.mpr_scroll(1, 1));
     app.flush_mpr_target();
     assert!(app.mpr_scroll(-1, 1));
@@ -385,7 +383,7 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
         draw_mpr_slab_toolbar(ui, area, &mut map, false);
     });
     output.textures_delta.clear();
-    let action_pos = |wanted: PointerAction| -> egui::Pos2 {
+    let action_pos = |map: &PointerMap, wanted: PointerAction| -> egui::Pos2 {
         let region = map
             .regions()
             .iter()
@@ -396,7 +394,8 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
             ((region.rect.min_y + region.rect.max_y) * 0.5) as f32,
         )
     };
-    let open = action_pos(PointerAction::OpenMprSlabMenu);
+    let open = action_pos(&map, PointerAction::OpenMprSlabMenu);
+    let plus = action_pos(&map, PointerAction::MprSlabThicknessUp);
     app.pointer_map = map;
     app.process_early_input(
         &[
@@ -412,22 +411,6 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
     at += 1;
 
     let before = app.mpr.as_ref().unwrap().view.slab_thickness_mm();
-    let plus = action_pos(PointerAction::MprSlabThicknessUp);
-    app.pointer_map = {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900.0, 720.0),
-            )),
-            ..Default::default()
-        };
-        let mut map = PointerMap::default();
-        let mut output = ctx.run_ui(input, |ui| {
-            draw_mpr_slab_toolbar(ui, area, &mut map, false);
-        });
-        output.textures_delta.clear();
-        map
-    };
     app.process_early_input(
         &[
             pointer_moved(plus),
