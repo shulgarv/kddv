@@ -9,6 +9,7 @@ mod navigation;
 mod pair_budget;
 mod pair_model;
 mod pair_reference;
+mod pair_view;
 mod performance;
 mod recovery;
 mod rendering;

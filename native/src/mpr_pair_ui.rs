@@ -1,0 +1,833 @@
+//! Coordinated display of the two dates of a linked pair MPR (N16d).
+//!
+//! Both date views are prepared from the shared N16b physical model before
+//! either replacement is published. The coordinator owns the shown state,
+//! out-of-coverage states, labels, measurement keys and the CPU budget of the
+//! pair panes; the egui wrapper only uploads/reuses textures and draws the two
+//! equal areas. Navigation and input wiring are outside this module (N16e/g).
+
+use super::*;
+use kddv_native::cancel::CancelFlag;
+use kddv_native::frame::{FrameState, WindowLevels, WindowSlot, WindowValues};
+use kddv_native::measure::FrameKey;
+use kddv_native::mpr::{PlaneGeometry, SampleError};
+use kddv_native::mpr_load::{BudgetStage, MprLoadError, MprSeriesKey};
+use kddv_native::mpr_orientation::{ObliquePlane, PlaneGeometryKey};
+use kddv_native::mpr_pair::PairMpr;
+use kddv_native::mpr_view::{MprProjection, MprView};
+use kddv_native::workspace::PlaceId;
+use std::sync::Arc;
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Static display identity of one date of the linked pair.
+#[derive(Clone, Debug)]
+pub(super) struct PairViewDate {
+    pub(super) place: PlaceId,
+    pub(super) key: MprSeriesKey,
+    pub(super) volume: Arc<kddv_native::mpr::MprVolume>,
+    pub(super) date: String,
+    pub(super) series: String,
+}
+
+/// One actually sampled pane of one date.
+pub(super) struct PairPane {
+    pub(super) projection: MprProjection,
+    pub(super) geometry: PlaneGeometry,
+    pub(super) plane: ObliquePlane,
+    pub(super) geometry_key: PlaneGeometryKey,
+    pub(super) frame: FrameState,
+    pub(super) frame_key: FrameKey,
+}
+
+impl PairPane {
+    pub(super) fn image(&self) -> &frame::Image {
+        self.frame.image()
+    }
+}
+
+/// Shown pane or the explicit empty state for a target outside source
+/// coverage. The empty state has no pixels, HU, FrameKey or measurements and
+/// is not a build error.
+pub(super) enum PairPaneState {
+    Ready(PairPane),
+    OutOfCoverage {
+        projection: MprProjection,
+        point_patient: [f64; 3],
+    },
+}
+
+impl PairPaneState {
+    pub(super) fn ready(&self) -> Option<&PairPane> {
+        match self {
+            Self::Ready(pane) => Some(pane),
+            Self::OutOfCoverage { .. } => None,
+        }
+    }
+
+    pub(super) fn image(&self) -> Option<&frame::Image> {
+        self.ready().map(PairPane::image)
+    }
+
+    pub(super) fn frame_key(&self) -> Option<FrameKey> {
+        self.ready().map(|pane| pane.frame_key)
+    }
+
+    pub(super) fn out_of_coverage(&self) -> bool {
+        matches!(self, Self::OutOfCoverage { .. })
+    }
+
+    pub(super) fn projection(&self) -> MprProjection {
+        match self {
+            Self::Ready(pane) => pane.projection,
+            Self::OutOfCoverage { projection, .. } => *projection,
+        }
+    }
+}
+
+/// Observable fields of one date pane label. `date`, `series`, `projection`,
+/// `tilt_deg`, `active` and `approximate_link` stay distinguishable even when
+/// both dates use the same projection.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PairPaneLabel {
+    pub(super) place: PlaceId,
+    pub(super) date: String,
+    pub(super) series: String,
+    pub(super) series_number: usize,
+    pub(super) projection: MprProjection,
+    pub(super) projection_label: String,
+    pub(super) tilt_deg: f64,
+    pub(super) interpolated: bool,
+    pub(super) active: bool,
+    pub(super) approximate_link: bool,
+    pub(super) out_of_coverage: bool,
+}
+
+/// Summary of one successful transactional publication.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PairUpdate {
+    pub(super) changed: [bool; 2],
+    pub(super) sampled: [bool; 2],
+}
+
+/// Refusal reasons of a pair view update. No error path mutates the published
+/// view: the first date, labels, focus, camera owners and measurement keys keep
+/// their previous values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairViewError {
+    PlacesMismatch,
+    UnknownPlace(PlaceId),
+    InvalidBasis(PlaceId),
+    Geometry(PlaceId),
+    Sample {
+        place: PlaceId,
+        error: SampleError,
+    },
+    Budget {
+        required_bytes: usize,
+        budget_bytes: usize,
+    },
+    Overflow,
+}
+
+impl PairViewError {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::PlacesMismatch => "Пара MPR: места дат не совпадают с моделью.".to_string(),
+            Self::UnknownPlace(place) => {
+                format!("Пара MPR: место {} не входит в пару.", place.number())
+            }
+            Self::InvalidBasis(place) => {
+                format!(
+                    "Пара MPR, место {}: несовместимый базис плоскостей.",
+                    place.number()
+                )
+            }
+            Self::Geometry(place) => {
+                format!(
+                    "Пара MPR, место {}: геометрия плоскости недоступна.",
+                    place.number()
+                )
+            }
+            Self::Sample { place, error } => {
+                format!("Пара MPR, место {}: {}", place.number(), error.message())
+            }
+            Self::Budget {
+                required_bytes,
+                budget_bytes,
+            } => MprLoadError::BudgetExceeded {
+                stage: BudgetStage::PlaneUpdate,
+                required_bytes,
+                budget_bytes,
+            }
+            .message(),
+            Self::Overflow => MprLoadError::Overflow.message(),
+        }
+    }
+}
+
+/// Coordinated two-date MPR view state, independent of textures and cameras.
+pub(super) struct PairMprView {
+    sides: [PairViewDate; 2],
+    views: [MprView; 2],
+    panes: [Option<PairPaneState>; 2],
+    active_place: PlaceId,
+    approximate_link: bool,
+    budget_bytes: usize,
+    window_slot: WindowSlot,
+    window_values: WindowValues,
+    #[cfg(test)]
+    pub(super) sample_builds: [u64; 2],
+    #[cfg(test)]
+    fail_sample_place: Option<PlaceId>,
+}
+
+impl PairMprView {
+    pub(super) fn new(
+        model: &PairMpr,
+        dates: [PairViewDate; 2],
+        active_place: PlaceId,
+        approximate_link: bool,
+        budget_bytes: usize,
+    ) -> Result<Self, PairViewError> {
+        let model_places = model.places();
+        let mut ordered: [Option<PairViewDate>; 2] = [None, None];
+        for date in dates {
+            let index = model_places
+                .iter()
+                .position(|place| *place == date.place)
+                .ok_or(PairViewError::UnknownPlace(date.place))?;
+            if ordered[index].replace(date).is_some() {
+                return Err(PairViewError::PlacesMismatch);
+            }
+        }
+        let first = ordered[0].take().ok_or(PairViewError::PlacesMismatch)?;
+        let second = ordered[1].take().ok_or(PairViewError::PlacesMismatch)?;
+        if active_place != model_places[0] && active_place != model_places[1] {
+            return Err(PairViewError::UnknownPlace(active_place));
+        }
+        let sides = [first, second];
+        let views = Self::views_for_model(model, &sides)?;
+        let defaults = WindowLevels::default();
+        let window_slot = WindowSlot::default();
+        let window_values = defaults.level(window_slot).values();
+        let mut view = Self {
+            sides,
+            views,
+            panes: [None, None],
+            active_place,
+            approximate_link,
+            budget_bytes,
+            window_slot,
+            window_values,
+            #[cfg(test)]
+            sample_builds: [0; 2],
+            #[cfg(test)]
+            fail_sample_place: None,
+        };
+        view.apply_model(model)?;
+        Ok(view)
+    }
+
+    fn views_for_model(
+        model: &PairMpr,
+        sides: &[PairViewDate; 2],
+    ) -> Result<[MprView; 2], PairViewError> {
+        let projection = model.projection();
+        let mut views = Vec::with_capacity(2);
+        for side in sides {
+            let place = side.place;
+            let point = model
+                .point_patient(place)
+                .ok_or(PairViewError::UnknownPlace(place))?;
+            let frames = model
+                .frames(place)
+                .ok_or(PairViewError::UnknownPlace(place))?;
+            let view = MprView::from_patient_target(
+                Arc::clone(&side.volume),
+                side.key,
+                point,
+                projection,
+                Some(frames),
+            )
+            .ok_or(PairViewError::InvalidBasis(place))?;
+            views.push(view);
+        }
+        views.try_into().map_err(|_| PairViewError::PlacesMismatch)
+    }
+
+    /// Prepare both date replacements from `model` and publish them together.
+    /// On any refusal neither date, its label, focus nor its shown measurement
+    /// key changes.
+    pub(super) fn apply_model(&mut self, model: &PairMpr) -> Result<PairUpdate, PairViewError> {
+        if model.places() != [self.sides[0].place, self.sides[1].place] {
+            return Err(PairViewError::PlacesMismatch);
+        }
+        let draft_views = Self::views_for_model(model, &self.sides)?;
+        let projection = model.projection();
+        let mut peak = 0usize;
+        for side in &self.sides {
+            peak = peak
+                .checked_add(side.volume.bytes_used())
+                .ok_or(PairViewError::Overflow)?;
+        }
+        for state in self.panes.iter().flatten() {
+            if let PairPaneState::Ready(pane) = state {
+                peak = peak
+                    .checked_add(pane.image().bytes_used())
+                    .ok_or(PairViewError::Overflow)?;
+            }
+        }
+        let mut reuse = [false; 2];
+        let mut out_of_coverage = [false; 2];
+        let mut changed = [false; 2];
+        let mut planned_planes: [Option<(ObliquePlane, PlaneGeometryKey)>; 2] = [None, None];
+        for index in 0..2 {
+            let place = self.sides[index].place;
+            let view = &draft_views[index];
+            let covered = view.volume.sample_patient(view.point_patient()).is_some();
+            let was_out = self.panes[index]
+                .as_ref()
+                .is_some_and(PairPaneState::out_of_coverage);
+            if !covered {
+                out_of_coverage[index] = true;
+                changed[index] = !was_out;
+                continue;
+            }
+            let plane = view
+                .oblique_plane(projection)
+                .map_err(|error| PairViewError::Sample { place, error })?;
+            let key = plane.identity();
+            let same = matches!(
+                self.panes[index].as_ref(),
+                Some(PairPaneState::Ready(pane))
+                    if pane.projection == projection && pane.geometry_key == key
+            );
+            if same {
+                reuse[index] = true;
+                continue;
+            }
+            let bytes = plane.sample_bytes().ok_or(PairViewError::Overflow)?;
+            peak = peak.checked_add(bytes).ok_or(PairViewError::Overflow)?;
+            planned_planes[index] = Some((plane, key));
+            changed[index] = true;
+        }
+        if peak > self.budget_bytes {
+            return Err(PairViewError::Budget {
+                required_bytes: peak,
+                budget_bytes: self.budget_bytes,
+            });
+        }
+        let mut prepared: [Option<PairPaneState>; 2] = [None, None];
+        for index in 0..2 {
+            let place = self.sides[index].place;
+            if reuse[index] {
+                continue;
+            }
+            if out_of_coverage[index] {
+                prepared[index] = Some(PairPaneState::OutOfCoverage {
+                    projection,
+                    point_patient: draft_views[index].point_patient(),
+                });
+                continue;
+            }
+            let (plane, key) = planned_planes[index]
+                .take()
+                .ok_or(PairViewError::Geometry(place))?;
+            #[cfg(test)]
+            if self.fail_sample_place == Some(place) {
+                return Err(PairViewError::Sample {
+                    place,
+                    error: SampleError::Geometry,
+                });
+            }
+            let geometry = draft_views[index]
+                .plane_geometry(projection)
+                .ok_or(PairViewError::Geometry(place))?;
+            let cancel = CancelFlag::new();
+            let image = draft_views[index]
+                .sample_oblique_plane(&plane, &cancel)
+                .map_err(|error| PairViewError::Sample { place, error })?;
+            let view = &draft_views[index];
+            let frame_key = FrameKey::Mpr {
+                generation: view.key.generation,
+                series: view.key.series,
+                geometry: key,
+            };
+            let frame =
+                FrameState::from_image_with_window(image, self.window_slot, self.window_values);
+            prepared[index] = Some(PairPaneState::Ready(PairPane {
+                projection,
+                geometry,
+                plane,
+                geometry_key: key,
+                frame,
+                frame_key,
+            }));
+            #[cfg(test)]
+            {
+                self.sample_builds[index] += 1;
+            }
+        }
+        // Both replacements are ready: only now publish either of them.
+        for index in 0..2 {
+            if !reuse[index] {
+                self.panes[index] = prepared[index].take();
+            }
+        }
+        self.views = draft_views;
+        Ok(PairUpdate {
+            changed,
+            sampled: [
+                !reuse[0] && !out_of_coverage[0],
+                !reuse[1] && !out_of_coverage[1],
+            ],
+        })
+    }
+
+    pub(super) fn places(&self) -> [PlaceId; 2] {
+        [self.sides[0].place, self.sides[1].place]
+    }
+
+    pub(super) fn place_index(&self, place: PlaceId) -> Option<usize> {
+        self.sides.iter().position(|side| side.place == place)
+    }
+
+    pub(super) fn pane_at(&self, index: usize) -> Option<&PairPaneState> {
+        self.panes.get(index)?.as_ref()
+    }
+
+    pub(super) fn pane(&self, place: PlaceId) -> Option<&PairPaneState> {
+        self.place_index(place)
+            .and_then(|index| self.pane_at(index))
+    }
+
+    pub(super) fn view_for(&self, place: PlaceId) -> Option<&MprView> {
+        self.place_index(place).map(|index| &self.views[index])
+    }
+
+    pub(super) fn shown_plane_key(&self, place: PlaceId) -> Option<FrameKey> {
+        self.pane(place).and_then(PairPaneState::frame_key)
+    }
+
+    pub(super) fn shown_plane_keys(&self) -> [Option<FrameKey>; 2] {
+        [
+            self.panes[0].as_ref().and_then(PairPaneState::frame_key),
+            self.panes[1].as_ref().and_then(PairPaneState::frame_key),
+        ]
+    }
+
+    pub(super) fn active_place(&self) -> PlaceId {
+        self.active_place
+    }
+
+    pub(super) fn set_active_place(&mut self, place: PlaceId) -> bool {
+        if self.place_index(place).is_none() || self.active_place == place {
+            return false;
+        }
+        self.active_place = place;
+        true
+    }
+
+    pub(super) fn approximate_link(&self) -> bool {
+        self.approximate_link
+    }
+
+    pub(super) fn set_approximate_link(&mut self, approximate: bool) -> bool {
+        if self.approximate_link == approximate {
+            return false;
+        }
+        self.approximate_link = approximate;
+        true
+    }
+
+    pub(super) fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    /// Controlled bytes of both volumes plus every currently shown pane.
+    pub(super) fn current_peak_bytes(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for side in &self.sides {
+            total = total.checked_add(side.volume.bytes_used())?;
+        }
+        for state in self.panes.iter().flatten() {
+            if let PairPaneState::Ready(pane) = state {
+                total = total.checked_add(pane.image().bytes_used())?;
+            }
+        }
+        Some(total)
+    }
+
+    fn frame_tilt_deg(&self, index: usize, projection: MprProjection) -> f64 {
+        let Some(orientation) = self.views[index].orientation() else {
+            return 0.0;
+        };
+        let current = orientation.frame(projection.kind());
+        let base = orientation.base_frame(projection.kind());
+        dot3(current.normal, base.normal)
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees()
+    }
+
+    fn label_at(&self, index: usize) -> Option<PairPaneLabel> {
+        let side = &self.sides[index];
+        let state = self.panes[index].as_ref()?;
+        let projection = state.projection();
+        let (projection_label, tilt_deg, interpolated, out_of_coverage) = match state {
+            PairPaneState::Ready(pane) => (
+                self.views[index].projection_label(projection),
+                pane.plane.tilt_from_base_deg,
+                pane.geometry_key.is_interpolated(),
+                false,
+            ),
+            PairPaneState::OutOfCoverage { .. } => (
+                format!("{} · вне покрытия", projection.name()),
+                self.frame_tilt_deg(index, projection),
+                false,
+                true,
+            ),
+        };
+        Some(PairPaneLabel {
+            place: side.place,
+            date: side.date.clone(),
+            series: side.series.clone(),
+            series_number: side.key.series + 1,
+            projection,
+            projection_label,
+            tilt_deg,
+            interpolated,
+            active: side.place == self.active_place,
+            approximate_link: self.approximate_link,
+            out_of_coverage,
+        })
+    }
+
+    pub(super) fn label(&self, place: PlaceId) -> Option<PairPaneLabel> {
+        self.place_index(place)
+            .and_then(|index| self.label_at(index))
+    }
+
+    pub(super) fn labels(&self) -> [PairPaneLabel; 2] {
+        [
+            self.label_at(0).expect("pair view has two labels"),
+            self.label_at(1).expect("pair view has two labels"),
+        ]
+    }
+
+    /// Shared W/C updates all ready panes without touching planes or keys.
+    pub(super) fn apply_window(&mut self, slot: WindowSlot, values: WindowValues) -> [bool; 2] {
+        if self.window_slot == slot && self.window_values == values {
+            return [false; 2];
+        }
+        self.window_slot = slot;
+        self.window_values = values;
+        let mut changed = [false; 2];
+        for index in 0..2 {
+            if let Some(PairPaneState::Ready(pane)) = self.panes[index].as_mut() {
+                changed[index] = pane.frame.set_preset(slot, values);
+            }
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_sample_place(&mut self, place: Option<PlaceId>) {
+        self.fail_sample_place = place;
+    }
+}
+
+pub(super) fn pair_label_text(label: &PairPaneLabel) -> String {
+    let mut text = format!(
+        "{} · {} · сер. {} · {}",
+        label.date, label.series, label.series_number, label.projection_label
+    );
+    if label.interpolated && !label.projection_label.contains("интерп.") {
+        text.push_str(" · интерп.");
+    }
+    if label.tilt_deg > 1e-6 && !label.projection_label.contains("косая") {
+        text.push_str(&format!(" · косая {:.1}°", label.tilt_deg));
+    }
+    if label.active {
+        text.push_str(" · активна");
+    }
+    if label.approximate_link {
+        text.push_str(" · ≈");
+    }
+    text
+}
+
+/// Two equal side-by-side areas in fixed pair place order.
+pub(super) fn equal_pair_rects(area: egui::Rect) -> [egui::Rect; 2] {
+    let mid = area.min.x + area.width() / 2.0;
+    [
+        egui::Rect::from_min_max(area.min, egui::pos2(mid, area.max.y)),
+        egui::Rect::from_min_max(egui::pos2(mid, area.min.y), area.max),
+    ]
+}
+
+/// Egui wrapper owning per-date cameras, textures and equal-area drawing.
+pub(super) struct PairMprUi {
+    pub(super) view: PairMprView,
+    pub(super) cameras: [Camera; 2],
+    pub(super) panel_geometries: [Option<ViewGeometry>; 2],
+    textures: [Option<egui::TextureHandle>; 2],
+    uploaded_key: [Option<PlaneGeometryKey>; 2],
+    texture_projection: [Option<MprProjection>; 2],
+    texture_dims: [(usize, usize); 2],
+    texture_dirty: [bool; 2],
+    #[cfg(test)]
+    pub(super) texture_loads: [u64; 2],
+    #[cfg(test)]
+    pub(super) texture_reuses: [u64; 2],
+}
+
+impl PairMprUi {
+    pub(super) fn new(
+        model: &PairMpr,
+        dates: [PairViewDate; 2],
+        active_place: PlaceId,
+        approximate_link: bool,
+        budget_bytes: usize,
+    ) -> Result<Self, PairViewError> {
+        let view = PairMprView::new(model, dates, active_place, approximate_link, budget_bytes)?;
+        let mut ui = Self {
+            view,
+            cameras: [Camera::default(); 2],
+            panel_geometries: [None, None],
+            textures: [None, None],
+            uploaded_key: [None, None],
+            texture_projection: [None, None],
+            texture_dims: [(0, 0); 2],
+            texture_dirty: [false; 2],
+            #[cfg(test)]
+            texture_loads: [0; 2],
+            #[cfg(test)]
+            texture_reuses: [0; 2],
+        };
+        ui.reconcile_after_update();
+        for index in 0..2 {
+            if let Some(PairPaneState::Ready(pane)) = ui.view.pane_at(index) {
+                let image = pane.image();
+                ui.cameras[index] = Camera::fit(image.display_width(), image.display_height());
+            }
+        }
+        Ok(ui)
+    }
+
+    /// Transactional update from the physical model. A refusal leaves panes,
+    /// labels, focus, cameras and textures exactly as before.
+    pub(super) fn apply_model(&mut self, model: &PairMpr) -> Result<PairUpdate, PairViewError> {
+        let update = self.view.apply_model(model)?;
+        self.reconcile_after_update();
+        Ok(update)
+    }
+
+    fn reconcile_after_update(&mut self) {
+        let mut ready: [Option<(PlaneGeometryKey, MprProjection, (usize, usize))>; 2] =
+            [None, None];
+        for index in 0..2 {
+            if let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) {
+                ready[index] = Some((
+                    pane.geometry_key,
+                    pane.projection,
+                    (pane.image().columns(), pane.image().rows()),
+                ));
+            }
+        }
+        for index in 0..2 {
+            if let Some((key, projection, dims)) = ready[index] {
+                let same = self.uploaded_key[index] == Some(key) && self.textures[index].is_some();
+                if same {
+                    continue;
+                }
+                let reuse = self.textures[index].is_some()
+                    && self.texture_projection[index] == Some(projection)
+                    && self.texture_dims[index] == dims;
+                if reuse {
+                    #[cfg(test)]
+                    {
+                        self.texture_reuses[index] += 1;
+                    }
+                } else {
+                    self.textures[index] = None;
+                }
+                self.texture_projection[index] = Some(projection);
+                self.texture_dims[index] = dims;
+                self.uploaded_key[index] = Some(key);
+                self.texture_dirty[index] = true;
+            } else {
+                self.textures[index] = None;
+                self.uploaded_key[index] = None;
+                self.texture_projection[index] = None;
+                self.texture_dims[index] = (0, 0);
+                self.texture_dirty[index] = false;
+            }
+        }
+    }
+
+    pub(super) fn ensure_textures(
+        &mut self,
+        ctx: &egui::Context,
+        max_texture_side: usize,
+    ) -> Result<(), &'static str> {
+        for index in 0..2 {
+            let upload = if self.textures[index].is_none() || self.texture_dirty[index] {
+                let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) else {
+                    continue;
+                };
+                let image = pane.image();
+                let (columns, rows) = (image.columns(), image.rows());
+                if !fits_texture(columns, rows, max_texture_side) {
+                    return Err("Размер плоскости MPR превышает лимит GPU");
+                }
+                Some((columns, rows, pane.projection, gray_image(&pane.frame)))
+            } else {
+                None
+            };
+            let Some((columns, rows, projection, gray)) = upload else {
+                continue;
+            };
+            if let Some(texture) = &mut self.textures[index] {
+                texture.set(gray, egui::TextureOptions::LINEAR);
+            } else {
+                let name = format!(
+                    "pair-mpr-{}-{}-{}x{}",
+                    self.view.places()[index].number(),
+                    projection.index(),
+                    columns,
+                    rows
+                );
+                self.textures[index] =
+                    Some(ctx.load_texture(name, gray, egui::TextureOptions::LINEAR));
+            }
+            self.texture_dirty[index] = false;
+            #[cfg(test)]
+            {
+                self.texture_loads[index] += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn texture_id(&self, index: usize) -> Option<egui::TextureId> {
+        self.textures
+            .get(index)?
+            .as_ref()
+            .map(|texture| texture.id())
+    }
+
+    pub(super) fn apply_window(&mut self, slot: WindowSlot, values: WindowValues) -> [bool; 2] {
+        let changed = self.view.apply_window(slot, values);
+        for index in 0..2 {
+            if changed[index] {
+                self.texture_dirty[index] = true;
+            }
+        }
+        changed
+    }
+
+    pub(super) fn labels(&self) -> [PairPaneLabel; 2] {
+        self.view.labels()
+    }
+
+    pub(super) fn draw(
+        &self,
+        ui: &mut egui::Ui,
+        overlays: &[ToolOverlay; 2],
+        show_zoom_frame: bool,
+    ) -> (bool, [Option<ViewGeometry>; 2]) {
+        let full = ui.available_rect_before_wrap();
+        let _ = ui.allocate_rect(full, egui::Sense::hover());
+        let rects = equal_pair_rects(full);
+        let labels = self.view.labels();
+        let texture_ids = [self.texture_id(0), self.texture_id(1)];
+        let mut showed = false;
+        let mut geometries = [None; 2];
+        for index in 0..2 {
+            let rect = rects[index];
+            let active = labels[index].active;
+            let mut empty = true;
+            if let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) {
+                empty = false;
+                let drawn = draw_frame_image_in_area(
+                    ui,
+                    &pane.frame,
+                    texture_ids[index],
+                    &self.cameras[index],
+                    show_zoom_frame,
+                    &overlays[index],
+                    rect,
+                    None,
+                );
+                geometries[index] = drawn.geometry;
+                showed |= drawn.showed;
+            }
+            draw_pair_chrome(
+                ui,
+                rect,
+                &pair_label_text(&labels[index]),
+                active,
+                empty,
+                labels[index].out_of_coverage,
+            );
+        }
+        (showed, geometries)
+    }
+}
+
+fn draw_pair_chrome(
+    ui: &mut egui::Ui,
+    area: egui::Rect,
+    label: &str,
+    active: bool,
+    empty: bool,
+    out_of_coverage: bool,
+) {
+    if area.width() <= 0.0 || area.height() <= 0.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(area);
+    if empty {
+        painter.rect_filled(area, 0.0, egui::Color32::from_rgb(18, 20, 24));
+        if out_of_coverage {
+            painter.text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                "Вне покрытия · нет данных",
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_rgb(190, 196, 200),
+            );
+        }
+    }
+    let border = if active {
+        egui::Stroke::new(2.0, LOADER_PRIMARY)
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28))
+    };
+    painter.rect_stroke(area, 0.0, border, egui::StrokeKind::Inside);
+    let font = egui::FontId::proportional(11.0);
+    let galley = painter.layout_no_wrap(
+        label.to_owned(),
+        font,
+        egui::Color32::from_rgb(232, 240, 236),
+    );
+    let pad = egui::vec2(4.0, 2.0);
+    let label_rect =
+        egui::Rect::from_min_size(area.min + egui::vec2(6.0, 6.0), galley.size() + pad * 2.0);
+    if label_rect.intersects(area) {
+        painter.rect_filled(
+            label_rect,
+            2.0,
+            egui::Color32::from_rgba_premultiplied(8, 8, 10, 190),
+        );
+        painter.galley(
+            label_rect.min + pad,
+            galley,
+            egui::Color32::from_rgb(232, 240, 236),
+        );
+    }
+}

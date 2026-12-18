@@ -1352,6 +1352,19 @@ impl MprVolume {
         sampler.sample_plane(spec, cancel)
     }
 
+    /// Sample one patient LPS point in millimetres through the same N11h
+    /// coverage rules as plane sampling. `None` means outside source coverage
+    /// and is never replaced by the nearest slice or zero HU.
+    pub fn sample_patient(&self, patient: [f64; 3]) -> Option<f64> {
+        if let Some(sampled) = &self.sampled {
+            let sampler = StackSampler::new(&sampled.stack, &self.hu).ok()?;
+            return sampler.sample_patient(patient);
+        }
+        let stack = sampling_stack_for_geometry(&self.geometry)?;
+        let sampler = StackSampler::new(&stack, &self.hu).ok()?;
+        sampler.sample_patient(patient)
+    }
+
     /// Sample a plane of a shifted/variable stack through N11h patient-LPS
     /// sampling. Returns the explicit coverage mask; unavailable slots are not
     /// HU. Regular N10 volumes do not have a sampled path and return an error.

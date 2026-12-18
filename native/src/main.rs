@@ -49,6 +49,10 @@ use place_ui::*;
 mod mpr_ui;
 use mpr_ui::*;
 
+#[allow(dead_code)]
+mod mpr_pair_ui;
+use mpr_pair_ui::*;
+
 mod picker_ui;
 use picker_ui::draw_picker;
 

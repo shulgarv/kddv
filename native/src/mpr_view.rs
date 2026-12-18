@@ -8,7 +8,7 @@ use crate::cancel::CancelFlag;
 use crate::frame::Image;
 use crate::mpr::{MprVolume, PlaneGeometry, PlaneKind, SampleError};
 use crate::mpr_load::MprSeriesKey;
-use crate::mpr_orientation::{MovementRanges, MprOrientation, ObliquePlane, PixelLine};
+use crate::mpr_orientation::{MovementRanges, MprOrientation, ObliquePlane, PixelLine, PlaneAxes};
 use crate::series::FrameRef;
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -189,6 +189,33 @@ impl MprView {
         };
         let z = source_slice.min(slices - 1);
         Self::from_voxel(volume, key, [x, y, z])
+    }
+
+    /// Build a view at an exact physical patient target through a corrected
+    /// Axial/Sagittal/Coronal frame triad. The target is never clamped or
+    /// rounded; a target outside source coverage stays exact and is reported
+    /// later by coverage-aware sampling as an explicit empty state.
+    pub fn from_patient_target(
+        volume: Arc<MprVolume>,
+        key: MprSeriesKey,
+        point_patient: [f64; 3],
+        active_projection: MprProjection,
+        frames: Option<[PlaneAxes; 3]>,
+    ) -> Option<Self> {
+        if !point_patient.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let orientation = match frames {
+            Some(frames) => MprOrientation::from_frames(&volume, frames)?,
+            None => MprOrientation::from_volume(&volume)?,
+        };
+        Some(Self {
+            key,
+            volume,
+            point_patient,
+            active: active_projection,
+            orientation: Some(orientation),
+        })
     }
 
     pub fn active_projection(&self) -> MprProjection {

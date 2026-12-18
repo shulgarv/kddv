@@ -411,6 +411,27 @@ impl MprOrientation {
         })
     }
 
+    /// Build an orientation from the volume's series base and an already
+    /// corrected Axial/Sagittal/Coronal frame triad (N16b pair bases). The
+    /// base stays the real series basis so reset remains exact.
+    pub fn from_frames(volume: &MprVolume, frames: [PlaneAxes; 3]) -> Option<Self> {
+        let volume_orientation = Self::from_volume(volume)?;
+        if !frames.iter().all(PlaneAxes::is_orthonormal) {
+            return None;
+        }
+        for first in 0..3 {
+            for second in (first + 1)..3 {
+                if dot(frames[first].normal, frames[second].normal).abs() > 1e-6 {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            base: volume_orientation.base,
+            current: frames,
+        })
+    }
+
     pub fn base_frame(&self, kind: PlaneKind) -> PlaneAxes {
         self.base[kind_index(kind)]
     }

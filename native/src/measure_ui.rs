@@ -603,6 +603,35 @@ pub(super) fn build_tool_overlay(
     )
 }
 
+/// Build an overlay only for the exact plane whose image is shown. A stale,
+/// requested-only or refused replacement key never draws marks on another
+/// plane's pixels.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_shown_plane_overlay(
+    shown_key: Option<FrameKey>,
+    shown_image: Option<&frame::Image>,
+    requested_key: FrameKey,
+    fixed: &[Measurement],
+    active: Option<(ToolKind, ToolDraft)>,
+    cache: &mut HashMap<EllipseCacheKey, EllipseStats>,
+    density: DensityMetrics,
+    colors: settings::MeasurementColors,
+) -> Option<(ToolOverlay, Vec<EllipseCacheKey>)> {
+    if shown_key != Some(requested_key) {
+        return None;
+    }
+    let image = shown_image?;
+    Some(build_tool_overlay(
+        requested_key,
+        image,
+        fixed,
+        active,
+        cache,
+        density,
+        colors,
+    ))
+}
+
 impl KddvApp {
     pub(super) fn ellipse_axis_points(
         ellipse: &EllipseMeasurement,
@@ -667,18 +696,69 @@ impl KddvApp {
             .active_tool
             .filter(|tool| tool.key == frame_key)
             .map(|tool| (tool.kind, tool.draft));
-        let (overlay, required) = build_tool_overlay(
+        let Some((overlay, required)) = build_shown_plane_overlay(
+            self.current_frame_key(),
+            Some(&image),
             frame_key,
-            &image,
             &fixed,
             active,
             &mut self.ellipse_cache,
             self.viewer_settings.density,
             self.viewer_settings.colors,
-        );
+        ) else {
+            self.ellipse_cache.clear();
+            return ToolOverlay::default();
+        };
         self.ellipse_cache
             .retain(|key, _| key.frame == frame_key && required.contains(key));
         overlay
+    }
+
+    /// Prepare overlays for both shown pair panes. Fixed marks stay on the
+    /// exact generation/series/plane key shown by their own pane; a draft is
+    /// allowed only on the active date and its currently shown plane.
+    #[allow(dead_code)]
+    pub(super) fn prepare_pair_overlays(
+        view: &PairMprView,
+        measurements: &MeasurementStore,
+        active_tool: Option<&ActiveTool>,
+        cache: &mut HashMap<EllipseCacheKey, EllipseStats>,
+        density: DensityMetrics,
+        colors: settings::MeasurementColors,
+    ) -> [ToolOverlay; 2] {
+        let mut result: [ToolOverlay; 2] = std::array::from_fn(|_| ToolOverlay::default());
+        let active_place = view.active_place();
+        let places = view.places();
+        let mut required_all = Vec::new();
+        for index in 0..2 {
+            let Some(state) = view.pane_at(index) else {
+                continue;
+            };
+            let Some(pane) = state.ready() else {
+                continue;
+            };
+            let key = pane.frame_key;
+            let fixed = measurements.get(key).to_vec();
+            let active = active_tool
+                .filter(|tool| tool.key == key && places[index] == active_place)
+                .map(|tool| (tool.kind, tool.draft));
+            let Some((overlay, required)) = build_shown_plane_overlay(
+                view.shown_plane_key(places[index]),
+                Some(pane.image()),
+                key,
+                &fixed,
+                active,
+                cache,
+                density,
+                colors,
+            ) else {
+                continue;
+            };
+            required_all.extend(required);
+            result[index] = overlay;
+        }
+        cache.retain(|cache_key, _| required_all.contains(cache_key));
+        result
     }
 
     /// Prepare fixed measurements and ellipse statistics for every 2D place
