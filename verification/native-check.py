@@ -29,6 +29,11 @@ def run(mode, root, *, details=False):
 
     fixtures = root / "fixtures"
     fixtures.mkdir()
+    if mode == "manual-sync":
+        call(sys.executable, "verification/make-import-fixtures.py", str(fixtures), "--manual-sync")
+        print("V → 2 | S: newer one (6/11), newer two (2/3) | C → Enter", flush=True)
+        call("nix", "run", ".#kddv-native", "--", str(fixtures / "sync-two-dates"))
+        return
     for kind in ("import", "zip"):
         call(sys.executable, f"verification/make-{kind}-fixtures.py", str(fixtures))
     for direction in ("superior", "inferior"):
@@ -66,7 +71,7 @@ def revision():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("quick", "full", "bench", "manual"))
+    parser.add_argument("mode", choices=("quick", "full", "bench", "manual", "manual-sync"))
     parser.add_argument("--details", action="store_true", help="include benchmark lines in full")
     args = parser.parse_args()
     mode = args.mode
@@ -85,7 +90,7 @@ def main():
         return error.returncode
     if revision() != sha:
         raise SystemExit("Revision changed during verification")
-    status = "windows closed" if mode == "manual" else "OK"
+    status = "windows closed" if mode in ("manual", "manual-sync") else "OK"
     print(f"Native {mode} {status} {sha}")
     return 0
 

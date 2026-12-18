@@ -24,6 +24,7 @@ class Check(unittest.TestCase):
     def test_full(self):
         calls = self.exercise("full")
         self.assertEqual(len(calls), 6)
+        self.assertNotIn("--manual-sync", calls[1].args[0])
         self.assertIn("--include-ignored", calls[-1].args[0])
         env = calls[-1].kwargs["env"]
         roots = {env[f"KDDV_N{n}_FIXTURES"] for n in ("03", "04", "07")}
@@ -42,6 +43,18 @@ class Check(unittest.TestCase):
         self.assertEqual([Path(c.args[0][-1]).name for c in calls[-3:]],
                          ["mpr-inferior", "inferior.zip", "two-series"])
         self.assertTrue(all(c.args[0][0] == "nix" for c in calls[-3:]))
+
+    def test_manual_sync(self):
+        with patch("builtins.print"):
+            fmt, generate, viewer = self.exercise("manual-sync")
+        self.assertEqual(fmt.args[0][:2], ("cargo", "fmt"))
+        self.assertEqual(generate.args[0][1], "verification/make-import-fixtures.py")
+        self.assertEqual(generate.args[0][-1], "--manual-sync")
+        root = Path(generate.args[0][2])
+        self.assertEqual(viewer.args[0], ("nix", "run", ".#kddv-native", "--",
+                                          str(root / "sync-two-dates")))
+        self.assertEqual(Path(viewer.kwargs["env"]["XDG_CONFIG_HOME"]), root.parent / "config")
+        self.assertFalse(root.exists())
 
     def test_full_summary_and_failure(self):
         with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as stub, \

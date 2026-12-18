@@ -1,11 +1,13 @@
 """Create synthetic browser regression inputs, without copying patient data."""
 import importlib.util
 import io
-import struct
 import shutil
-import pydicom
-from pathlib import Path
+import struct
 import sys
+from pathlib import Path
+
+import pydicom
+from pydicom.uid import UID
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
@@ -71,7 +73,7 @@ for name, suffix, date, description, thickness, base, count in (
         study.InstanceNumber = instance
         sop = f'{series_uid}.{instance}'
         study.SOPInstanceUID = sop
-        study.file_meta.MediaStorageSOPInstanceUID = sop
+        study.file_meta.MediaStorageSOPInstanceUID = UID(sop)
         value = base + 10 * instance
         study.PixelData = struct.pack('<4096H', *([value] * 4096))
         study.save_as(target / 'two-dates' / f'{name}-{instance:02d}.dcm')
@@ -108,7 +110,7 @@ for study_name, suffix, date, specs in (
             grid.InstanceNumber = instance
             sop = f'{series_uid}.{instance}'
             grid.SOPInstanceUID = sop
-            grid.file_meta.MediaStorageSOPInstanceUID = sop
+            grid.file_meta.MediaStorageSOPInstanceUID = UID(sop)
             value = base + 10 * instance
             grid.PixelData = struct.pack('<4096H', *([value] * 4096))
             grid.save_as(target / 'two-dates-grid' / f'{study_name}-{tag}-{instance:02d}.dcm')
@@ -117,7 +119,10 @@ for study_name, suffix, date, specs in (
 # a 9-pixel cross (center and ±2 along both axes) with HU 5000. All four series
 # share the LPS landmark (12, -8, 0) mm at different pixels, frames and origins.
 sync_landmark = (12.0, -8.0, 0.0)
-sync_cross_hu = 5000
+# The automatic HU codes saturate the default 400/40 display window.
+# For the manual viewer only, keep the geometry but make motion visible.
+manual_sync = sys.argv[2:] == ['--manual-sync']
+sync_cross_hu = 220 if manual_sync else 5000
 for study_name, suffix, date, specs in (
         ('older', '.30', '20240115', (
             ('one', 1, 'Synthetic sync older one', 1, 16, 16, [1.0, 1.0], (10, 5), 4, 1.25, 9),
@@ -152,8 +157,9 @@ for study_name, suffix, date, specs in (
             sync.ImagePositionPatient = [origin[0], origin[1], round(origin[2] + index * step, 6)]
             sop = f'{series_uid}.{index + 1}'
             sync.SOPInstanceUID = sop
-            sync.file_meta.MediaStorageSOPInstanceUID = sop
-            background = 1024 + 1000 * series_id + index
+            sync.file_meta.MediaStorageSOPInstanceUID = UID(sop)
+            background_hu = 24 * (index - ref) if manual_sync else 1000 * series_id + index
+            background = 1024 + background_hu
             cross = 1024 + sync_cross_hu
             pixels = []
             for y in range(rows):
