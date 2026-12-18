@@ -84,7 +84,11 @@
    `flush_mpr_target`, панель — по `PlaneGeometryKey`, перестройка транзакционна;
    повторный `flush` сохраняет резерв отката.
    `MprView::same_display_state` сверяет ключ серии, объём (`Arc::ptr_eq`), точку,
-   проекцию, ориентацию и режим/толщину слоя без обхода HU. `FrameKey::Mpr` — поколение,
+   проекцию, ориентацию и режим/толщину слоя без обхода HU. В паре общий режим и
+   толщина слоя применяются к двум `PairMprView`/`MprView`; `PairSlabRequestKey`
+   включает геометрию центральных слоёв, покрытие, режим и толщину, а публикация
+   обеих панелей и подписей транзакционна (`mpr_pair_ui.rs`, `mpr_pair_nav.rs`,
+   `mpr_pair_mode.rs`). `FrameKey::Mpr` — поколение,
    серия и `PlaneGeometryKey` панели; `FrameKey::MprSlab` — ещё проекция и толщина;
    `FrameKey::Series` — поколение, серия и срез. Толстый слой: режим/толщина в
    `MprView`, заявка в `LatestPool` с ключом из геометрии, проекции и толщины;
@@ -140,6 +144,6 @@
 Тесты бинарника: `tests/common.rs` — заготовки, `tests/input.rs` и
 `tests/gestures.rs` — ввод, `tests/loading.rs` — открытие, `tests/measurements.rs` —
 измерения, `tests/series_list.rs` — список серий, `tests/thumbnails.rs` — миниатюры,
-`tests/mpr/` — MPR и фантомы (`tests/mpr/slab.rs`, `tests/mpr/slab_ui.rs`, `tests/mpr/slab_from_2d.rs`),
+`tests/mpr/` — MPR и фантомы (`tests/mpr/slab.rs`, `tests/mpr/slab_ui.rs`, `tests/mpr/slab_from_2d.rs`, `tests/mpr/pair_slab.rs`),
 [приёмка пары](testing-pair.md); связь — `tests/sync*.rs`,
 сквозные маршруты — `tests/sync/acceptance.rs`, фикстуры — [проверки](testing.md).

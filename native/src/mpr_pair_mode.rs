@@ -5,6 +5,7 @@
 use super::*;
 use kddv_native::mpr_load::{PairMprReservation, PairMprSeries};
 use kddv_native::mpr_pair::PairMpr;
+use kddv_native::mpr_view::{slab_spec_label, MprSlabMode};
 use kddv_native::series::StudyDate;
 use kddv_native::session::{PairMprAcceptance, PairMprAddress, PairMprPlace};
 use kddv_native::sync_view::SyncView;
@@ -405,6 +406,7 @@ impl KddvApp {
     pub(super) fn poll_pair_mpr(&mut self, ctx: &egui::Context, now: Duration) {
         let max_texture_side = ctx.input(|input| input.max_texture_side);
         self.sync_mpr_texture_limits(max_texture_side);
+        self.poll_pair_slab();
         let Some(outcome) = self
             .mpr_loader
             .as_ref()
@@ -608,12 +610,267 @@ impl KddvApp {
             }
             Some(Err(error)) => {
                 self.pair_notice = Some(error.message());
+                self.gestures.cancel_holds();
             }
             None => {}
         }
         if self.pair.is_some() {
             self.sync_pair_active_camera();
+            self.poll_pair_slab();
         }
+    }
+
+    /// Apply a ready coordinated pair slab result. A refusal leaves the
+    /// previous pair, labels, cameras and points untouched.
+    pub(super) fn poll_pair_slab(&mut self) -> bool {
+        let result = match self.pair.as_mut() {
+            Some(pair) => pair.poll_slab(),
+            None => return false,
+        };
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                self.sync_pair_active_camera();
+                true
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                self.gestures.cancel_holds();
+                self.sync_pair_active_camera();
+                self.restore_pair_view_controls();
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn open_pair_slab_dialog(&mut self, now: Duration) -> bool {
+        let Some(pair) = self.pair.as_ref() else {
+            return false;
+        };
+        if pair.correction_active() {
+            return false;
+        }
+        self.flush_pair_target();
+        self.stop_gestures_for_modal(now);
+        let Some(pair) = self.pair.as_mut() else {
+            return false;
+        };
+        let dialog = MprSlabDialog {
+            mode: pair.slab_mode(),
+            thickness_text: format_slab_input(pair.slab_thickness_mm()),
+            error: None,
+        };
+        pair.slab_dialog = Some(dialog);
+        true
+    }
+
+    pub(super) fn cancel_pair_slab_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(pair) = self.pair.as_mut() {
+            pair.slab_dialog = None;
+        }
+        ctx.memory_mut(|memory| memory.surrender_focus(mpr_slab_thickness_id()));
+    }
+
+    pub(super) fn draw_and_apply_pair_slab_dialog(&mut self, ctx: &egui::Context) {
+        let action = {
+            let Some(dialog) = self
+                .pair
+                .as_mut()
+                .and_then(|pair| pair.slab_dialog.as_mut())
+            else {
+                return;
+            };
+            draw_mpr_slab_modal(ctx, dialog)
+        };
+        match action {
+            MprSlabModalAction::None => {}
+            MprSlabModalAction::Cancel => self.cancel_pair_slab_dialog(ctx),
+            MprSlabModalAction::Apply => {
+                let _ = self.commit_pair_slab_dialog();
+            }
+        }
+    }
+
+    fn pair_slab_failure(&mut self, error: PairViewError) {
+        self.pair_notice = Some(error.message());
+        self.gestures.cancel_holds();
+        self.sync_pair_active_camera();
+        self.restore_pair_view_controls();
+    }
+
+    pub(super) fn commit_pair_slab_dialog(&mut self) -> bool {
+        let Some(dialog) = self.pair.as_ref().and_then(|pair| pair.slab_dialog.clone()) else {
+            return false;
+        };
+        let Some(thickness) = dialog.thickness_mm() else {
+            if let Some(pair) = self.pair.as_mut() {
+                if let Some(draft) = pair.slab_dialog.as_mut() {
+                    draft.error = Some("Толщина слоя: число больше 0 и не больше 100 мм.");
+                }
+            }
+            return false;
+        };
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.set_slab_choice(dialog.mode, thickness));
+        if let Some(pair) = self.pair.as_mut() {
+            pair.slab_dialog = None;
+        }
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.reset_gestures();
+                    self.pair_notice = None;
+                }
+                self.flush_pair_target();
+            }
+            Some(Err(error)) => self.pair_slab_failure(error),
+            None => {}
+        }
+        true
+    }
+
+    pub(super) fn handle_pair_slab_dialog_early_input(
+        &mut self,
+        events: &[egui::Event],
+        f5: bool,
+        escape: bool,
+        enter: bool,
+        ctx: &egui::Context,
+    ) -> Option<EarlyInput> {
+        self.pair
+            .as_ref()
+            .and_then(|pair| pair.slab_dialog.as_ref())?;
+        if f5 {
+            self.cancel_pair_slab_dialog(ctx);
+            return None;
+        }
+        let blocking = EarlyInput {
+            blocking: true,
+            close_window: false,
+            apply_settings: false,
+            apply_windows: false,
+        };
+        if escape {
+            self.cancel_pair_slab_dialog(ctx);
+            return Some(blocking);
+        }
+        let text_focused = ctx.memory(|memory| memory.focused().is_some());
+        if !text_focused {
+            if let Some(dialog) = self
+                .pair
+                .as_mut()
+                .and_then(|pair| pair.slab_dialog.as_mut())
+            {
+                crate::viewer_input::apply_slab_dialog_keys(events, dialog);
+            }
+        }
+        if enter {
+            let _ = self.commit_pair_slab_dialog();
+            return Some(blocking);
+        }
+        Some(blocking)
+    }
+
+    pub(super) fn set_pair_slab_mode(&mut self, mode: MprSlabMode) -> bool {
+        let result = self.pair.as_mut().map(|pair| pair.set_slab_mode(mode));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.reset_gestures();
+                    self.pair_notice = None;
+                    self.flush_pair_target();
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_slab_failure(error);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn step_pair_slab_thickness_preset(&mut self, direction: i32) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.step_slab_thickness_preset(direction));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                    self.flush_pair_target();
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_slab_failure(error);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn adjust_pair_slab_thickness(&mut self, direction: i32, steps: u32) -> bool {
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.adjust_slab_thickness(direction, steps));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                    self.flush_pair_target();
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_slab_failure(error);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn apply_pair_slab_pointer_action(
+        &mut self,
+        action: PointerAction,
+        now: Duration,
+    ) -> bool {
+        match action {
+            PointerAction::OpenMprSlabMenu => return self.open_pair_slab_dialog(now),
+            PointerAction::MprSlabThicknessDown => {
+                self.adjust_pair_slab_thickness(-1, 1);
+                return true;
+            }
+            PointerAction::MprSlabThicknessUp => {
+                self.adjust_pair_slab_thickness(1, 1);
+                return true;
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn pair_slab_measurement_refusal(&self) -> Option<String> {
+        let pair = self.pair.as_ref()?;
+        if pair.correction_active() {
+            return None;
+        }
+        let slab = pair.ui.view.shown_slab_spec()?;
+        let mode = match slab.projection {
+            kddv_native::mpr_slab::SlabProjection::Average => MprSlabMode::Average,
+            kddv_native::mpr_slab::SlabProjection::Mip => MprSlabMode::Mip,
+        };
+        Some(format!(
+            "Измерения недоступны на слое {} ({}); вернитесь к обычному срезу (N).",
+            slab_spec_label(slab),
+            mode.ray_value_name()
+        ))
     }
 
     pub(super) fn ensure_pair_textures(&mut self, ctx: &egui::Context) {
@@ -889,12 +1146,12 @@ impl KddvApp {
                 self.reset_pair_correction_rotation();
                 true
             }
+            PointerAction::OpenMprSlabMenu
+            | PointerAction::MprSlabThicknessDown
+            | PointerAction::MprSlabThicknessUp => self.apply_pair_slab_pointer_action(action, now),
             PointerAction::AcceptAnchorSetup
             | PointerAction::CancelAnchorSetup
-            | PointerAction::OpenSyncMenu
-            | PointerAction::OpenMprSlabMenu
-            | PointerAction::MprSlabThicknessDown
-            | PointerAction::MprSlabThicknessUp => {
+            | PointerAction::OpenSyncMenu => {
                 let _ = now;
                 false
             }
@@ -1056,6 +1313,9 @@ impl KddvApp {
                             | PointerAction::PairRotateLeft
                             | PointerAction::PairRotateRight
                             | PointerAction::PairResetRotation
+                            | PointerAction::OpenMprSlabMenu
+                            | PointerAction::MprSlabThicknessDown
+                            | PointerAction::MprSlabThicknessUp
                     ) =>
                 {
                     if button == egui::PointerButton::Primary {

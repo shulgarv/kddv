@@ -4,6 +4,8 @@ use crate::tests::mpr::pair_input_fixture;
 use egui::Key;
 use kddv_native::cancel::CancelFlag;
 use kddv_native::measure::{LineMeasurement, Measurement};
+use kddv_native::mpr_slab::{SlabProjection, SlabSpec};
+use kddv_native::mpr_view::MprSlabMode;
 use kddv_native::sync::SyncError;
 use kddv_native::sync_setup::{SetupError, SyncSetupDraft};
 
@@ -291,4 +293,158 @@ fn n16h_keyboard_round_trip() {
 #[test]
 fn n16h_pointer_round_trip() {
     round_trip(true);
+}
+
+fn wait_pair_slab(app: &mut KddvApp, ctx: &egui::Context) {
+    for step in 0..800 {
+        app.poll_pair_mpr(ctx, ms(2000 + step));
+        app.poll_pair_slab();
+        if !app.pair.as_ref().is_some_and(|pair| pair.slab_pending()) {
+            app.flush_pair_target();
+            app.poll_pair_slab();
+            app.ensure_pair_textures(ctx);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("pair slab request did not finish");
+}
+
+fn assert_app_pair_slab(app: &KddvApp, projection: SlabProjection, thickness_mm: f64) {
+    let spec = SlabSpec {
+        projection,
+        thickness_mm,
+    };
+    let pair = app.pair.as_ref().expect("pair");
+    for place in BOTH {
+        let pane = pair
+            .ui
+            .view
+            .pane(place)
+            .and_then(|state| state.ready())
+            .expect("ready slab");
+        assert_eq!(pane.slab, Some(spec));
+        assert!(pane.frame_key.is_slab());
+        assert!(pane.image().columns() > 0);
+    }
+    for label in pair.ui.labels() {
+        assert_eq!(label.slab, Some(spec));
+        let text = pair_label_text(&label);
+        let expected = if projection == SlabProjection::Average {
+            "Среднее"
+        } else {
+            "MIP"
+        };
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("мм"), "{text}");
+    }
+}
+
+#[test]
+fn n17k_pair_slab_keys_mouse_help_and_return_to_2d() {
+    let ctx = egui::Context::default();
+    let screen = egui::vec2(1000.0, 700.0);
+    let (catalog, reader) = pair_input_fixture(true);
+    let mut app = setup_app(&catalog, &BOTH, Layout::Pair, BOTH[0], [4, 2]);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, &BOTH, &mut now);
+    install_link_with_anchors(
+        &mut app,
+        &ctx,
+        &catalog,
+        &BOTH,
+        &[(4, [3.0, 4.0]), (2, [3.0, 3.0])],
+        4.5,
+        &mut now,
+    );
+    app.mpr_loader =
+        Some(MprLoader::spawn_with_reader("test-n17k", || {}, reader.clone()).unwrap());
+    tap(&mut app, &ctx, Key::Tab, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    let ordinary_keys = app.pair.as_ref().unwrap().ui.view.shown_plane_keys();
+    render_pair(&ctx, &mut app, screen);
+
+    // Keyboard opens the shared slab menu, applies MIP 10 mm to both dates
+    // and keeps the previous ordinary pair visible while pending.
+    tap(&mut app, &ctx, Key::X, &mut now);
+    assert_eq!(
+        app.pair
+            .as_ref()
+            .unwrap()
+            .slab_dialog
+            .as_ref()
+            .unwrap()
+            .mode,
+        MprSlabMode::Normal
+    );
+    tap(&mut app, &ctx, Key::Num3, &mut now);
+    tap(&mut app, &ctx, Key::Enter, &mut now);
+    assert!(app.pair.as_ref().unwrap().slab_pending());
+    assert_eq!(
+        app.pair.as_ref().unwrap().ui.view.shown_plane_keys(),
+        ordinary_keys
+    );
+    wait_pair_slab(&mut app, &ctx);
+    assert_eq!(app.pair.as_ref().unwrap().slab_mode(), MprSlabMode::Mip);
+    assert_eq!(app.pair.as_ref().unwrap().slab_thickness_mm(), 10.0);
+    assert_app_pair_slab(&app, SlabProjection::Mip, 10.0);
+
+    // F1 opens thematic help over the pair and Esc closes only help.
+    tap(&mut app, &ctx, Key::F1, &mut now);
+    assert!(app.help_modal.is_some());
+    assert_app_pair_slab(&app, SlabProjection::Mip, 10.0);
+    tap(&mut app, &ctx, Key::Escape, &mut now);
+    assert!(app.help_modal.is_none());
+
+    // Quick preset and mouse toolbar +/- change the shared thickness.
+    tap(&mut app, &ctx, Key::Period, &mut now);
+    wait_pair_slab(&mut app, &ctx);
+    assert_eq!(app.pair.as_ref().unwrap().slab_thickness_mm(), 20.0);
+    assert_app_pair_slab(&app, SlabProjection::Mip, 20.0);
+    render_pair(&ctx, &mut app, screen);
+    let open = action_rect(&app, PointerAction::OpenMprSlabMenu).expect("slab button");
+    click_pos(&mut app, &ctx, open.center(), &mut now);
+    assert_eq!(
+        app.pair
+            .as_ref()
+            .unwrap()
+            .slab_dialog
+            .as_ref()
+            .unwrap()
+            .thickness_text,
+        "20"
+    );
+    tap(&mut app, &ctx, Key::Escape, &mut now);
+    assert!(app.pair.as_ref().unwrap().slab_dialog.is_none());
+    render_pair(&ctx, &mut app, screen);
+    let plus = action_rect(&app, PointerAction::MprSlabThicknessUp).expect("plus button");
+    click_pos(&mut app, &ctx, plus.center(), &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().slab_thickness_mm(), 20.5);
+    wait_pair_slab(&mut app, &ctx);
+    assert_app_pair_slab(&app, SlabProjection::Mip, 20.5);
+
+    // N returns to ordinary slices and restores the ordinary keys; then a
+    // fresh slab is active while V returns to the linked 2D grid.
+    tap(&mut app, &ctx, Key::N, &mut now);
+    app.ensure_pair_textures(&ctx);
+    assert_eq!(app.pair.as_ref().unwrap().slab_mode(), MprSlabMode::Normal);
+    assert_eq!(
+        app.pair.as_ref().unwrap().ui.view.shown_plane_keys(),
+        ordinary_keys
+    );
+    tap(&mut app, &ctx, Key::X, &mut now);
+    tap(&mut app, &ctx, Key::Num2, &mut now);
+    tap(&mut app, &ctx, Key::Enter, &mut now);
+    wait_pair_slab(&mut app, &ctx);
+    assert_app_pair_slab(&app, SlabProjection::Average, 20.5);
+    assert!(app.current_frame_key().is_some_and(|key| key.is_slab()));
+    tap(&mut app, &ctx, Key::V, &mut now);
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+    assert!(workspace_of(&app).has_sync());
+    respond_pending(&mut app, &ctx, &catalog, &BOTH, &mut now);
+    for place in BOTH {
+        assert!(shown_slice(&app, place).is_some());
+    }
 }

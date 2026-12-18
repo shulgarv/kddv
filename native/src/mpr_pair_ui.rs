@@ -14,7 +14,11 @@ use kddv_native::mpr::{PlaneGeometry, SampleError};
 use kddv_native::mpr_load::{BudgetStage, MprLoadError, MprSeriesKey};
 use kddv_native::mpr_orientation::{ObliquePlane, PlaneGeometryKey};
 use kddv_native::mpr_pair::{PairError, PairMpr};
-use kddv_native::mpr_view::{MprProjection, MprView};
+use kddv_native::mpr_slab::{SlabError, SlabProjection, SlabSpec};
+use kddv_native::mpr_view::{
+    slab_spec_label, MprProjection, MprSlabMode, MprView, DEFAULT_SLAB_THICKNESS_MM,
+};
+use kddv_native::pool::LatestPool;
 use kddv_native::sync::SyncError;
 use kddv_native::workspace::PlaceId;
 use std::sync::Arc;
@@ -39,6 +43,7 @@ pub(super) struct PairPane {
     pub(super) geometry: PlaneGeometry,
     pub(super) plane: ObliquePlane,
     pub(super) geometry_key: PlaneGeometryKey,
+    pub(super) slab: Option<SlabSpec>,
     pub(super) frame: FrameState,
     pub(super) frame_key: FrameKey,
 }
@@ -99,6 +104,7 @@ pub(super) struct PairPaneLabel {
     pub(super) series_number: usize,
     pub(super) projection: MprProjection,
     pub(super) projection_label: String,
+    pub(super) slab: Option<SlabSpec>,
     pub(super) tilt_deg: f64,
     pub(super) interpolated: bool,
     pub(super) active: bool,
@@ -125,6 +131,10 @@ pub(super) enum PairViewError {
     Sample {
         place: PlaceId,
         error: SampleError,
+    },
+    Slab {
+        place: PlaceId,
+        error: SlabError,
     },
     Budget {
         required_bytes: usize,
@@ -162,6 +172,13 @@ impl PairViewError {
             Self::Sample { place, error } => {
                 format!("Пара MPR, место {}: {}", place.number(), error.message())
             }
+            Self::Slab { place, error } => {
+                format!(
+                    "Пара MPR, место {}: толстый слой: {}",
+                    place.number(),
+                    error.message()
+                )
+            }
             Self::Budget {
                 required_bytes,
                 budget_bytes,
@@ -185,6 +202,75 @@ struct PairDisplayBackup {
     panes: [Option<Option<PairPaneState>>; 2],
 }
 
+/// Stable identity of one coordinated pair slab calculation: both central
+/// planes, explicit coverage states, projection and thickness. A late answer
+/// with another key is never published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PairSlabRequestKey {
+    pub(super) places: [PlaceId; 2],
+    pub(super) plane_projection: MprProjection,
+    pub(super) geometries: [Option<PlaneGeometryKey>; 2],
+    pub(super) out_of_coverage: [bool; 2],
+    pub(super) slab_projection: SlabProjection,
+    pub(super) thickness_bits: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct PairSlabPlaneRequest {
+    pub(super) place: PlaceId,
+    pub(super) index: usize,
+    pub(super) projection: MprProjection,
+    pub(super) geometry: PlaneGeometry,
+    pub(super) plane: ObliquePlane,
+    pub(super) volume: Arc<kddv_native::mpr::MprVolume>,
+}
+
+#[derive(Clone)]
+pub(super) struct PairSlabRequest {
+    pub(super) key: PairSlabRequestKey,
+    pub(super) slab: SlabSpec,
+    pub(super) planes: Vec<PairSlabPlaneRequest>,
+    pub(super) budget_bytes: usize,
+    #[cfg(test)]
+    pub(super) delay_ms: u64,
+    #[cfg(test)]
+    pub(super) fail_place: Option<PlaceId>,
+}
+
+pub(super) struct PairSlabPlaneResponse {
+    pub(super) index: usize,
+    pub(super) geometry: PlaneGeometry,
+    pub(super) plane: ObliquePlane,
+    pub(super) image: frame::Image,
+}
+
+pub(super) struct PairSlabFailure {
+    pub(super) place: PlaceId,
+    pub(super) error: SlabError,
+}
+
+pub(super) struct PairSlabResponse {
+    pub(super) key: PairSlabRequestKey,
+    pub(super) slab: SlabSpec,
+    pub(super) result: Result<Vec<PairSlabPlaneResponse>, PairSlabFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PairSlabPending {
+    pub(super) id: u64,
+    pub(super) key: PairSlabRequestKey,
+    pub(super) retained_bytes: usize,
+}
+
+struct PairSlabPlan {
+    key: PairSlabRequestKey,
+    draft_views: [MprView; 2],
+    slab: SlabSpec,
+    out_of_coverage: [bool; 2],
+    reuse: [bool; 2],
+    planes: Vec<PairSlabPlaneRequest>,
+}
+
 /// Coordinated two-date MPR view state, independent of textures and cameras.
 pub(super) struct PairMprView {
     sides: [PairViewDate; 2],
@@ -197,12 +283,25 @@ pub(super) struct PairMprView {
     window_values: WindowValues,
     texture_limit: usize,
     display_backup: Option<PairDisplayBackup>,
+    slab_mode: MprSlabMode,
+    slab_thickness_mm: f64,
+    slab_pool: Option<LatestPool<PairSlabRequest, PairSlabResponse>>,
+    slab_pending: Option<PairSlabPending>,
+    slab_next_id: u64,
     #[cfg(test)]
     pub(super) sample_builds: [u64; 2],
     #[cfg(test)]
     pub(super) transition_peak_bytes: usize,
     #[cfg(test)]
     fail_sample_place: Option<PlaceId>,
+    #[cfg(test)]
+    pub(super) slab_builds: [u64; 2],
+    #[cfg(test)]
+    pub(super) slab_jobs_submitted: u64,
+    #[cfg(test)]
+    pub(super) slab_delay_ms: u64,
+    #[cfg(test)]
+    pub(super) slab_fail_place: Option<PlaceId>,
 }
 
 impl PairMprView {
@@ -248,7 +347,12 @@ impl PairMprView {
             return Err(PairViewError::UnknownPlace(active_place));
         }
         let sides = [first, second];
-        let views = Self::views_for_model(model, &sides)?;
+        let views = Self::views_for_model(
+            model,
+            &sides,
+            MprSlabMode::Normal,
+            DEFAULT_SLAB_THICKNESS_MM,
+        )?;
         let defaults = WindowLevels::default();
         let window_slot = WindowSlot::default();
         let window_values = defaults.level(window_slot).values();
@@ -263,12 +367,25 @@ impl PairMprView {
             window_values,
             texture_limit,
             display_backup: None,
+            slab_mode: MprSlabMode::Normal,
+            slab_thickness_mm: DEFAULT_SLAB_THICKNESS_MM,
+            slab_pool: None,
+            slab_pending: None,
+            slab_next_id: 0,
             #[cfg(test)]
             sample_builds: [0; 2],
             #[cfg(test)]
             transition_peak_bytes: 0,
             #[cfg(test)]
             fail_sample_place: None,
+            #[cfg(test)]
+            slab_builds: [0; 2],
+            #[cfg(test)]
+            slab_jobs_submitted: 0,
+            #[cfg(test)]
+            slab_delay_ms: 0,
+            #[cfg(test)]
+            slab_fail_place: None,
         };
         view.apply_model(model)?;
         Ok(view)
@@ -277,6 +394,8 @@ impl PairMprView {
     fn views_for_model(
         model: &PairMpr,
         sides: &[PairViewDate; 2],
+        slab_mode: MprSlabMode,
+        slab_thickness_mm: f64,
     ) -> Result<[MprView; 2], PairViewError> {
         let projection = model.projection();
         let mut views = Vec::with_capacity(2);
@@ -288,7 +407,7 @@ impl PairMprView {
             let frames = model
                 .frames(place)
                 .ok_or(PairViewError::UnknownPlace(place))?;
-            let view = MprView::from_patient_target(
+            let mut view = MprView::from_patient_target(
                 Arc::clone(&side.volume),
                 side.key,
                 point,
@@ -296,6 +415,8 @@ impl PairMprView {
                 Some(frames),
             )
             .ok_or(PairViewError::InvalidBasis(place))?;
+            let _ = view.set_slab_mode(slab_mode);
+            let _ = view.set_slab_thickness_mm(slab_thickness_mm);
             views.push(view);
         }
         views.try_into().map_err(|_| PairViewError::PlacesMismatch)
@@ -318,7 +439,16 @@ impl PairMprView {
         if model.places() != [self.sides[0].place, self.sides[1].place] {
             return Err(PairViewError::PlacesMismatch);
         }
-        let draft_views = Self::views_for_model(model, &self.sides)?;
+        if self.slab_mode.is_slab() {
+            return self.apply_slab_model(model, retained_bytes);
+        }
+        self.cancel_slab_pending();
+        let draft_views = Self::views_for_model(
+            model,
+            &self.sides,
+            MprSlabMode::Normal,
+            self.slab_thickness_mm,
+        )?;
         let projection = model.projection();
         let mut peak = 0usize;
         for side in &self.sides {
@@ -359,7 +489,9 @@ impl PairMprView {
             let same = matches!(
                 self.panes[index].as_ref(),
                 Some(PairPaneState::Ready(pane))
-                    if pane.projection == projection && pane.geometry_key == key
+                    if pane.projection == projection
+                        && pane.geometry_key == key
+                        && pane.slab.is_none()
             );
             if same {
                 reuse[index] = true;
@@ -419,6 +551,7 @@ impl PairMprView {
                 geometry,
                 plane,
                 geometry_key: key,
+                slab: None,
                 frame,
                 frame_key,
             }));
@@ -485,6 +618,552 @@ impl PairMprView {
                 !reuse[1] && !out_of_coverage[1],
             ],
         })
+    }
+
+    fn plan_slab_model(&self, model: &PairMpr) -> Result<PairSlabPlan, PairViewError> {
+        if model.places() != [self.sides[0].place, self.sides[1].place] {
+            return Err(PairViewError::PlacesMismatch);
+        }
+        let slab_projection = self
+            .slab_mode
+            .projection()
+            .ok_or(PairViewError::Model(PairError::InvalidGeometry))?;
+        let slab = SlabSpec {
+            projection: slab_projection,
+            thickness_mm: self.slab_thickness_mm,
+        };
+        let draft_views =
+            Self::views_for_model(model, &self.sides, self.slab_mode, self.slab_thickness_mm)?;
+        let projection = model.projection();
+        let mut geometries = [None; 2];
+        let mut out_of_coverage = [false; 2];
+        let mut reuse = [false; 2];
+        let mut planes = Vec::new();
+        for index in 0..2 {
+            let place = self.sides[index].place;
+            let view = &draft_views[index];
+            let covered = view.volume.sample_patient(view.point_patient()).is_some();
+            if !covered {
+                out_of_coverage[index] = true;
+                reuse[index] = matches!(
+                    self.panes[index].as_ref(),
+                    Some(PairPaneState::OutOfCoverage {
+                        projection: old,
+                        ..
+                    }) if *old == projection
+                );
+                continue;
+            }
+            let plane = view
+                .oblique_plane(projection)
+                .map_err(|error| PairViewError::Sample { place, error })?;
+            let key = plane.identity();
+            geometries[index] = Some(key);
+            let same = matches!(
+                self.panes[index].as_ref(),
+                Some(PairPaneState::Ready(pane))
+                    if pane.projection == projection
+                        && pane.geometry_key == key
+                        && pane.slab == Some(slab)
+            );
+            if same {
+                reuse[index] = true;
+                continue;
+            }
+            let geometry = view
+                .plane_geometry(projection)
+                .ok_or(PairViewError::Geometry(place))?;
+            planes.push(PairSlabPlaneRequest {
+                place,
+                index,
+                projection,
+                geometry,
+                plane,
+                volume: Arc::clone(&view.volume),
+            });
+        }
+        let key = PairSlabRequestKey {
+            places: model.places(),
+            plane_projection: projection,
+            geometries,
+            out_of_coverage,
+            slab_projection,
+            thickness_bits: self.slab_thickness_mm.to_bits(),
+        };
+        Ok(PairSlabPlan {
+            key,
+            draft_views,
+            slab,
+            out_of_coverage,
+            reuse,
+            planes,
+        })
+    }
+
+    fn publish_reused_slab_model(
+        &mut self,
+        plan: PairSlabPlan,
+        retained_bytes: usize,
+    ) -> Result<PairUpdate, PairViewError> {
+        let mut prepared: [Option<PairPaneState>; 2] = [None, None];
+        for index in 0..2 {
+            if plan.reuse[index] {
+                continue;
+            }
+            if plan.out_of_coverage[index] {
+                prepared[index] = Some(PairPaneState::OutOfCoverage {
+                    projection: plan.key.plane_projection,
+                    point_patient: plan.draft_views[index].point_patient(),
+                });
+            } else {
+                return Err(PairViewError::Geometry(self.sides[index].place));
+            }
+        }
+        for index in 0..2 {
+            let state = if plan.reuse[index] {
+                self.panes[index].as_ref()
+            } else {
+                prepared[index].as_ref()
+            };
+            if let Some(PairPaneState::Ready(pane)) = state {
+                let image = pane.image();
+                if !fits_texture(image.columns(), image.rows(), self.texture_limit) {
+                    return Err(PairViewError::TextureLimit);
+                }
+            }
+        }
+        let mut peak = 0usize;
+        for side in &self.sides {
+            peak = peak
+                .checked_add(side.volume.bytes_used())
+                .ok_or(PairViewError::Overflow)?;
+        }
+        peak = peak
+            .checked_add(retained_bytes)
+            .ok_or(PairViewError::Overflow)?;
+        for state in self.panes.iter().flatten() {
+            if let PairPaneState::Ready(pane) = state {
+                peak = peak
+                    .checked_add(pane.image().bytes_used())
+                    .ok_or(PairViewError::Overflow)?;
+            }
+        }
+        if peak > self.budget_bytes {
+            return Err(PairViewError::Budget {
+                required_bytes: peak,
+                budget_bytes: self.budget_bytes,
+            });
+        }
+        let display_changed = plan.reuse.iter().any(|reused| !*reused)
+            || plan
+                .draft_views
+                .iter()
+                .zip(&self.views)
+                .any(|(draft, current)| !draft.same_display_state(current));
+        let had_panes = self.panes.iter().any(|state| state.is_some());
+        if had_panes {
+            if display_changed {
+                let mut old_panes: [Option<Option<PairPaneState>>; 2] = [None, None];
+                for index in 0..2 {
+                    if !plan.reuse[index] {
+                        old_panes[index] = Some(self.panes[index].take());
+                    }
+                }
+                self.display_backup = Some(PairDisplayBackup {
+                    views: self.views.clone(),
+                    panes: old_panes,
+                });
+            }
+        } else {
+            self.display_backup = None;
+        }
+        let changed = [!plan.reuse[0], !plan.reuse[1]];
+        for index in 0..2 {
+            if !plan.reuse[index] {
+                self.panes[index] = prepared[index].take();
+            }
+        }
+        self.views = plan.draft_views;
+        Ok(PairUpdate {
+            changed,
+            sampled: [false, false],
+        })
+    }
+
+    fn apply_slab_model(
+        &mut self,
+        model: &PairMpr,
+        retained_bytes: usize,
+    ) -> Result<PairUpdate, PairViewError> {
+        let plan = self.plan_slab_model(model)?;
+        if let Some(pending) = self.slab_pending {
+            if pending.key == plan.key && pending.retained_bytes == retained_bytes {
+                return Ok(PairUpdate {
+                    changed: [false, false],
+                    sampled: [false, false],
+                });
+            }
+        }
+        let changed = [!plan.reuse[0], !plan.reuse[1]];
+        if plan.planes.is_empty() {
+            self.cancel_slab_pending();
+            return self.publish_reused_slab_model(plan, retained_bytes);
+        }
+        for index in 0..2 {
+            if plan.out_of_coverage[index] {
+                continue;
+            }
+            let dims = if plan.reuse[index] {
+                match &self.panes[index] {
+                    Some(PairPaneState::Ready(pane)) => {
+                        (pane.image().columns(), pane.image().rows())
+                    }
+                    _ => return Err(PairViewError::Geometry(self.sides[index].place)),
+                }
+            } else {
+                let plane = plan
+                    .planes
+                    .iter()
+                    .find(|plane| plane.index == index)
+                    .ok_or(PairViewError::Geometry(self.sides[index].place))?;
+                (plane.geometry.columns, plane.geometry.rows)
+            };
+            if !fits_texture(dims.0, dims.1, self.texture_limit) {
+                return Err(PairViewError::TextureLimit);
+            }
+        }
+        let mut peak = 0usize;
+        for side in &self.sides {
+            peak = peak
+                .checked_add(side.volume.bytes_used())
+                .ok_or(PairViewError::Overflow)?;
+        }
+        peak = peak
+            .checked_add(retained_bytes)
+            .ok_or(PairViewError::Overflow)?;
+        for state in self.panes.iter().flatten() {
+            if let PairPaneState::Ready(pane) = state {
+                peak = peak
+                    .checked_add(pane.image().bytes_used())
+                    .ok_or(PairViewError::Overflow)?;
+            }
+        }
+        for plane in &plan.planes {
+            let bytes = plane.plane.sample_bytes().ok_or(PairViewError::Overflow)?;
+            peak = peak.checked_add(bytes).ok_or(PairViewError::Overflow)?;
+        }
+        if peak > self.budget_bytes {
+            return Err(PairViewError::Budget {
+                required_bytes: peak,
+                budget_bytes: self.budget_bytes,
+            });
+        }
+        if self.slab_pool.is_none() {
+            let job: kddv_native::pool::JobFn<PairSlabRequest, PairSlabResponse> =
+                Arc::new(run_pair_slab_request);
+            self.slab_pool = LatestPool::spawn("kddv-pair-slab", 1, || {}, job);
+        }
+        let Some(pool) = self.slab_pool.as_ref() else {
+            return Err(PairViewError::Slab {
+                place: plan.planes[0].place,
+                error: SlabError::AllocationFailed,
+            });
+        };
+        self.slab_next_id = self.slab_next_id.wrapping_add(1).max(1);
+        let id = self.slab_next_id;
+        #[cfg(test)]
+        let delay_ms = self.slab_delay_ms;
+        #[cfg(test)]
+        let fail_place = self.slab_fail_place;
+        let request = PairSlabRequest {
+            key: plan.key,
+            slab: plan.slab,
+            budget_bytes: self.budget_bytes,
+            planes: plan.planes,
+            #[cfg(test)]
+            delay_ms,
+            #[cfg(test)]
+            fail_place,
+        };
+        pool.submit(id, request);
+        self.slab_pending = Some(PairSlabPending {
+            id,
+            key: plan.key,
+            retained_bytes,
+        });
+        #[cfg(test)]
+        {
+            self.slab_jobs_submitted += 1;
+        }
+        Ok(PairUpdate {
+            changed,
+            sampled: [false, false],
+        })
+    }
+
+    /// Apply a completed pair slab request. Late or mismatched answers are
+    /// ignored; any calculation, texture or budget refusal leaves the whole
+    /// previous pair, labels and measurement keys unchanged.
+    pub(super) fn poll_slab(
+        &mut self,
+        model: &PairMpr,
+    ) -> Option<Result<PairUpdate, PairViewError>> {
+        let (id, response) = self.slab_pool.as_ref()?.take_result()?;
+        let pending = self.slab_pending?;
+        if pending.id != id || pending.key != response.key {
+            return None;
+        }
+        let planned = match self.plan_slab_model(model) {
+            Ok(planned) => planned,
+            Err(error) => {
+                self.slab_pending = None;
+                return Some(Err(error));
+            }
+        };
+        if planned.key != pending.key {
+            self.slab_pending = None;
+            return None;
+        }
+        if response.slab != planned.slab {
+            self.slab_pending = None;
+            return None;
+        }
+        self.slab_pending = None;
+        let responses = match response.result {
+            Ok(responses) => responses,
+            Err(failure) => {
+                return Some(Err(PairViewError::Slab {
+                    place: failure.place,
+                    error: failure.error,
+                }))
+            }
+        };
+        let mut by_index: [Option<PairSlabPlaneResponse>; 2] = [None, None];
+        for item in responses {
+            if item.index >= 2
+                || by_index[item.index].is_some()
+                || planned.reuse[item.index]
+                || planned.out_of_coverage[item.index]
+            {
+                return Some(Err(PairViewError::Geometry(self.sides[0].place)));
+            }
+            by_index[item.index] = Some(item);
+        }
+        for index in 0..2 {
+            if !planned.out_of_coverage[index] && !planned.reuse[index] && by_index[index].is_none()
+            {
+                return Some(Err(PairViewError::Geometry(self.sides[index].place)));
+            }
+        }
+        for index in 0..2 {
+            let dims = if let Some(item) = by_index[index].as_ref() {
+                (item.image.columns(), item.image.rows())
+            } else if planned.reuse[index] {
+                match &self.panes[index] {
+                    Some(PairPaneState::Ready(pane)) => {
+                        (pane.image().columns(), pane.image().rows())
+                    }
+                    _ => return Some(Err(PairViewError::Geometry(self.sides[index].place))),
+                }
+            } else {
+                continue;
+            };
+            if !fits_texture(dims.0, dims.1, self.texture_limit) {
+                return Some(Err(PairViewError::TextureLimit));
+            }
+        }
+        let mut peak = 0usize;
+        for side in &self.sides {
+            peak = match peak.checked_add(side.volume.bytes_used()) {
+                Some(value) => value,
+                None => return Some(Err(PairViewError::Overflow)),
+            };
+        }
+        peak = match peak.checked_add(pending.retained_bytes) {
+            Some(value) => value,
+            None => return Some(Err(PairViewError::Overflow)),
+        };
+        for state in self.panes.iter().flatten() {
+            if let PairPaneState::Ready(pane) = state {
+                peak = match peak.checked_add(pane.image().bytes_used()) {
+                    Some(value) => value,
+                    None => return Some(Err(PairViewError::Overflow)),
+                };
+            }
+        }
+        for item in by_index.iter().flatten() {
+            peak = match peak.checked_add(item.image.bytes_used()) {
+                Some(value) => value,
+                None => return Some(Err(PairViewError::Overflow)),
+            };
+        }
+        if peak > self.budget_bytes {
+            return Some(Err(PairViewError::Budget {
+                required_bytes: peak,
+                budget_bytes: self.budget_bytes,
+            }));
+        }
+        let mut prepared: [Option<PairPaneState>; 2] = [None, None];
+        for index in 0..2 {
+            if planned.out_of_coverage[index] {
+                prepared[index] = Some(PairPaneState::OutOfCoverage {
+                    projection: planned.key.plane_projection,
+                    point_patient: planned.draft_views[index].point_patient(),
+                });
+                continue;
+            }
+            if planned.reuse[index] {
+                continue;
+            }
+            let Some(item) = by_index[index].take() else {
+                return Some(Err(PairViewError::Geometry(self.sides[index].place)));
+            };
+            let key = item.plane.identity();
+            if Some(key) != planned.key.geometries[index] {
+                return Some(Err(PairViewError::Geometry(self.sides[index].place)));
+            }
+            let view = &planned.draft_views[index];
+            let frame_key = FrameKey::MprSlab {
+                generation: view.key.generation,
+                series: view.key.series,
+                geometry: key,
+                projection: planned.slab.projection,
+                thickness_bits: planned.slab.thickness_mm.to_bits(),
+            };
+            let frame = FrameState::from_image_with_window(
+                item.image,
+                self.window_slot,
+                self.window_values,
+            );
+            prepared[index] = Some(PairPaneState::Ready(PairPane {
+                projection: planned.key.plane_projection,
+                geometry: item.geometry,
+                plane: item.plane,
+                geometry_key: key,
+                slab: Some(planned.slab),
+                frame,
+                frame_key,
+            }));
+            #[cfg(test)]
+            {
+                self.slab_builds[index] += 1;
+            }
+        }
+        let display_changed = planned.reuse.iter().any(|reused| !*reused)
+            || planned
+                .draft_views
+                .iter()
+                .zip(&self.views)
+                .any(|(draft, current)| !draft.same_display_state(current));
+        let had_panes = self.panes.iter().any(|state| state.is_some());
+        if had_panes {
+            if display_changed {
+                let mut old_panes: [Option<Option<PairPaneState>>; 2] = [None, None];
+                for index in 0..2 {
+                    if !planned.reuse[index] {
+                        old_panes[index] = Some(self.panes[index].take());
+                    }
+                }
+                self.display_backup = Some(PairDisplayBackup {
+                    views: self.views.clone(),
+                    panes: old_panes,
+                });
+            }
+        } else {
+            self.display_backup = None;
+        }
+        let changed = [!planned.reuse[0], !planned.reuse[1]];
+        let out_of_coverage = planned.out_of_coverage;
+        for index in 0..2 {
+            if !planned.reuse[index] {
+                self.panes[index] = prepared[index].take();
+            }
+        }
+        self.views = planned.draft_views;
+        let sampled = [
+            changed[0] && !out_of_coverage[0],
+            changed[1] && !out_of_coverage[1],
+        ];
+        Some(Ok(PairUpdate { changed, sampled }))
+    }
+
+    pub(super) fn cancel_slab_pending(&mut self) {
+        if self.slab_pending.take().is_some() {
+            self.slab_next_id = self.slab_next_id.wrapping_add(1).max(1);
+            if let Some(pool) = self.slab_pool.as_ref() {
+                pool.reset(self.slab_next_id);
+            }
+        }
+    }
+
+    pub(super) fn slab_pending(&self) -> bool {
+        self.slab_pending.is_some()
+    }
+
+    pub(super) fn slab_mode(&self) -> MprSlabMode {
+        self.slab_mode
+    }
+
+    pub(super) fn slab_thickness_mm(&self) -> f64 {
+        self.slab_thickness_mm
+    }
+
+    pub(super) fn set_slab_mode(&mut self, mode: MprSlabMode) -> bool {
+        if self.slab_mode == mode {
+            return false;
+        }
+        self.slab_mode = mode;
+        true
+    }
+
+    pub(super) fn set_slab_thickness_mm(&mut self, thickness_mm: f64) -> Result<bool, SlabError> {
+        if !thickness_mm.is_finite() || !(thickness_mm > 0.0) {
+            return Err(SlabError::InvalidThickness);
+        }
+        if thickness_mm > kddv_native::mpr_slab::MAX_SLAB_THICKNESS_MM {
+            return Err(SlabError::ThicknessTooLarge);
+        }
+        if self.slab_thickness_mm == thickness_mm {
+            return Ok(false);
+        }
+        self.slab_thickness_mm = thickness_mm;
+        Ok(true)
+    }
+
+    pub(super) fn step_slab_thickness_preset(&mut self, direction: i32) -> bool {
+        let next =
+            kddv_native::mpr_view::stepped_slab_thickness_preset(self.slab_thickness_mm, direction);
+        if next == self.slab_thickness_mm {
+            return false;
+        }
+        self.slab_thickness_mm = next;
+        true
+    }
+
+    pub(super) fn adjust_slab_thickness(&mut self, direction: i32, steps: u32) -> bool {
+        let next = kddv_native::mpr_view::adjusted_slab_thickness(
+            self.slab_thickness_mm,
+            direction,
+            steps,
+        );
+        if next == self.slab_thickness_mm {
+            return false;
+        }
+        self.slab_thickness_mm = next;
+        true
+    }
+
+    /// Revert a refused requested slab selection to the last published view.
+    pub(super) fn restore_slab_selection(&mut self) {
+        self.slab_mode = self.views[0].slab_mode();
+        self.slab_thickness_mm = self.views[0].slab_thickness_mm();
+    }
+
+    pub(super) fn shown_slab_spec(&self) -> Option<SlabSpec> {
+        let place = self.active_place;
+        self.pane(place)
+            .and_then(PairPaneState::ready)
+            .and_then(|pane| pane.slab)
     }
 
     pub(super) fn set_texture_limit(&mut self, max_texture_side: usize) {
@@ -610,15 +1289,17 @@ impl PairMprView {
         let side = &self.sides[index];
         let state = self.panes[index].as_ref()?;
         let projection = state.projection();
-        let (projection_label, tilt_deg, interpolated, out_of_coverage) = match state {
+        let (projection_label, slab, tilt_deg, interpolated, out_of_coverage) = match state {
             PairPaneState::Ready(pane) => (
                 self.views[index].projection_label(projection),
+                pane.slab,
                 pane.plane.tilt_from_base_deg,
                 pane.geometry_key.is_interpolated(),
                 false,
             ),
             PairPaneState::OutOfCoverage { .. } => (
                 format!("{} · вне покрытия", projection.name()),
+                None,
                 self.frame_tilt_deg(index, projection),
                 false,
                 true,
@@ -631,6 +1312,7 @@ impl PairMprView {
             series_number: side.key.series + 1,
             projection,
             projection_label,
+            slab,
             tilt_deg,
             interpolated,
             active: side.place == self.active_place,
@@ -678,6 +1360,10 @@ pub(super) fn pair_label_text(label: &PairPaneLabel) -> String {
         "{} · {} · сер. {} · {}",
         label.date, label.series, label.series_number, label.projection_label
     );
+    if let Some(slab) = label.slab {
+        text.push_str(" · ");
+        text.push_str(&slab_spec_label(slab));
+    }
     if label.interpolated && !label.projection_label.contains("интерп.") {
         text.push_str(" · интерп.");
     }
@@ -724,6 +1410,9 @@ pub(super) fn pair_toolbar_buttons(
             (PointerAction::PairCycleProjection, "Проекция", 66.0),
             (PointerAction::PairToggleCorrection, "Поправка", 68.0),
             (PointerAction::PairToggleCrosshair, "Скрест.", 56.0),
+            (PointerAction::OpenMprSlabMenu, "Слой", 42.0),
+            (PointerAction::MprSlabThicknessDown, "−", 24.0),
+            (PointerAction::MprSlabThicknessUp, "+", 24.0),
             (PointerAction::ReturnTo2D, "2D", 32.0),
         ]
     };
@@ -781,6 +1470,80 @@ pub(super) fn draw_pair_toolbar(
     result
 }
 
+fn run_pair_slab_request(
+    request: &PairSlabRequest,
+    cancel: &CancelFlag,
+) -> Option<PairSlabResponse> {
+    #[cfg(test)]
+    if request.delay_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(request.delay_ms));
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let mut results = Vec::with_capacity(request.planes.len());
+    for plane in &request.planes {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        #[cfg(test)]
+        if request.fail_place == Some(plane.place) {
+            return Some(PairSlabResponse {
+                key: request.key,
+                slab: request.slab,
+                result: Err(PairSlabFailure {
+                    place: plane.place,
+                    error: SlabError::AllocationFailed,
+                }),
+            });
+        }
+        let spec = plane.plane.spec();
+        let sampled = match plane.volume.sample_slab_plane_spec(
+            &spec,
+            request.slab,
+            request.budget_bytes,
+            cancel,
+        ) {
+            Ok(sampled) => sampled,
+            Err(SlabError::Cancelled) => return None,
+            Err(error) => {
+                return Some(PairSlabResponse {
+                    key: request.key,
+                    slab: request.slab,
+                    result: Err(PairSlabFailure {
+                        place: plane.place,
+                        error,
+                    }),
+                })
+            }
+        };
+        let Some(image) = sampled.into_image() else {
+            return Some(PairSlabResponse {
+                key: request.key,
+                slab: request.slab,
+                result: Err(PairSlabFailure {
+                    place: plane.place,
+                    error: SlabError::InvalidPlane,
+                }),
+            });
+        };
+        results.push(PairSlabPlaneResponse {
+            index: plane.index,
+            geometry: plane.geometry.clone(),
+            plane: plane.plane.clone(),
+            image,
+        });
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(PairSlabResponse {
+        key: request.key,
+        slab: request.slab,
+        result: Ok(results),
+    })
+}
+
 /// Egui wrapper owning per-date cameras, textures and equal-area drawing.
 pub(super) struct PairMprUi {
     pub(super) view: PairMprView,
@@ -788,7 +1551,7 @@ pub(super) struct PairMprUi {
     pub(super) panel_geometries: [Option<ViewGeometry>; 2],
     textures: [Option<egui::TextureHandle>; 2],
     crosshair_visible: bool,
-    uploaded_key: [Option<PlaneGeometryKey>; 2],
+    uploaded_key: [Option<FrameKey>; 2],
     texture_projection: [Option<MprProjection>; 2],
     texture_dims: [(usize, usize); 2],
     texture_dirty: [bool; 2],
@@ -884,12 +1647,11 @@ impl PairMprUi {
     }
 
     fn reconcile_after_update(&mut self) {
-        let mut ready: [Option<(PlaneGeometryKey, MprProjection, (usize, usize))>; 2] =
-            [None, None];
+        let mut ready: [Option<(FrameKey, MprProjection, (usize, usize))>; 2] = [None, None];
         for index in 0..2 {
             if let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) {
                 ready[index] = Some((
-                    pane.geometry_key,
+                    pane.frame_key,
                     pane.projection,
                     (pane.image().columns(), pane.image().rows()),
                 ));
@@ -937,8 +1699,8 @@ impl PairMprUi {
             let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) else {
                 continue;
             };
-            let same = self.uploaded_key[index] == Some(pane.geometry_key)
-                && self.textures[index].is_some();
+            let same =
+                self.uploaded_key[index] == Some(pane.frame_key) && self.textures[index].is_some();
             if !same || self.texture_dirty[index] {
                 needs_upload = true;
             }

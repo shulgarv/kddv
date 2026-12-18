@@ -47,6 +47,9 @@ pub(super) struct PairMprController {
     last_covered_place: Option<PlaceId>,
     texture_limit: usize,
     committed_ui_backup: Option<PairCommittedBackup>,
+    /// Temporary thick-slab selector draft of the linked pair.
+    pub(super) slab_dialog: Option<MprSlabDialog>,
+    correction_commit_pending: bool,
     /// 2D context restored by `V`/2D after the pair is published.
     pub(super) origin: Option<PairOrigin>,
 }
@@ -98,6 +101,8 @@ impl PairMprController {
             last_covered_place: None,
             texture_limit,
             committed_ui_backup: None,
+            slab_dialog: None,
+            correction_commit_pending: false,
             origin: None,
         };
         let active = controller.ui.view.active_place();
@@ -138,8 +143,148 @@ impl PairMprController {
         }
     }
 
+    /// Apply the completed coordinated slab request transactionally. A
+    /// refusal restores the previously shown pair, its points and slab mode.
+    pub(super) fn poll_slab(&mut self) -> Option<Result<bool, PairViewError>> {
+        let result = self.ui.view.poll_slab(&self.model)?;
+        match result {
+            Ok(_) => {
+                let backup = PairCommittedBackup {
+                    model: self.committed.clone(),
+                    framing_mm: self.framing_mm,
+                    last_covered_place: self.last_covered_place,
+                    cameras: self.ui.cameras,
+                };
+                let projection_changed = self.committed.projection() != self.model.projection();
+                self.committed_ui_backup = Some(backup);
+                self.committed = self.model.clone();
+                if projection_changed {
+                    self.center_pair();
+                }
+                self.refresh_cameras();
+                self.refresh_last_covered();
+                if self.correction_commit_pending {
+                    self.correction = None;
+                    self.correction_commit_pending = false;
+                }
+                Some(Ok(true))
+            }
+            Err(error) => {
+                self.model = self.committed.clone();
+                self.ui.view.restore_slab_selection();
+                self.correction_commit_pending = false;
+                Some(Err(error))
+            }
+        }
+    }
+
+    pub(super) fn slab_mode(&self) -> MprSlabMode {
+        self.ui.view.slab_mode()
+    }
+
+    pub(super) fn slab_thickness_mm(&self) -> f64 {
+        self.ui.view.slab_thickness_mm()
+    }
+
+    pub(super) fn slab_pending(&self) -> bool {
+        self.ui.view.slab_pending()
+    }
+
+    pub(super) fn shown_slab_spec(&self) -> Option<kddv_native::mpr_slab::SlabSpec> {
+        self.ui.view.shown_slab_spec()
+    }
+
+    fn apply_slab_selection_change(&mut self) -> Result<bool, PairViewError> {
+        let candidate = self.model.clone();
+        self.ui.set_texture_limit(self.texture_limit);
+        match self.ui.apply_model(&candidate) {
+            Ok(_) => {
+                if self.ui.view.slab_pending() {
+                    self.refresh_last_covered();
+                    return Ok(true);
+                }
+                let backup = PairCommittedBackup {
+                    model: self.committed.clone(),
+                    framing_mm: self.framing_mm,
+                    last_covered_place: self.last_covered_place,
+                    cameras: self.ui.cameras,
+                };
+                let projection_changed = self.committed.projection() != self.model.projection();
+                self.committed_ui_backup = Some(backup);
+                self.committed = self.model.clone();
+                if projection_changed {
+                    self.center_pair();
+                }
+                self.refresh_cameras();
+                self.refresh_last_covered();
+                Ok(true)
+            }
+            Err(error) => {
+                self.model = self.committed.clone();
+                self.ui.view.restore_slab_selection();
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn set_slab_choice(
+        &mut self,
+        mode: MprSlabMode,
+        thickness_mm: f64,
+    ) -> Result<bool, PairViewError> {
+        let mut changed = self.ui.view.set_slab_mode(mode);
+        match self.ui.view.set_slab_thickness_mm(thickness_mm) {
+            Ok(updated) => changed |= updated,
+            Err(error) => {
+                return Err(PairViewError::Slab {
+                    place: self.ui.view.places()[0],
+                    error,
+                })
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.apply_slab_selection_change()?;
+        Ok(true)
+    }
+
+    pub(super) fn set_slab_mode(&mut self, mode: MprSlabMode) -> Result<bool, PairViewError> {
+        if !self.ui.view.set_slab_mode(mode) {
+            return Ok(false);
+        }
+        self.apply_slab_selection_change()?;
+        Ok(true)
+    }
+
+    pub(super) fn step_slab_thickness_preset(
+        &mut self,
+        direction: i32,
+    ) -> Result<bool, PairViewError> {
+        if !self.ui.view.step_slab_thickness_preset(direction) {
+            return Ok(false);
+        }
+        self.apply_slab_selection_change()?;
+        Ok(true)
+    }
+
+    pub(super) fn adjust_slab_thickness(
+        &mut self,
+        direction: i32,
+        steps: u32,
+    ) -> Result<bool, PairViewError> {
+        if !self.ui.view.adjust_slab_thickness(direction, steps) {
+            return Ok(false);
+        }
+        self.apply_slab_selection_change()?;
+        Ok(true)
+    }
+
     pub(super) fn rollback_textures(&mut self) -> bool {
         let rolled = self.ui.rollback_display();
+        if rolled {
+            self.ui.view.restore_slab_selection();
+        }
         let Some(backup) = self.committed_ui_backup.take() else {
             return rolled;
         };
@@ -371,20 +516,25 @@ impl PairMprController {
     }
 
     fn commit_candidate(&mut self, candidate: PairMpr) -> Result<bool, PairViewError> {
-        if candidate == self.committed {
+        if candidate == self.committed && !self.ui.view.slab_pending() {
             self.model = candidate;
             return Ok(false);
         }
         self.ui.set_texture_limit(self.texture_limit);
         match self.ui.apply_model(&candidate) {
             Ok(_) => {
+                let projection_changed = self.model.projection() != candidate.projection();
+                if self.ui.view.slab_pending() {
+                    self.model = candidate;
+                    self.refresh_last_covered();
+                    return Ok(true);
+                }
                 self.committed_ui_backup = Some(PairCommittedBackup {
                     model: self.committed.clone(),
                     framing_mm: self.framing_mm,
                     last_covered_place: self.last_covered_place,
                     cameras: self.ui.cameras,
                 });
-                let projection_changed = self.model.projection() != candidate.projection();
                 self.model = candidate;
                 self.committed = self.model.clone();
                 if projection_changed {
@@ -396,6 +546,7 @@ impl PairMprController {
             }
             Err(error) => {
                 self.model = self.committed.clone();
+                self.ui.view.restore_slab_selection();
                 Err(error)
             }
         }
@@ -410,6 +561,8 @@ impl PairMprController {
             return Ok(false);
         }
         self.flush()?;
+        self.ui.view.cancel_slab_pending();
+        self.correction_commit_pending = false;
         let active = self.ui.view.active_place();
         let comparison = self.model.projection();
         let date = self
@@ -494,9 +647,10 @@ impl PairMprController {
             .set_frames(active, frames)
             .map_err(PairViewError::Model)?;
         candidate.set_projection(comparison);
-        if candidate == self.committed {
+        if candidate == self.committed && !self.ui.view.slab_pending() {
             self.model = candidate;
             self.correction = None;
+            self.correction_commit_pending = false;
             return Ok(true);
         }
         self.ui.set_texture_limit(self.texture_limit);
@@ -508,11 +662,17 @@ impl PairMprController {
         };
         self.ui.apply_model_retaining(&candidate, retained)?;
         self.committed_ui_backup = Some(backup);
+        if self.ui.view.slab_pending() {
+            self.model = candidate;
+            self.correction_commit_pending = true;
+            return Ok(true);
+        }
         self.model = candidate.clone();
         self.committed = candidate;
         self.refresh_cameras();
         self.refresh_last_covered();
         self.correction = None;
+        self.correction_commit_pending = false;
         Ok(true)
     }
 

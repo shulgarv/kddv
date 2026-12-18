@@ -11,6 +11,7 @@ mod pair_correction;
 mod pair_model;
 mod pair_nav;
 mod pair_reference;
+mod pair_slab;
 
 pub(super) fn pair_input_fixture(compatible: bool) -> (Catalog, FrameReader) {
     let mut pair = pair_reference::reference_pair();

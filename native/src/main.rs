@@ -3357,6 +3357,7 @@ impl eframe::App for KddvApp {
         self.apply_series_list_action(series_list_action, now);
         self.draw_and_apply_layout_chooser(&ctx, now);
         self.draw_and_apply_mpr_slab_dialog(&ctx);
+        self.draw_and_apply_pair_slab_dialog(&ctx);
         self.draw_and_apply_slab_entry_dialog(&ctx);
         self.draw_and_apply_sync_menu(&ctx, now);
         if let (Some(place), Some(geometry)) =

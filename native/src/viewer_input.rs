@@ -3,7 +3,7 @@ use kddv_native::mpr_view::{
     adjusted_slab_thickness, stepped_slab_thickness_preset, MprSlabMode, DEFAULT_SLAB_THICKNESS_MM,
 };
 
-fn apply_slab_dialog_keys(events: &[egui::Event], dialog: &mut MprSlabDialog) -> bool {
+pub(super) fn apply_slab_dialog_keys(events: &[egui::Event], dialog: &mut MprSlabDialog) -> bool {
     let mut changed = false;
     let current_thickness =
         |dialog: &MprSlabDialog| dialog.thickness_mm().unwrap_or(DEFAULT_SLAB_THICKNESS_MM);
@@ -170,8 +170,32 @@ impl KddvApp {
         events: &[egui::Event],
         now: Duration,
     ) -> bool {
+        if self.pair.is_some() {
+            if self
+                .pair
+                .as_ref()
+                .is_some_and(|pair| pair.slab_dialog.is_some() || pair.correction_active())
+            {
+                return false;
+            }
+            if plain_key_pressed_once(events, egui::Key::X) {
+                return self.open_pair_slab_dialog(now);
+            }
+            if plain_key_pressed_once(events, egui::Key::N) {
+                let _ = self.set_pair_slab_mode(MprSlabMode::Normal);
+                return true;
+            }
+            if plain_key_pressed_once(events, egui::Key::Comma) {
+                let _ = self.step_pair_slab_thickness_preset(-1);
+                return true;
+            }
+            if plain_key_pressed_once(events, egui::Key::Period) {
+                let _ = self.step_pair_slab_thickness_preset(1);
+                return true;
+            }
+            return false;
+        }
         if self.mpr.is_none()
-            || self.pair.is_some()
             || self.pair_pending.is_some()
             || self
                 .mpr
@@ -355,6 +379,11 @@ impl KddvApp {
         }
 
         if let Some(early) = self.handle_mpr_slab_dialog_early_input(events, f5, escape, enter, ctx)
+        {
+            return early;
+        }
+        if let Some(early) =
+            self.handle_pair_slab_dialog_early_input(events, f5, escape, enter, ctx)
         {
             return early;
         }
