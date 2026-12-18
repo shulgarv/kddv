@@ -1212,6 +1212,11 @@ fn help_table_uses_available_glyphs() {
     let mut output = ctx.run_ui(Default::default(), |ui| {
         let font = egui::TextStyle::Body.resolve(ui.style());
         ui.fonts_mut(|fonts| {
+            for topic in help::HelpTopic::ALL {
+                for c in topic.title().chars() {
+                    assert!(fonts.has_glyph(&font, c), "Missing glyph {c}");
+                }
+            }
             for entry in help::HELP_ENTRIES {
                 for text in [entry.section, entry.action, entry.keys] {
                     for c in text.chars() {
@@ -1228,7 +1233,7 @@ fn help_table_uses_available_glyphs() {
 fn help_modal_renders_in_small_window_and_high_dpi() {
     let ctx = egui::Context::default();
     ctx.set_pixels_per_point(1.5);
-    let mut dialog = HelpDialog::new();
+    let mut dialog = HelpDialog::new(help::HelpTopic::Opening);
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 260.0));
     let input = || egui::RawInput {
         screen_rect: Some(screen),
@@ -1246,6 +1251,24 @@ fn help_modal_renders_in_small_window_and_high_dpi() {
     assert!(ctx.memory(|memory| memory.has_focus(help_search_id())));
     assert!(help_modal_width(screen) <= screen.width());
     assert!(help_modal_list_height(screen) > 0.0);
+    for topic in help::HelpTopic::ALL {
+        dialog.select_topic(topic);
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input(), |ui| {
+                assert_eq!(
+                    draw_help_modal(ui.ctx(), &mut dialog),
+                    HelpModalAction::None
+                );
+            });
+            output.textures_delta.clear();
+        }
+        let response = ctx
+            .read_response(help_topic_id(topic))
+            .expect("topic tab rendered in small window");
+        assert!(response.rect.width() <= screen.width());
+        assert_eq!(dialog.topic, topic);
+        assert!(!dialog.visible_entries().is_empty(), "{topic}");
+    }
     // An empty result still draws without panicking and shows the message.
     dialog.query = "нет-такого-сочетания".into();
     dialog.scroll_to_top = true;
@@ -1257,6 +1280,212 @@ fn help_modal_renders_in_small_window_and_high_dpi() {
     });
     output.textures_delta.clear();
     assert!(!dialog.query.is_empty());
+    assert!(dialog.visible_entries().is_empty());
+}
+
+#[test]
+fn help_starts_with_current_screen_topic() {
+    let ctx = egui::Context::default();
+    let mut app = directory_app(4);
+    assert_eq!(app.initial_help_topic(), help::HelpTopic::Viewing);
+    let ViewState::Directory(directory) = &mut app.state else {
+        panic!("directory view");
+    };
+    assert!(directory.workspace.set_layout(Layout::Grid));
+    assert_eq!(app.initial_help_topic(), help::HelpTopic::WindowsLink);
+    app.active_tool = Some(ActiveTool {
+        key: FrameKey::Synthetic,
+        kind: ToolKind::Ruler,
+        draft: ToolDraft::RulerPending,
+    });
+    assert_eq!(app.initial_help_topic(), help::HelpTopic::Measurement);
+    app.active_tool = None;
+    let f1 = [press(egui::Key::F1, Some(egui::Key::F1))];
+    app.process_early_input(&f1, ms(1), &ctx);
+    assert_eq!(
+        app.help_modal.as_ref().expect("help").topic,
+        help::HelpTopic::WindowsLink
+    );
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(2),
+        &ctx,
+    );
+    app.state = ViewState::Picker;
+    assert_eq!(app.initial_help_topic(), help::HelpTopic::Opening);
+    app.state = ViewState::Error {
+        message: "ошибка",
+        skipped: None,
+        sources_total: 0,
+        sources_failed: 0,
+    };
+    assert_eq!(app.initial_help_topic(), help::HelpTopic::Opening);
+    app.process_early_input(&f1, ms(3), &ctx);
+    assert_eq!(
+        app.help_modal.as_ref().expect("help").topic,
+        help::HelpTopic::Opening
+    );
+}
+
+#[test]
+fn help_topic_clicks_and_search_reset_navigation() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 720.0));
+    let mut app = directory_app(4);
+    app.process_early_input(&[press(egui::Key::F1, Some(egui::Key::F1))], ms(0), &ctx);
+    assert_eq!(
+        app.help_modal.as_ref().expect("help").topic,
+        help::HelpTopic::Viewing
+    );
+    let draw = |events: Vec<egui::Event>, app: &mut KddvApp| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let action = match app.help_modal.as_mut() {
+                    Some(dialog) => draw_help_modal(ui.ctx(), dialog),
+                    None => HelpModalAction::None,
+                };
+                assert_eq!(action, HelpModalAction::None);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    draw(Vec::new(), &mut app);
+    assert!(ctx.memory(|memory| memory.has_focus(help_search_id())));
+    assert_eq!(
+        app.help_modal.as_ref().unwrap().visible_entries(),
+        help::entries_in_topic(help::HelpTopic::Viewing)
+    );
+
+    // Cyrillic search still looks across every topic.
+    let text = vec![egui::Event::Text("Кобб".into())];
+    assert!(app.process_early_input(&text, ms(1), &ctx).blocking);
+    draw(text, &mut app);
+    {
+        let dialog = app.help_modal.as_ref().unwrap();
+        assert_eq!(dialog.query, "Кобб");
+        assert_eq!(dialog.topic, help::HelpTopic::Viewing);
+        assert!(dialog
+            .visible_entries()
+            .iter()
+            .any(|entry| entry.topic == help::HelpTopic::Measurement
+                && entry.action.contains("Кобба")));
+    }
+
+    // Clicking a topic switches immediately, clears the query and returns focus.
+    let topic_rect = ctx
+        .read_response(help_topic_id(help::HelpTopic::Measurement))
+        .expect("measurement tab rendered")
+        .rect;
+    let center = topic_rect.center();
+    draw(
+        vec![
+            pointer_moved(center),
+            pointer_button(center, egui::PointerButton::Primary, true),
+        ],
+        &mut app,
+    );
+    draw(
+        vec![pointer_button(center, egui::PointerButton::Primary, false)],
+        &mut app,
+    );
+    {
+        let dialog = app.help_modal.as_ref().unwrap();
+        assert_eq!(dialog.topic, help::HelpTopic::Measurement);
+        assert_eq!(dialog.query, "");
+        assert!(dialog.focus_search);
+    }
+    draw(Vec::new(), &mut app);
+    assert!(ctx.memory(|memory| memory.has_focus(help_search_id())));
+    assert_eq!(
+        app.help_modal.as_ref().unwrap().visible_entries(),
+        help::entries_in_topic(help::HelpTopic::Measurement)
+    );
+
+    // The clear button resets the query without changing the topic.
+    let text = vec![egui::Event::Text("папка".into())];
+    assert!(app.process_early_input(&text, ms(2), &ctx).blocking);
+    draw(text, &mut app);
+    assert!(app
+        .help_modal
+        .as_ref()
+        .unwrap()
+        .visible_entries()
+        .iter()
+        .any(|entry| entry.topic == help::HelpTopic::Opening));
+    let clear_rect = ctx
+        .read_response(help_clear_id())
+        .expect("clear button rendered")
+        .rect;
+    let clear_center = clear_rect.center();
+    draw(
+        vec![
+            pointer_moved(clear_center),
+            pointer_button(clear_center, egui::PointerButton::Primary, true),
+        ],
+        &mut app,
+    );
+    draw(
+        vec![pointer_button(
+            clear_center,
+            egui::PointerButton::Primary,
+            false,
+        )],
+        &mut app,
+    );
+    {
+        let dialog = app.help_modal.as_ref().unwrap();
+        assert_eq!(dialog.query, "");
+        assert_eq!(dialog.topic, help::HelpTopic::Measurement);
+        assert!(dialog.focus_search);
+    }
+    draw(Vec::new(), &mut app);
+    assert!(ctx.memory(|memory| memory.has_focus(help_search_id())));
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(3),
+        &ctx,
+    );
+    assert!(app.help_modal.is_none());
+    assert!(!ctx.memory(|memory| memory.has_focus(help_search_id())));
+}
+
+#[test]
+fn help_topic_select_and_clear_reset_query_and_scroll() {
+    let mut dialog = HelpDialog::new(help::HelpTopic::Viewing);
+    dialog.query = "Кобб".into();
+    dialog.scroll_to_top = false;
+    dialog.select_topic(help::HelpTopic::Measurement);
+    assert_eq!(dialog.topic, help::HelpTopic::Measurement);
+    assert_eq!(dialog.query, "");
+    assert!(dialog.scroll_to_top);
+    assert!(dialog.focus_search);
+    assert_eq!(
+        dialog.visible_entries(),
+        help::entries_in_topic(help::HelpTopic::Measurement)
+    );
+
+    dialog.query = "архив".into();
+    dialog.scroll_to_top = false;
+    dialog.focus_search = false;
+    dialog.clear_search();
+    assert_eq!(dialog.topic, help::HelpTopic::Measurement);
+    assert_eq!(dialog.query, "");
+    assert!(dialog.scroll_to_top);
+    assert!(dialog.focus_search);
+
+    dialog.select_topic(help::HelpTopic::WindowsLink);
+    assert_eq!(dialog.topic, help::HelpTopic::WindowsLink);
+    assert_eq!(
+        dialog.visible_entries(),
+        help::entries_in_topic(help::HelpTopic::WindowsLink)
+    );
+    dialog.query = "нет-такого-сочетания".into();
+    assert!(dialog.visible_entries().is_empty());
 }
 
 #[test]
