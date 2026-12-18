@@ -190,12 +190,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         section: SECTION_SERIES,
         action: "Настройка ориентиров: листать срезы текущего окна",
-        keys: "J/K, колесо или ЛКМ",
+        keys: "J/K, колесо или ЛКМ; gg — начало, Shift+G — конец",
         keywords: "связь ориентир листать срезы текущее окно j k колесо лкм",
     },
     HelpEntry {
         section: SECTION_SERIES,
-        action: "Настройка ориентиров: двигать снимок под прицел и масштабировать от центра",
+        action: "Настройка ориентиров: точно двигать снимок под прицел (шаг клавиатуры уменьшен вчетверо) и масштабировать от центра",
         keys: "Ctrl+H/J/K/L, средняя/правая кнопка, Z+J/K, + / -",
         keywords: "связь ориентир сдвиг снимок прицел масштаб центр ctrl+h ctrl+j ctrl+k ctrl+l мышь z j k",
     },
@@ -577,9 +577,15 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_GENERAL,
-        action: "Закрыть диалог или выйти из приложения",
+        action: "Отменить действие или закрыть диалог, не выходя из приложения",
         keys: "Esc",
-        keywords: "закрыть отмена escape esc help settings exit",
+        keywords: "закрыть отмена escape esc help settings",
+    },
+    HelpEntry {
+        section: SECTION_GENERAL,
+        action: "Закрыть приложение средствами системы",
+        keys: "Крестик окна или системное сочетание (обычно Alt+F4)",
+        keywords: "закрыть выход приложение exit alt f4",
     },
     HelpEntry {
         section: SECTION_GENERAL,
@@ -766,6 +772,17 @@ mod tests {
         assert!(actions("Esc")
             .iter()
             .any(|action| action.contains("закрыть без изменений")));
+        for (query, expected) in [
+            ("Esc", "не выходя"),
+            ("Alt+F4", "Закрыть приложение"),
+            ("gg", "Настройка ориентиров"),
+            ("Shift+G", "Настройка ориентиров"),
+            ("прицел", "вчетверо"),
+        ] {
+            assert!(actions(query)
+                .iter()
+                .any(|action| action.contains(expected)));
+        }
         for query in ["ориентир", "связь", "прицел", "отмена"] {
             assert!(
                 actions(query)

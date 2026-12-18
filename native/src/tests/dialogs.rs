@@ -930,10 +930,10 @@ fn help_and_settings_modals_never_stack_and_esc_closes_only_the_modal() {
     assert!(app.help_modal.is_none());
     assert!(app.settings_modal.is_none());
 
-    // With no modal, Esc returns to the normal close-window path.
+    // A second Esc must never close the viewer.
     let early = app.process_early_input(&esc, ms(6), &ctx);
     assert!(early.blocking);
-    assert!(early.close_window);
+    assert!(!early.close_window);
 }
 
 #[test]

@@ -263,6 +263,8 @@ impl KddvApp {
                 ViewerEvent::Modifiers { .. }
                     | ViewerEvent::Press { .. }
                     | ViewerEvent::Release(_)
+                    | ViewerEvent::GKey { .. }
+                    | ViewerEvent::BreakGg
                     | ViewerEvent::WheelSlice(_)
                     | ViewerEvent::FocusLost
             )

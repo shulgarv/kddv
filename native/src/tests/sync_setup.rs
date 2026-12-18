@@ -737,6 +737,33 @@ fn n15d_invalid_point_waiting_error_and_cancel_button() {
 }
 
 #[test]
+fn setup_boundary_commands_only_move_the_current_place() {
+    let ctx = egui::Context::default();
+    let catalog = n15a_catalog();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE);
+    for &place in places {
+        show_initial(&mut app, &ctx, &catalog, place, 1);
+    }
+    render_grid(&ctx, &mut app, egui::vec2(1000.0, 700.0));
+    app.start_sync_anchor_setup(ms(2)).expect("setup");
+    let other = requested(&app, PlaceId::TWO);
+    let g = egui::Key::G;
+    app.process_early_input(
+        &[key_event(g, Some(g), true, egui::Modifiers::SHIFT)],
+        ms(3),
+        &ctx,
+    );
+    assert_eq!(requested(&app, PlaceId::ONE).unwrap().slice, 8);
+    let mut now = 4;
+    respond_ok(&mut app, &ctx, &catalog, PlaceId::ONE, &mut now);
+    tap(&mut app, &ctx, g, &mut now);
+    tap(&mut app, &ctx, g, &mut now);
+    assert_eq!(requested(&app, PlaceId::ONE).unwrap().slice, 0);
+    assert_eq!(requested(&app, PlaceId::TWO), other);
+}
+
+#[test]
 fn n15d_zoom_resize_wheel_pan_and_temporary_accept_button() {
     let ctx = egui::Context::default();
     let catalog = n15a_catalog();
