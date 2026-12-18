@@ -2648,3 +2648,310 @@ fn n11i0_ellipse_stats_cache_updates_when_frame_changes_to_masked() {
         .expect("stats0 again");
     assert_eq!(stats0_again, stats0);
 }
+
+#[test]
+fn n17b_cobb_mouse_two_drags_edits_commits_deletes_and_exits() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [0.8, 0.6]);
+    let key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let slice_before = requested_position(&app).slice;
+    app.process_early_input(&[press(egui::Key::B, Some(egui::Key::B))], ms(0), &ctx);
+    assert_eq!(
+        app.active_tool.as_ref().map(|tool| (tool.kind, tool.key)),
+        Some((ToolKind::CobbAngle, key))
+    );
+    assert!(active_cobb(&app).is_empty());
+
+    let drag = |app: &mut KddvApp, from: [f64; 2], to: [f64; 2], at: u64| {
+        let geometry = app.view_geometry.expect("geometry");
+        let from = app.pixel_screen_pos(from, geometry).expect("from screen");
+        let to = app.pixel_screen_pos(to, geometry).expect("to screen");
+        app.process_pointer_events(
+            &[
+                pointer_moved(from),
+                pointer_button(from, egui::PointerButton::Primary, true),
+                pointer_moved(to),
+                pointer_button(to, egui::PointerButton::Primary, false),
+            ],
+            ms(at),
+        );
+    };
+    drag(&mut app, [8.0, 10.0], [48.0, 10.0], 1);
+    let draft = active_cobb(&app);
+    assert!(draft.lines[0].is_some());
+    assert!(draft.lines[1].is_none());
+    let line0 = draft.lines[0].expect("first line");
+    assert!((line0.a[0] - 8.0).abs() < 1e-3, "{:?}", line0.a);
+    assert!((line0.a[1] - 10.0).abs() < 1e-3, "{:?}", line0.a);
+    assert!((line0.b[0] - 48.0).abs() < 1e-3, "{:?}", line0.b);
+    assert!((line0.b[1] - 10.0).abs() < 1e-3, "{:?}", line0.b);
+
+    // The second line is drawn in the opposite direction on another plate.
+    drag(&mut app, [40.0, 50.0], [40.0, 22.0], 2);
+    let draft = active_cobb(&app);
+    assert!(draft.both_lines());
+    let spacing = [0.8, 0.6];
+    let measurement = draft.measurement().expect("two lines");
+    let angle = measurement.angle_deg(spacing).expect("angle");
+    assert!((angle - 90.0).abs() < 1e-3, "angle {angle}");
+    let label = cobb_angle_label(&measurement, spacing).expect("label");
+    assert_eq!(label, format!("{:.1}°", angle));
+    let overlay = app.prepare_tool_overlay();
+    let overlay_draft = overlay.draft.expect("draft overlay");
+    assert_eq!(overlay_draft.kind, ToolKind::CobbAngle);
+    assert!(overlay_draft.ellipse_stats.is_none());
+
+    // Drag an existing endpoint of either line; all four ends are selectable.
+    let geometry = app.view_geometry.expect("geometry");
+    let current_a = draft.lines[0].expect("line 0").a;
+    let endpoint = app
+        .pixel_screen_pos(current_a, geometry)
+        .expect("endpoint screen");
+    let target = app
+        .pixel_screen_pos([4.0, 20.0], geometry)
+        .expect("target screen");
+    app.process_pointer_events(
+        &[
+            pointer_moved(endpoint),
+            pointer_button(endpoint, egui::PointerButton::Primary, true),
+            pointer_moved(target),
+            pointer_button(target, egui::PointerButton::Primary, false),
+        ],
+        ms(3),
+    );
+    let draft = active_cobb(&app);
+    let edited = draft.lines[0].expect("line 0").a;
+    assert!((edited[0] - 4.0).abs() < 1e-3, "{edited:?}");
+    assert!((edited[1] - 20.0).abs() < 1e-3, "{edited:?}");
+
+    app.process_early_input(
+        &[press(egui::Key::Space, Some(egui::Key::Space))],
+        ms(4),
+        &ctx,
+    );
+    let draft = active_cobb(&app);
+    assert_eq!((draft.active_line, draft.active_end), (0, 1));
+    let before_b = draft.lines[0].expect("line 0").b;
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(5), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(6), &ctx);
+    let moved_b = active_cobb(&app).lines[0].expect("line 0").b;
+    assert!((moved_b[0] - before_b[0]).abs() < 1e-9);
+    assert!((moved_b[1] - (before_b[1] - 1.0)).abs() < 1e-9);
+
+    app.process_early_input(
+        &[press(egui::Key::Space, Some(egui::Key::Space))],
+        ms(7),
+        &ctx,
+    );
+    let draft = active_cobb(&app);
+    assert_eq!((draft.active_line, draft.active_end), (1, 0));
+    let before_a1 = draft.lines[1].expect("line 1").a;
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(8), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(9), &ctx);
+    let moved_a1 = active_cobb(&app).lines[1].expect("line 1").a;
+    assert!((moved_a1[0] - (before_a1[0] - 1.0)).abs() < 1e-9);
+    assert!((moved_a1[1] - before_a1[1]).abs() < 1e-9);
+
+    let latest = active_cobb(&app).measurement().expect("latest angle");
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(10),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    assert_eq!(app.measurements.get(key).len(), 1);
+    assert_eq!(app.measurements.get(key)[0], Measurement::CobbAngle(latest));
+    let overlay = app.prepare_tool_overlay();
+    assert!(overlay.draft.is_none());
+    assert_eq!(overlay.fixed.len(), 1);
+    assert_eq!(overlay.fixed[0].measurement, Measurement::CobbAngle(latest));
+    assert_eq!(requested_position(&app).slice, slice_before);
+
+    app.process_early_input(
+        &[press(egui::Key::Delete, Some(egui::Key::Delete))],
+        ms(11),
+        &ctx,
+    );
+    assert!(app.measurements.get(key).is_empty());
+
+    // Repeating B and Esc both leave the mode without creating a measurement.
+    app.process_early_input(&[press(egui::Key::B, Some(egui::Key::B))], ms(12), &ctx);
+    assert_eq!(
+        app.active_tool.as_ref().map(|tool| tool.kind),
+        Some(ToolKind::CobbAngle)
+    );
+    app.process_early_input(&[press(egui::Key::B, Some(egui::Key::B))], ms(13), &ctx);
+    assert!(app.active_tool.is_none());
+    app.process_early_input(&[press(egui::Key::B, Some(egui::Key::B))], ms(14), &ctx);
+    assert!(app.active_tool.is_some());
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(15),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    assert!(app.measurements.is_empty());
+    assert!(matches!(app.state, ViewState::Directory(_)));
+}
+
+#[test]
+fn n17b_cobb_keyboard_blocks_uncovered_and_isolates_frame_and_series() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[2], 64, 64, [0.8, 0.6]);
+    let key0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let geometry = app.view_geometry.expect("geometry");
+    let spacing = [0.8, 0.6];
+    let center = app
+        .visible_image_center_pixel(spacing, geometry)
+        .expect("visible centre");
+    app.process_early_input(&[press(egui::Key::B, Some(egui::Key::B))], ms(0), &ctx);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(1), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(2), &ctx);
+    let draft = active_cobb(&app);
+    let line0 = draft.lines[0].expect("first line");
+    assert_eq!(line0.a, center);
+    assert_eq!(line0.b, [center[0] - 1.0, center[1]]);
+    assert!(draft.lines[1].is_none());
+
+    // Space reaches the missing second line; J starts and moves its active end.
+    app.process_early_input(
+        &[press(egui::Key::Space, Some(egui::Key::Space))],
+        ms(3),
+        &ctx,
+    );
+    let draft = active_cobb(&app);
+    assert_eq!((draft.active_line, draft.active_end), (1, 0));
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(4), &ctx);
+    app.process_early_input(&[release_key(egui::Key::J)], ms(5), &ctx);
+    let draft = active_cobb(&app);
+    let line1 = draft.lines[1].expect("second line");
+    assert_eq!(line1.a, [center[0], center[1] + 1.0]);
+    assert_eq!(line1.b, center);
+    let measurement = draft.measurement().expect("two lines");
+    assert!((measurement.angle_deg(spacing).expect("angle") - 90.0).abs() < 1e-9);
+    assert_eq!(
+        cobb_angle_label(&measurement, spacing).as_deref(),
+        Some("90.0°")
+    );
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(6),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    assert_eq!(
+        app.measurements.get(key0),
+        &[Measurement::CobbAngle(measurement)]
+    );
+
+    // Switching the shown slice cancels a draft and keeps the fixed Cobb only
+    // on its own frame; returning restores the fixed overlay.
+    app.process_early_input(&[press(egui::Key::B, Some(egui::Key::B))], ms(7), &ctx);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(8), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(9), &ctx);
+    assert!(app.active_tool.is_some());
+    app.process_early_input(&[wheel(1.0, egui::Modifiers::NONE)], ms(10), &ctx);
+    complete_pending_directory_frame(&mut app, &ctx, ms(11));
+    let key1 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 1,
+    };
+    assert_eq!(app.current_frame_key(), Some(key1));
+    assert!(app.active_tool.is_none());
+    assert!(app.measurements.get(key1).is_empty());
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+    app.process_early_input(&[wheel(-1.0, egui::Modifiers::NONE)], ms(12), &ctx);
+    complete_pending_directory_frame(&mut app, &ctx, ms(13));
+    assert_eq!(app.current_frame_key(), Some(key0));
+    assert_eq!(app.measurements.get(key0).len(), 1);
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+
+    // Series switch never copies a Cobb measurement to another series.
+    let mut multi = measurement_app_series(&[2, 2], 32, 32, [1.0, 1.0]);
+    let series0 = multi.current_frame_key().expect("series 0 key");
+    let series_measurement =
+        CobbAngleMeasurement::from_points([4.0, 4.0], [14.0, 4.0], [4.0, 8.0], [14.0, 18.0])
+            .expect("cobb");
+    assert!(multi
+        .measurements
+        .push(series0, Measurement::CobbAngle(series_measurement)));
+    let shift_period = key_event(
+        egui::Key::Period,
+        Some(egui::Key::Period),
+        true,
+        egui::Modifiers::SHIFT,
+    );
+    multi.process_early_input(&[shift_period], ms(14), &ctx);
+    complete_pending_directory_frame(&mut multi, &ctx, ms(15));
+    let series1 = FrameKey::Series {
+        generation: 0,
+        series: 1,
+        slice: 0,
+    };
+    assert_eq!(multi.current_frame_key(), Some(series1));
+    assert!(multi.measurements.get(series1).is_empty());
+    assert!(multi.prepare_tool_overlay().fixed.is_empty());
+
+    // Empty and partial coverage block points outside the valid mask.
+    let mut masked = measurement_app(32, 32, [1.0, 1.0]);
+    let empty = masked_test_image(32, 32, [1.0, 1.0], |_, _| true);
+    replace_shown_test_image(&mut masked, &ctx, empty);
+    masked.process_early_input(&[press(egui::Key::B, Some(egui::Key::B))], ms(16), &ctx);
+    let geometry = masked.view_geometry.expect("geometry");
+    let center = masked
+        .visible_image_center_pixel([1.0, 1.0], geometry)
+        .expect("centre");
+    masked.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(17), &ctx);
+    masked.process_early_input(&[release_key(egui::Key::H)], ms(18), &ctx);
+    assert!(active_cobb(&masked).is_empty());
+    assert!(!masked.start_cobb_pointer(center));
+    assert!(active_cobb(&masked).is_empty());
+
+    let partial = masked_test_image(32, 32, [1.0, 1.0], |column, row| {
+        (15..=17).contains(&column) && row == 15
+    });
+    replace_shown_test_image(&mut masked, &ctx, partial);
+    let geometry = masked.view_geometry.expect("geometry");
+    let covered = [16.0, 15.0];
+    let uncovered = [10.0, 10.0];
+    assert!(!masked.start_cobb_pointer(uncovered));
+    assert!(active_cobb(&masked).is_empty());
+    let covered_screen = masked.pixel_screen_pos(covered, geometry).expect("covered");
+    let uncovered_screen = masked
+        .pixel_screen_pos(uncovered, geometry)
+        .expect("uncovered");
+    masked.process_pointer_events(
+        &[
+            pointer_button(covered_screen, egui::PointerButton::Primary, true),
+            pointer_moved(uncovered_screen),
+            pointer_button(uncovered_screen, egui::PointerButton::Primary, false),
+        ],
+        ms(19),
+    );
+    assert!(active_cobb(&masked).is_empty());
+}
+
+#[test]
+fn n17b_cobb_label_stays_inside_edge_without_covering_endpoints() {
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+    for bounds in [
+        egui::Rect::from_min_max(egui::pos2(360.0, 10.0), egui::pos2(395.0, 25.0)),
+        egui::Rect::from_min_max(egui::pos2(360.0, 270.0), egui::pos2(395.0, 290.0)),
+        egui::Rect::from_min_max(egui::pos2(5.0, 10.0), egui::pos2(40.0, 25.0)),
+        egui::Rect::from_min_max(egui::pos2(5.0, 270.0), egui::pos2(40.0, 290.0)),
+    ] {
+        let rect = cobb_label_rect(bounds, panel, 70.0, 24.0).expect("label rect");
+        assert!(rect.min.x >= panel.min.x && rect.max.x <= panel.max.x);
+        assert!(rect.min.y >= panel.min.y && rect.max.y <= panel.max.y);
+        assert!(!rect.intersects(bounds), "{rect:?} overlaps {bounds:?}");
+    }
+}

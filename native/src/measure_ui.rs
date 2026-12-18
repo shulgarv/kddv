@@ -19,6 +19,9 @@ pub(super) const CROSS_LABEL_OFFSET: f32 = 6.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ToolDragState {
     LineEndpoint,
+    CobbEndpoint {
+        previous: CobbAngleDraft,
+    },
     EllipseMove {
         start_center: [f64; 2],
         start_pixel: [f64; 2],
@@ -55,6 +58,121 @@ pub(super) enum ToolKind {
     Ruler,
     Ellipse,
     CrossRuler,
+    CobbAngle,
+}
+
+/// Two independent Cobb lines being drawn or edited on one shown plane.
+/// Missing lines are `None`; the order of lines and endpoints is not fixed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CobbAngleDraft {
+    pub(super) lines: [Option<LineMeasurement>; 2],
+    pub(super) active_line: usize,
+    pub(super) active_end: usize,
+}
+
+impl CobbAngleDraft {
+    pub(super) fn pending() -> Self {
+        Self {
+            lines: [None, None],
+            active_line: 0,
+            active_end: 1,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.lines.iter().all(Option::is_none)
+    }
+
+    pub(super) fn both_lines(&self) -> bool {
+        self.lines.iter().all(Option::is_some)
+    }
+
+    pub(super) fn missing_line_index(&self) -> Option<usize> {
+        self.lines.iter().position(Option::is_none)
+    }
+
+    pub(super) fn current_line(&self) -> Option<LineMeasurement> {
+        self.lines.get(self.active_line).copied().flatten()
+    }
+
+    pub(super) fn current_point(&self) -> Option<[f64; 2]> {
+        let line = self.current_line()?;
+        Some(if self.active_end == 0 { line.a } else { line.b })
+    }
+
+    pub(super) fn begin_line(&mut self, index: usize, point: [f64; 2]) {
+        if index < 2 {
+            self.lines[index] = Some(LineMeasurement { a: point, b: point });
+            self.active_line = index;
+            self.active_end = 1;
+        }
+    }
+
+    pub(super) fn set_active_point(
+        &mut self,
+        point: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if !point.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        let point = measure::clamp_pixel(point, columns, rows);
+        let Some(slot) = self.lines.get_mut(self.active_line) else {
+            return false;
+        };
+        let Some(line) = slot.as_mut() else {
+            return false;
+        };
+        let target = if self.active_end == 0 {
+            &mut line.a
+        } else {
+            &mut line.b
+        };
+        if *target == point {
+            return false;
+        }
+        *target = point;
+        true
+    }
+
+    pub(super) fn move_active(&mut self, dx: f64, dy: f64, columns: usize, rows: usize) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        let Some(current) = self.current_point() else {
+            return false;
+        };
+        self.set_active_point([current[0] + dx, current[1] + dy], columns, rows)
+    }
+
+    pub(super) fn switch_end(&mut self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let next = (self.active_line * 2 + self.active_end + 1) % 4;
+        self.active_line = next / 2;
+        self.active_end = next % 2;
+        true
+    }
+
+    pub(super) fn measurement(&self) -> Option<CobbAngleMeasurement> {
+        let first = self.lines[0]?;
+        let second = self.lines[1]?;
+        CobbAngleMeasurement::new([first, second])
+    }
+
+    pub(super) fn anchor_point(&self) -> Option<[f64; 2]> {
+        if let Some(line) = self.current_line() {
+            Some(line.midpoint())
+        } else {
+            self.lines
+                .iter()
+                .flatten()
+                .next()
+                .map(LineMeasurement::midpoint)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +183,7 @@ pub(super) enum ToolDraft {
     Ruler(LineDraft),
     Ellipse(EllipseMeasurement),
     CrossRuler(CrossRulerMeasurement),
+    CobbAngle(CobbAngleDraft),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +198,7 @@ pub(super) enum ToolCommand {
     Ruler,
     Ellipse,
     CrossRuler,
+    CobbAngle,
 }
 
 #[derive(Clone, Debug)]
@@ -111,7 +231,7 @@ pub(super) fn measurement_color(
     colors: settings::MeasurementColors,
 ) -> egui::Color32 {
     let chosen = match kind {
-        ToolKind::Ruler => colors.line,
+        ToolKind::Ruler | ToolKind::CobbAngle => colors.line,
         ToolKind::CrossRuler => colors.ruler,
         ToolKind::Ellipse => colors.ellipse,
     };
@@ -163,6 +283,207 @@ pub(super) fn draw_measure_line(
         egui::Align2::LEFT_BOTTOM,
         text,
         egui::FontId::proportional(12.0),
+        color,
+    );
+}
+
+pub(super) fn cobb_angle_label(
+    measurement: &CobbAngleMeasurement,
+    spacing: [f64; 2],
+) -> Option<String> {
+    measurement
+        .angle_deg(spacing)
+        .map(|angle| format!("{:.1}°", angle))
+}
+
+pub(super) fn cobb_label_rect(
+    bounds: egui::Rect,
+    panel: egui::Rect,
+    width: f32,
+    height: f32,
+) -> Option<egui::Rect> {
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || ![bounds, panel].iter().all(|rect| {
+            rect.min.x.is_finite()
+                && rect.min.y.is_finite()
+                && rect.max.x.is_finite()
+                && rect.max.y.is_finite()
+        })
+    {
+        return None;
+    }
+    let placement = label::place_ellipse_label(
+        label::Rect::new(
+            f64::from(bounds.min.x),
+            f64::from(bounds.min.y),
+            f64::from(bounds.max.x),
+            f64::from(bounds.max.y),
+        ),
+        label::Rect::new(
+            f64::from(panel.min.x),
+            f64::from(panel.min.y),
+            f64::from(panel.max.x),
+            f64::from(panel.max.y),
+        ),
+        f64::from(width),
+        f64::from(height),
+    );
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(placement.rect.min_x as f32, placement.rect.min_y as f32),
+        egui::pos2(placement.rect.max_x as f32, placement.rect.max_y as f32),
+    );
+    (rect.width() > 0.0 && rect.height() > 0.0).then_some(rect)
+}
+
+fn draw_cobb_label(
+    label_painter: &egui::Painter,
+    panel_rect: egui::Rect,
+    bounds: egui::Rect,
+    text: &str,
+    outline_color: egui::Color32,
+) -> Option<egui::Rect> {
+    let font = egui::FontId::proportional(ELLIPSE_LABEL_FONT_PX);
+    let galley = label_painter.layout_no_wrap(text.to_owned(), font, ELLIPSE_LABEL_TEXT_COLOR);
+    let label_width = f64::from(galley.size().x) + 2.0 * ELLIPSE_LABEL_PAD_X;
+    let label_height = f64::from(galley.size().y) + 2.0 * ELLIPSE_LABEL_PAD_Y;
+    let rect = cobb_label_rect(bounds, panel_rect, label_width as f32, label_height as f32)?;
+    label_painter.rect_filled(rect, 3.0, ELLIPSE_LABEL_BACKGROUND);
+    label_painter.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0, outline_color),
+        egui::StrokeKind::Inside,
+    );
+    label_painter.galley(
+        egui::pos2(
+            rect.min.x + ELLIPSE_LABEL_PAD_X as f32,
+            rect.min.y + ELLIPSE_LABEL_PAD_Y as f32,
+        ),
+        galley,
+        ELLIPSE_LABEL_TEXT_COLOR,
+    );
+    Some(rect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cobb_lines(
+    painter: &egui::Painter,
+    label_painter: &egui::Painter,
+    panel_rect: egui::Rect,
+    lines: &[(usize, LineMeasurement)],
+    label: Option<String>,
+    to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
+    active: Option<(usize, usize)>,
+    draft: bool,
+    color: egui::Color32,
+) {
+    let mut bounds: Option<egui::Rect> = None;
+    for (line_index, line) in lines {
+        let (Some(a), Some(b)) = (to_screen(line.a), to_screen(line.b)) else {
+            continue;
+        };
+        let active_line = active.is_some_and(|(index, _)| index == *line_index);
+        let stroke = egui::Stroke::new(
+            if draft && active_line {
+                2.5
+            } else if draft {
+                2.0
+            } else {
+                1.5
+            },
+            color,
+        );
+        painter.line_segment([a, b], stroke);
+        for (end_index, point) in [(0usize, a), (1usize, b)] {
+            let is_active = active == Some((*line_index, end_index));
+            painter.circle_filled(
+                point,
+                if is_active {
+                    MEASURE_MARKER_RADIUS + 1.0
+                } else {
+                    MEASURE_MARKER_RADIUS
+                },
+                if is_active {
+                    MEASURE_ACTIVE_COLOR
+                } else {
+                    color
+                },
+            );
+            bounds = Some(match bounds {
+                Some(rect) => egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x.min(point.x), rect.min.y.min(point.y)),
+                    egui::pos2(rect.max.x.max(point.x), rect.max.y.max(point.y)),
+                ),
+                None => egui::Rect::from_min_max(point, point),
+            });
+        }
+    }
+    if let (Some(text), Some(bounds)) = (label, bounds) {
+        draw_cobb_label(label_painter, panel_rect, bounds, &text, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_cobb_measurement(
+    painter: &egui::Painter,
+    label_painter: &egui::Painter,
+    panel_rect: egui::Rect,
+    measurement: &CobbAngleMeasurement,
+    spacing: [f64; 2],
+    to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
+    draft: bool,
+    color: egui::Color32,
+) {
+    let lines: Vec<(usize, LineMeasurement)> = measurement
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| (index, *line))
+        .collect();
+    draw_cobb_lines(
+        painter,
+        label_painter,
+        panel_rect,
+        &lines,
+        cobb_angle_label(measurement, spacing),
+        to_screen,
+        None,
+        draft,
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_cobb_draft(
+    painter: &egui::Painter,
+    label_painter: &egui::Painter,
+    panel_rect: egui::Rect,
+    draft: &CobbAngleDraft,
+    spacing: [f64; 2],
+    to_screen: &dyn Fn([f64; 2]) -> Option<egui::Pos2>,
+    color: egui::Color32,
+) {
+    let lines: Vec<(usize, LineMeasurement)> = draft
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| line.map(|line| (index, line)))
+        .collect();
+    let label = draft
+        .measurement()
+        .and_then(|measurement| cobb_angle_label(&measurement, spacing));
+    draw_cobb_lines(
+        painter,
+        label_painter,
+        panel_rect,
+        &lines,
+        label,
+        to_screen,
+        Some((draft.active_line, draft.active_end)),
+        true,
         color,
     );
 }
@@ -847,6 +1168,39 @@ impl KddvApp {
         best.map(|(_, index)| index)
     }
 
+    pub(super) fn cobb_endpoint_at(
+        &self,
+        pos: egui::Pos2,
+        geometry: ViewGeometry,
+    ) -> Option<(usize, usize)> {
+        let tool = self.active_tool.as_ref()?;
+        if Some(tool.key) != self.current_frame_key() || tool.kind != ToolKind::CobbAngle {
+            return None;
+        }
+        let ToolDraft::CobbAngle(draft) = tool.draft else {
+            return None;
+        };
+        if !draft.both_lines() {
+            return None;
+        }
+        let mut best: Option<(f32, (usize, usize))> = None;
+        for (line_index, slot) in draft.lines.iter().enumerate() {
+            let Some(line) = slot else {
+                continue;
+            };
+            for (end_index, point) in [line.a, line.b].into_iter().enumerate() {
+                let screen = self.pixel_screen_pos(point, geometry)?;
+                let distance = screen.distance(pos);
+                if distance <= MEASURE_HIT_RADIUS
+                    && best.is_none_or(|(previous, _)| distance < previous)
+                {
+                    best = Some((distance, (line_index, end_index)));
+                }
+            }
+        }
+        best.map(|(_, target)| target)
+    }
+
     pub(super) fn tool_anchor_viewport(&self) -> Option<[f64; 2]> {
         let tool = self.active_tool.as_ref()?;
         if Some(tool.key) != self.current_frame_key() {
@@ -859,6 +1213,7 @@ impl KddvApp {
             ToolDraft::Ruler(draft) => draft.line.midpoint(),
             ToolDraft::Ellipse(ellipse) => ellipse.center,
             ToolDraft::CrossRuler(ruler) => ruler.center,
+            ToolDraft::CobbAngle(draft) => draft.anchor_point()?,
         };
         let physical = measure::pixel_to_physical(point, spacing);
         self.camera().viewport_point_of(
@@ -879,6 +1234,7 @@ impl KddvApp {
         };
         let draft = match kind {
             ToolKind::Ruler => ToolDraft::RulerPending,
+            ToolKind::CobbAngle => ToolDraft::CobbAngle(CobbAngleDraft::pending()),
             ToolKind::Ellipse => {
                 let Some(center) = self.visible_image_center_pixel(spacing, geometry) else {
                     return false;
@@ -948,6 +1304,7 @@ impl KddvApp {
                 draft.switch_end();
                 true
             }
+            ToolDraft::CobbAngle(draft) => draft.switch_end(),
             ToolDraft::RulerPending | ToolDraft::Ellipse(_) | ToolDraft::CrossRuler(_) => false,
         }
     }
@@ -977,6 +1334,18 @@ impl KddvApp {
             ToolDraft::CrossRuler(ruler) => {
                 ruler.is_valid().then_some(Measurement::CrossRuler(*ruler))
             }
+            ToolDraft::CobbAngle(draft) => draft.measurement().and_then(|measurement| {
+                let valid_angle = self
+                    .current_image_meta()
+                    .is_some_and(|(_, spacing, _, _)| measurement.angle_deg(spacing).is_some());
+                let covered = self.current_image_ref().is_some_and(|image| {
+                    measurement.lines.iter().all(|line| {
+                        image.is_point_covered(line.a) && image.is_point_covered(line.b)
+                    })
+                });
+                (measurement.is_non_degenerate() && valid_angle && covered)
+                    .then_some(Measurement::CobbAngle(measurement))
+            }),
         };
         let Some(measurement) = measurement else {
             return false;
@@ -995,6 +1364,70 @@ impl KddvApp {
             return false;
         };
         self.measurements.pop(key).is_some()
+    }
+
+    fn apply_cobb_key_move(&mut self, dx: f64, dy: f64, steps: u32) -> bool {
+        if !self.active_tool_on_shown_frame() {
+            return false;
+        }
+        let Some((_, spacing, columns, rows)) = self.current_image_meta() else {
+            return false;
+        };
+        let Some(geometry) = self.active_view_geometry() else {
+            return false;
+        };
+        let Some(tool) = self.active_tool.as_ref() else {
+            return false;
+        };
+        let ToolDraft::CobbAngle(draft) = tool.draft else {
+            return false;
+        };
+        let missing = draft.current_line().is_none();
+        let start = if missing {
+            let Some(center) = self.visible_image_center_pixel(spacing, geometry) else {
+                return false;
+            };
+            if !self
+                .current_image_ref()
+                .is_some_and(|image| image.is_point_covered(center))
+            {
+                return false;
+            }
+            center
+        } else {
+            let Some(point) = draft.current_point() else {
+                return false;
+            };
+            point
+        };
+        let steps_f = f64::from(steps);
+        let target = measure::clamp_pixel(
+            [start[0] + dx * steps_f, start[1] + dy * steps_f],
+            columns,
+            rows,
+        );
+        if target == start
+            || !self
+                .current_image_ref()
+                .is_some_and(|image| image.is_point_covered(target))
+        {
+            return false;
+        }
+        let Some(tool) = self.active_tool.as_mut() else {
+            return false;
+        };
+        let ToolDraft::CobbAngle(draft) = &mut tool.draft else {
+            return false;
+        };
+        if missing {
+            let Some(index) = draft.missing_line_index() else {
+                return false;
+            };
+            let selected_end = draft.active_end;
+            draft.begin_line(index, start);
+            draft.active_end = selected_end;
+        }
+        draft.set_active_point(target, columns, rows)
     }
 
     pub(super) fn apply_tool_action(&mut self, key: ViewerKey, shift: bool, steps: u32) -> bool {
@@ -1018,6 +1451,9 @@ impl KddvApp {
                     ViewerKey::L => (1.0, 0.0),
                     _ => unreachable!(),
                 };
+                if kind == ToolKind::CobbAngle {
+                    return self.apply_cobb_key_move(dx, dy, steps);
+                }
                 let steps_f = f64::from(steps);
                 let pending_center = if matches!(
                     self.active_tool.as_ref().map(|tool| tool.draft),
@@ -1114,6 +1550,7 @@ impl KddvApp {
                             )
                         }
                     }
+                    ToolDraft::CobbAngle(_) => false,
                 }
             }
             ViewerKey::ZoomIn | ViewerKey::ZoomOut => {
@@ -1136,7 +1573,8 @@ impl KddvApp {
                         }
                         ToolDraft::RulerPending
                         | ToolDraft::Ruler(_)
-                        | ToolDraft::CrossRuler(_) => false,
+                        | ToolDraft::CrossRuler(_)
+                        | ToolDraft::CobbAngle(_) => false,
                     }
                 } else {
                     let direction = if key == ViewerKey::ZoomIn { 1 } else { -1 };
@@ -1188,6 +1626,9 @@ impl KddvApp {
         let Some(drag) = self.tool_drag else {
             return false;
         };
+        let covered = self
+            .current_image_ref()
+            .is_some_and(|image| image.is_point_covered(pixel));
         let Some(tool) = self.active_tool.as_mut() else {
             return false;
         };
@@ -1195,8 +1636,14 @@ impl KddvApp {
             ToolDraft::RulerPending => false,
             ToolDraft::Ruler(draft) => draft.set_active_point(pixel, columns, rows),
             ToolDraft::CrossRuler(_) => false,
+            ToolDraft::CobbAngle(draft) => match drag {
+                ToolDragState::CobbEndpoint { .. } => {
+                    covered && draft.set_active_point(pixel, columns, rows)
+                }
+                _ => false,
+            },
             ToolDraft::Ellipse(ellipse) => match drag {
-                ToolDragState::LineEndpoint => false,
+                ToolDragState::LineEndpoint | ToolDragState::CobbEndpoint { .. } => false,
                 ToolDragState::EllipseMove {
                     start_center,
                     start_pixel,
@@ -1250,16 +1697,81 @@ impl KddvApp {
         true
     }
 
+    /// Begin a Cobb-angle line with a primary-button press inside covered
+    /// pixels. A zero-length gesture is restored to the previous draft.
+    pub(super) fn start_cobb_pointer(&mut self, pixel: [f64; 2]) -> bool {
+        if !self.active_tool_on_shown_frame() {
+            return false;
+        }
+        if !self
+            .current_image_ref()
+            .is_some_and(|image| image.is_point_covered(pixel))
+        {
+            return false;
+        }
+        let Some(tool) = self.active_tool.as_mut() else {
+            return false;
+        };
+        if tool.kind != ToolKind::CobbAngle {
+            return false;
+        }
+        let ToolDraft::CobbAngle(draft) = &mut tool.draft else {
+            return false;
+        };
+        let Some(index) = draft.missing_line_index() else {
+            return false;
+        };
+        let previous = *draft;
+        draft.begin_line(index, pixel);
+        self.tool_drag = Some(ToolDragState::CobbEndpoint { previous });
+        self.pointer_gesture = Some(PointerGesture::ToolDrag);
+        true
+    }
+
+    pub(super) fn start_cobb_endpoint_drag(&mut self, line: usize, end: usize) -> bool {
+        if !self.active_tool_on_shown_frame() {
+            return false;
+        }
+        let Some(tool) = self.active_tool.as_mut() else {
+            return false;
+        };
+        let ToolDraft::CobbAngle(draft) = &mut tool.draft else {
+            return false;
+        };
+        if draft.lines.get(line).and_then(|slot| *slot).is_none() {
+            return false;
+        }
+        let previous = *draft;
+        draft.active_line = line;
+        draft.active_end = end;
+        self.tool_drag = Some(ToolDragState::CobbEndpoint { previous });
+        self.pointer_gesture = Some(PointerGesture::ToolDrag);
+        true
+    }
+
     /// End a primary-button tool drag. A zero-length ruler gesture leaves no
-    /// draft behind and returns to waiting for the first point.
+    /// draft behind; a degenerate Cobb line restores the previous draft.
     pub(super) fn release_tool_drag(&mut self) {
+        let drag = self.tool_drag.take();
         self.pointer_gesture = None;
-        self.tool_drag = None;
         if let Some(tool) = self.active_tool.as_mut() {
-            if let ToolDraft::Ruler(draft) = tool.draft {
-                if !draft.line.is_non_degenerate() {
-                    tool.draft = ToolDraft::RulerPending;
+            let reset_ruler = match (&drag, &mut tool.draft) {
+                (Some(ToolDragState::LineEndpoint), ToolDraft::Ruler(draft)) => {
+                    !draft.line.is_non_degenerate()
                 }
+                (Some(ToolDragState::CobbEndpoint { previous }), ToolDraft::CobbAngle(draft)) => {
+                    if draft
+                        .current_line()
+                        .is_some_and(|line| !line.is_non_degenerate())
+                    {
+                        *draft = *previous;
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if reset_ruler {
+                tool.draft = ToolDraft::RulerPending;
             }
         }
     }

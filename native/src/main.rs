@@ -18,8 +18,9 @@ use kddv_native::help;
 use kddv_native::loader::{self, LoadingVisual};
 use kddv_native::measure::{
     self, cross_axis_direction, cross_label_step_mm, cross_tick_step_mm, ellipse_stats,
-    CrossRulerMeasurement, EllipseMeasurement, EllipseStats, FrameKey, LineDraft, LineMeasurement,
-    Measurement, MeasurementStore, CROSS_MIN_LABEL_GAP_POINTS, CROSS_MIN_TICK_GAP_POINTS,
+    CobbAngleMeasurement, CrossRulerMeasurement, EllipseMeasurement, EllipseStats, FrameKey,
+    LineDraft, LineMeasurement, Measurement, MeasurementStore, CROSS_MIN_LABEL_GAP_POINTS,
+    CROSS_MIN_TICK_GAP_POINTS,
 };
 use kddv_native::mpr_load::{MprLoader, MprSeriesKey};
 use kddv_native::mpr_view::{MprProjection, MprView};
@@ -1408,14 +1409,15 @@ impl KddvApp {
         self.reset_camera_to_fit()
     }
 
-    /// Ruler keeps the previous Space meaning (switch the active end; while
-    /// waiting for the first point it creates no line and does not change the
-    /// camera). Otherwise Space fits the current slice.
+    /// Ruler and Cobb angle keep the previous Space meaning (switch the
+    /// active end or line; while waiting for the first point they create no
+    /// line and do not change the camera). Otherwise Space fits the current
+    /// slice.
     fn space_keeps_ruler_priority(&self) -> bool {
         self.active_tool_on_shown_frame()
             && self
                 .active_tool
-                .is_some_and(|tool| tool.kind == ToolKind::Ruler)
+                .is_some_and(|tool| matches!(tool.kind, ToolKind::Ruler | ToolKind::CobbAngle))
     }
 
     fn flush_scroll_trace(&mut self) {
@@ -3073,6 +3075,10 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                     }
                     if effective_key == Some(egui::Key::E) && *modifiers == egui::Modifiers::NONE {
                         parsed.push(ViewerEvent::ToolCommand(ToolCommand::Ellipse));
+                        continue;
+                    }
+                    if effective_key == Some(egui::Key::B) && *modifiers == egui::Modifiers::NONE {
+                        parsed.push(ViewerEvent::ToolCommand(ToolCommand::CobbAngle));
                         continue;
                     }
                     if *modifiers == egui::Modifiers::NONE {

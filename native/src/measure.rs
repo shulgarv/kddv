@@ -755,6 +755,7 @@ pub enum Measurement {
     Line(LineMeasurement),
     Ellipse(EllipseMeasurement),
     CrossRuler(CrossRulerMeasurement),
+    CobbAngle(CobbAngleMeasurement),
 }
 
 impl Measurement {
@@ -763,6 +764,7 @@ impl Measurement {
             Self::Line(line) => line.is_non_degenerate(),
             Self::Ellipse(ellipse) => ellipse.is_valid(),
             Self::CrossRuler(ruler) => ruler.is_valid(),
+            Self::CobbAngle(cobb) => cobb.is_non_degenerate(),
         }
     }
 }

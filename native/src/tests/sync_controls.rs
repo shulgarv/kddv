@@ -2393,3 +2393,99 @@ fn n16g_expanded_pair_out_of_coverage_return_and_mouse_2d() {
     assert_eq!(requested.slice, old_target);
     assert_eq!(specs[0].frames, 9);
 }
+
+#[test]
+fn n16g_pair_mpr_cobb_angle_isolated_by_date_and_projection() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, [4, 3, 0, 0]);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    install_link_with_anchors(
+        &mut app,
+        &ctx,
+        &catalog,
+        places,
+        &[(4, [10.25, 5.75]), (3, [6.75, 11.25])],
+        4.5,
+        &mut now,
+    );
+    app.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    let (panes, _, showed) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    assert!(showed && panes.iter().all(Option::is_some));
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::ONE);
+    let key_one = app.current_frame_key().expect("pair older key");
+    assert!(matches!(key_one, FrameKey::Mpr { .. }));
+
+    for key in [
+        egui::Key::B,
+        egui::Key::H,
+        egui::Key::Space,
+        egui::Key::J,
+        egui::Key::Enter,
+    ] {
+        tap(&mut app, &ctx, key, &mut now);
+    }
+    assert!(app.active_tool.is_none());
+    assert_eq!(app.measurements.get(key_one).len(), 1);
+    let measurement = match app.measurements.get(key_one)[0] {
+        Measurement::CobbAngle(cobb) => cobb,
+        _ => panic!("expected pair cobb"),
+    };
+    let overlays = app.prepare_pair_pane_overlays();
+    assert_eq!(overlays[0].fixed.len(), 1);
+    assert_eq!(
+        overlays[0].fixed[0].measurement,
+        Measurement::CobbAngle(measurement)
+    );
+    assert!(overlays[1].fixed.is_empty());
+
+    // The other date is a different frame key and never shares the angle.
+    tap(&mut app, &ctx, egui::Key::L, &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::TWO);
+    let key_two = app.current_frame_key().expect("pair newer key");
+    assert_ne!(key_two, key_one);
+    assert!(app.measurements.get(key_two).is_empty());
+    let overlays = app.prepare_pair_pane_overlays();
+    assert_eq!(overlays[0].fixed.len(), 1);
+    assert!(overlays[1].fixed.is_empty());
+    tap(&mut app, &ctx, egui::Key::H, &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::ONE);
+
+    // Another projection has distinct plane keys; cycling back restores the
+    // fixed Cobb on its original date and plane.
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert_ne!(
+        app.pair.as_ref().unwrap().projection(),
+        MprProjection::Coronal
+    );
+    let overlays = app.prepare_pair_pane_overlays();
+    assert!(overlays[0].fixed.is_empty());
+    assert!(overlays[1].fixed.is_empty());
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert_eq!(
+        app.pair.as_ref().unwrap().projection(),
+        MprProjection::Coronal
+    );
+    assert_eq!(app.current_frame_key(), Some(key_one));
+    let overlays = app.prepare_pair_pane_overlays();
+    assert_eq!(overlays[0].fixed.len(), 1);
+    assert_eq!(
+        overlays[0].fixed[0].measurement,
+        Measurement::CobbAngle(measurement)
+    );
+    assert!(overlays[1].fixed.is_empty());
+
+    // V returns to the 1×2 grid; the pair-plane Cobb stays bound to its key
+    // and is not copied to the ordinary 2D series frames.
+    tap(&mut app, &ctx, egui::Key::V, &mut now);
+    assert!(app.pair.is_none());
+    assert_eq!(app.measurements.get(key_one).len(), 1);
+    let key_2d = app.current_frame_key().expect("2d key");
+    assert!(matches!(key_2d, FrameKey::Series { .. }));
+    assert!(app.measurements.get(key_2d).is_empty());
+}

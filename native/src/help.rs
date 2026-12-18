@@ -468,6 +468,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
+        action: "Включить или убрать угол Кобба: две прямые по протяжкам ЛКМ (только меньший угол 0–90°, без переключения на тупой)",
+        keys: "B",
+        keywords: "измерение угол кобб кобба две прямые линии пластинки меньший 0–90 без переключения на тупой b протяжка лкм",
+    },
+    HelpEntry {
+        section: SECTION_MEASURE,
         action: "Включить или убрать перекрёстную линейку (две шкалы в мм)",
         keys: "D",
         keywords: "измерение измерения перекрёстная линейка шкала шкалы мм градусы d включить отменить",
@@ -492,9 +498,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
-        action: "Двигать выбранный конец отрезка; в эллипсе — центр или размеры",
+        action: "Двигать выбранный конец отрезка или прямой Кобба; в эллипсе — центр или размеры",
         keys: "H / J / K / L",
-        keywords: "измерение линейка отрезок конец двигать влево вниз вверх вправо h j k l move end",
+        keywords: "измерение линейка отрезок кобб конец двигать влево вниз вверх вправо h j k l move end",
     },
     HelpEntry {
         section: SECTION_MEASURE,
@@ -546,21 +552,21 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
-        action: "Переключить активный конец отрезка Shift+D",
+        action: "Переключить активный конец отрезка или прямой Кобба (Space)",
         keys: "Space",
-        keywords: "измерение линейка отрезок конец переключить space пробел shift+d",
+        keywords: "измерение линейка отрезок кобб конец линия переключить space пробел shift+d",
     },
     HelpEntry {
         section: SECTION_MEASURE,
         action: "Зафиксировать временное измерение на показанном кадре или плоскости MPR",
         keys: "Enter",
-        keywords: "измерение линейка отрезок эллипс зафиксировать оставить enter фиксация плоскость mpr косая",
+        keywords: "измерение линейка отрезок эллипс кобб зафиксировать оставить enter фиксация плоскость mpr косая",
     },
     HelpEntry {
         section: SECTION_MEASURE,
         action: "Отменить временное измерение или выйти из инструмента",
         keys: "Esc / повтор инструмента",
-        keywords: "измерение линейка отрезок эллипс перекрёстная шкала отмена отменить выход esc escape повтор",
+        keywords: "измерение линейка отрезок эллипс кобб перекрёстная шкала отмена отменить выход esc escape повтор",
     },
     HelpEntry {
         section: SECTION_MEASURE,
@@ -570,9 +576,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     },
     HelpEntry {
         section: SECTION_MEASURE,
-        action: "Двигать конец отрезка или задать новый протяжкой ЛКМ по изображению",
+        action: "Двигать конец отрезка или прямой Кобба, либо задать новую линию протяжкой ЛКМ по изображению",
         keys: "Мышь",
-        keywords: "мышь лкм маркер конец отрезок измерение тянуть drag mouse",
+        keywords: "мышь лкм маркер конец отрезок кобб измерение тянуть drag mouse",
     },
     HelpEntry {
         section: SECTION_MEASURE,
@@ -892,6 +898,19 @@ mod tests {
                 "{query:?}"
             );
         }
+        for query in ["Кобб", "кобба", "угол кобба", "B", "меньший угол", "тупой"]
+        {
+            assert!(
+                actions(query).iter().any(|action| action.contains("Кобба")),
+                "{query:?}"
+            );
+        }
+        assert!(
+            actions("Кобб")
+                .iter()
+                .any(|action| action.contains("0–90°")
+                    && action.contains("без переключения на тупой"))
+        );
         assert!(actions("Delete")
             .iter()
             .any(|action| action.contains("Удалить последнее")));

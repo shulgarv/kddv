@@ -907,6 +907,7 @@ impl KddvApp {
                         ToolCommand::Ruler => self.toggle_tool(ToolKind::Ruler, now),
                         ToolCommand::Ellipse => self.toggle_tool(ToolKind::Ellipse, now),
                         ToolCommand::CrossRuler => self.toggle_tool(ToolKind::CrossRuler, now),
+                        ToolCommand::CobbAngle => self.toggle_tool(ToolKind::CobbAngle, now),
                     };
                 }
                 ViewerEvent::ToolSpace => {
@@ -1188,7 +1189,8 @@ impl KddvApp {
                                                         }
                                                         ToolDraft::RulerPending
                                                         | ToolDraft::Ellipse(_)
-                                                        | ToolDraft::CrossRuler(_) => {}
+                                                        | ToolDraft::CrossRuler(_)
+                                                        | ToolDraft::CobbAngle(_) => {}
                                                     }
                                                 }
                                                 self.tool_drag = Some(ToolDragState::LineEndpoint);
@@ -1237,6 +1239,22 @@ impl KddvApp {
                                             self.pointer_gesture = Some(PointerGesture::ToolDrag);
                                         }
                                         continue;
+                                    }
+                                    ToolKind::CobbAngle => {
+                                        if let Some(pixel) =
+                                            self.pointer_image_pixel(*pos, geometry)
+                                        {
+                                            if let Some((line, end)) =
+                                                self.cobb_endpoint_at(*pos, geometry)
+                                            {
+                                                if self.start_cobb_endpoint_drag(line, end) {
+                                                    continue;
+                                                }
+                                            }
+                                            if self.start_cobb_pointer(pixel) {
+                                                continue;
+                                            }
+                                        }
                                     }
                                     ToolKind::CrossRuler => continue,
                                 }

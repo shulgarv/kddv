@@ -246,6 +246,19 @@ pub(super) fn draw_frame_image_in_area(
                         );
                     }
                 }
+                Measurement::CobbAngle(cobb) => {
+                    let color = measurement_color(ToolKind::CobbAngle, false, overlay.colors);
+                    draw_cobb_measurement(
+                        &painter,
+                        &label_painter,
+                        panel_clip,
+                        &cobb,
+                        spacing,
+                        &to_screen,
+                        false,
+                        color,
+                    );
+                }
             }
         }
         if let Some(overlay_draft) = &overlay.draft {
@@ -290,6 +303,18 @@ pub(super) fn draw_frame_image_in_area(
                             &painter, &ruler, &to_screen, scale, image_clip, true, color,
                         );
                     }
+                }
+                (ToolKind::CobbAngle, ToolDraft::CobbAngle(draft)) => {
+                    let color = measurement_color(ToolKind::CobbAngle, true, overlay.colors);
+                    draw_cobb_draft(
+                        &painter,
+                        &label_painter,
+                        panel_clip,
+                        &draft,
+                        spacing,
+                        &to_screen,
+                        color,
+                    );
                 }
                 _ => {}
             }

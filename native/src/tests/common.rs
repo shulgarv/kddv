@@ -369,7 +369,10 @@ pub(super) fn active_ruler(app: &KddvApp) -> LineDraft {
     let tool = app.active_tool.expect("active tool");
     match tool.draft {
         ToolDraft::Ruler(draft) => draft,
-        ToolDraft::RulerPending | ToolDraft::Ellipse(_) | ToolDraft::CrossRuler(_) => {
+        ToolDraft::RulerPending
+        | ToolDraft::Ellipse(_)
+        | ToolDraft::CrossRuler(_)
+        | ToolDraft::CobbAngle(_) => {
             panic!("expected started ruler")
         }
     }
@@ -379,9 +382,20 @@ pub(super) fn active_ellipse(app: &KddvApp) -> EllipseMeasurement {
     let tool = app.active_tool.expect("active tool");
     match tool.draft {
         ToolDraft::Ellipse(ellipse) => ellipse,
-        ToolDraft::RulerPending | ToolDraft::Ruler(_) | ToolDraft::CrossRuler(_) => {
+        ToolDraft::RulerPending
+        | ToolDraft::Ruler(_)
+        | ToolDraft::CrossRuler(_)
+        | ToolDraft::CobbAngle(_) => {
             panic!("expected ellipse")
         }
+    }
+}
+
+pub(super) fn active_cobb(app: &KddvApp) -> CobbAngleDraft {
+    let tool = app.active_tool.expect("active tool");
+    match tool.draft {
+        ToolDraft::CobbAngle(draft) => draft,
+        _ => panic!("expected cobb angle draft"),
     }
 }
 

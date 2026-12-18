@@ -842,3 +842,157 @@ fn n11l_plane_identity_rotation_return_reset_delete_and_cache() {
     assert!(app.measurements.is_empty());
     assert!(app.ellipse_cache.is_empty());
 }
+
+fn n17b_render_single_mpr(ctx: &egui::Context, app: &mut KddvApp) {
+    app.ensure_mpr_textures(ctx);
+    let overlay = app.prepare_tool_overlay();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 720.0),
+        )),
+        ..Default::default()
+    };
+    let mut drawn = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        let mpr = app.mpr.as_ref().expect("mpr");
+        drawn = Some(draw_mpr_pane(ui, mpr, &app.camera(), false, &overlay));
+    });
+    output.textures_delta.clear();
+    let drawn = drawn.expect("single pane drawn");
+    assert!(drawn.showed);
+    app.view_geometry = drawn.geometry;
+}
+
+fn n17b_cobb_keys(app: &mut KddvApp, ctx: &egui::Context, at: &mut u64) {
+    for key in [
+        egui::Key::B,
+        egui::Key::H,
+        egui::Key::Space,
+        egui::Key::J,
+        egui::Key::Enter,
+    ] {
+        app.process_early_input(&[press(key, Some(key)), release_key(key)], ms(*at), ctx);
+        *at += 1;
+    }
+}
+
+#[test]
+fn n17b_cobb_single_oblique_and_2d_return() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([6, 6, 5]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n17b-cobb-mpr", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 2, loader);
+    let mut at = 0u64;
+    let key_2d = app.current_frame_key().expect("2d key");
+    n17b_cobb_keys(&mut app, &ctx, &mut at);
+    assert_eq!(app.measurements.get(key_2d).len(), 1);
+    let measurement_2d = match app.measurements.get(key_2d)[0] {
+        Measurement::CobbAngle(cobb) => cobb,
+        _ => panic!("expected 2d cobb"),
+    };
+    assert!(app.active_tool.is_none());
+
+    enter_mpr(&mut app, &ctx);
+    let sagittal_key = app.current_frame_key().expect("sagittal key");
+    assert!(matches!(sagittal_key, FrameKey::Mpr { .. }));
+    assert_ne!(sagittal_key, key_2d);
+    assert!(app.measurements.get(sagittal_key).is_empty());
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+    n17b_render_single_mpr(&ctx, &mut app);
+    n17b_cobb_keys(&mut app, &ctx, &mut at);
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    let sagittal_measurement = match app.measurements.get(sagittal_key)[0] {
+        Measurement::CobbAngle(cobb) => cobb,
+        _ => panic!("expected sagittal cobb"),
+    };
+
+    // Rotate around the sagittal normal: axial becomes an oblique sampled
+    // plane, where a Cobb angle uses that plane's physical spacing and mask.
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(at),
+        &ctx,
+    );
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::R)],
+        ms(at + 1),
+        &ctx,
+    );
+    app.flush_mpr_target();
+    assert!(app.mpr.as_ref().unwrap().view.is_oblique());
+
+    // Leaving the active projection cancels a Cobb draft without changing
+    // the fixed measurements of the plane that was left.
+    app.process_early_input(&[press(egui::Key::B, Some(egui::Key::B))], ms(at + 2), &ctx);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(at + 3), &ctx);
+    app.process_early_input(&[release_key(egui::Key::H)], ms(at + 4), &ctx);
+    assert!(app.active_tool.is_some());
+    press_tab(&mut app, &ctx, at + 5);
+    assert!(app.active_tool.is_none());
+    press_tab(&mut app, &ctx, at + 6);
+    at += 7;
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    app.flush_mpr_target();
+    let oblique_key = app.current_frame_key().expect("oblique key");
+    assert_ne!(oblique_key, sagittal_key);
+    assert!(oblique_key.is_interpolated());
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+    n17b_render_single_mpr(&ctx, &mut app);
+    n17b_cobb_keys(&mut app, &ctx, &mut at);
+    assert_eq!(app.measurements.get(oblique_key).len(), 1);
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    let oblique_measurement = match app.measurements.get(oblique_key)[0] {
+        Measurement::CobbAngle(cobb) => cobb,
+        _ => panic!("expected oblique cobb"),
+    };
+    let spacing = app.current_image_meta().expect("meta").1;
+    assert!(oblique_measurement.angle_deg(spacing).is_some());
+    assert!(
+        cobb_angle_label(&oblique_measurement, spacing).is_some_and(|label| label.ends_with('°'))
+    );
+
+    // Returning to the base sagittal plane restores its own measurement.
+    press_tab(&mut app, &ctx, at);
+    at += 1;
+    assert_eq!(app.current_frame_key(), Some(sagittal_key));
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    assert_eq!(
+        app.measurements.get(sagittal_key)[0],
+        Measurement::CobbAngle(sagittal_measurement)
+    );
+
+    // V -> 1 returns to 2D with the original 2D Cobb visible and isolated
+    // from the MPR-plane annotations.
+    app.process_early_input(&[press(egui::Key::V, Some(egui::Key::V))], ms(at), &ctx);
+    assert!(app.view_route.chooser_open());
+    app.process_early_input(
+        &[press(egui::Key::Num1, Some(egui::Key::Num1))],
+        ms(at + 1),
+        &ctx,
+    );
+    assert!(app.mpr.is_none());
+    assert_eq!(app.current_frame_key(), Some(key_2d));
+    assert_eq!(
+        app.measurements.get(key_2d)[0],
+        Measurement::CobbAngle(measurement_2d)
+    );
+    let overlay = app.prepare_tool_overlay();
+    assert_eq!(overlay.fixed.len(), 1);
+    assert_eq!(
+        overlay.fixed[0].measurement,
+        Measurement::CobbAngle(measurement_2d)
+    );
+    assert_eq!(app.measurements.get(sagittal_key).len(), 1);
+    assert_eq!(app.measurements.get(oblique_key).len(), 1);
+}
