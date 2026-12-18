@@ -47,6 +47,8 @@ pub(super) struct PairMprController {
     last_covered_place: Option<PlaceId>,
     texture_limit: usize,
     committed_ui_backup: Option<PairCommittedBackup>,
+    /// 2D context restored by `V`/2D after the pair is published.
+    pub(super) origin: Option<PairOrigin>,
 }
 
 impl PairMprController {
@@ -96,6 +98,7 @@ impl PairMprController {
             last_covered_place: None,
             texture_limit,
             committed_ui_backup: None,
+            origin: None,
         };
         let active = controller.ui.view.active_place();
         let covered = if controller.place_covered(&controller.model, active) {

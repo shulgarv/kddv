@@ -2523,7 +2523,7 @@ fn n17f_pair_mpr_texture_limit_keeps_2d_previous_pair_and_retries() {
     assert!(!wait_for_pair(&mut app, &ctx));
     assert!(app.pair.is_none());
     assert!(app.pair_pending.is_none());
-    assert!(app.pair_origin.is_none());
+    assert!(app.pair_origin().is_none());
     assert_eq!(
         app.pair_session.phase(),
         kddv_native::session::PairMprPhase::Idle
@@ -2593,7 +2593,7 @@ fn n17f_pair_mpr_texture_limit_keeps_2d_previous_pair_and_retries() {
 
 #[test]
 fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
-    use crate::mpr_pair_mode::PairMprStart;
+    use crate::mpr_pair_mode::{PairMprStart, PairOrigin};
 
     let ctx = egui::Context::default();
     let catalog = catalog();
@@ -2614,6 +2614,14 @@ fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
     let original_sync = workspace_of(&app).sync_controller().unwrap().clone();
     tap(&mut app, &ctx, egui::Key::Tab, &mut now);
     assert!(app.pair_pending.is_some());
+    assert_eq!(
+        app.pair_origin(),
+        Some(PairOrigin {
+            place: PlaceId::ONE,
+            layout: Layout::Pair,
+            expanded: false,
+        })
+    );
     assert!(app.pair.is_none());
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());
@@ -2639,7 +2647,7 @@ fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
     tap(&mut app, &ctx, egui::Key::Escape, &mut now);
     assert!(app.pair_pending.is_none());
     assert!(app.pair.is_none());
-    assert!(app.pair_origin.is_none());
+    assert!(app.pair_origin().is_none());
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());
     assert_eq!(
@@ -2648,6 +2656,26 @@ fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
     );
     assert_eq!(workspace_of(&app).sync_controller(), Some(&original_sync));
     assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+
+    // The active pair owns the same return context and V clears it with the pair.
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(app.pair_pending.is_some());
+    assert!(app.pair_origin().is_some());
+    assert!(wait_for_pair(&mut app, &ctx));
+    assert!(app.pair.is_some());
+    assert!(app.pair_pending.is_none());
+    assert_eq!(
+        app.pair_origin(),
+        Some(PairOrigin {
+            place: PlaceId::ONE,
+            layout: Layout::Pair,
+            expanded: false,
+        })
+    );
+    tap(&mut app, &ctx, egui::Key::V, &mut now);
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair_origin().is_none());
 
     // Active-place change while loading rejects the late pair response.
     let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, initial);
@@ -2661,7 +2689,7 @@ fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
     assert!(!wait_for_pair(&mut app, &ctx));
     assert!(app.pair.is_none());
     assert!(app.pair_pending.is_none());
-    assert!(app.pair_origin.is_none());
+    assert!(app.pair_origin().is_none());
     assert_eq!(
         app.pair_session.phase(),
         kddv_native::session::PairMprPhase::Idle
@@ -2681,7 +2709,7 @@ fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
     assert!(!wait_for_pair(&mut app, &ctx));
     assert!(app.pair.is_none());
     assert!(app.pair_pending.is_none());
-    assert!(app.pair_origin.is_none());
+    assert!(app.pair_origin().is_none());
     assert!(workspace_of(&app).expanded());
     assert!(workspace_of(&app).has_sync());
 
@@ -2697,7 +2725,7 @@ fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
     assert!(!wait_for_pair(&mut app, &ctx));
     assert!(app.pair.is_none());
     assert!(app.pair_pending.is_none());
-    assert!(app.pair_origin.is_none());
+    assert!(app.pair_origin().is_none());
     assert_eq!(workspace_of(&app).layout(), Layout::Grid);
 
     // F5 raises the generation and cancels the pending pair request.
@@ -2712,7 +2740,7 @@ fn n17g_pair_opening_keeps_context_and_modes_mutually_exclusive() {
     assert_eq!(fresh.generation, generation + 1);
     assert!(fresh.pair.is_none());
     assert!(fresh.pair_pending.is_none());
-    assert!(fresh.pair_origin.is_none());
+    assert!(fresh.pair_origin().is_none());
     assert_eq!(
         fresh.pair_session.phase(),
         kddv_native::session::PairMprPhase::Idle

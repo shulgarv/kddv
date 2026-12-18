@@ -14,6 +14,8 @@ pub(super) struct MprPending {
     pub(super) request_id: u64,
     pub(super) initial_projection: MprProjection,
     pub(super) initial_layout: MprLayout,
+    /// Owner, layout and expansion returned by `V`/2D or a fallback.
+    pub(super) origin: MprOrigin,
 }
 
 /// Grid context remembered while a single-series MPR temporarily owns the
@@ -60,6 +62,8 @@ pub(super) struct MprUi {
     pub(super) plane_keys: [Option<PlaneGeometryKey>; 3],
     pub(super) cameras: [Camera; 3],
     pub(super) layout: MprLayout,
+    /// Grid context remembered while this MPR owns the viewer.
+    pub(super) origin: Option<MprOrigin>,
     pub(super) panel_geometries: [Option<ViewGeometry>; 3],
     pub(super) pointer_panel: Option<MprProjection>,
     pub(super) crosshair_visible: bool,
@@ -172,6 +176,7 @@ impl MprUi {
             plane_keys: [None; 3],
             cameras,
             layout: initial_layout,
+            origin: None,
             panel_geometries: [None, None, None],
             pointer_panel: None,
             crosshair_visible: false,
@@ -589,17 +594,20 @@ impl KddvApp {
         // cancels it together with the series/generation it belongs to.
         self.mpr = None;
         self.mpr_notice = None;
-        self.mpr_origin = None;
-        self.pair = None;
-        self.pair_pending = None;
-        self.pair_origin = None;
-        self.pair_notice = None;
-        self.pair_session.cancel();
+        self.reset_pair_mode();
         self.gestures.set_mpr_plane_mode(false);
     }
 
+    /// Return context of a pending or active single-series MPR.
+    pub(super) fn mpr_origin(&self) -> Option<MprOrigin> {
+        self.mpr
+            .as_ref()
+            .and_then(|mpr| mpr.origin)
+            .or_else(|| self.mpr_pending.as_ref().map(|pending| pending.origin))
+    }
+
     pub(super) fn mpr_owner_place(&self) -> Option<PlaceId> {
-        if let Some(origin) = self.mpr_origin {
+        if let Some(origin) = self.mpr_origin() {
             return Some(origin.place);
         }
         match &self.state {
@@ -611,7 +619,9 @@ impl KddvApp {
     /// True when MPR temporarily replaced a multi-place grid/expanded view,
     /// rather than the historical 1×1 single-window path.
     pub(super) fn mpr_from_grid(&self) -> bool {
-        self.mpr_origin
+        self.mpr
+            .as_ref()
+            .and_then(|mpr| mpr.origin)
             .is_some_and(|origin| origin.layout != Layout::Single || origin.expanded)
     }
 
@@ -739,11 +749,10 @@ impl KddvApp {
     /// frame (or drop stale pixels and request decoding), cancel captures and
     /// MPR input mode, and keep the failure notice.
     pub(super) fn fail_mpr_to_2d(&mut self, message: String) {
-        let origin = self.mpr_origin;
+        let origin = self.mpr.as_ref().and_then(|mpr| mpr.origin);
         self.mpr_notice = Some(message);
         let restored = self.restore_2d_from_mpr();
         self.mpr = None;
-        self.mpr_origin = None;
         if let (Some(origin), ViewState::Directory(directory)) = (origin, &mut self.state) {
             directory
                 .workspace
@@ -927,14 +936,13 @@ impl KddvApp {
     /// from a grid to the original 2D place, layout and expansion. The MPR
     /// volume cache is released so hidden volumes do not linger in the grid.
     pub(super) fn return_from_mpr_to_grid(&mut self) -> bool {
-        if self.mpr.is_none() || self.mpr_origin.is_none() {
+        let Some(origin) = self.mpr.as_ref().and_then(|mpr| mpr.origin) else {
             return false;
-        }
+        };
         self.flush_mpr_target();
-        let origin = self.mpr_origin;
         let restored = self.restore_2d_from_mpr();
         self.reset_mpr();
-        if let (Some(origin), ViewState::Directory(directory)) = (origin, &mut self.state) {
+        if let ViewState::Directory(directory) = &mut self.state {
             directory
                 .workspace
                 .restore_context(origin.place, origin.layout, origin.expanded);
@@ -1013,8 +1021,8 @@ impl KddvApp {
                     request_id,
                     initial_projection,
                     initial_layout,
+                    origin,
                 });
-                self.mpr_origin = Some(origin);
                 self.mpr_notice =
                     linked_grid.then(|| "Связь будет разорвана при входе в MPR.".to_string());
                 self.reset_gestures();
@@ -1416,12 +1424,7 @@ impl KddvApp {
             return;
         }
         self.mpr_pending = None;
-        let Some(origin) = self.mpr_origin else {
-            if let Some(loader) = &self.mpr_loader {
-                loader.clear_cache();
-            }
-            return;
-        };
+        let origin = pending.origin;
         // A late result from a previous owner, layout, expansion or
         // generation must never take over the grid or lose its state.
         let context_ok = match &self.state {
@@ -1441,7 +1444,6 @@ impl KddvApp {
             _ => false,
         };
         if !context_ok {
-            self.mpr_origin = None;
             if let Some(loader) = &self.mpr_loader {
                 loader.clear_cache();
             }
@@ -1451,7 +1453,6 @@ impl KddvApp {
             Ok(volume) => volume,
             Err(error) => {
                 self.mpr_notice = Some(format!("MPR недоступна: {}", error.message()));
-                self.mpr_origin = None;
                 return;
             }
         };
@@ -1480,7 +1481,6 @@ impl KddvApp {
             _ => None,
         };
         let Some((source_slice, center)) = prepared else {
-            self.mpr_origin = None;
             if let Some(loader) = &self.mpr_loader {
                 loader.clear_cache();
             }
@@ -1504,9 +1504,9 @@ impl KddvApp {
             _ => (self.window_slot(), self.current_window_values()),
         };
         mpr.set_texture_limit(max_side);
+        mpr.origin = Some(origin);
         if let Err(failure) = mpr.sync_frames(slot, values) {
             self.mpr_notice = Some(failure.message);
-            self.mpr_origin = None;
             if let Some(loader) = &self.mpr_loader {
                 loader.clear_cache();
             }
@@ -1534,14 +1534,7 @@ impl KddvApp {
 
     pub(super) fn cancel_mpr_preparation(&mut self) -> bool {
         if self.pair_pending.is_some() {
-            if let Some(loader) = &self.mpr_loader {
-                loader.cancel();
-                loader.clear_cache();
-            }
-            self.pair_pending = None;
-            self.pair_session.cancel();
-            self.pair_origin = None;
-            self.pair_notice = None;
+            self.cancel_pair_preparation();
             return true;
         }
         if self.mpr_pending.is_none() {
@@ -1553,7 +1546,6 @@ impl KddvApp {
         }
         self.mpr_pending = None;
         self.mpr_notice = None;
-        self.mpr_origin = None;
         true
     }
 }

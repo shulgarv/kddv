@@ -204,7 +204,7 @@ impl KddvApp {
             return None;
         };
         let owner = self
-            .mpr_origin
+            .mpr_origin()
             .map(|origin| origin.place)
             .unwrap_or_else(|| directory.workspace.active());
         let series_index = if let Some(mpr) = &self.mpr {

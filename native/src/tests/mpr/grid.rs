@@ -123,7 +123,7 @@ fn n14f_mpr_from_grid_uses_active_owner_and_restores_context_on_v() {
     assert!(app.mpr_pending.is_some());
     assert!(wait_for_mpr(&mut app, &ctx));
     assert_eq!(
-        app.mpr_origin,
+        app.mpr_origin(),
         Some(MprOrigin {
             place: PlaceId::TWO,
             layout: Layout::Grid,
@@ -168,7 +168,7 @@ fn n14f_mpr_from_grid_uses_active_owner_and_restores_context_on_v() {
     app.flush_mpr_target();
     app.process_early_input(&[press(egui::Key::V, Some(egui::Key::V))], ms(11), &ctx);
     assert!(app.mpr.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(&app), PlaceId::TWO);
     assert_eq!(place_layout(&app), Layout::Grid);
     assert!(!place_expanded(&app));
@@ -206,7 +206,7 @@ fn n14f_mouse_2d_action_returns_from_expanded_grid_mpr() {
     }
     enter_mpr(&mut app, &ctx);
     assert_eq!(
-        app.mpr_origin,
+        app.mpr_origin(),
         Some(MprOrigin {
             place: PlaceId::TWO,
             layout: Layout::Grid,
@@ -254,7 +254,7 @@ fn n14f_mouse_2d_action_returns_from_expanded_grid_mpr() {
         &ctx,
     );
     assert!(app.mpr.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(&app), PlaceId::TWO);
     assert_eq!(place_layout(&app), Layout::Grid);
     assert!(place_expanded(&app));
@@ -278,7 +278,7 @@ fn n14f_series_switch_from_grid_mpr_addresses_owner_and_keeps_grid() {
     )];
     app.process_early_input(&shift_comma, ms(30), &ctx);
     assert!(app.mpr.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(&app), PlaceId::TWO);
     assert_eq!(place_layout(&app), Layout::Grid);
     assert!(!place_expanded(&app));
@@ -327,7 +327,7 @@ fn n14f_mpr_cancel_late_owner_change_refusal_and_f5_preserve_grid() {
         &ctx,
     );
     assert!(app.mpr_pending.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert!(app.mpr.is_none());
     assert_eq!(active_place(&app), PlaceId::TWO);
     assert_eq!(place_layout(&app), Layout::Grid);
@@ -345,7 +345,7 @@ fn n14f_mpr_cancel_late_owner_change_refusal_and_f5_preserve_grid() {
     assert_eq!(active_place(&app), PlaceId::THREE);
     assert!(!wait_for_mpr(&mut app, &ctx));
     assert!(app.mpr.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(&app), PlaceId::THREE);
     assert_eq!(place_layout(&app), Layout::Grid);
 
@@ -365,7 +365,7 @@ fn n14f_mpr_cancel_late_owner_change_refusal_and_f5_preserve_grid() {
     press_tab(&mut app, &ctx, 20);
     assert!(!wait_for_mpr(&mut app, &ctx));
     assert!(app.mpr.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(&app), PlaceId::TWO);
     assert_eq!(place_layout(&app), Layout::Grid);
     assert!(app
@@ -389,7 +389,7 @@ fn n14f_mpr_cancel_late_owner_change_refusal_and_f5_preserve_grid() {
     app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(31), &ctx);
     assert!(matches!(app.state, ViewState::Picker));
     assert!(app.mpr_pending.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert!(app.mpr.is_none());
     assert_eq!(app.generation, generation + 1);
     assert!(!wait_for_mpr(&mut app, &ctx));
@@ -404,7 +404,7 @@ fn n14f_single_mpr_v_preserves_on_cancel_and_switches_to_grid_on_choice() {
     let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 0, loader);
     enter_mpr(&mut app, &ctx);
     assert_eq!(
-        app.mpr_origin,
+        app.mpr_origin(),
         Some(MprOrigin {
             place: PlaceId::ONE,
             layout: Layout::Single,
@@ -425,7 +425,7 @@ fn n14f_single_mpr_v_preserves_on_cancel_and_switches_to_grid_on_choice() {
     app.process_early_input(&[press(egui::Key::Num2, None)], ms(24), &ctx);
     assert!(!app.view_route.chooser_open());
     assert!(app.mpr.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(place_layout(&app), Layout::Pair);
     let ViewState::Directory(directory) = &app.state else {
         panic!("expected directory");
@@ -446,7 +446,7 @@ fn n17g_single_opening_rejects_late_result_after_context_change() {
     press_tab(&mut app, &ctx, 1);
     assert!(app.mpr_pending.is_some());
     assert_eq!(
-        app.mpr_origin.map(|origin| origin.place),
+        app.mpr_origin().map(|origin| origin.place),
         Some(PlaceId::TWO)
     );
     if let ViewState::Directory(directory) = &mut app.state {
@@ -455,7 +455,7 @@ fn n17g_single_opening_rejects_late_result_after_context_change() {
     assert!(!wait_for_mpr(&mut app, &ctx));
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(&app), PlaceId::ONE);
     assert_eq!(place_layout(&app), Layout::Grid);
 
@@ -472,7 +472,7 @@ fn n17g_single_opening_rejects_late_result_after_context_change() {
     assert!(!wait_for_mpr(&mut app, &ctx));
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(place_layout(&app), Layout::Pair);
 
     // Expansion change while loading: result is refused.
@@ -488,7 +488,7 @@ fn n17g_single_opening_rejects_late_result_after_context_change() {
     assert!(!wait_for_mpr(&mut app, &ctx));
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert!(place_expanded(&app));
     assert_eq!(place_layout(&app), Layout::Grid);
 
@@ -511,7 +511,7 @@ fn n17g_single_opening_rejects_late_result_after_context_change() {
     );
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(place_layout(&app), Layout::Grid);
     for attempt in 0..100 {
         app.poll_mpr(&ctx, ms(100 + attempt));
@@ -534,7 +534,7 @@ fn n17g_single_opening_rejects_late_result_after_context_change() {
     assert_eq!(app.generation, generation + 1);
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     for attempt in 0..100 {
         app.poll_mpr(&ctx, ms(200 + attempt));
         if app.mpr.is_some() {
@@ -575,7 +575,7 @@ fn n17g_single_and_pair_modes_are_mutually_exclusive() {
         &ctx,
     );
     assert!(app.mpr_pending.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert!(app.pair.is_none());
     assert!(app.pair_pending.is_none());
 

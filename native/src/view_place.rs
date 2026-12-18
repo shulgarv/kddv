@@ -286,7 +286,7 @@ impl KddvApp {
 
     pub(super) fn open_layout_chooser(&mut self, now: Duration) -> bool {
         if !self.layout_commands_available()
-            || (self.mpr.is_some() && (self.mpr_origin.is_none() || self.mpr_from_grid()))
+            || (self.mpr.is_some() && (self.mpr_origin().is_none() || self.mpr_from_grid()))
             || self.mpr_pending.is_some()
             || self.pair.is_some()
             || self.pair_pending.is_some()
@@ -725,7 +725,7 @@ impl KddvApp {
     /// series actually changed. A grid-origin MPR restores its saved grid
     /// context instead of collapsing the workspace.
     pub(super) fn apply_series_switch(&mut self, now: Duration) {
-        let origin = self.mpr_origin;
+        let origin = self.mpr_origin();
         let left_mpr = self.mpr.is_some() || self.mpr_pending.is_some() || origin.is_some();
         if self.mpr.is_some() {
             let _ = self.restore_2d_from_mpr();
@@ -751,14 +751,7 @@ impl KddvApp {
             return self.return_from_pair_to_grid();
         }
         if self.pair_pending.is_some() {
-            if let Some(loader) = &self.mpr_loader {
-                loader.cancel();
-                loader.clear_cache();
-            }
-            self.pair_pending = None;
-            self.pair_origin = None;
-            self.pair_notice = None;
-            self.pair_session.cancel();
+            self.cancel_pair_preparation();
         }
         true
     }
@@ -785,7 +778,7 @@ impl KddvApp {
                 let expanded = directory.workspace.expanded();
                 let mpr_owner = self.mpr.is_some() || self.mpr_pending.is_some();
                 let place = if mpr_owner {
-                    self.mpr_origin
+                    self.mpr_origin()
                         .map(|origin| origin.place)
                         .unwrap_or(target.place)
                 } else {

@@ -933,7 +933,7 @@ fn assert_expand_mpr_and_collapse(
     tap_key(app, ctx, egui::Key::Tab, now);
     assert!(wait_for_mpr(app, ctx, now), "grid MPR preparation");
     assert_eq!(
-        app.mpr_origin,
+        app.mpr_origin(),
         Some(MprOrigin {
             place: PlaceId::TWO,
             layout: Layout::Grid,
@@ -945,7 +945,7 @@ fn assert_expand_mpr_and_collapse(
         AcceptanceRoute::Mouse => mouse_return_from_mpr(app, ctx, now),
     }
     assert!(app.mpr.is_none());
-    assert!(app.mpr_origin.is_none());
+    assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(app), PlaceId::TWO);
     assert_eq!(place_layout(app), Layout::Grid);
     assert!(place_expanded(app));

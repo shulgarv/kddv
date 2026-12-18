@@ -1094,6 +1094,67 @@ impl PairMprUi {
     }
 }
 
+/// Outcome of drawing the active pair view or its correction triptych.
+pub(super) struct PairDrawOutcome {
+    pub(super) showed: bool,
+    pub(super) active_geometry: Option<ViewGeometry>,
+    pub(super) panel_geometries: Option<[Option<ViewGeometry>; 2]>,
+    pub(super) correction_geometries: Option<[Option<ViewGeometry>; 3]>,
+}
+
+/// Draw the active pair view, toolbar and local notice in one place so
+/// `main.rs` only routes the viewer mode.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_pair_mode(
+    ui: &mut egui::Ui,
+    pair: &PairMprController,
+    overlays_pane: Option<&[ToolOverlay; 2]>,
+    overlays_correction: Option<&[ToolOverlay; 3]>,
+    show_zoom_frame: bool,
+    notice: Option<&str>,
+    place_pointer_map: &mut PointerMap,
+) -> PairDrawOutcome {
+    let full = ui.available_rect_before_wrap();
+    let mut outcome = PairDrawOutcome {
+        showed: false,
+        active_geometry: None,
+        panel_geometries: None,
+        correction_geometries: None,
+    };
+    if let Some(correction) = &pair.correction {
+        let overlay_column = overlays_correction.expect("pair correction overlays");
+        let (showed, geometries, active_geometry) =
+            draw_mpr_triptych(ui, &correction.ui, overlay_column, show_zoom_frame);
+        outcome.correction_geometries = Some(geometries);
+        outcome.showed = showed;
+        outcome.active_geometry = active_geometry;
+    } else {
+        let overlays = overlays_pane.expect("pair overlays");
+        let (showed, geometries) = pair.ui.draw(ui, overlays, show_zoom_frame);
+        outcome.panel_geometries = Some(geometries);
+        outcome.showed = showed;
+        outcome.active_geometry = pair
+            .ui
+            .view
+            .place_index(pair.active_place())
+            .and_then(|index| geometries[index]);
+    }
+    let _ = draw_pair_toolbar(ui, full, pair.correction.is_some(), place_pointer_map);
+    if let (Some(notice), Some(geometry)) = (notice, outcome.active_geometry) {
+        let painter = ui
+            .painter()
+            .with_clip_rect(geometry.area.intersect(ui.clip_rect()));
+        painter.text(
+            geometry.area.min + egui::vec2(8.0, 30.0),
+            egui::Align2::LEFT_TOP,
+            notice,
+            egui::FontId::proportional(12.0),
+            SETTINGS_ERROR_COLOR,
+        );
+    }
+    outcome
+}
+
 fn draw_pair_chrome(
     ui: &mut egui::Ui,
     area: egui::Rect,

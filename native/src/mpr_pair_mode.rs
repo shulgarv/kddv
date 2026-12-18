@@ -17,6 +17,8 @@ pub(super) enum PairMprStart {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PairOrigin {
+    /// Active place and grid context restored on return to 2D.
+    pub(super) place: PlaceId,
     pub(super) layout: Layout,
     pub(super) expanded: bool,
 }
@@ -24,7 +26,6 @@ pub(super) struct PairOrigin {
 pub(super) struct PairMprPending {
     pub(super) address: PairMprAddress,
     pub(super) start: PairMprStart,
-    pub(super) active_place: PlaceId,
     pub(super) origin: PairOrigin,
     pub(super) model: PairMpr,
     pub(super) approximate: bool,
@@ -169,8 +170,8 @@ impl KddvApp {
         let pending = PairMprPending {
             address,
             start,
-            active_place: active,
             origin: PairOrigin {
+                place: active,
                 layout: workspace.layout(),
                 expanded: workspace.expanded(),
             },
@@ -237,6 +238,170 @@ impl KddvApp {
         }
     }
 
+    /// Context restored after leaving the active pair or its pending opening.
+    pub(super) fn pair_origin(&self) -> Option<PairOrigin> {
+        self.pair
+            .as_ref()
+            .and_then(|pair| pair.origin)
+            .or_else(|| self.pair_pending.as_ref().map(|pending| pending.origin))
+    }
+
+    /// Drop the active pair and its pending request without touching single MPR.
+    pub(super) fn reset_pair_mode(&mut self) {
+        self.pair = None;
+        self.pair_pending = None;
+        self.pair_notice = None;
+        self.pair_session.cancel();
+    }
+
+    /// Cancel only an in-flight pair preparation, keeping the 2D grid and link.
+    pub(super) fn cancel_pair_preparation(&mut self) {
+        if let Some(loader) = &self.mpr_loader {
+            loader.cancel();
+            loader.clear_cache();
+        }
+        self.pair_pending = None;
+        self.pair_notice = None;
+        self.pair_session.cancel();
+    }
+
+    /// Pair common zoom when no correction triptych owns the app camera.
+    pub(super) fn pair_zoom_camera(&mut self, direction: i32, steps: u32) -> Option<bool> {
+        if self.pair.is_none() || self.pair_correction_active() {
+            return None;
+        }
+        let factor = camera::zoom_factor(direction, steps, self.viewer_settings.zoom_step_percent);
+        let result = self.pair.as_mut().map(|pair| pair.zoom_by_factor(factor));
+        let changed = match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                false
+            }
+            None => false,
+        };
+        if changed {
+            self.sync_pair_active_camera();
+        }
+        Some(changed)
+    }
+
+    /// Pair common pan or per-date Alt shift. Returns None when the pair
+    /// correction triptych uses the ordinary single-panel camera path.
+    pub(super) fn pair_pan_camera(&mut self, dx_points: f64, dy_points: f64) -> Option<bool> {
+        if self.pair.is_none() || self.pair_correction_active() {
+            return None;
+        }
+        if let Some(place) = self
+            .sync_alt_held
+            .then(|| self.pair_alt_correction_place())
+            .flatten()
+        {
+            return Some(self.pair_correct_shift_by_points(place, dx_points, dy_points));
+        }
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.pan_by_points(dx_points, dy_points));
+        let changed = match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                false
+            }
+            None => false,
+        };
+        if changed {
+            self.sync_pair_active_camera();
+        }
+        Some(changed)
+    }
+
+    /// Reset the pair view or the active correction panel camera.
+    pub(super) fn pair_reset_camera(&mut self, geometry: ViewGeometry) -> Option<bool> {
+        self.pair.as_ref()?;
+        if self.pair_correction_active() {
+            let before = self.camera();
+            let mut camera = before;
+            camera.reset_fit(geometry.image_width, geometry.image_height);
+            self.set_camera(camera);
+            self.sync_pair_from_app_camera();
+            return Some(camera != before);
+        }
+        let viewport = [geometry.viewport_width(), geometry.viewport_height()];
+        let changed = self
+            .pair
+            .as_mut()
+            .is_some_and(|pair| pair.reset_view(viewport[0], viewport[1]));
+        if changed {
+            self.sync_pair_active_camera();
+        }
+        Some(changed)
+    }
+
+    /// Mouse slice drag in pair mode: queue steps until the next draw.
+    pub(super) fn pair_slice_drag_move(
+        &mut self,
+        pointer_y: f64,
+        geometry: ViewGeometry,
+        dy: f64,
+        remainder: f64,
+    ) -> Option<bool> {
+        if self.pair.is_none() {
+            return None;
+        }
+        let slice_count = match &self.state {
+            ViewState::Directory(directory) => directory
+                .workspace
+                .catalog()
+                .series
+                .get(
+                    directory
+                        .workspace
+                        .place(directory.workspace.active())
+                        .session()
+                        .assigned_series()
+                        .unwrap_or(usize::MAX),
+                )
+                .map_or(0, |series| series.frames.len()),
+            _ => 0,
+        };
+        let mut new_remainder = 0.0;
+        let mut changed = false;
+        if dy.is_finite() && slice_count > 1 {
+            let threshold = slice_drag_threshold(f64::from(geometry.area.height()), slice_count);
+            let (steps, rest) = accumulate_slice_drag(remainder, dy, threshold);
+            new_remainder = rest;
+            if steps != 0 {
+                changed = self.queue_pair_mouse_scroll(steps);
+            }
+        }
+        self.pointer_gesture = Some(PointerGesture::Scroll {
+            last_y: pointer_y,
+            remainder: new_remainder,
+        });
+        Some(changed)
+    }
+
+    /// Apply W/C to the pair and its correction triptych.
+    pub(super) fn pair_apply_window(&mut self, slot: WindowSlot, values: WindowValues) -> bool {
+        self.pair.as_mut().is_some_and(|pair| {
+            pair.apply_window(slot, values)
+                .into_iter()
+                .any(|changed| changed)
+        })
+    }
+
     pub(super) fn poll_pair_mpr(&mut self, ctx: &egui::Context, now: Duration) {
         let max_texture_side = ctx.input(|input| input.max_texture_side);
         self.sync_mpr_texture_limits(max_texture_side);
@@ -269,7 +434,7 @@ impl KddvApp {
                 workspace.generation() == self.generation
                     && workspace.layout() == pending.origin.layout
                     && workspace.expanded() == pending.origin.expanded
-                    && workspace.active() == pending.active_place
+                    && workspace.active() == pending.origin.place
                     && workspace.has_sync()
                     && !workspace.has_suspended_sync()
             }
@@ -305,7 +470,6 @@ impl KddvApp {
             Ok(()) => {
                 self.pair_notice = None;
                 self.mpr_notice = None;
-                self.mpr_origin = None;
                 self.sync_route.reset();
                 self.sync_alt_held = false;
                 self.sync_alt_active = false;
@@ -339,7 +503,7 @@ impl KddvApp {
                 || !workspace.has_sync()
                 || workspace.layout() != pending.origin.layout
                 || workspace.expanded() != pending.origin.expanded
-                || workspace.active() != pending.active_place
+                || workspace.active() != pending.origin.place
             {
                 return Err("Парный MPR отменён: изменился контекст.".to_string());
             }
@@ -387,12 +551,12 @@ impl KddvApp {
                 .map_err(|_| "Парный MPR: нужны ровно две даты.".to_string())?;
             let scale = workspace.sync_view().or_else(|| {
                 workspace
-                    .place(pending.active_place)
+                    .place(pending.origin.place)
                     .camera()
                     .physical_scale()
                     .and_then(|value| SyncView::new(value).ok())
             });
-            let choice = workspace.place(pending.active_place).window_choice();
+            let choice = workspace.place(pending.origin.place).window_choice();
             let slot = choice.preset();
             let values = choice.values(&self.window_levels);
             (dates, scale, slot, values)
@@ -400,12 +564,13 @@ impl KddvApp {
         let mut controller = PairMprController::new_with_limit(
             pending.model.clone(),
             dates,
-            pending.active_place,
+            pending.origin.place,
             pending.approximate,
             budget_bytes,
             max_texture_side,
         )
         .map_err(|error| error.message())?;
+        controller.origin = Some(pending.origin);
         if let Some(scale) = scale {
             let _ = controller.set_view_scale(scale);
         }
@@ -415,7 +580,6 @@ impl KddvApp {
                 .open_correction()
                 .map_err(|error| error.message())?;
         }
-        self.pair_origin = Some(pending.origin);
         self.pair = Some(controller);
         self.sync_pair_active_camera();
         Ok(())
@@ -926,7 +1090,8 @@ impl KddvApp {
         if values != self.window_levels.level(slot).values() {
             choice.set_manual(values);
         }
-        let origin = self.pair_origin.unwrap_or(PairOrigin {
+        let origin = pair.origin.unwrap_or(PairOrigin {
+            place: active,
             layout: Layout::Pair,
             expanded: false,
         });
@@ -951,10 +1116,8 @@ impl KddvApp {
         }
         self.pair = None;
         self.pair_pending = None;
-        self.pair_origin = None;
         self.pair_notice = None;
         self.pair_session.cancel();
-        self.mpr_origin = None;
         if let Some(loader) = &self.mpr_loader {
             loader.clear_cache();
         }

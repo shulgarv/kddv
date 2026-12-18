@@ -384,7 +384,7 @@ impl KddvApp {
                     generation: self.generation,
                     series: position.series,
                 };
-                let mpr_owner = self.mpr_origin.map(|origin| origin.place);
+                let mpr_owner = self.mpr_origin().map(|origin| origin.place);
                 if self.mpr.is_none() || mpr_owner != Some(place) {
                     self.begin_camera_for_place(
                         place,
