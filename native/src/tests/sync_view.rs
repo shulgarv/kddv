@@ -714,6 +714,8 @@ fn n15e_zoom_pan_reset_bounds_leader_and_independent_places() {
         keyboard_zoom(&mut app, &ctx, false, &mut now);
         keyboard_zoom(&mut app, &ctx, true, &mut now);
     }
+    // One final zoom-out pairs with the initial zoom-in above.
+    keyboard_zoom(&mut app, &ctx, false, &mut now);
     let after_repeat: Vec<(PlaceId, Camera)> = linked
         .iter()
         .map(|&place| (place, camera_of(&app, place)))
