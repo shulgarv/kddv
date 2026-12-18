@@ -473,15 +473,14 @@ impl KddvApp {
             return None;
         };
         let owner = self.mpr_owner_place()?;
-        let frames = &directory
+        let series = directory
             .workspace
             .place(owner)
             .session()
             .catalog()
             .series
-            .get(mpr.view.key.series)?
-            .frames;
-        Some(mpr.view.info_prefix(frames))
+            .get(mpr.view.key.series)?;
+        Some(series.with_info(mpr.view.info_prefix(&series.frames)))
     }
 
     fn clear_2d_after_mpr_fallback(&mut self, owner: PlaceId) {
@@ -915,13 +914,15 @@ impl KddvApp {
         let ViewState::Directory(directory) = &self.state else {
             return None;
         };
-        let frames = &directory
+        let series = directory
             .session()
             .catalog()
             .series
-            .get(mpr.view.key.series)?
-            .frames;
-        Some(format!("MPR · {}", mpr.view.source_slice_label(frames)))
+            .get(mpr.view.key.series)?;
+        Some(series.with_info(format!(
+            "MPR · {}",
+            mpr.view.source_slice_label(&series.frames)
+        )))
     }
 
     pub(super) fn mpr_panel_geometries_for_input(&self) -> [Option<ViewGeometry>; 3] {

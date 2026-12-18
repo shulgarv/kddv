@@ -104,6 +104,7 @@ pub struct Series {
     pub series_number: Option<i64>,
     /// StudyDate summary; a display hint and never part of the series identity.
     pub study_date: StudyDate,
+    pub series_stamp: Option<String>,
     /// SeriesDescription or explicitly labelled ProtocolName fallback.
     pub series_description: Option<String>,
     /// SliceThickness summary for display only. Never used for geometry,
@@ -113,6 +114,18 @@ pub struct Series {
 }
 
 impl Series {
+    /// Append only metadata from the series whose pixels are displayed.
+    pub fn with_info(&self, mut prefix: String) -> String {
+        for text in [&self.series_stamp, &self.series_description]
+            .into_iter()
+            .flatten()
+        {
+            prefix.push_str(" · ");
+            prefix.push_str(text);
+        }
+        prefix
+    }
+
     /// Number of images in the final series after duplicate and geometry filtering.
     pub fn image_count(&self) -> usize {
         self.frames.len()
@@ -334,6 +347,8 @@ pub(crate) fn build_catalog_with_sources(
         let total_frames = projected.len();
         let mut date: Option<&str> = None;
         let mut conflicting_date = false;
+        let mut stamp = None;
+        let mut conflicting_stamp = false;
         let mut thickness_first: Option<f64> = None;
         let mut thickness_equal = true;
         let mut thickness_count = 0usize;
@@ -347,6 +362,10 @@ pub(crate) fn build_catalog_with_sources(
                     Some(existing) if existing != value => conflicting_date = true,
                     Some(_) => {}
                 }
+            }
+            if let Some(value) = header.series_stamp.as_deref() {
+                conflicting_stamp |= stamp.is_some_and(|previous| previous != value);
+                stamp = Some(value);
             }
             if let Some(value) = header.slice_thickness_mm {
                 thickness_count += 1;
@@ -364,6 +383,7 @@ pub(crate) fn build_catalog_with_sources(
                 protocol = Some(name);
             }
         }
+        let series_stamp = stamp.filter(|_| !conflicting_stamp).map(str::to_owned);
         let study_date = if conflicting_date {
             StudyDate::Conflicting
         } else {
@@ -414,6 +434,7 @@ pub(crate) fn build_catalog_with_sources(
             series_instance_uid: series_uid,
             series_number,
             study_date,
+            series_stamp,
             series_description,
             slice_thickness,
             frames,
@@ -664,6 +685,7 @@ mod tests {
             frame_of_reference_uid: Some("for.1".to_string()),
             series_number: Some(1),
             study_date: None,
+            series_stamp: None,
             series_description: None,
             protocol_name: None,
             slice_thickness_mm: None,
@@ -1443,6 +1465,20 @@ mod tests {
         assert_eq!(title(a.clone(), b.clone()), None);
         b.series_description = Some("Venous".into());
         assert_eq!(title(a, b).as_deref(), Some("Venous"));
+    }
+
+    #[test]
+    fn series_stamp_must_agree_across_final_frames() {
+        let mut a = header("sop.a", [0.0, 0.0, 0.0]);
+        let mut b = header("sop.b", [0.0, 0.0, 1.0]);
+        a.series_stamp = Some("09:12:07".into());
+        a.series_description = Some("Venous".into());
+        let title = |a, b| {
+            build_catalog(vec![("a".into(), a), ("b".into(), b)], 0).series[0].with_info("1".into())
+        };
+        assert_eq!(title(a.clone(), b.clone()), "1 · 09:12:07 · Venous");
+        b.series_stamp = Some("09:13:07".into());
+        assert_eq!(title(a, b), "1 · Venous");
     }
 
     #[test]

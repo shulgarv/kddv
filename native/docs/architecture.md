@@ -15,7 +15,7 @@
   (эталон Image::hu в `frame.rs`). `series.rs`: Study/Series UID,
   порядок по проекции IPP на нормаль IOP, не InstanceNumber. Хранить
   IPP/IOP, PixelSpacing, размеры; сдвиг и переменный шаг допустимы в 2D.
-  StudyDate, SliceThickness (не геометрия), SeriesDescription/ProtocolName
+  StudyDate, SeriesDate/SeriesTime (подпись, не сортировка), SliceThickness (не геометрия), SeriesDescription/ProtocolName
   сводятся на серию; неизвестная кодировка — печатный ASCII без разделителя.
 - `series_list.rs`: группы, выбор по UID и цель при открытии; `series_list_ui.rs`: меню.
   `thumbnail.rs`: средний кадр с PixelSpacing для навигации.

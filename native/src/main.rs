@@ -931,15 +931,22 @@ impl KddvApp {
                 }
                 let shown = directory.session().shown()?;
                 let view = directory.active_view()?;
-                Some(directory_info_prefix(
-                    shown.position.series + 1,
-                    directory.session().series_count(),
-                    shown.position.slice + 1,
-                    directory
-                        .session()
-                        .series_frame_count(shown.position.series),
-                    view.frame.image().instance_number(),
-                ))
+                let series = directory
+                    .workspace
+                    .catalog()
+                    .series
+                    .get(shown.position.series)?;
+                Some(
+                    series.with_info(directory_info_prefix(
+                        shown.position.series + 1,
+                        directory.session().series_count(),
+                        shown.position.slice + 1,
+                        directory
+                            .session()
+                            .series_frame_count(shown.position.series),
+                        view.frame.image().instance_number(),
+                    )),
+                )
             }
             ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => None,
         }

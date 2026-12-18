@@ -293,6 +293,7 @@ fn list_switch_keeps_old_labels_until_frame_and_ignores_late_response() {
     assert_eq!(requested_position(&app).series, 1);
     assert_eq!(requested_position(&app).slice, 0);
     // Shown pixels and labels stay on series 0 until its request decodes.
+    assert!(app.current_info_prefix().unwrap().contains("Грудь"));
     assert!(app
         .current_info_prefix()
         .as_deref()

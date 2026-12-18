@@ -26,6 +26,8 @@ const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
 const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
 const TAG_STUDY_DATE: Tag = Tag(0x0008, 0x0020);
+const TAG_SERIES_DATE: Tag = Tag(0x0008, 0x0021);
+const TAG_SERIES_TIME: Tag = Tag(0x0008, 0x0031);
 const TAG_MODALITY: Tag = Tag(0x0008, 0x0060);
 const TAG_SERIES_DESCRIPTION: Tag = Tag(0x0008, 0x103E);
 const TAG_PROTOCOL_NAME: Tag = Tag(0x0018, 0x1030);
@@ -92,6 +94,8 @@ pub struct HeaderMeta {
     pub series_number: Option<i64>,
     /// StudyDate (0008,0020) in YYYYMMDD form; display hint, not an identifier.
     pub study_date: Option<String>,
+    /// Display only: SeriesDate and SeriesTime, not acquisition or study time.
+    pub series_stamp: Option<String>,
     /// Bounded, sanitized SeriesDescription (0008,103E) display hint.
     pub series_description: Option<String>,
     pub protocol_name: Option<String>,
@@ -607,6 +611,57 @@ fn character_set_supported(obj: &DefaultDicomObject) -> bool {
     )
 }
 
+fn series_clock(text: &str) -> Option<String> {
+    let value = text.trim_matches([' ', '\0']);
+    let digits = if let Some((whole, fraction)) = value.split_once('.') {
+        if whole.len() != 6
+            || !(1..=6).contains(&fraction.len())
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        whole
+    } else {
+        value
+    };
+    if !matches!(digits.len(), 2 | 4 | 6) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hour = &digits[..2];
+    if hour > "23" {
+        return None;
+    }
+    let mut time = format!("{hour} ч");
+    if let Some(minute) = digits.get(2..4) {
+        if minute > "59" {
+            return None;
+        }
+        time = format!("{hour}:{minute}");
+    }
+    if let Some(second) = digits.get(4..6) {
+        if second > "60" {
+            return None;
+        }
+        time.push(':');
+        time.push_str(second);
+    }
+    Some(time)
+}
+
+fn optional_series_stamp(obj: &DefaultDicomObject) -> Option<String> {
+    let date = obj
+        .get(TAG_SERIES_DATE)
+        .and_then(|e| parse_study_date(&e.value().to_str().ok()?))
+        .map(|d| format!("{}.{}.{}", &d[6..], &d[4..6], &d[..4]));
+    let time = obj
+        .get(TAG_SERIES_TIME)
+        .and_then(|e| series_clock(&e.value().to_str().ok()?));
+    match (date, time) {
+        (Some(d), Some(t)) => Some(format!("{d} {t}")),
+        (d, t) => d.or(t),
+    }
+}
+
 fn optional_study_date(obj: &DefaultDicomObject) -> Option<String> {
     let element = obj.get(TAG_STUDY_DATE)?;
     let text = element.value().to_str().ok()?;
@@ -682,6 +737,7 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
         frame_of_reference_uid,
         series_number,
         study_date,
+        series_stamp: optional_series_stamp(obj),
         series_description,
         protocol_name: optional_display_text(obj, TAG_PROTOCOL_NAME),
         slice_thickness_mm,
@@ -933,6 +989,14 @@ mod tests {
             elements.push((
                 (0x0008, 0x0060),
                 elem_text((0x0008, 0x0060), b"CS", self.modality.as_bytes(), b' '),
+            ));
+            elements.push((
+                (0x0008, 0x0021),
+                elem_text((0x0008, 0x0021), b"DA", b"20240116", b' '),
+            ));
+            elements.push((
+                (0x0008, 0x0031),
+                elem_text((0x0008, 0x0031), b"TM", b"091207.42", b' '),
             ));
             if let Some(description) = &self.series_description {
                 elements.push((
@@ -1413,6 +1477,7 @@ mod tests {
         assert_eq!(header.series_instance_uid, dicom.series_instance_uid);
         assert_eq!(header.series_number, Some(7));
         assert_eq!(header.study_date.as_deref(), Some("20240115"));
+        assert_eq!(header.series_stamp.as_deref(), Some("16.01.2024 09:12:07"));
         assert_eq!(header.series_description.as_deref(), Some("Chest CT"));
         assert_eq!(header.slice_thickness_mm, Some(5.0));
         assert_eq!(header.rows, 2);
@@ -1514,6 +1579,25 @@ mod tests {
         assert_eq!(header.series_description, None);
         assert_eq!(header.slice_thickness_mm, None);
         assert_eq!(parse_valid(&dicom).hu(), &[-1000.0, 40.0, 500.0, 1024.0]);
+    }
+
+    #[test]
+    fn series_clock_validates_precision_and_ranges() {
+        assert_eq!(series_clock("0912").as_deref(), Some("09:12"));
+        assert_eq!(series_clock("00").as_deref(), Some("00 ч"));
+        for invalid in [
+            "",
+            "240000",
+            "1260",
+            "120061",
+            "1200.1",
+            "120000.",
+            "113012.1234567",
+            "12:30",
+            "1234\\1235",
+        ] {
+            assert!(series_clock(invalid).is_none());
+        }
     }
 
     #[test]
