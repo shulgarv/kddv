@@ -46,6 +46,14 @@ pub(super) struct MprSyncFailure {
     pub(super) preserved: bool,
 }
 
+struct MprDisplayBackup {
+    view: MprView,
+    layout: MprLayout,
+    plane_keys: [Option<PlaneGeometryKey>; 3],
+    valid_state: bool,
+    panes: [Option<Option<MprPane>>; 3],
+}
+
 pub(super) struct MprUi {
     pub(super) view: MprView,
     pub(super) panes: [Option<MprPane>; 3],
@@ -64,6 +72,8 @@ pub(super) struct MprUi {
     /// (for example the stationary date and retained pair panes).
     reserved_bytes: usize,
     valid_state: bool,
+    texture_limit: usize,
+    display_backup: Option<MprDisplayBackup>,
     #[cfg(test)]
     pub(super) plane_builds: [u64; 3],
     #[cfg(test)]
@@ -170,6 +180,8 @@ impl MprUi {
             budget_bytes,
             reserved_bytes: 0,
             valid_state: false,
+            texture_limit: usize::MAX,
+            display_backup: None,
             #[cfg(test)]
             plane_builds: [0; 3],
             #[cfg(test)]
@@ -181,6 +193,39 @@ impl MprUi {
 
     pub(super) fn set_reserved_bytes(&mut self, bytes: usize) {
         self.reserved_bytes = bytes;
+    }
+
+    pub(super) fn set_texture_limit(&mut self, max_texture_side: usize) {
+        self.texture_limit = max_texture_side;
+    }
+
+    pub(super) fn valid_state(&self) -> bool {
+        self.valid_state
+    }
+
+    pub(super) fn commit_display(&mut self) {
+        self.display_backup = None;
+    }
+
+    /// Restore the last committed CPU panes and view after a refused texture
+    /// publication. The replacement panes are dropped together with their
+    /// not-yet-uploaded images; old texture handles stay valid.
+    pub(super) fn rollback_display(&mut self) -> bool {
+        let Some(backup) = self.display_backup.take() else {
+            return false;
+        };
+        for (index, pane) in backup.panes.into_iter().enumerate() {
+            if let Some(old) = pane {
+                self.panes[index] = old;
+            }
+        }
+        self.view = backup.view;
+        self.layout = backup.layout;
+        self.plane_keys = backup.plane_keys;
+        self.valid_state = backup.valid_state;
+        self.last_valid_view = self.view.clone();
+        self.last_valid_layout = self.layout;
+        true
     }
 
     /// Controlled bytes of only the currently shown panes.
@@ -353,6 +398,41 @@ impl MprUi {
             );
             updates.push((slot_index, frame));
         }
+        let mut exceeds_limit = false;
+        for projection in self.visible_projections() {
+            let slot_index = projection.index();
+            let dimensions = updates
+                .iter()
+                .find(|(index, _)| *index == slot_index)
+                .map(|(_, frame)| {
+                    let image = frame.frame.image();
+                    (image.columns(), image.rows())
+                })
+                .or_else(|| {
+                    self.panes[slot_index].as_ref().map(|pane| {
+                        let image = pane.frame.image();
+                        (image.columns(), image.rows())
+                    })
+                });
+            let Some((columns, rows)) = dimensions else {
+                return Err(self.sync_failure("Плоскость MPR не подготовлена".to_string()));
+            };
+            if !fits_texture(columns, rows, self.texture_limit) {
+                exceeds_limit = true;
+                break;
+            }
+        }
+        if exceeds_limit {
+            return Err(self.sync_failure("Размер плоскости MPR превышает лимит GPU".to_string()));
+        }
+        let previous_view = self.last_valid_view.clone();
+        let previous_layout = self.last_valid_layout;
+        let previous_keys = self.plane_keys;
+        let previous_valid = self.valid_state;
+        let mut old_panes: [Option<Option<MprPane>>; 3] = [None, None, None];
+        for (slot_index, _) in &updates {
+            old_panes[*slot_index] = Some(self.panes[*slot_index].take());
+        }
         for (slot_index, frame) in updates {
             #[cfg(test)]
             {
@@ -360,6 +440,13 @@ impl MprUi {
             }
             self.panes[slot_index] = Some(frame);
         }
+        self.display_backup = Some(MprDisplayBackup {
+            view: previous_view,
+            layout: previous_layout,
+            plane_keys: previous_keys,
+            valid_state: previous_valid,
+            panes: old_panes,
+        });
         self.plane_keys = updated_keys;
         self.last_valid_view = self.view.clone();
         self.last_valid_layout = self.layout;
@@ -372,32 +459,54 @@ impl MprUi {
         ctx: &egui::Context,
         max_texture_side: usize,
     ) -> Result<(), &'static str> {
+        let mut needs_upload = false;
+        let mut exceeds_limit = false;
+        for projection in self.visible_projections() {
+            let slot_index = projection.index();
+            let index = self.view.plane_index(projection);
+            let expected_key = self.plane_keys[slot_index];
+            let Some(pane) = self.panes[slot_index].as_ref() else {
+                self.rollback_display();
+                return Err("Плоскость MPR не подготовлена");
+            };
+            let matches = pane.projection == projection
+                && match pane.geometry_key {
+                    Some(key) => expected_key == Some(key),
+                    None => pane.index == index,
+                };
+            if !matches {
+                self.rollback_display();
+                return Err("Плоскость MPR не соответствует точке");
+            }
+            if pane.texture.is_none() || pane.texture_dirty {
+                needs_upload = true;
+            }
+            let image = pane.frame.image();
+            if !fits_texture(image.columns(), image.rows(), max_texture_side) {
+                exceeds_limit = true;
+            }
+        }
+        if needs_upload && exceeds_limit {
+            self.rollback_display();
+            return Err("Размер плоскости MPR превышает лимит GPU");
+        }
         for projection in self.visible_projections() {
             let slot_index = projection.index();
             let index = self.view.plane_index(projection);
             let expected_key = self.plane_keys[slot_index];
             #[cfg(test)]
             let mut uploaded = false;
-            {
-                let Some(pane) = self.panes[slot_index].as_mut() else {
-                    return Err("Плоскость MPR не подготовлена");
-                };
+            if let Some(pane) = self.panes[slot_index].as_mut() {
                 let matches = pane.projection == projection
                     && match pane.geometry_key {
                         Some(key) => expected_key == Some(key),
                         None => pane.index == index,
                     };
-                if !matches {
-                    return Err("Плоскость MPR не соответствует точке");
-                }
-                if pane.texture.is_none() || pane.texture_dirty {
+                if matches && (pane.texture.is_none() || pane.texture_dirty) {
                     let (columns, rows) = {
                         let image = pane.frame.image();
                         (image.columns(), image.rows())
                     };
-                    if !fits_texture(columns, rows, max_texture_side) {
-                        return Err("Размер плоскости MPR превышает лимит GPU");
-                    }
                     let gray = gray_image(&pane.frame);
                     if let Some(texture) = &mut pane.texture {
                         texture.set(gray, egui::TextureOptions::LINEAR);
@@ -420,6 +529,7 @@ impl MprUi {
                 self.texture_loads[projection.index()] += 1;
             }
         }
+        self.commit_display();
         Ok(())
     }
 
@@ -644,10 +754,38 @@ impl KddvApp {
         }
     }
 
+    pub(super) fn sync_mpr_texture_limits(&mut self, max_texture_side: usize) {
+        self.max_texture_side = max_texture_side;
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.set_texture_limit(max_texture_side);
+        }
+        if let Some(pair) = self.pair.as_mut() {
+            pair.set_texture_limit(max_texture_side);
+        }
+    }
+
+    /// Restore the active camera and panel geometry after a refused MPR view
+    /// update so the previous visible projection stays exactly as it was.
+    fn restore_mpr_view_controls(&mut self) {
+        let Some(mpr) = self.mpr.as_ref() else {
+            return;
+        };
+        let active = mpr.active_projection();
+        let camera = mpr.cameras[active.index()];
+        let geometry = mpr.panel_geometries[active.index()];
+        self.set_camera(camera);
+        if let Some(geometry) = geometry {
+            self.view_geometry = Some(geometry);
+        }
+    }
+
     pub(super) fn sync_mpr_frames(&mut self) {
         let slot = self.window_slot();
         let values = self.current_window_values();
         let camera = self.camera();
+        if let Some(mpr) = self.mpr.as_mut() {
+            mpr.set_texture_limit(self.max_texture_side);
+        }
         let mut result = None;
         if let Some(mpr) = self.mpr.as_mut() {
             let active = mpr.active_projection();
@@ -658,6 +796,7 @@ impl KddvApp {
             if failure.preserved {
                 self.mpr_notice = Some(failure.message);
                 self.gestures.cancel_holds();
+                self.restore_mpr_view_controls();
             } else {
                 self.fail_mpr_to_2d(failure.message);
             }
@@ -666,12 +805,21 @@ impl KddvApp {
 
     pub(super) fn ensure_mpr_textures(&mut self, ctx: &egui::Context) {
         let max_side = ctx.input(|input| input.max_texture_side);
+        self.sync_mpr_texture_limits(max_side);
         let result = self
             .mpr
             .as_mut()
             .map(|mpr| mpr.ensure_textures(ctx, max_side));
         if let Some(Err(message)) = result {
-            self.fail_mpr_to_2d(message.to_string());
+            let valid = self.mpr.as_ref().is_some_and(|mpr| mpr.valid_state());
+            if valid {
+                self.mpr_notice = Some(message.to_string());
+                self.gestures.cancel_holds();
+                self.restore_mpr_view_controls();
+                self.sync_mpr_session();
+            } else {
+                self.fail_mpr_to_2d(message.to_string());
+            }
         }
     }
 
@@ -1242,6 +1390,8 @@ impl KddvApp {
     }
 
     pub(super) fn poll_mpr(&mut self, ctx: &egui::Context, now: Duration) {
+        let max_side = ctx.input(|input| input.max_texture_side);
+        self.sync_mpr_texture_limits(max_side);
         let Some(outcome) = self
             .mpr_loader
             .as_ref()
@@ -1343,9 +1493,13 @@ impl KddvApp {
             }
             _ => (self.window_slot(), self.current_window_values()),
         };
+        mpr.set_texture_limit(max_side);
         if let Err(failure) = mpr.sync_frames(slot, values) {
             self.mpr_notice = Some(failure.message);
             self.mpr_origin = None;
+            if let Some(loader) = &self.mpr_loader {
+                loader.clear_cache();
+            }
             return;
         }
         let camera = mpr.cameras[mpr.active_projection().index()];

@@ -135,6 +135,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         mpr_loader: kddv_native::mpr_load::MprLoader::spawn(|| {}),
         mpr_pending: None,
         mpr: None,
+        max_texture_side: usize::MAX,
         mpr_notice: None,
         mpr_origin: None,
         pair: None,

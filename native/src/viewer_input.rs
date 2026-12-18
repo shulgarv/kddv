@@ -11,6 +11,8 @@ impl KddvApp {
         now: Duration,
         ctx: &egui::Context,
     ) -> EarlyInput {
+        let max_side = ctx.input(|input| input.max_texture_side);
+        self.sync_mpr_texture_limits(max_side);
         let f1 = key_pressed_once(events, egui::Key::F1);
         let f12 = key_pressed_once(events, egui::Key::F12);
         let f2 = key_pressed_once(events, egui::Key::F2);

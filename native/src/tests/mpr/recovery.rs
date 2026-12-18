@@ -1,189 +1,106 @@
 use super::*;
 
 #[test]
-fn n11c_mpr_texture_failure_restores_exact_source_and_next_step() {
+fn n17f_single_mpr_texture_refusal_keeps_previous_view_and_retries() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([5, 4, 4]);
     let loader =
-        MprLoader::spawn_with_reader("kddv-test-n11c-failure", || {}, synthetic.reader()).unwrap();
+        MprLoader::spawn_with_reader("kddv-test-n17f-single", || {}, synthetic.reader()).unwrap();
     let mut app = app_with_mpr_loader(&ctx, &synthetic, true, 0, loader);
+    let original_info = app.current_info_prefix();
+    let original_hu = app.current_image_ref().unwrap().hu().to_vec();
+    let original_camera = app.camera();
+    let original_position = requested_position(&app);
 
-    // 2D on A: slice 0, Im 4, with a fixed measurement bound to A's key.
-    let shift_d = key_event(
-        egui::Key::D,
-        Some(egui::Key::D),
-        true,
-        egui::Modifiers::SHIFT,
-    );
-    app.process_early_input(&[shift_d], ms(0), &ctx);
-    app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(1), &ctx);
-    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
-    app.process_early_input(
-        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
-        ms(3),
-        &ctx,
-    );
-    let a_key = FrameKey::Series {
-        generation: 0,
-        series: 0,
-        slice: 0,
-    };
-    assert_eq!(app.current_frame_key(), Some(a_key));
-    assert_eq!(app.measurements.get(a_key).len(), 1);
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 1/4 · Im 4")
-    );
-    assert_eq!(
-        app.current_image_ref().unwrap().hu(),
-        synthetic.slice_hu(0).as_slice()
-    );
-
-    enter_mpr(&mut app, &ctx);
-    press_tab(&mut app, &ctx, 10);
-    press_tab(&mut app, &ctx, 11);
-    assert_eq!(
-        app.mpr.as_ref().unwrap().view.active_projection(),
-        MprProjection::Axial
-    );
-    // Move the MPR common point to B (slice 1, reverse Im 3) without decoding.
-    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(20), &ctx);
-    app.process_early_input(&[release_key(egui::Key::K)], ms(21), &ctx);
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 3")
-    );
-    if let ViewState::Directory(directory) = &app.state {
-        assert_eq!(directory.session().requested_position().slice, 1);
-        assert_eq!(directory.session().shown().unwrap().position.slice, 1);
-        // The cached 2D frame is still A while MPR is active: the exact bug setup.
-        assert_eq!(
-            directory.shown.as_ref().unwrap().frame.image().hu(),
-            synthetic.slice_hu(0).as_slice()
-        );
-    }
-    app.pointer_gesture = Some(PointerGesture::Scroll {
-        last_y: 0.0,
-        remainder: 1.0,
-    });
-    assert!(app.gestures.mpr_plane_mode());
-
-    // Force a GPU texture-limit failure after the session logically moved to B.
+    // Initial entry refused by the texture limit leaves the exact 2D state.
     ctx.input_mut(|input| input.max_texture_side = 2);
-    app.ensure_mpr_textures(&ctx);
+    press_tab(&mut app, &ctx, 1);
+    assert!(!wait_for_mpr(&mut app, &ctx));
     ctx.input_mut(|input| input.max_texture_side = 8192);
     assert!(app.mpr.is_none());
     assert!(app
         .mpr_notice
         .as_deref()
         .is_some_and(|message| message.contains("лимит GPU")));
-    assert!(app.pointer_gesture.is_none());
-    assert!(!app.gestures.mpr_plane_mode());
-    assert!(app.active_tool.is_none());
-
-    // A's measurement must not appear on B.
-    assert!(app.prepare_tool_overlay().fixed.is_empty());
-    let expected_b = synthetic.slice_hu(1);
-    let restored = app.current_image_ref().expect("restored B frame");
-    assert_eq!(restored.hu(), expected_b.as_slice());
-    assert_eq!(restored.instance_number(), Some(3));
-    assert_eq!(restored.pixel_spacing(), [0.8, 0.6]);
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 2/4 · Im 3")
-    );
-    assert_eq!(
-        app.current_frame_key(),
-        Some(FrameKey::Series {
-            generation: 0,
-            series: 0,
-            slice: 1,
-        })
-    );
-    if let ViewState::Directory(directory) = &app.state {
-        let view = directory.shown.as_ref().expect("restored view");
-        assert_eq!(view.frame.image().hu(), expected_b.as_slice());
-        assert_eq!(view.frame.image().instance_number(), Some(3));
-        assert_eq!(view.texture.resolution(), [5, 4]);
-    }
-    assert_eq!(
-        app.camera(),
-        Camera::fit(restored.display_width(), restored.display_height())
-    );
-
-    // Next K starts from B -> C (slice 2), not from the stale A position.
-    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(30), &ctx);
-    app.process_early_input(&[release_key(egui::Key::K)], ms(31), &ctx);
-    assert_eq!(requested_position(&app).slice, 2);
-    let outstanding = current_outstanding(&app).expect("decode C requested");
-    // While C is pending the restored B frame and its own header stay consistent.
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 2/4 · Im 3")
-    );
-    app.finish_decode(
-        &ctx,
-        ms(32),
-        DecodeResponse {
-            generation: 0,
-            id: outstanding,
-            result: Ok(synthetic.image(2, 2)),
-        },
-    );
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 3/4 · Im 2")
-    );
+    assert_eq!(app.current_info_prefix(), original_info);
     assert_eq!(
         app.current_image_ref().unwrap().hu(),
-        synthetic.slice_hu(2).as_slice()
+        original_hu.as_slice()
+    );
+    assert_eq!(app.camera(), original_camera);
+    assert_eq!(requested_position(&app), original_position);
+
+    // Enter normally and display the initial sagittal plane.
+    enter_mpr(&mut app, &ctx);
+    app.ensure_mpr_textures(&ctx);
+    press_tab(&mut app, &ctx, 10);
+    press_tab(&mut app, &ctx, 11);
+    app.ensure_mpr_textures(&ctx);
+    let previous_projection = app.mpr.as_ref().unwrap().view.active_projection();
+    assert_eq!(previous_projection, MprProjection::Axial);
+    let previous_key = app.current_frame_key();
+    let previous_info = app.current_info_prefix();
+    let previous_camera = app.camera();
+    let previous_slice = requested_position(&app).slice;
+    let previous_hu = app.current_image_ref().unwrap().hu().to_vec();
+
+    // Projection change refused by the texture limit keeps the previous view.
+    ctx.input_mut(|input| input.max_texture_side = 2);
+    press_tab(&mut app, &ctx, 12);
+    assert!(app.mpr.is_some());
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        previous_projection
+    );
+    assert_eq!(app.current_frame_key(), previous_key);
+    assert_eq!(app.current_info_prefix(), previous_info);
+    assert_eq!(app.camera(), previous_camera);
+    assert_eq!(requested_position(&app).slice, previous_slice);
+    assert_eq!(
+        app.current_image_ref().unwrap().hu(),
+        previous_hu.as_slice()
+    );
+    assert!(app
+        .mpr_notice
+        .as_deref()
+        .is_some_and(|message| message.contains("лимит GPU")));
+    ctx.input_mut(|input| input.max_texture_side = 8192);
+    press_tab(&mut app, &ctx, 13);
+    app.ensure_mpr_textures(&ctx);
+    assert_ne!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        previous_projection
     );
 
-    // A decode failure on the next slice clears pixels and shows the error;
-    // the following J continues from the failed target's position.
-    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(40), &ctx);
-    app.process_early_input(&[release_key(egui::Key::K)], ms(41), &ctx);
-    let failing = current_outstanding(&app).expect("decode D requested");
-    app.finish_decode(
-        &ctx,
-        ms(42),
-        DecodeResponse {
-            generation: 0,
-            id: failing,
-            result: Err(LoadError::Corrupt),
-        },
-    );
-    assert_eq!(app.current_info_prefix(), None);
-    assert_eq!(app.current_image_ref(), None);
-    if let ViewState::Directory(directory) = &app.state {
-        assert!(directory.shown.is_none());
-        assert!(directory.session().shown().is_none());
-        assert_eq!(
-            directory.session().error_message(),
-            Some(LoadError::Corrupt.message())
-        );
-    }
-    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(50), &ctx);
-    app.process_early_input(&[release_key(egui::Key::J)], ms(51), &ctx);
-    assert_eq!(requested_position(&app).slice, 2);
-    let recovered = current_outstanding(&app).expect("decode after failure");
-    app.finish_decode(
-        &ctx,
-        ms(52),
-        DecodeResponse {
-            generation: 0,
-            id: recovered,
-            result: Ok(synthetic.image(2, 2)),
-        },
-    );
+    // A prepared step refused at texture publication rolls back to the
+    // previous visible pane, session target, camera and measurement key.
+    let before_step_info = app.current_info_prefix();
+    let before_step_hu = app.current_image_ref().unwrap().hu().to_vec();
+    let before_step_camera = app.camera();
+    let before_step_key = app.current_frame_key();
+    let before_step_slice = requested_position(&app).slice;
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(20), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(21), &ctx);
+    ctx.input_mut(|input| input.max_texture_side = 2);
+    app.ensure_mpr_textures(&ctx);
+    ctx.input_mut(|input| input.max_texture_side = 8192);
+    assert!(app.mpr.is_some());
+    assert_eq!(app.current_info_prefix(), before_step_info);
     assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 3/4 · Im 2")
+        app.current_image_ref().unwrap().hu(),
+        before_step_hu.as_slice()
     );
+    assert_eq!(app.camera(), before_step_camera);
+    assert_eq!(app.current_frame_key(), before_step_key);
+    assert_eq!(requested_position(&app).slice, before_step_slice);
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(22), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(23), &ctx);
+    app.ensure_mpr_textures(&ctx);
+    assert_eq!(requested_position(&app).slice, before_step_slice + 1);
 }
 
 #[test]
-fn n11c_mpr_failure_after_a_b_a_restores_a_and_measurement_keys() {
+fn n17f_single_mpr_refusal_after_a_b_a_keeps_previous_plane_and_keys() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([5, 4, 4]);
     let mut frames = synthetic.frames(false);
@@ -194,7 +111,7 @@ fn n11c_mpr_failure_after_a_b_a_restores_a_and_measurement_keys() {
     let mut series = synthetic.series(false);
     series.frames = frames;
     let loader =
-        MprLoader::spawn_with_reader("kddv-test-n11c-aba", || {}, synthetic.reader()).unwrap();
+        MprLoader::spawn_with_reader("kddv-test-n17f-aba", || {}, synthetic.reader()).unwrap();
     let mut app = app_with_mpr_series(&ctx, &synthetic, vec![series], 0, loader);
     let shift_d = key_event(
         egui::Key::D,
@@ -210,90 +127,79 @@ fn n11c_mpr_failure_after_a_b_a_restores_a_and_measurement_keys() {
         ms(3),
         &ctx,
     );
-    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
-    // A has no Im value; the label stays explicit and never invents one.
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 1/4 · Im —")
-    );
-
-    enter_mpr(&mut app, &ctx);
-    press_tab(&mut app, &ctx, 10);
-    press_tab(&mut app, &ctx, 11);
-    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(20), &ctx);
-    app.process_early_input(&[release_key(egui::Key::K)], ms(21), &ctx);
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 7")
-    );
-    // Return the common point from B to A, then fail preparation.
-    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(22), &ctx);
-    app.process_early_input(&[release_key(egui::Key::J)], ms(23), &ctx);
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Аксиал 1/4 · Исх. срез 1/4 · Im —")
-    );
-    ctx.input_mut(|input| input.max_texture_side = 2);
-    app.ensure_mpr_textures(&ctx);
-    ctx.input_mut(|input| input.max_texture_side = 8192);
-    assert!(app.mpr.is_none());
-    assert_eq!(
-        app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 1/4 · Im —")
-    );
-    assert_eq!(
-        app.current_image_ref().unwrap().hu(),
-        synthetic.slice_hu(0).as_slice()
-    );
-    assert_eq!(app.current_image_ref().unwrap().instance_number(), None);
-    let a_key = FrameKey::Series {
+    let a_series_key = FrameKey::Series {
         generation: 0,
         series: 0,
         slice: 0,
     };
-    assert_eq!(app.current_frame_key(), Some(a_key));
-    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    assert_eq!(app.measurements.get(a_series_key).len(), 1);
+
+    enter_mpr(&mut app, &ctx);
+    app.ensure_mpr_textures(&ctx);
+    press_tab(&mut app, &ctx, 10);
+    press_tab(&mut app, &ctx, 11);
+    app.ensure_mpr_textures(&ctx);
     assert_eq!(
-        app.camera(),
-        Camera::fit(
-            app.current_image_ref().unwrap().display_width(),
-            app.current_image_ref().unwrap().display_height()
-        )
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 1/4 · Исх. срез 1/4 · Im —")
     );
-    // Repeated Im values stay tied to their own frames after decoding too.
+    let a_plane_key = app.current_frame_key();
+    assert_ne!(a_plane_key, Some(a_series_key));
+
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(20), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(21), &ctx);
+    app.ensure_mpr_textures(&ctx);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 7")
+    );
+    let b_plane_key = app.current_frame_key();
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(22), &ctx);
+    app.process_early_input(&[release_key(egui::Key::J)], ms(23), &ctx);
+    app.ensure_mpr_textures(&ctx);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 1/4 · Исх. срез 1/4 · Im —")
+    );
+    assert_eq!(app.current_frame_key(), a_plane_key);
+
+    // Prepare B again, then refuse its texture publication.
     app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(24), &ctx);
     app.process_early_input(&[release_key(egui::Key::K)], ms(25), &ctx);
-    let outstanding = current_outstanding(&app).expect("B after fallback");
-    app.finish_decode(
-        &ctx,
-        ms(26),
-        DecodeResponse {
-            generation: 0,
-            id: outstanding,
-            result: Ok(synthetic.image_with_instance(1, Some(7))),
-        },
-    );
+    ctx.input_mut(|input| input.max_texture_side = 2);
+    app.ensure_mpr_textures(&ctx);
+    ctx.input_mut(|input| input.max_texture_side = 8192);
+    assert!(app.mpr.is_some());
     assert_eq!(
         app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 2/4 · Im 7")
+        Some("Аксиал 1/4 · Исх. срез 1/4 · Im —")
     );
-    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(27), &ctx);
-    app.process_early_input(&[release_key(egui::Key::K)], ms(28), &ctx);
-    let outstanding = current_outstanding(&app).expect("C repeated Im");
-    app.finish_decode(
-        &ctx,
-        ms(29),
-        DecodeResponse {
-            generation: 0,
-            id: outstanding,
-            result: Ok(synthetic.image_with_instance(2, Some(7))),
-        },
-    );
+    assert_eq!(app.current_frame_key(), a_plane_key);
+    assert_eq!(requested_position(&app).slice, 0);
+    if let ViewState::Directory(directory) = &app.state {
+        assert_eq!(directory.session().shown().unwrap().position.slice, 0);
+    }
+    assert_eq!(app.measurements.get(a_series_key).len(), 1);
+
+    // Retry succeeds and repeated Im values stay tied to their own frames.
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(26), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(27), &ctx);
+    app.ensure_mpr_textures(&ctx);
     assert_eq!(
         app.current_info_prefix().as_deref(),
-        Some("Серия 1/1 · Срез 3/4 · Im 7")
+        Some("Аксиал 2/4 · Исх. срез 2/4 · Im 7")
     );
-    // F5 still returns to the picker with MPR and measurements cleared.
+    assert_eq!(app.current_frame_key(), b_plane_key);
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(28), &ctx);
+    app.process_early_input(&[release_key(egui::Key::K)], ms(29), &ctx);
+    app.ensure_mpr_textures(&ctx);
+    assert_eq!(
+        app.current_info_prefix().as_deref(),
+        Some("Аксиал 3/4 · Исх. срез 3/4 · Im 7")
+    );
+    assert_ne!(app.current_frame_key(), b_plane_key);
     app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(40), &ctx);
     assert!(app.mpr.is_none());
     assert!(app.mpr_pending.is_none());

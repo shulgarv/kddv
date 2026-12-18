@@ -2489,3 +2489,104 @@ fn n16g_pair_mpr_cobb_angle_isolated_by_date_and_projection() {
     assert!(matches!(key_2d, FrameKey::Series { .. }));
     assert!(app.measurements.get(key_2d).is_empty());
 }
+
+#[test]
+fn n17f_pair_mpr_texture_limit_keeps_2d_previous_pair_and_retries() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, [4, 3, 0, 0]);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    install_link_with_anchors(
+        &mut app,
+        &ctx,
+        &catalog,
+        places,
+        &[(4, [10.25, 5.75]), (3, [6.75, 11.25])],
+        4.5,
+        &mut now,
+    );
+    let original_sync = workspace_of(&app).sync_controller().unwrap().clone();
+    let original_info = app.current_info_prefix();
+    let original_requested = [
+        requested_slice(&app, PlaceId::ONE),
+        requested_slice(&app, PlaceId::TWO),
+    ];
+    let original_cameras = [camera_of(&app, PlaceId::ONE), camera_of(&app, PlaceId::TWO)];
+    app.mpr_loader = Some(loader_for(&catalog, false));
+
+    // Initial pair entry refused by the texture limit leaves the 2D link,
+    // requested slices, labels and cameras untouched and releases the request.
+    ctx.input_mut(|input| input.max_texture_side = 2);
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(!wait_for_pair(&mut app, &ctx));
+    assert!(app.pair.is_none());
+    assert!(app.pair_pending.is_none());
+    assert!(app.pair_origin.is_none());
+    assert_eq!(
+        app.pair_session.phase(),
+        kddv_native::session::PairMprPhase::Idle
+    );
+    assert!(app
+        .pair_notice
+        .as_deref()
+        .is_some_and(|message| message.contains("лимит GPU")));
+    assert_eq!(workspace_of(&app).sync_controller(), Some(&original_sync));
+    assert_eq!(workspace_of(&app).layout(), Layout::Pair);
+    assert_eq!(workspace_of(&app).active(), PlaceId::ONE);
+    assert_eq!(app.current_info_prefix(), original_info);
+    assert_eq!(
+        [
+            requested_slice(&app, PlaceId::ONE),
+            requested_slice(&app, PlaceId::TWO)
+        ],
+        original_requested
+    );
+    assert_eq!(
+        [camera_of(&app, PlaceId::ONE), camera_of(&app, PlaceId::TWO)],
+        original_cameras
+    );
+
+    // Restoring the limit lets the same entry succeed.
+    ctx.input_mut(|input| input.max_texture_side = 8192);
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    app.ensure_pair_textures(&ctx);
+    assert!(app.pair.is_some());
+    assert!(app
+        .pair_notice
+        .as_deref()
+        .is_none_or(|message| !message.contains("лимит GPU")));
+
+    // A projection change refused by the texture limit keeps the previous
+    // pair, its labels, keys, cameras and model exactly.
+    let projection_before = app.pair.as_ref().unwrap().projection();
+    let model_before = app.pair.as_ref().unwrap().model().clone();
+    let keys_before = app.pair.as_ref().unwrap().ui.view.shown_plane_keys();
+    let labels_before = app.pair.as_ref().unwrap().ui.labels();
+    let cameras_before = app.pair.as_ref().unwrap().ui.cameras;
+    ctx.input_mut(|input| input.max_texture_side = 2);
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    app.ensure_pair_textures(&ctx);
+    let pair = app.pair.as_ref().expect("previous pair kept");
+    assert_eq!(pair.projection(), projection_before);
+    assert_eq!(pair.model(), &model_before);
+    assert_eq!(pair.ui.view.shown_plane_keys(), keys_before);
+    assert_eq!(pair.ui.labels(), labels_before);
+    assert_eq!(pair.ui.cameras, cameras_before);
+    assert!(app
+        .pair_notice
+        .as_deref()
+        .is_some_and(|message| message.contains("лимит GPU")));
+
+    // Retry after restoring the limit succeeds and clears the notice.
+    ctx.input_mut(|input| input.max_texture_side = 8192);
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    app.ensure_pair_textures(&ctx);
+    assert_ne!(app.pair.as_ref().unwrap().projection(), projection_before);
+    assert!(app
+        .pair_notice
+        .as_deref()
+        .is_none_or(|message| !message.contains("лимит GPU")));
+}

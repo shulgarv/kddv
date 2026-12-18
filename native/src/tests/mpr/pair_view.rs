@@ -859,3 +859,74 @@ fn n16d_equal_areas_and_out_of_coverage_draw_without_pixels() {
     assert_eq!(left.area, rects[0]);
     assert_eq!(right.area, rects[1]);
 }
+
+#[test]
+fn n17f_pair_texture_limit_refuses_second_pane_and_keeps_previous_pair() {
+    let pair = reference_pair();
+    let (older, newer) = load_reference_volumes(&pair);
+    let dates = pair_dates(&pair, older, newer);
+    let anchor = model_at(&pair, "anchor", MprProjection::Axial);
+    let ctx = egui::Context::default();
+
+    // Find a target projection whose second (newer) pane is larger than the
+    // first, so limiting max_texture_side can refuse only the second pane.
+    let mut selected = None;
+    for projection in [MprProjection::Coronal, MprProjection::Sagittal] {
+        let target = model_at(&pair, "anchor", projection);
+        let probe = PairMprView::new(&target, dates.clone(), PlaceId::ONE, false, HUGE_BUDGET)
+            .expect("probe target");
+        let dims = pane_dims(&probe);
+        let first_max = dims[0].0.max(dims[0].1);
+        let second_max = dims[1].0.max(dims[1].1);
+        if first_max > 0 && second_max > first_max {
+            selected = Some((projection, first_max));
+            break;
+        }
+    }
+    let (target_projection, limit) = selected.expect("a larger second pair pane");
+    let target = model_at(&pair, "anchor", target_projection);
+    let mut pair_ui =
+        PairMprUi::new(&anchor, dates, PlaceId::ONE, false, HUGE_BUDGET).expect("pair ui");
+    pair_ui
+        .ensure_textures(&ctx, 8192)
+        .expect("initial textures");
+    let labels_before = pair_ui.labels();
+    let keys_before = pair_ui.view.shown_plane_keys();
+    let cameras_before = pair_ui.cameras;
+    let sentinel_geometry = ViewGeometry {
+        area: egui::Rect::from_min_size(egui::pos2(1.0, 2.0), egui::vec2(10.0, 20.0)),
+        image_width: 11.0,
+        image_height: 22.0,
+    };
+    pair_ui.panel_geometries = [Some(sentinel_geometry), None];
+    let ids_before = [pair_ui.texture_id(0), pair_ui.texture_id(1)];
+    let loads_before = pair_ui.texture_loads;
+
+    pair_ui.set_texture_limit(limit);
+    let error = pair_ui
+        .apply_model(&target)
+        .expect_err("second pane exceeds texture limit");
+    assert!(error.message().contains("лимит GPU"), "{}", error.message());
+    assert_eq!(pair_ui.labels(), labels_before);
+    assert_eq!(pair_ui.view.shown_plane_keys(), keys_before);
+    assert_eq!(pair_ui.cameras, cameras_before);
+    assert_eq!(pair_ui.panel_geometries, [Some(sentinel_geometry), None]);
+    assert_eq!([pair_ui.texture_id(0), pair_ui.texture_id(1)], ids_before);
+    pair_ui
+        .ensure_textures(&ctx, 8192)
+        .expect("previous textures stay valid");
+    assert_eq!(pair_ui.texture_loads, loads_before);
+
+    // Retry after restoring the texture limit succeeds for both dates.
+    pair_ui.set_texture_limit(8192);
+    let update = pair_ui.apply_model(&target).expect("target fits again");
+    assert_eq!(update.sampled, [true, true]);
+    pair_ui
+        .ensure_textures(&ctx, 8192)
+        .expect("target textures");
+    assert_eq!(pair_ui.view.shown_plane_keys().len(), 2);
+    assert!(pair_ui
+        .labels()
+        .iter()
+        .all(|label| label.projection == target_projection));
+}

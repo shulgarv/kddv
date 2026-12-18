@@ -25,6 +25,13 @@ fn finite3(value: [f64; 3]) -> bool {
     value.iter().all(|component| component.is_finite())
 }
 
+struct PairCommittedBackup {
+    model: PairMpr,
+    framing_mm: [f64; 2],
+    last_covered_place: Option<PlaceId>,
+    cameras: [Camera; 2],
+}
+
 /// Pure navigation controller of a linked pair MPR. Both `model` (working
 /// target of pending steps) and `committed` (last successfully shown view)
 /// exist so a refused preparation rolls back to the last agreed state.
@@ -38,6 +45,8 @@ pub(super) struct PairMprController {
     pan_mm: [f64; 2],
     pending_steps: i64,
     last_covered_place: Option<PlaceId>,
+    texture_limit: usize,
+    committed_ui_backup: Option<PairCommittedBackup>,
 }
 
 impl PairMprController {
@@ -48,7 +57,32 @@ impl PairMprController {
         approximate_link: bool,
         budget_bytes: usize,
     ) -> Result<Self, PairViewError> {
-        let ui = PairMprUi::new(&model, dates, active_place, approximate_link, budget_bytes)?;
+        Self::new_with_limit(
+            model,
+            dates,
+            active_place,
+            approximate_link,
+            budget_bytes,
+            usize::MAX,
+        )
+    }
+
+    pub(super) fn new_with_limit(
+        model: PairMpr,
+        dates: [PairViewDate; 2],
+        active_place: PlaceId,
+        approximate_link: bool,
+        budget_bytes: usize,
+        texture_limit: usize,
+    ) -> Result<Self, PairViewError> {
+        let ui = PairMprUi::new_with_limit(
+            &model,
+            dates,
+            active_place,
+            approximate_link,
+            budget_bytes,
+            texture_limit,
+        )?;
         let view = SyncView::new(1.0).map_err(PairViewError::Sync)?;
         let mut controller = Self {
             committed: model.clone(),
@@ -60,6 +94,8 @@ impl PairMprController {
             pan_mm: [0.0; 2],
             pending_steps: 0,
             last_covered_place: None,
+            texture_limit,
+            committed_ui_backup: None,
         };
         let active = controller.ui.view.active_place();
         let covered = if controller.place_covered(&controller.model, active) {
@@ -81,6 +117,35 @@ impl PairMprController {
 
     pub(super) fn committed_model(&self) -> &PairMpr {
         &self.committed
+    }
+
+    pub(super) fn set_texture_limit(&mut self, max_texture_side: usize) {
+        self.texture_limit = max_texture_side;
+        self.ui.set_texture_limit(max_texture_side);
+        if let Some(correction) = self.correction.as_mut() {
+            correction.ui.set_texture_limit(max_texture_side);
+        }
+    }
+
+    pub(super) fn commit_textures(&mut self) {
+        self.committed_ui_backup = None;
+        self.ui.commit_display();
+        if let Some(correction) = self.correction.as_mut() {
+            correction.ui.commit_display();
+        }
+    }
+
+    pub(super) fn rollback_textures(&mut self) -> bool {
+        let rolled = self.ui.rollback_display();
+        let Some(backup) = self.committed_ui_backup.take() else {
+            return rolled;
+        };
+        self.model = backup.model.clone();
+        self.committed = backup.model;
+        self.framing_mm = backup.framing_mm;
+        self.last_covered_place = backup.last_covered_place;
+        self.ui.cameras = backup.cameras;
+        true
     }
 
     pub(super) fn projection(&self) -> MprProjection {
@@ -158,6 +223,7 @@ impl PairMprController {
             return Ok(false);
         };
         correction.ui.set_reserved_bytes(reserved);
+        correction.ui.set_texture_limit(self.texture_limit);
         match correction.ui.sync_frames(slot, values) {
             Ok(()) => Ok(true),
             Err(failure) => Err(PairViewError::Correction {
@@ -306,8 +372,15 @@ impl PairMprController {
             self.model = candidate;
             return Ok(false);
         }
+        self.ui.set_texture_limit(self.texture_limit);
         match self.ui.apply_model(&candidate) {
             Ok(_) => {
+                self.committed_ui_backup = Some(PairCommittedBackup {
+                    model: self.committed.clone(),
+                    framing_mm: self.framing_mm,
+                    last_covered_place: self.last_covered_place,
+                    cameras: self.ui.cameras,
+                });
                 let projection_changed = self.model.projection() != candidate.projection();
                 self.model = candidate;
                 self.committed = self.model.clone();
@@ -374,6 +447,7 @@ impl PairMprController {
         correction.ui.crosshair_visible = self.ui.crosshair_visible();
         let slot = self.ui.view.window_slot();
         let values = self.ui.view.window_values();
+        correction.ui.set_texture_limit(self.texture_limit);
         correction
             .ui
             .sync_frames(slot, values)
@@ -422,7 +496,15 @@ impl PairMprController {
             self.correction = None;
             return Ok(true);
         }
+        self.ui.set_texture_limit(self.texture_limit);
+        let backup = PairCommittedBackup {
+            model: self.committed.clone(),
+            framing_mm: self.framing_mm,
+            last_covered_place: self.last_covered_place,
+            cameras: self.ui.cameras,
+        };
         self.ui.apply_model_retaining(&candidate, retained)?;
+        self.committed_ui_backup = Some(backup);
         self.model = candidate.clone();
         self.committed = candidate;
         self.refresh_cameras();

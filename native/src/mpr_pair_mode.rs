@@ -231,6 +231,8 @@ impl KddvApp {
     }
 
     pub(super) fn poll_pair_mpr(&mut self, ctx: &egui::Context, now: Duration) {
+        let max_texture_side = ctx.input(|input| input.max_texture_side);
+        self.sync_mpr_texture_limits(max_texture_side);
         let Some(outcome) = self
             .mpr_loader
             .as_ref()
@@ -292,7 +294,7 @@ impl KddvApp {
                 return;
             }
         };
-        match self.publish_pair_mpr(&pending, outcome.budget_bytes, volumes) {
+        match self.publish_pair_mpr(&pending, outcome.budget_bytes, volumes, max_texture_side) {
             Ok(()) => {
                 self.pair_notice = None;
                 self.mpr_notice = None;
@@ -319,6 +321,7 @@ impl KddvApp {
         pending: &PairMprPending,
         budget_bytes: usize,
         volumes: [std::sync::Arc<kddv_native::mpr::MprVolume>; 2],
+        max_texture_side: usize,
     ) -> Result<(), String> {
         let (dates, scale, slot, values) = {
             let ViewState::Directory(directory) = &self.state else {
@@ -387,12 +390,13 @@ impl KddvApp {
             let values = choice.values(&self.window_levels);
             (dates, scale, slot, values)
         };
-        let mut controller = PairMprController::new(
+        let mut controller = PairMprController::new_with_limit(
             pending.model.clone(),
             dates,
             pending.active_place,
             pending.approximate,
             budget_bytes,
+            max_texture_side,
         )
         .map_err(|error| error.message())?;
         if let Some(scale) = scale {
@@ -443,6 +447,7 @@ impl KddvApp {
 
     pub(super) fn ensure_pair_textures(&mut self, ctx: &egui::Context) {
         let max_side = ctx.input(|input| input.max_texture_side);
+        self.sync_mpr_texture_limits(max_side);
         let result = match self.pair.as_mut() {
             Some(pair) => {
                 if let Some(correction) = pair.correction.as_mut() {
@@ -454,21 +459,50 @@ impl KddvApp {
             None => Ok(()),
         };
         if let Err(message) = result {
-            self.fail_pair_to_2d(message.to_string());
+            let mut drop_correction = false;
+            if let Some(pair) = self.pair.as_mut() {
+                if let Some(correction) = pair.correction.as_ref() {
+                    drop_correction = !correction.ui.valid_state();
+                } else {
+                    pair.rollback_textures();
+                }
+            }
+            if drop_correction {
+                if let Some(pair) = self.pair.as_mut() {
+                    pair.correction = None;
+                }
+            }
+            self.pair_notice = Some(message.to_string());
+            self.gestures.cancel_holds();
+            self.restore_pair_view_controls();
+        } else if let Some(pair) = self.pair.as_mut() {
+            pair.commit_textures();
         }
     }
 
-    fn fail_pair_to_2d(&mut self, message: String) {
-        let returned = self.return_from_pair_to_grid();
-        if !returned {
-            self.pair = None;
-            self.pair_pending = None;
-            self.pair_origin = None;
-            self.pair_session.cancel();
+    fn restore_pair_view_controls(&mut self) {
+        let mut camera = None;
+        let mut geometry = None;
+        if let Some(pair) = self.pair.as_ref() {
+            if let Some(correction) = pair.correction.as_ref() {
+                let active = correction.ui.active_projection();
+                camera = Some(correction.ui.cameras[active.index()]);
+                geometry = correction.ui.panel_geometries[active.index()];
+            } else {
+                camera = pair.active_camera();
+                let active = pair.active_place();
+                if let Some(index) = pair.ui.view.place_index(active) {
+                    geometry = pair.ui.panel_geometries[index];
+                }
+            }
         }
-        self.pair_notice = Some(message);
-        self.reset_view_geometry();
-        self.reset_gestures();
+        if let Some(camera) = camera {
+            self.set_camera(camera);
+        }
+        if let Some(geometry) = geometry {
+            self.view_geometry = Some(geometry);
+        }
+        self.sync_pair_active_camera();
     }
 
     pub(super) fn sync_pair_active_camera(&mut self) {

@@ -962,3 +962,117 @@ fn n16f_memory_boundary_and_refusal_keep_last_agreed_view_with_retry() {
     assert!(!retry.correction_active());
     assert_ne!(retry.model(), &committed_before);
 }
+
+#[test]
+fn n17f_correction_triptych_texture_limit_refuses_whole_update_and_retries() {
+    let pair = reference_pair();
+    let (older, newer) = load_reference_volumes(&pair);
+    let dates = pair_dates(&pair, older, newer);
+    let ctx = egui::Context::default();
+    let mut controller = controller_at(
+        &pair,
+        dates,
+        PlaceId::ONE,
+        MprProjection::Axial,
+        HUGE_BUDGET,
+    );
+    controller.ui.set_texture_limit(8192);
+    controller
+        .ui
+        .ensure_textures(&ctx, 8192)
+        .expect("pair textures");
+    controller.commit_textures();
+    let model_before = controller.model().clone();
+    let pair_keys = controller.ui.view.shown_plane_keys();
+
+    // Texture limit refuses opening the whole triptych; the pair stays unchanged.
+    controller.set_texture_limit(0);
+    let error = controller
+        .open_correction()
+        .expect_err("triptych texture limit refusal");
+    assert!(error.message().contains("лимит GPU"), "{}", error.message());
+    assert!(!controller.correction_active());
+    assert_eq!(controller.model(), &model_before);
+    assert_eq!(controller.ui.view.shown_plane_keys(), pair_keys);
+
+    // Restoring the limit opens the triptych and uploads all three panels.
+    controller.set_texture_limit(8192);
+    assert!(controller.open_correction().expect("retry open"));
+    controller
+        .correction
+        .as_mut()
+        .unwrap()
+        .ui
+        .ensure_textures(&ctx, 8192)
+        .expect("triptych textures");
+    controller.commit_textures();
+    let keys_before = controller.correction_plane_keys();
+    let point_before = controller.correction_point_patient();
+    let frames_before = controller.correction.as_ref().unwrap().frames();
+    let cameras_before = controller.correction.as_ref().unwrap().ui.cameras;
+    let pair_keys_before = controller.ui.view.shown_plane_keys();
+
+    controller.set_texture_limit(0);
+    let error = controller
+        .rotate_correction(1, 10)
+        .expect_err("rotation texture limit refusal");
+    assert!(error.message().contains("лимит GPU"), "{}", error.message());
+    assert!(matches!(
+        error,
+        PairViewError::Correction {
+            preserved: true,
+            ..
+        }
+    ));
+    let correction = controller.correction.as_ref().expect("correction kept");
+    assert!(!correction.ui.view.is_oblique());
+    assert_eq!(controller.correction_plane_keys(), keys_before);
+    assert_eq!(controller.correction_point_patient(), point_before);
+    assert_eq!(correction.frames(), frames_before);
+    assert_eq!(correction.ui.cameras, cameras_before);
+    assert_eq!(controller.ui.view.shown_plane_keys(), pair_keys_before);
+    assert_eq!(controller.model(), &model_before);
+
+    // Retry after restoring the limit succeeds and retries are idempotent.
+    controller.set_texture_limit(8192);
+    assert!(controller.rotate_correction(1, 10).expect("retry rotation"));
+    controller
+        .correction
+        .as_mut()
+        .unwrap()
+        .ui
+        .ensure_textures(&ctx, 8192)
+        .expect("rotated textures");
+    controller.commit_textures();
+    assert!(controller.correction.as_ref().unwrap().ui.view.is_oblique());
+    let rotated_keys = controller.correction_plane_keys();
+    let rotated_frames = controller.correction.as_ref().unwrap().frames();
+    assert_ne!(rotated_keys, keys_before);
+
+    // A later refusal at texture publication rolls back to the previous
+    // correction plane and keeps the pair behind it untouched.
+    assert!(controller
+        .rotate_correction(1, 10)
+        .expect("second rotation prepared"));
+    let error = controller
+        .correction
+        .as_mut()
+        .unwrap()
+        .ui
+        .ensure_textures(&ctx, 0)
+        .expect_err("second rotation texture refusal");
+    assert_eq!(error, "Размер плоскости MPR превышает лимит GPU");
+    let correction = controller.correction.as_ref().expect("correction kept");
+    assert!(correction.ui.view.is_oblique());
+    assert_eq!(controller.correction_plane_keys(), rotated_keys);
+    assert_eq!(correction.frames(), rotated_frames);
+    assert_eq!(controller.ui.view.shown_plane_keys(), pair_keys_before);
+    controller
+        .correction
+        .as_mut()
+        .unwrap()
+        .ui
+        .ensure_textures(&ctx, 8192)
+        .expect("previous correction textures stay valid");
+    controller.commit_textures();
+}

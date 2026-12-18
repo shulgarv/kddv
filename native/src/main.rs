@@ -632,6 +632,7 @@ struct KddvApp {
     mpr_loader: Option<MprLoader>,
     mpr_pending: Option<MprPending>,
     mpr: Option<MprUi>,
+    max_texture_side: usize,
     mpr_notice: Option<String>,
     /// Owner place, layout and expansion remembered when the temporary
     /// single-series MPR opened from a catalog grid.
@@ -750,6 +751,7 @@ impl KddvApp {
             mpr_loader,
             mpr_pending: None,
             mpr: None,
+            max_texture_side: usize::MAX,
             mpr_notice: None,
             mpr_origin: None,
             pair: None,
@@ -3060,6 +3062,8 @@ fn picker_inputs_from_events(events: &[egui::Event]) -> Vec<PickerInput> {
 impl eframe::App for KddvApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let max_side = ctx.input(|input| input.max_texture_side);
+        self.sync_mpr_texture_limits(max_side);
         let now = self.animation_clock.elapsed();
         self.discard_stale_sync_setup();
         let events = ctx.input(|input| input.events.clone());

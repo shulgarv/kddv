@@ -134,6 +134,7 @@ pub(super) enum PairViewError {
         message: String,
         preserved: bool,
     },
+    TextureLimit,
     Overflow,
     Model(PairError),
     Sync(SyncError),
@@ -171,11 +172,17 @@ impl PairViewError {
             }
             .message(),
             Self::Correction { message, .. } => message.clone(),
+            Self::TextureLimit => "Размер плоскости MPR превышает лимит GPU".to_string(),
             Self::Overflow => MprLoadError::Overflow.message(),
             Self::Model(error) => error.message().to_string(),
             Self::Sync(error) => error.message().to_string(),
         }
     }
+}
+
+struct PairDisplayBackup {
+    views: [MprView; 2],
+    panes: [Option<Option<PairPaneState>>; 2],
 }
 
 /// Coordinated two-date MPR view state, independent of textures and cameras.
@@ -188,6 +195,8 @@ pub(super) struct PairMprView {
     budget_bytes: usize,
     window_slot: WindowSlot,
     window_values: WindowValues,
+    texture_limit: usize,
+    display_backup: Option<PairDisplayBackup>,
     #[cfg(test)]
     pub(super) sample_builds: [u64; 2],
     #[cfg(test)]
@@ -203,6 +212,24 @@ impl PairMprView {
         active_place: PlaceId,
         approximate_link: bool,
         budget_bytes: usize,
+    ) -> Result<Self, PairViewError> {
+        Self::new_with_limit(
+            model,
+            dates,
+            active_place,
+            approximate_link,
+            budget_bytes,
+            usize::MAX,
+        )
+    }
+
+    pub(super) fn new_with_limit(
+        model: &PairMpr,
+        dates: [PairViewDate; 2],
+        active_place: PlaceId,
+        approximate_link: bool,
+        budget_bytes: usize,
+        texture_limit: usize,
     ) -> Result<Self, PairViewError> {
         let model_places = model.places();
         let mut ordered: [Option<PairViewDate>; 2] = [None, None];
@@ -234,6 +261,8 @@ impl PairMprView {
             budget_bytes,
             window_slot,
             window_values,
+            texture_limit,
+            display_backup: None,
             #[cfg(test)]
             sample_builds: [0; 2],
             #[cfg(test)]
@@ -402,7 +431,40 @@ impl PairMprView {
         {
             self.transition_peak_bytes = peak;
         }
-        // Both replacements are ready: only now publish either of them.
+        let mut exceeds_limit = false;
+        for index in 0..2 {
+            let state = if reuse[index] {
+                self.panes[index].as_ref()
+            } else {
+                prepared[index].as_ref()
+            };
+            if let Some(PairPaneState::Ready(pane)) = state {
+                let image = pane.image();
+                if !fits_texture(image.columns(), image.rows(), self.texture_limit) {
+                    exceeds_limit = true;
+                    break;
+                }
+            }
+        }
+        if exceeds_limit {
+            return Err(PairViewError::TextureLimit);
+        }
+        let had_panes = self.panes.iter().any(|state| state.is_some());
+        if had_panes {
+            let mut old_panes: [Option<Option<PairPaneState>>; 2] = [None, None];
+            for index in 0..2 {
+                if !reuse[index] {
+                    old_panes[index] = Some(self.panes[index].take());
+                }
+            }
+            self.display_backup = Some(PairDisplayBackup {
+                views: self.views.clone(),
+                panes: old_panes,
+            });
+        } else {
+            self.display_backup = None;
+        }
+        // Both replacements are ready and fit texture limits: publish together.
         for index in 0..2 {
             if !reuse[index] {
                 self.panes[index] = prepared[index].take();
@@ -416,6 +478,27 @@ impl PairMprView {
                 !reuse[1] && !out_of_coverage[1],
             ],
         })
+    }
+
+    pub(super) fn set_texture_limit(&mut self, max_texture_side: usize) {
+        self.texture_limit = max_texture_side;
+    }
+
+    pub(super) fn commit_display(&mut self) {
+        self.display_backup = None;
+    }
+
+    pub(super) fn rollback_display(&mut self) -> bool {
+        let Some(backup) = self.display_backup.take() else {
+            return false;
+        };
+        for (index, state) in backup.panes.into_iter().enumerate() {
+            if let Some(old) = state {
+                self.panes[index] = old;
+            }
+        }
+        self.views = backup.views;
+        true
     }
 
     pub(super) fn places(&self) -> [PlaceId; 2] {
@@ -716,7 +799,32 @@ impl PairMprUi {
         approximate_link: bool,
         budget_bytes: usize,
     ) -> Result<Self, PairViewError> {
-        let view = PairMprView::new(model, dates, active_place, approximate_link, budget_bytes)?;
+        Self::new_with_limit(
+            model,
+            dates,
+            active_place,
+            approximate_link,
+            budget_bytes,
+            usize::MAX,
+        )
+    }
+
+    pub(super) fn new_with_limit(
+        model: &PairMpr,
+        dates: [PairViewDate; 2],
+        active_place: PlaceId,
+        approximate_link: bool,
+        budget_bytes: usize,
+        texture_limit: usize,
+    ) -> Result<Self, PairViewError> {
+        let view = PairMprView::new_with_limit(
+            model,
+            dates,
+            active_place,
+            approximate_link,
+            budget_bytes,
+            texture_limit,
+        )?;
         let mut ui = Self {
             view,
             cameras: [Camera::default(); 2],
@@ -732,7 +840,6 @@ impl PairMprUi {
             #[cfg(test)]
             texture_reuses: [0; 2],
         };
-        ui.reconcile_after_update();
         for index in 0..2 {
             if let Some(PairPaneState::Ready(pane)) = ui.view.pane_at(index) {
                 let image = pane.image();
@@ -754,8 +861,19 @@ impl PairMprUi {
         retained_bytes: usize,
     ) -> Result<PairUpdate, PairViewError> {
         let update = self.view.apply_model_retaining(model, retained_bytes)?;
-        self.reconcile_after_update();
         Ok(update)
+    }
+
+    pub(super) fn set_texture_limit(&mut self, max_texture_side: usize) {
+        self.view.set_texture_limit(max_texture_side);
+    }
+
+    pub(super) fn commit_display(&mut self) {
+        self.view.commit_display();
+    }
+
+    pub(super) fn rollback_display(&mut self) -> bool {
+        self.view.rollback_display()
     }
 
     fn reconcile_after_update(&mut self) {
@@ -806,6 +924,27 @@ impl PairMprUi {
         ctx: &egui::Context,
         max_texture_side: usize,
     ) -> Result<(), &'static str> {
+        let mut needs_upload = false;
+        let mut exceeds_limit = false;
+        for index in 0..2 {
+            let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) else {
+                continue;
+            };
+            let same = self.uploaded_key[index] == Some(pane.geometry_key)
+                && self.textures[index].is_some();
+            if !same || self.texture_dirty[index] {
+                needs_upload = true;
+            }
+            let image = pane.image();
+            if !fits_texture(image.columns(), image.rows(), max_texture_side) {
+                exceeds_limit = true;
+            }
+        }
+        if needs_upload && exceeds_limit {
+            self.view.rollback_display();
+            return Err("Размер плоскости MPR превышает лимит GPU");
+        }
+        self.reconcile_after_update();
         for index in 0..2 {
             let upload = if self.textures[index].is_none() || self.texture_dirty[index] {
                 let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) else {
@@ -814,6 +953,7 @@ impl PairMprUi {
                 let image = pane.image();
                 let (columns, rows) = (image.columns(), image.rows());
                 if !fits_texture(columns, rows, max_texture_side) {
+                    self.view.rollback_display();
                     return Err("Размер плоскости MPR превышает лимит GPU");
                 }
                 Some((columns, rows, pane.projection, gray_image(&pane.frame)))
@@ -842,6 +982,7 @@ impl PairMprUi {
                 self.texture_loads[index] += 1;
             }
         }
+        self.view.commit_display();
         Ok(())
     }
 
