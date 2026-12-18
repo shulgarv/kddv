@@ -15,7 +15,7 @@ fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 target = Path(sys.argv[1])
 for name in ('directory', 'charset', 'mixed', 'invalid', 'directory-only', 'mpr', 'mpr-slab',
-            'mpr-superior', 'mpr-inferior', 'two-series', 'two-dates', 'service-series'):
+            'mpr-superior', 'mpr-inferior', 'two-series', 'two-dates', 'two-dates-grid', 'service-series'):
     (target / name).mkdir(parents=True, exist_ok=True)
 for instance in range(1, 4):
     (target / 'directory' / f'ct-{instance}.dcm').write_bytes(fixtures.image_bytes(instance=instance))
@@ -74,6 +74,43 @@ for name, suffix, date, description, thickness, base, count in (
         value = base + 10 * instance
         study.PixelData = struct.pack('<4096H', *([value] * 4096))
         study.save_as(target / 'two-dates' / f'{name}-{instance:02d}.dcm')
+# N14g grid acceptance: two dates x two distinguishable series, same numbers
+# 1/2 in both studies, one missing description and one missing thickness.
+# Stored values yield known HU 186/286/1186/1286 on frame 1 after intercept -1024.
+for study_name, suffix, date, specs in (
+        ('older', '.20', '20240115', (
+            ('one', 1, 'Synthetic grid older one', 2.0, 1200, 2),
+            ('two', 2, None, 1.5, 1300, 3),
+        )),
+        ('newer', '.21', '20240220', (
+            ('one', 1, 'Synthetic grid newer one', 3.0, 2200, 2),
+            ('two', 2, 'Synthetic grid newer two', None, 2300, 3),
+        ))):
+    study_uid = f'1.2.826.0.1.3680043.10.543.9{suffix}'
+    for tag, number, description, thickness, base, count in specs:
+        series_uid = study_uid + f'.{number}'
+        for instance in range(1, count + 1):
+            grid = pydicom.dcmread(io.BytesIO(fixtures.image_bytes(instance=instance)))
+            grid.StudyInstanceUID = study_uid
+            grid.SeriesInstanceUID = series_uid
+            grid.FrameOfReferenceUID = study_uid + '.99'
+            grid.StudyDate = date
+            grid.SeriesNumber = number
+            if description is None:
+                del grid.SeriesDescription
+            else:
+                grid.SeriesDescription = description
+            if thickness is None:
+                del grid.SliceThickness
+            else:
+                grid.SliceThickness = thickness
+            grid.InstanceNumber = instance
+            sop = f'{series_uid}.{instance}'
+            grid.SOPInstanceUID = sop
+            grid.file_meta.MediaStorageSOPInstanceUID = sop
+            value = base + 10 * instance
+            grid.PixelData = struct.pack('<4096H', *([value] * 4096))
+            grid.save_as(target / 'two-dates-grid' / f'{study_name}-{tag}-{instance:02d}.dcm')
 (target / 'directory' / 'DICOMDIR').write_bytes(fixtures.directory_bytes())
 (target / 'directory-only' / 'DICOMDIR').write_bytes(fixtures.directory_bytes())
 (target / 'invalid' / 'invalid.dcm').write_bytes(b'not DICOM')

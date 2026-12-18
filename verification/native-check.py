@@ -51,7 +51,9 @@ def run(mode, root, *, details=False):
         print(result.stdout, file=sys.stderr)
         result.check_returncode()
     for line in result.stdout.splitlines():
-        if line.startswith("test result:") or (details and line.startswith(("N11", "N12"))):
+        if line.startswith("test result:") or (
+            details and line.startswith(("N11", "N12", "N14"))
+        ):
             print(line)
 
 
