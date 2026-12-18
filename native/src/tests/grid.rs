@@ -2,6 +2,7 @@
 
 use super::common::*;
 use crate::*;
+use kddv_native::measure::{EllipseMeasurement, LineMeasurement, Measurement};
 use kddv_native::series::{Catalog, FrameRef, Series, StudyDate};
 use kddv_native::series_list::{compact_series_label, SeriesKey};
 use kddv_native::view_grid::{GridRect, PlaceDisplay, PlaceRects};
@@ -70,6 +71,7 @@ fn render_places(
             compact_labels: true,
             show_zoom_frame: false,
             overlay: &overlay,
+            overlays: None,
             info_prefix: None,
             window_display: &window_display,
             actions: None,
@@ -342,6 +344,7 @@ fn n14c_grid_renders_independent_places_without_foreign_pixels() {
             compact_labels: true,
             show_zoom_frame: false,
             overlay: &overlay,
+            overlays: None,
             info_prefix: None,
             window_display: "тест",
             actions: None,
@@ -543,6 +546,7 @@ fn n14c_grid_draws_compact_labels_clips_each_image_and_marks_active_place() {
             compact_labels: true,
             show_zoom_frame: false,
             overlay: &overlay,
+            overlays: None,
             info_prefix: None,
             window_display: &window_display,
             actions: None,
@@ -1094,6 +1098,7 @@ fn render_places_events(
             compact_labels: true,
             show_zoom_frame: false,
             overlay: &overlay,
+            overlays: None,
             info_prefix: None,
             window_display: &window_display,
             actions: Some(&mut actions),
@@ -1305,19 +1310,25 @@ fn n14e_layout_chooser_keys_presets_and_mouse_share_one_route() {
         chooser_click(&ctx, screen, egui::pos2(8.0, 8.0)),
         LayoutChooserModalAction::Cancel
     );
-    // After choosing Single, V is ignored until layouts are enabled in N14f.
+    // After choosing Single, layouts stay available for the catalog.
     app.choose_layout(Layout::Single, ms(10));
-    assert!(!app.layout_commands_available());
+    assert!(app.layout_commands_available());
     let early = app.process_early_input(&v, ms(11), &ctx);
-    assert!(!early.blocking);
+    assert!(early.blocking);
+    assert!(app.view_route.chooser_open());
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(12),
+        &ctx,
+    );
     assert!(!app.view_route.chooser_open());
     assert_eq!(place_layout(&app), Layout::Single);
 
-    // Fresh 1×1 catalog keeps V ignored and never reaches the grid.
+    // A fresh 1×1 catalog reaches the same layout chooser from the start.
     let mut single = directory_app(1);
-    let early = single.process_early_input(&v, ms(12), &ctx);
-    assert!(!early.blocking);
-    assert!(!single.view_route.chooser_open());
+    let early = single.process_early_input(&v, ms(13), &ctx);
+    assert!(early.blocking);
+    assert!(single.view_route.chooser_open());
     assert_eq!(place_layout(&single), Layout::Single);
 }
 
@@ -1753,4 +1764,581 @@ fn n14e_wheel_gesture_capture_label_click_and_focus_loss() {
     assert!(!app.w_held);
     assert!(app.w_anchor.is_none());
     assert_eq!(app.view_route.captured(), None);
+}
+
+fn two_date_catalog() -> Catalog {
+    let series = |study: &str, uid: &str, number: i64, date: &str, prefix: &str| Series {
+        study_instance_uid: study.into(),
+        series_instance_uid: uid.into(),
+        series_number: Some(number),
+        study_date: StudyDate::Date(date.into()),
+        frames: vec![
+            FrameRef::file(format!("{prefix}0.dcm"), format!("{prefix}.0"), 0.0),
+            FrameRef::file(format!("{prefix}1.dcm"), format!("{prefix}.1"), 1.0),
+        ],
+        ..Series::default()
+    };
+    Catalog {
+        series: vec![
+            series("study.old", "series.old", 10, "20240115", "old"),
+            series("study.new", "series.new", 10, "20240220", "new"),
+        ],
+        skipped: 0,
+        sources_total: 2,
+        sources_failed: 0,
+    }
+}
+
+fn two_date_grid_app() -> KddvApp {
+    let mut app = directory_app(1);
+    let ViewState::Directory(directory) = &mut app.state else {
+        panic!("not directory");
+    };
+    let mut workspace = Workspace::new(app.generation, two_date_catalog());
+    assert!(workspace.assign_series(PlaceId::ONE, 0));
+    assert!(workspace.assign_series(PlaceId::TWO, 1));
+    assert!(workspace.set_layout(Layout::Grid));
+    directory.workspace = workspace;
+    directory.shown = None;
+    directory.other_views = [None, None, None];
+    app
+}
+
+#[test]
+fn n14f_two_dates_same_geometry_keep_separate_hu_measurements_and_stats() {
+    let ctx = egui::Context::default();
+    let mut app = two_date_grid_app();
+    let image_old = image(24, 24, [1.0, 1.0], 100.0, 1);
+    let image_new = image(24, 24, [1.0, 1.0], 200.0, 2);
+    show_place(&mut app, &ctx, PlaceId::ONE, image_old, ms(1));
+    show_place(&mut app, &ctx, PlaceId::TWO, image_new, ms(2));
+
+    let key_old = app.frame_key_for_place(PlaceId::ONE).expect("old key");
+    let key_new = app.frame_key_for_place(PlaceId::TWO).expect("new key");
+    assert_eq!(
+        key_old,
+        FrameKey::Series {
+            generation: 0,
+            series: 0,
+            slice: 0,
+        }
+    );
+    assert_eq!(
+        key_new,
+        FrameKey::Series {
+            generation: 0,
+            series: 1,
+            slice: 0,
+        }
+    );
+    assert_ne!(key_old, key_new);
+
+    // Same geometry in two studies must never share HU or measurements.
+    let old_hu = {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        directory
+            .view(PlaceId::ONE)
+            .unwrap()
+            .frame
+            .image()
+            .hu_at(3, 3)
+    };
+    let new_hu = {
+        let ViewState::Directory(directory) = &app.state else {
+            panic!("not directory");
+        };
+        directory
+            .view(PlaceId::TWO)
+            .unwrap()
+            .frame
+            .image()
+            .hu_at(3, 3)
+    };
+    assert_eq!(old_hu, Some(100.0));
+    assert_eq!(new_hu, Some(200.0));
+
+    assert!(app.measurements.push(
+        key_old,
+        Measurement::Line(LineMeasurement::new([1.0, 1.0], [5.0, 1.0]).unwrap())
+    ));
+    assert!(app.measurements.push(
+        key_new,
+        Measurement::Line(LineMeasurement::new([2.0, 2.0], [8.0, 2.0]).unwrap())
+    ));
+    let ellipse = EllipseMeasurement::new([12.0, 12.0], [4.0, 4.0]).unwrap();
+    assert!(app
+        .measurements
+        .push(key_old, Measurement::Ellipse(ellipse)));
+    assert!(app
+        .measurements
+        .push(key_new, Measurement::Ellipse(ellipse)));
+
+    let overlays = app.prepare_directory_overlays();
+    assert_eq!(overlays[PlaceId::ONE.index()].fixed.len(), 2);
+    assert_eq!(overlays[PlaceId::TWO.index()].fixed.len(), 2);
+    assert_eq!(app.ellipse_cache.len(), 2);
+    let means: Vec<f64> = app
+        .ellipse_cache
+        .values()
+        .filter_map(|stats| stats.mean)
+        .collect();
+    assert!(means.iter().any(|mean| (*mean - 100.0).abs() < 1e-9));
+    assert!(means.iter().any(|mean| (*mean - 200.0).abs() < 1e-9));
+
+    // Deleting or cancelling in one series/place leaves the other untouched.
+    assert!(app.measurements.pop(key_old).is_some());
+    let overlays = app.prepare_directory_overlays();
+    assert_eq!(overlays[PlaceId::ONE.index()].fixed.len(), 1);
+    assert_eq!(overlays[PlaceId::TWO.index()].fixed.len(), 2);
+    assert_eq!(app.measurements.get(key_old).len(), 1);
+    assert_eq!(app.measurements.get(key_new).len(), 2);
+}
+
+#[test]
+fn n14f_same_series_two_views_share_measurements_but_not_camera_wc_or_scroll() {
+    let ctx = egui::Context::default();
+    let mut app = grid_app(&[2]);
+    {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        assert!(directory.workspace.assign_series(PlaceId::TWO, 0));
+    }
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::ONE,
+        image(32, 32, [1.0, 1.0], 50.0, 1),
+        ms(1),
+    );
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::TWO,
+        image(32, 32, [1.0, 1.0], 50.0, 1),
+        ms(2),
+    );
+    let key0 = app.frame_key_for_place(PlaceId::ONE).unwrap();
+    assert_eq!(Some(key0), app.frame_key_for_place(PlaceId::TWO));
+    assert!(app.measurements.push(
+        key0,
+        Measurement::Line(LineMeasurement::new([1.0, 1.0], [6.0, 1.0]).unwrap())
+    ));
+    let overlays = app.prepare_directory_overlays();
+    assert_eq!(overlays[PlaceId::ONE.index()].fixed.len(), 1);
+    assert_eq!(overlays[PlaceId::TWO.index()].fixed.len(), 1);
+
+    // Camera, preset and manual W/C stay independent per place.
+    {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        let one = directory.workspace.place_mut(PlaceId::ONE);
+        one.camera_mut()
+            .zoom_by_factor(2.0, 32.0, 32.0, 32.0, 32.0, [16.0, 16.0]);
+        assert!(one.set_preset(WindowSlot::Two));
+        assert!(one.set_manual_window(WindowValues::new(800, 100).unwrap()));
+    }
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    assert_ne!(
+        directory.workspace.place(PlaceId::ONE).camera(),
+        directory.workspace.place(PlaceId::TWO).camera()
+    );
+    assert_eq!(
+        directory.workspace.place(PlaceId::TWO).window_choice(),
+        WindowChoice::default()
+    );
+    assert_ne!(
+        directory.workspace.place(PlaceId::ONE).window_choice(),
+        WindowChoice::default()
+    );
+
+    // Scrolling one view changes only its slice and its key.
+    {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        assert!(directory
+            .workspace
+            .place_mut(PlaceId::TWO)
+            .session_mut()
+            .navigate_slice(1));
+    }
+    let req = match &mut app.state {
+        ViewState::Directory(directory) => directory
+            .workspace
+            .place_mut(PlaceId::TWO)
+            .session_mut()
+            .sync()
+            .expect("slice 1 request"),
+        _ => panic!("not directory"),
+    };
+    let outcome = {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        directory
+            .workspace
+            .place_mut(PlaceId::TWO)
+            .session_mut()
+            .handle_response(
+                DecodeResponse {
+                    generation: req.generation,
+                    id: req.id,
+                    result: Ok(image(32, 32, [1.0, 1.0], 50.0, 2)),
+                },
+                8192,
+            )
+    };
+    let choice = match &app.state {
+        ViewState::Directory(directory) => directory.workspace.place(PlaceId::TWO).window_choice(),
+        _ => panic!("not directory"),
+    };
+    app.apply_decode_outcome_for_place(
+        &ctx,
+        PlaceId::TWO,
+        req.id,
+        outcome,
+        choice.preset(),
+        choice.values(&app.window_levels),
+        ms(3),
+    );
+    assert_eq!(place_requested(&app, PlaceId::ONE), Some((0, 0)));
+    assert_eq!(place_requested(&app, PlaceId::TWO), Some((0, 1)));
+    let key1 = app.frame_key_for_place(PlaceId::TWO).unwrap();
+    assert_ne!(key0, key1);
+    let overlays = app.prepare_directory_overlays();
+    assert_eq!(overlays[PlaceId::ONE.index()].fixed.len(), 1);
+    assert_eq!(overlays[PlaceId::TWO.index()].fixed.len(), 0);
+
+    // Returning to the same series/plane reuses the pinned measurement.
+    {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        assert!(directory
+            .workspace
+            .place_mut(PlaceId::TWO)
+            .session_mut()
+            .navigate_slice(-1));
+    }
+    let back = match &mut app.state {
+        ViewState::Directory(directory) => directory
+            .workspace
+            .place_mut(PlaceId::TWO)
+            .session_mut()
+            .sync()
+            .expect("return request"),
+        _ => panic!("not directory"),
+    };
+    let back_outcome = {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        directory
+            .workspace
+            .place_mut(PlaceId::TWO)
+            .session_mut()
+            .handle_response(
+                DecodeResponse {
+                    generation: back.generation,
+                    id: back.id,
+                    result: Ok(image(32, 32, [1.0, 1.0], 50.0, 1)),
+                },
+                8192,
+            )
+    };
+    let back_choice = match &app.state {
+        ViewState::Directory(directory) => directory.workspace.place(PlaceId::TWO).window_choice(),
+        _ => panic!("not directory"),
+    };
+    app.apply_decode_outcome_for_place(
+        &ctx,
+        PlaceId::TWO,
+        back.id,
+        back_outcome,
+        back_choice.preset(),
+        back_choice.values(&app.window_levels),
+        ms(4),
+    );
+    assert_eq!(Some(key0), app.frame_key_for_place(PlaceId::TWO));
+    assert_eq!(app.measurements.get(key0).len(), 1);
+    assert!(matches!(
+        &app.state,
+        ViewState::Directory(directory)
+            if directory.workspace.place(PlaceId::ONE).session().shown()
+                .is_some_and(|shown| shown.position.slice == 0)
+    ));
+}
+
+#[test]
+fn n14f_f2_f12_settings_keep_neighbor_selected_mode_and_manual_window() {
+    let dir = TestDir::new("f2-neighbor-mode");
+    let ctx = egui::Context::default();
+    let mut app = grid_app(&[1, 1]);
+    {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        assert!(directory.workspace.assign_series(PlaceId::TWO, 1));
+    }
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::ONE,
+        image(16, 16, [1.0, 1.0], 0.0, 1),
+        ms(0),
+    );
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::TWO,
+        image(16, 16, [1.0, 1.0], 100.0, 2),
+        ms(1),
+    );
+    let neighbor_manual = WindowValues::new(800, 100).unwrap();
+    {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        let neighbor = directory.workspace.place_mut(PlaceId::TWO);
+        assert!(neighbor.set_preset(WindowSlot::Three));
+        assert!(neighbor.set_manual_window(neighbor_manual));
+    }
+
+    // F2 changes shared preset definitions and the active place only; the
+    // neighbor keeps its selected preset and manual correction.
+    let mut dialog = WindowsDialog::new(&app.window_levels);
+    dialog.rows[WindowSlot::One.index()].width = "1200".into();
+    dialog.rows[WindowSlot::One.index()].center = "200".into();
+    app.windows_modal = Some(dialog);
+    app.windows_path = Some(dir.path().join("windows.conf"));
+    assert!(app.try_apply_windows());
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    assert_eq!(
+        directory.workspace.place(PlaceId::ONE).window_choice(),
+        WindowChoice::new(WindowSlot::One)
+    );
+    let neighbor = directory.workspace.place(PlaceId::TWO).window_choice();
+    assert_eq!(neighbor.preset(), WindowSlot::Three);
+    assert_eq!(neighbor.manual(), Some(neighbor_manual));
+
+    // F12 global display settings also never migrate a neighbor's selected
+    // window mode or manual W/C.
+    app.viewer_settings.density = DensityMetrics {
+        mean: false,
+        min: true,
+        max: true,
+        sd: true,
+        area: true,
+    };
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    assert_eq!(
+        directory
+            .workspace
+            .place(PlaceId::TWO)
+            .window_choice()
+            .preset(),
+        WindowSlot::Three
+    );
+    assert_eq!(
+        directory
+            .workspace
+            .place(PlaceId::TWO)
+            .window_choice()
+            .manual(),
+        Some(neighbor_manual)
+    );
+    assert_eq!(
+        directory
+            .workspace
+            .place(PlaceId::ONE)
+            .window_choice()
+            .preset(),
+        WindowSlot::One
+    );
+}
+
+#[test]
+fn n14f_1x1_grid_icon_and_layout_command_reach_the_chooser() {
+    let ctx = egui::Context::default();
+    let mut app = directory_app(1);
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::ONE,
+        image(16, 16, [1.0, 1.0], 0.0, 1),
+        ms(0),
+    );
+    let screen = egui::vec2(600.0, 480.0);
+    render_places_events(&ctx, &mut app, screen, false, Vec::new());
+    assert!(app.pointer_map.regions().iter().any(|region| matches!(
+        region.kind,
+        PointerRegionKind::Action(PointerAction::OpenLayoutChooser)
+    )));
+    let icon = action_center(&app, PointerAction::OpenLayoutChooser);
+    app.process_early_input(
+        &[
+            pointer_moved(icon),
+            pointer_button(icon, egui::PointerButton::Primary, true),
+        ],
+        ms(1),
+        &ctx,
+    );
+    assert!(app.view_route.chooser_open());
+    assert_eq!(place_layout(&app), Layout::Single);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(2),
+        &ctx,
+    );
+    assert!(!app.view_route.chooser_open());
+    let v = [press(egui::Key::V, Some(egui::Key::V))];
+    let early = app.process_early_input(&v, ms(3), &ctx);
+    assert!(early.blocking);
+    assert!(app.view_route.chooser_open());
+}
+
+#[test]
+fn n14f_target_place_owns_camera_space_wc_tool_and_pointer_hu() {
+    let ctx = egui::Context::default();
+    let mut app = grid_app(&[2, 2]);
+    {
+        let ViewState::Directory(directory) = &mut app.state else {
+            panic!("not directory");
+        };
+        assert!(directory.workspace.assign_series(PlaceId::TWO, 1));
+    }
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::ONE,
+        image(24, 24, [1.0, 1.0], 10.0, 1),
+        ms(0),
+    );
+    show_place(
+        &mut app,
+        &ctx,
+        PlaceId::TWO,
+        image(24, 24, [1.0, 1.0], 90.0, 2),
+        ms(1),
+    );
+    let screen = egui::vec2(900.0, 700.0);
+    render_places_events(&ctx, &mut app, screen, false, Vec::new());
+    let two_center = grid_center(&app, PlaceId::TWO);
+    // Wheel/click retargets the place before camera, Space, presets or tools.
+    app.process_early_input(
+        &[
+            pointer_moved(two_center),
+            pointer_button(two_center, egui::PointerButton::Primary, true),
+        ],
+        ms(2),
+        &ctx,
+    );
+    assert_eq!(active_place(&app), PlaceId::TWO);
+    app.process_early_input(
+        &[pointer_button(
+            two_center,
+            egui::PointerButton::Primary,
+            false,
+        )],
+        ms(3),
+        &ctx,
+    );
+    let one_camera = {
+        let ViewState::Directory(d) = &app.state else {
+            panic!("not directory");
+        };
+        d.workspace.place(PlaceId::ONE).camera()
+    };
+    app.zoom_camera(1, 1);
+    assert_ne!(app.camera(), {
+        let ViewState::Directory(d) = &app.state else {
+            panic!("not directory");
+        };
+        d.workspace.place(PlaceId::ONE).camera()
+    });
+    assert_eq!(
+        {
+            let ViewState::Directory(d) = &app.state else {
+                panic!("not directory");
+            };
+            d.workspace.place(PlaceId::ONE).camera()
+        },
+        one_camera
+    );
+    app.process_early_input(
+        &[press(egui::Key::Space, Some(egui::Key::Space))],
+        ms(4),
+        &ctx,
+    );
+    assert_eq!(
+        app.camera(),
+        Camera::fit(
+            app.current_image_ref().unwrap().display_width(),
+            app.current_image_ref().unwrap().display_height()
+        )
+    );
+    app.process_early_input(
+        &[press(egui::Key::Num2, Some(egui::Key::Num2))],
+        ms(5),
+        &ctx,
+    );
+    assert_eq!(app.window_slot(), WindowSlot::Two);
+    let ViewState::Directory(directory) = &app.state else {
+        panic!("not directory");
+    };
+    assert_eq!(
+        directory
+            .workspace
+            .place(PlaceId::ONE)
+            .window_choice()
+            .preset(),
+        WindowSlot::One
+    );
+    assert_eq!(
+        directory
+            .workspace
+            .place(PlaceId::TWO)
+            .window_choice()
+            .preset(),
+        WindowSlot::Two
+    );
+
+    // Active tool draft and measurement belong to the target place/frame.
+    assert!(app.start_tool(ToolKind::Ruler, ms(6)));
+    let overlays = app.prepare_directory_overlays();
+    assert!(overlays[PlaceId::TWO.index()].draft.is_some());
+    assert!(overlays[PlaceId::ONE.index()].draft.is_none());
+    let two_key = app.current_frame_key().unwrap();
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(7),
+        &ctx,
+    );
+    assert!(app.active_tool.is_none());
+    assert!(app.measurements.get(two_key).is_empty());
+
+    // HU under the pointer is read from the targeted place's shown frame.
+    let geometry = app.active_view_geometry().expect("target geometry");
+    let pixel = app
+        .pointer_image_pixel(two_center, geometry)
+        .expect("pixel under pointer");
+    let columns = app.current_image_ref().unwrap().columns();
+    let rows = app.current_image_ref().unwrap().rows();
+    let point = measure::clamp_pixel(pixel, columns, rows);
+    assert_eq!(
+        app.current_image_ref()
+            .unwrap()
+            .hu_at(point[0] as usize, point[1] as usize),
+        Some(90.0)
+    );
 }

@@ -16,6 +16,16 @@ pub(super) struct MprPending {
     pub(super) initial_layout: MprLayout,
 }
 
+/// Grid context remembered while a single-series MPR temporarily owns the
+/// viewer. For the 1×1 path `layout` stays `Single` and `expanded` false, so
+/// the old single-window commands remain in effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MprOrigin {
+    pub(super) place: PlaceId,
+    pub(super) layout: Layout,
+    pub(super) expanded: bool,
+}
+
 pub(super) struct MprPane {
     pub(super) projection: MprProjection,
     pub(super) index: usize,
@@ -421,7 +431,25 @@ impl KddvApp {
         // cancels it together with the series/generation it belongs to.
         self.mpr = None;
         self.mpr_notice = None;
+        self.mpr_origin = None;
         self.gestures.set_mpr_plane_mode(false);
+    }
+
+    pub(super) fn mpr_owner_place(&self) -> Option<PlaceId> {
+        if let Some(origin) = self.mpr_origin {
+            return Some(origin.place);
+        }
+        match &self.state {
+            ViewState::Directory(directory) => Some(directory.workspace.active()),
+            _ => None,
+        }
+    }
+
+    /// True when MPR temporarily replaced a multi-place grid/expanded view,
+    /// rather than the historical 1×1 single-window path.
+    pub(super) fn mpr_from_grid(&self) -> bool {
+        self.mpr_origin
+            .is_some_and(|origin| origin.layout != Layout::Single || origin.expanded)
     }
 
     pub(super) fn mpr_frame_key(&self) -> Option<FrameKey> {
@@ -444,7 +472,10 @@ impl KddvApp {
         let ViewState::Directory(directory) = &self.state else {
             return None;
         };
+        let owner = self.mpr_owner_place()?;
         let frames = &directory
+            .workspace
+            .place(owner)
             .session()
             .catalog()
             .series
@@ -453,10 +484,14 @@ impl KddvApp {
         Some(mpr.view.info_prefix(frames))
     }
 
-    fn clear_2d_after_mpr_fallback(&mut self) {
+    fn clear_2d_after_mpr_fallback(&mut self, owner: PlaceId) {
         if let ViewState::Directory(directory) = &mut self.state {
-            directory.shown = None;
-            directory.session_mut().invalidate_shown_frame();
+            *directory.view_mut(owner) = None;
+            directory
+                .workspace
+                .place_mut(owner)
+                .session_mut()
+                .invalidate_shown_frame();
         }
     }
 
@@ -464,21 +499,27 @@ impl KddvApp {
     /// the MPR volume for the session's logical shown position. Returns false
     /// after dropping any stale 2D frame when that slice cannot be restored.
     pub(super) fn restore_2d_from_mpr(&mut self) -> bool {
+        let Some(owner) = self.mpr_owner_place() else {
+            return false;
+        };
         let Some(mpr) = self.mpr.as_ref() else {
             return false;
         };
         let key = mpr.view.key;
-        let slot = self.window_slot();
-        let values = self.current_window_values();
         let restored = if let ViewState::Directory(directory) = &mut self.state {
-            if directory.session().generation() != key.generation {
+            let (slot, values) = {
+                let place = directory.workspace.place(owner);
+                let choice = place.window_choice();
+                (choice.preset(), choice.values(&self.window_levels))
+            };
+            let session = directory.workspace.place(owner).session();
+            if session.generation() != key.generation {
                 None
-            } else if let Some(shown) = directory.session().shown().map(|shown| shown.position) {
+            } else if let Some(shown) = session.shown().map(|shown| shown.position) {
                 if shown.series != key.series {
                     None
                 } else {
-                    let instance_number = directory
-                        .session()
+                    let instance_number = session
                         .catalog()
                         .series
                         .get(shown.series)
@@ -498,7 +539,7 @@ impl KddvApp {
                     image.and_then(|image| {
                         let frame = FrameState::from_image_with_window(image, slot, values);
                         let colors = gray_image(&frame);
-                        let view = directory.shown.as_mut()?;
+                        let view = directory.view_mut(owner).as_mut()?;
                         view.frame = frame;
                         view.texture.set(colors, egui::TextureOptions::LINEAR);
                         let image = view.frame.image();
@@ -512,14 +553,23 @@ impl KddvApp {
             None
         };
         let Some((width, height)) = restored else {
-            self.clear_2d_after_mpr_fallback();
+            self.clear_2d_after_mpr_fallback(owner);
             return false;
         };
-        self.camera_mut().reset_fit(width, height);
-        self.set_camera_key(Some(CameraKey::Series {
-            generation: key.generation,
-            series: key.series,
-        }));
+        if let ViewState::Directory(directory) = &mut self.state {
+            let place = directory.workspace.place_mut(owner);
+            place.camera_mut().reset_fit(width, height);
+            place.set_camera_key(Some(CameraKey::Series {
+                generation: key.generation,
+                series: key.series,
+            }));
+        } else {
+            self.camera_mut().reset_fit(width, height);
+            self.set_camera_key(Some(CameraKey::Series {
+                generation: key.generation,
+                series: key.series,
+            }));
+        }
         true
     }
 
@@ -527,11 +577,21 @@ impl KddvApp {
     /// frame (or drop stale pixels and request decoding), cancel captures and
     /// MPR input mode, and keep the failure notice.
     pub(super) fn fail_mpr_to_2d(&mut self, message: String) {
+        let origin = self.mpr_origin;
         self.mpr_notice = Some(message);
         let restored = self.restore_2d_from_mpr();
         self.mpr = None;
-        self.view_geometry = None;
+        self.mpr_origin = None;
+        if let (Some(origin), ViewState::Directory(directory)) = (origin, &mut self.state) {
+            directory
+                .workspace
+                .restore_context(origin.place, origin.layout, origin.expanded);
+        }
+        self.reset_view_geometry();
         self.reset_gestures();
+        if let Some(loader) = &self.mpr_loader {
+            loader.clear_cache();
+        }
         if !restored {
             let now = self.animation_clock.elapsed();
             self.sync_directory_now(now, None);
@@ -570,12 +630,17 @@ impl KddvApp {
     }
 
     pub(super) fn sync_mpr_session(&mut self) {
+        let Some(owner) = self.mpr_owner_place() else {
+            return;
+        };
         let Some(mpr) = &self.mpr else {
             return;
         };
         let key = mpr.view.key;
         let source_index = match &self.state {
             ViewState::Directory(directory) => directory
+                .workspace
+                .place(owner)
                 .session()
                 .catalog()
                 .series
@@ -587,13 +652,12 @@ impl KddvApp {
             return;
         };
         if let ViewState::Directory(directory) = &mut self.state {
-            if directory.session().generation() == key.generation
-                && directory.session().assigned_series() == Some(key.series)
-                && directory.session().shown().is_some()
+            let session = directory.workspace.place_mut(owner).session_mut();
+            if session.generation() == key.generation
+                && session.assigned_series() == Some(key.series)
+                && session.shown().is_some()
             {
-                directory
-                    .session_mut()
-                    .align_shown_source_slice(source_index);
+                session.align_shown_source_slice(source_index);
             }
         }
     }
@@ -645,6 +709,39 @@ impl KddvApp {
         if plain_key_pressed_once(events, egui::Key::C) {
             self.handle_mpr_crosshair_key();
         }
+        // Outside the 1×1 path, V explicitly leaves the temporary MPR and
+        // restores the saved grid context. In 1×1 the old commands stay as-is.
+        if plain_key_pressed_once(events, egui::Key::V)
+            && self.mpr.is_some()
+            && self.mpr_from_grid()
+        {
+            self.return_from_mpr_to_grid();
+        }
+    }
+
+    /// Explicit return (V or the compact mouse action) from an MPR opened
+    /// from a grid to the original 2D place, layout and expansion. The MPR
+    /// volume cache is released so hidden volumes do not linger in the grid.
+    pub(super) fn return_from_mpr_to_grid(&mut self) -> bool {
+        if self.mpr.is_none() || !self.mpr_from_grid() {
+            return false;
+        }
+        self.flush_mpr_target();
+        let origin = self.mpr_origin;
+        let restored = self.restore_2d_from_mpr();
+        self.reset_mpr();
+        if let (Some(origin), ViewState::Directory(directory)) = (origin, &mut self.state) {
+            directory
+                .workspace
+                .restore_context(origin.place, origin.layout, origin.expanded);
+        }
+        self.reset_view_geometry();
+        self.reset_gestures();
+        if !restored {
+            let now = self.animation_clock.elapsed();
+            self.sync_directory_now(now, None);
+        }
+        true
     }
 
     pub(super) fn handle_mpr_crosshair_key(&mut self) {
@@ -663,22 +760,23 @@ impl KddvApp {
                 );
             }
             ViewState::Directory(directory) => {
-                let Some(shown) = directory.session().shown() else {
+                let owner = directory.workspace.active();
+                let origin = MprOrigin {
+                    place: owner,
+                    layout: directory.workspace.layout(),
+                    expanded: directory.workspace.expanded(),
+                };
+                let session = directory.workspace.place(owner).session();
+                let Some(shown) = session.shown() else {
                     self.mpr_notice = Some("MPR недоступна: серия ещё не показана.".to_string());
                     return;
                 };
-                if directory.shown.is_none() {
+                if directory.view(owner).is_none() {
                     self.mpr_notice = Some("MPR недоступна: нет показанного кадра.".to_string());
                     return;
                 }
                 let position = shown.position;
-                let Some(series) = directory
-                    .session()
-                    .catalog()
-                    .series
-                    .get(position.series)
-                    .cloned()
-                else {
+                let Some(series) = session.catalog().series.get(position.series).cloned() else {
                     self.mpr_notice = Some("MPR недоступна: серия не найдена.".to_string());
                     return;
                 };
@@ -690,13 +788,23 @@ impl KddvApp {
                     generation: self.generation,
                     series: position.series,
                 };
-                let request_id = loader.submit(key, series);
+                // The shared 2D budget already owns hidden grid places,
+                // shown frames, thumbnails and in-flight work. Subtract it
+                // (apart from the MPR temporary reserve counted in the plan)
+                // from the MPR volume budget so hidden windows and the cache
+                // are never double-spent.
+                let reserved_bytes = self.decode_worker.as_ref().map_or(0, |worker| {
+                    let stats = worker.stats();
+                    stats.used_cpu_bytes.saturating_sub(stats.mpr_reserve_bytes)
+                });
+                let request_id = loader.submit_with_reserve(key, series, reserved_bytes);
                 self.mpr_pending = Some(MprPending {
                     key,
                     request_id,
                     initial_projection,
                     initial_layout,
                 });
+                self.mpr_origin = Some(origin);
                 self.mpr_notice = None;
                 self.reset_gestures();
             }
@@ -1083,23 +1191,54 @@ impl KddvApp {
             return;
         }
         self.mpr_pending = None;
+        let Some(origin) = self.mpr_origin else {
+            if let Some(loader) = &self.mpr_loader {
+                loader.clear_cache();
+            }
+            return;
+        };
+        // A late result from a previous owner, layout, expansion or
+        // generation must never take over the grid or lose its state.
+        let context_ok = match &self.state {
+            ViewState::Directory(directory) => {
+                self.generation == outcome.key.generation
+                    && directory.workspace.generation() == outcome.key.generation
+                    && directory.workspace.active() == origin.place
+                    && directory.workspace.layout() == origin.layout
+                    && directory.workspace.expanded() == origin.expanded
+                    && directory
+                        .workspace
+                        .place(origin.place)
+                        .session()
+                        .generation()
+                        == outcome.key.generation
+            }
+            _ => false,
+        };
+        if !context_ok {
+            self.mpr_origin = None;
+            if let Some(loader) = &self.mpr_loader {
+                loader.clear_cache();
+            }
+            return;
+        }
         let volume = match outcome.result {
             Ok(volume) => volume,
             Err(error) => {
                 self.mpr_notice = Some(format!("MPR недоступна: {}", error.message()));
+                self.mpr_origin = None;
                 return;
             }
         };
+        let owner = origin.place;
         let prepared = match &self.state {
-            ViewState::Directory(directory)
-                if self.generation == outcome.key.generation
-                    && directory.session().generation() == outcome.key.generation =>
-            {
-                let shown = directory.session().shown().cloned();
-                let frame = directory.shown.as_ref().map(|view| view.frame.image());
+            ViewState::Directory(directory) => {
+                let session = directory.workspace.place(owner).session();
+                let shown = session.shown().cloned();
+                let frame = directory.view(owner).map(|view| view.frame.image());
                 match (shown, frame) {
                     (Some(shown), Some(image)) if shown.position.series == outcome.key.series => {
-                        let geometry = self.view_geometry;
+                        let geometry = self.active_view_geometry();
                         let center = geometry
                             .and_then(|geometry| {
                                 self.visible_image_center_pixel(image.pixel_spacing(), geometry)
@@ -1116,6 +1255,10 @@ impl KddvApp {
             _ => None,
         };
         let Some((source_slice, center)) = prepared else {
+            self.mpr_origin = None;
+            if let Some(loader) = &self.mpr_loader {
+                loader.clear_cache();
+            }
             return;
         };
         let mut mpr = MprUi::new(
@@ -1127,15 +1270,23 @@ impl KddvApp {
             pending.initial_layout,
             outcome.budget_bytes,
         );
-        let slot = self.window_slot();
-        let values = self.current_window_values();
+        let (slot, values) = match &self.state {
+            ViewState::Directory(directory) => {
+                let place = directory.workspace.place(owner);
+                let choice = place.window_choice();
+                (choice.preset(), choice.values(&self.window_levels))
+            }
+            _ => (self.window_slot(), self.current_window_values()),
+        };
         if let Err(failure) = mpr.sync_frames(slot, values) {
             self.mpr_notice = Some(failure.message);
+            self.mpr_origin = None;
             return;
         }
         let camera = mpr.cameras[mpr.active_projection().index()];
         self.set_camera(camera);
         self.mpr = Some(mpr);
+        self.gestures.set_mpr_plane_mode(true);
         self.reset_gestures();
         self.mpr_notice = None;
         self.flush_mpr_target();
@@ -1148,9 +1299,11 @@ impl KddvApp {
         }
         if let Some(loader) = &self.mpr_loader {
             loader.cancel();
+            loader.clear_cache();
         }
         self.mpr_pending = None;
         self.mpr_notice = None;
+        self.mpr_origin = None;
         true
     }
 }
@@ -1177,6 +1330,41 @@ fn mpr_crosshair_overlay(
         center,
         directions: [[1.0, 0.0], [0.0, 1.0]],
     })
+}
+
+/// Compact mouse action returning from a temporary grid-origin MPR to the
+/// saved 2D grid context. It is recorded in the same pointer map as the grid
+/// frame actions so a press is routed before any MPR gesture.
+pub(super) fn draw_return_to_2d_action(
+    ui: &egui::Ui,
+    area: egui::Rect,
+    pointer_map: &mut PointerMap,
+) -> Option<egui::Rect> {
+    if !area.width().is_finite()
+        || !area.height().is_finite()
+        || area.width() < 56.0
+        || area.height() < 30.0
+    {
+        return None;
+    }
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(area.max.x - 56.0, area.min.y + 6.0),
+        egui::vec2(48.0, 22.0),
+    );
+    let hovered = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| rect.contains(pos));
+    paint_compact_action(ui, rect, "2D", hovered);
+    pointer_map.push_action(
+        kddv_native::view_grid::GridRect::new(
+            f64::from(rect.min.x),
+            f64::from(rect.min.y),
+            f64::from(rect.max.x),
+            f64::from(rect.max.y),
+        ),
+        PointerAction::ReturnTo2D,
+    );
+    Some(rect)
 }
 
 pub(super) fn draw_mpr_pane(

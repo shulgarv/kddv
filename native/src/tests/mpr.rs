@@ -3,6 +3,7 @@
 
 mod crosshair;
 mod fixtures;
+mod grid;
 mod measurements;
 mod navigation;
 mod performance;

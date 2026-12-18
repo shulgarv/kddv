@@ -475,6 +475,34 @@ impl Workspace {
         }
     }
 
+    /// Restore a saved grid context (active place, layout and expansion)
+    /// without touching assignments, navigation, cameras or windows. Used when
+    /// a temporary single-series MPR returns to the 2D grid.
+    pub fn restore_context(&mut self, place: PlaceId, layout: Layout, expanded: bool) -> bool {
+        if !self.is_visible_in_layout(place, layout) {
+            return false;
+        }
+        let mut changed = false;
+        if self.layout != layout {
+            self.layout = layout;
+            changed = true;
+        }
+        if self.active != place {
+            self.active = place;
+            changed = true;
+        }
+        let expanded = expanded && layout.visible_count() > 1 && self.place(place).is_filled();
+        if self.expanded != expanded {
+            self.expanded = expanded;
+            changed = true;
+        }
+        changed
+    }
+
+    fn is_visible_in_layout(&self, place: PlaceId, layout: Layout) -> bool {
+        self.order[..layout.visible_count()].contains(&place)
+    }
+
     /// Begin a new generation: clear all assignments, shown/requested state,
     /// cameras, window selections and layout focus; keep only the new catalog.
     pub fn reset_generation(&mut self, generation: u64, catalog: Catalog) {

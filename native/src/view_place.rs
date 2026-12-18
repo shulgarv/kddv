@@ -104,14 +104,11 @@ impl KddvApp {
         matches!(&self.state, ViewState::Directory(directory) if directory.workspace.active() == place)
     }
 
-    /// Layout commands stay in the test-only grid scenario until N14f; the
-    /// workspace already starts in 1×1 for the normal catalog path.
+    /// Layout commands are available for an open catalog, including the
+    /// initial 1×1 layout so the workspace can be arranged without an extra
+    /// user flag. Other views (single file, synthetic, picker) keep no grid.
     pub(super) fn layout_commands_available(&self) -> bool {
-        matches!(
-            &self.state,
-            ViewState::Directory(directory)
-                if directory.workspace.layout() != Layout::Single || directory.workspace.expanded()
-        )
+        matches!(&self.state, ViewState::Directory(_))
     }
 
     /// Cell under a logical screen point from the last drawn grid. A stale
@@ -396,13 +393,33 @@ impl KddvApp {
         modifiers: egui::Modifiers,
         now: Duration,
     ) -> GridPointerRoute {
-        if self.mpr.is_some() || self.active_tool.is_some() || !self.layout_commands_available() {
+        let point = [f64::from(pos.x), f64::from(pos.y)];
+        if self.mpr.is_some() {
+            if self.active_tool.is_some() || modifiers.any() {
+                return GridPointerRoute::Pass;
+            }
+            if let Some(region) = self.pointer_region_at(point) {
+                if matches!(
+                    region.kind,
+                    PointerRegionKind::Action(PointerAction::ReturnTo2D)
+                ) {
+                    if button == egui::PointerButton::Primary {
+                        self.return_from_mpr_to_grid();
+                    }
+                    return GridPointerRoute::Consumed;
+                }
+                if matches!(region.kind, PointerRegionKind::Blocked) {
+                    return GridPointerRoute::Consumed;
+                }
+            }
+            return GridPointerRoute::Pass;
+        }
+        if self.active_tool.is_some() || !self.layout_commands_available() {
             return GridPointerRoute::Pass;
         }
         if modifiers.any() {
             return GridPointerRoute::Pass;
         }
-        let point = [f64::from(pos.x), f64::from(pos.y)];
         if let Some(region) = self.pointer_region_at(point) {
             match region.kind {
                 PointerRegionKind::Blocked => return GridPointerRoute::Consumed,
@@ -421,6 +438,7 @@ impl KddvApp {
                             PointerAction::OpenLayoutChooser => {
                                 self.open_layout_chooser(now);
                             }
+                            PointerAction::ReturnTo2D => {}
                         }
                     }
                     return GridPointerRoute::Consumed;
@@ -456,5 +474,127 @@ impl KddvApp {
         self.view_place_rects = None;
         self.pointer_map.clear();
         self.view_route.end_capture();
+    }
+}
+
+impl KddvApp {
+    /// Measurement/cache identity of one 2D place without consulting focus.
+    /// Two places showing the same series frame share the same series/plane
+    /// key; another series with equal geometry has its own series number.
+    pub(super) fn frame_key_for_place(&self, place: PlaceId) -> Option<FrameKey> {
+        if self.mpr.is_some() && self.mpr_owner_place() == Some(place) {
+            return self.mpr_frame_key();
+        }
+        match &self.state {
+            ViewState::Directory(directory) => {
+                let shown = directory.workspace.place(place).session().shown()?;
+                Some(FrameKey::Series {
+                    generation: self.generation,
+                    series: shown.position.series,
+                    slice: shown.position.slice,
+                })
+            }
+            _ if place == PlaceId::ONE => self.current_frame_key(),
+            _ => None,
+        }
+    }
+
+    /// Leave MPR through the existing series-switch rules after the requested
+    /// series actually changed. A grid-origin MPR restores its saved grid
+    /// context instead of collapsing the workspace.
+    pub(super) fn apply_series_switch(&mut self, now: Duration) {
+        let origin = self.mpr_origin;
+        let left_mpr = self.mpr.is_some() || self.mpr_pending.is_some() || origin.is_some();
+        if self.mpr.is_some() {
+            let _ = self.restore_2d_from_mpr();
+        }
+        self.reset_mpr();
+        if let (Some(origin), ViewState::Directory(directory)) = (origin, &mut self.state) {
+            directory
+                .workspace
+                .restore_context(origin.place, origin.layout, origin.expanded);
+        }
+        if left_mpr {
+            self.reset_view_geometry();
+        }
+        let was_slice = self.gestures.is_slice_active();
+        self.reset_gestures();
+        if was_slice {
+            self.scroll_trace.end_hold(now, false);
+        }
+    }
+
+    pub(super) fn commit_series_list(&mut self, key: &SeriesKey, now: Duration) {
+        let Some(dialog) = self.series_list_modal.take() else {
+            return;
+        };
+        self.cancel_thumbnail_work();
+        let target = dialog.target;
+        let mut grid_assignment = false;
+        let mut focus_target = None;
+        let changed = match &mut self.state {
+            ViewState::Directory(directory) => {
+                if directory.workspace.generation() != target.generation {
+                    return;
+                }
+                let expanded = directory.workspace.expanded();
+                let mpr_owner = self.mpr.is_some() || self.mpr_pending.is_some();
+                let place = if mpr_owner {
+                    self.mpr_origin
+                        .map(|origin| origin.place)
+                        .unwrap_or(target.place)
+                } else {
+                    target.place
+                };
+                if directory.workspace.place(place).assignment_revision()
+                    != target.assignment_revision
+                {
+                    return;
+                }
+                let grid_mode =
+                    !mpr_owner && (directory.workspace.layout() != Layout::Single || expanded);
+                let was_empty = !directory.workspace.place(place).is_filled();
+                let changed = if grid_mode {
+                    directory.workspace.assign_series_key_transactional(
+                        place,
+                        &key.study_instance_uid,
+                        &key.series_instance_uid,
+                    )
+                } else {
+                    directory
+                        .workspace
+                        .place_mut(place)
+                        .session_mut()
+                        .select_series_key(&key.study_instance_uid, &key.series_instance_uid)
+                };
+                if changed {
+                    grid_assignment = grid_mode;
+                    if grid_mode && !expanded && was_empty {
+                        focus_target = Some(place);
+                    }
+                }
+                changed
+            }
+            _ => false,
+        };
+        if !changed {
+            return;
+        }
+        if grid_assignment {
+            if let Some(worker) = &self.decode_worker {
+                let _ = worker.cancel_place(target.place);
+            }
+            self.sync_directory_now(now, None);
+            if let Some(place) = focus_target {
+                if let ViewState::Directory(directory) = &mut self.state {
+                    directory.workspace.focus_next_free_after(place);
+                }
+            }
+        } else {
+            self.apply_series_switch(now);
+            if matches!(self.state, ViewState::Directory(_)) {
+                self.sync_directory_now(now, None);
+            }
+        }
     }
 }

@@ -235,6 +235,12 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         keys: "Shift+R",
         keywords: "mpr сброс поворота ориентация базис серии shift+r reset наклон",
     },
+    HelpEntry {
+        section: SECTION_SERIES,
+        action: "Из MPR в сетку: вернуться к исходному 2D активного окна",
+        keys: "V / компактная кнопка 2D",
+        keywords: "mpr сетка окно активное 2d возврат вернуть исходную исходная раскладка раскрытие место v мышь кнопка 2d владелец",
+    },
     // Масштаб и перемещение
     HelpEntry {
         section: SECTION_ZOOM,
@@ -817,6 +823,20 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("сбросить поворот")),
+                "{query:?}"
+            );
+        }
+        for query in [
+            "возврат из MPR",
+            "2D",
+            "кнопка 2D",
+            "исходную сетку",
+            "владелец",
+        ] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Из MPR в сетку")),
                 "{query:?}"
             );
         }

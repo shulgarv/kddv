@@ -572,6 +572,9 @@ struct KddvApp {
     mpr_pending: Option<MprPending>,
     mpr: Option<MprUi>,
     mpr_notice: Option<String>,
+    /// Owner place, layout and expansion remembered when the temporary
+    /// single-series MPR opened from a catalog grid.
+    mpr_origin: Option<MprOrigin>,
 }
 
 impl KddvApp {
@@ -667,6 +670,7 @@ impl KddvApp {
             mpr_pending: None,
             mpr: None,
             mpr_notice: None,
+            mpr_origin: None,
         };
 
         match startup {
@@ -780,13 +784,16 @@ impl KddvApp {
         match &self.state {
             ViewState::Synthetic(_) => Some(FrameKey::Synthetic),
             ViewState::Image(_) => Some(FrameKey::File(self.generation)),
-            ViewState::Directory(directory) => {
-                directory.session().shown().map(|shown| FrameKey::Series {
+            ViewState::Directory(directory) => directory
+                .workspace
+                .active_place()
+                .session()
+                .shown()
+                .map(|shown| FrameKey::Series {
                     generation: self.generation,
                     series: shown.position.series,
                     slice: shown.position.slice,
-                })
-            }
+                }),
             ViewState::Picker | ViewState::Loading | ViewState::Error { .. } => None,
         }
     }
@@ -1305,8 +1312,12 @@ impl KddvApp {
         let ViewState::Directory(directory) = &self.state else {
             return None;
         };
+        let owner = self
+            .mpr_origin
+            .map(|origin| origin.place)
+            .unwrap_or_else(|| directory.workspace.active());
         let series_index = if let Some(mpr) = &self.mpr {
-            if place == directory.workspace.active() {
+            if place == owner {
                 mpr.view.key.series
             } else {
                 directory
@@ -1335,86 +1346,6 @@ impl KddvApp {
             return None;
         };
         self.shown_series_key_for(directory.workspace.active())
-    }
-
-    /// Leave MPR through the existing series-switch rules after the requested
-    /// series actually changed.
-    fn apply_series_switch(&mut self, now: Duration) {
-        if self.mpr.is_some() {
-            let _ = self.restore_2d_from_mpr();
-        }
-        self.reset_mpr();
-        let was_slice = self.gestures.is_slice_active();
-        self.reset_gestures();
-        if was_slice {
-            self.scroll_trace.end_hold(now, false);
-        }
-    }
-
-    fn commit_series_list(&mut self, key: &SeriesKey, now: Duration) {
-        let Some(dialog) = self.series_list_modal.take() else {
-            return;
-        };
-        self.cancel_thumbnail_work();
-        let target = dialog.target;
-        let mut grid_assignment = false;
-        let mut focus_target = None;
-        let changed = match &mut self.state {
-            ViewState::Directory(directory) => {
-                if directory.workspace.generation() != target.generation {
-                    return;
-                }
-                let place = target.place;
-                if directory.workspace.place(place).assignment_revision()
-                    != target.assignment_revision
-                {
-                    return;
-                }
-                let expanded = directory.workspace.expanded();
-                let grid_mode = directory.workspace.layout() != Layout::Single || expanded;
-                let was_empty = !directory.workspace.place(place).is_filled();
-                let changed = if grid_mode {
-                    directory.workspace.assign_series_key_transactional(
-                        place,
-                        &key.study_instance_uid,
-                        &key.series_instance_uid,
-                    )
-                } else {
-                    directory
-                        .workspace
-                        .place_mut(place)
-                        .session_mut()
-                        .select_series_key(&key.study_instance_uid, &key.series_instance_uid)
-                };
-                if changed {
-                    grid_assignment = grid_mode;
-                    if grid_mode && !expanded && was_empty {
-                        focus_target = Some(place);
-                    }
-                }
-                changed
-            }
-            _ => false,
-        };
-        if !changed {
-            return;
-        }
-        if grid_assignment {
-            if let Some(worker) = &self.decode_worker {
-                let _ = worker.cancel_place(target.place);
-            }
-            self.sync_directory_now(now, None);
-            if let Some(place) = focus_target {
-                if let ViewState::Directory(directory) = &mut self.state {
-                    directory.workspace.focus_next_free_after(place);
-                }
-            }
-        } else {
-            self.apply_series_switch(now);
-            if matches!(self.state, ViewState::Directory(_)) {
-                self.sync_directory_now(now, None);
-            }
-        }
     }
 
     fn apply_series_list_action(&mut self, action: SeriesListModalAction, now: Duration) {
@@ -2246,8 +2177,19 @@ impl KddvApp {
     }
 
     fn navigate_series_requested(&mut self, delta: i32) -> bool {
+        let mpr_active = self.mpr.is_some();
+        let owner = self.mpr_origin.map(|origin| origin.place);
         if let ViewState::Directory(directory) = &mut self.state {
-            directory.session_mut().navigate_series(delta)
+            let place = if mpr_active {
+                owner.unwrap_or_else(|| directory.workspace.active())
+            } else {
+                directory.workspace.active()
+            };
+            directory
+                .workspace
+                .place_mut(place)
+                .session_mut()
+                .navigate_series(delta)
         } else {
             false
         }
@@ -3553,7 +3495,8 @@ impl KddvApp {
                     generation: self.generation,
                     series: position.series,
                 };
-                if self.mpr.is_none() {
+                let mpr_owner = self.mpr_origin.map(|origin| origin.place);
+                if self.mpr.is_none() || mpr_owner != Some(place) {
                     self.begin_camera_for_place(
                         place,
                         key,
@@ -4654,11 +4597,18 @@ impl eframe::App for KddvApp {
             None
         };
         let window_display = self.current_window_display();
-        let overlay = if mpr_triptych {
-            ToolOverlay::default()
-        } else {
+        let directory_overlays =
+            if self.mpr.is_none() && matches!(self.state, ViewState::Directory(_)) {
+                Some(self.prepare_directory_overlays())
+            } else {
+                None
+            };
+        let single_overlay = if directory_overlays.is_none() && !mpr_triptych {
             self.prepare_tool_overlay()
+        } else {
+            ToolOverlay::default()
         };
+        let mpr_return_available = self.mpr_from_grid();
         let info_prefix = self.current_info_prefix();
         let mpr_progress_label = self.mpr_progress_label();
         let mpr_notice = self.mpr_notice.clone();
@@ -4709,7 +4659,7 @@ impl eframe::App for KddvApp {
                             false,
                         );
                     }
-                    let drawn = draw_image(ui, view, &camera, show_zoom_frame, &overlay);
+                    let drawn = draw_image(ui, view, &camera, show_zoom_frame, &single_overlay);
                     showed_image = drawn.showed;
                     drawn_geometry = drawn.geometry;
                     if let Some(notice) = &mpr_notice {
@@ -4749,6 +4699,15 @@ impl eframe::App for KddvApp {
                             mpr_panel_geometries_out = geometries;
                             showed_image = showed;
                             drawn_geometry = active_geometry;
+                            if mpr_return_available {
+                                if let Some(geometry) = drawn_geometry {
+                                    let _ = draw_return_to_2d_action(
+                                        ui,
+                                        geometry.area,
+                                        &mut place_pointer_map,
+                                    );
+                                }
+                            }
                         } else if let Some(pane) = mpr.active_pane() {
                             if self.show_info {
                                 let _ = draw_info_frame(
@@ -4760,9 +4719,19 @@ impl eframe::App for KddvApp {
                                     false,
                                 );
                             }
-                            let drawn = draw_mpr_pane(ui, mpr, &camera, show_zoom_frame, &overlay);
+                            let drawn =
+                                draw_mpr_pane(ui, mpr, &camera, show_zoom_frame, &single_overlay);
                             showed_image = drawn.showed;
                             drawn_geometry = drawn.geometry;
+                            if mpr_return_available {
+                                if let Some(geometry) = drawn.geometry {
+                                    let _ = draw_return_to_2d_action(
+                                        ui,
+                                        geometry.area,
+                                        &mut place_pointer_map,
+                                    );
+                                }
+                            }
                         }
                     } else {
                         let layout = directory.workspace.layout();
@@ -4774,7 +4743,8 @@ impl eframe::App for KddvApp {
                                 show_info: self.show_info,
                                 compact_labels: grid_mode,
                                 show_zoom_frame,
-                                overlay: &overlay,
+                                overlay: &single_overlay,
+                                overlays: directory_overlays.as_ref(),
                                 info_prefix: info_prefix.as_deref(),
                                 window_display: &window_display,
                                 actions: Some(&mut ui_actions),

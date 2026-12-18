@@ -321,6 +321,10 @@ pub(super) struct PlaceDrawOptions<'a> {
     pub(super) compact_labels: bool,
     pub(super) show_zoom_frame: bool,
     pub(super) overlay: &'a ToolOverlay,
+    /// Optional per-place overlays prepared for the visible grid. When absent
+    /// (test fixtures drawing one active overlay) only the active place uses
+    /// `overlay` and neighbours stay empty as before.
+    pub(super) overlays: Option<&'a [ToolOverlay; 4]>,
     pub(super) info_prefix: Option<&'a str>,
     pub(super) window_display: &'a str,
     pub(super) actions: Option<&'a mut Vec<UiAction>>,
@@ -343,7 +347,7 @@ fn grid_rect_of(rect: egui::Rect) -> GridRect {
     )
 }
 
-fn paint_compact_action(ui: &egui::Ui, rect: egui::Rect, label: &str, hovered: bool) {
+pub(super) fn paint_compact_action(ui: &egui::Ui, rect: egui::Rect, label: &str, hovered: bool) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(
         rect,
@@ -522,6 +526,16 @@ pub(super) fn draw_directory_places(
     let active = directory.workspace.active();
     let active_session = directory.workspace.active_place().session();
     let active_view = directory.view(active);
+    let empty_overlay = ToolOverlay::default();
+    let overlay_for = |place_id: PlaceId| -> &ToolOverlay {
+        if let Some(overlays) = options.overlays {
+            &overlays[place_id.index()]
+        } else if place_id == active {
+            options.overlay
+        } else {
+            &empty_overlay
+        }
+    };
     let mut outcome = PlacesDrawOutcome {
         showed: false,
         active_geometry: None,
@@ -533,30 +547,24 @@ pub(super) fn draw_directory_places(
     if !grid_mode {
         // Single 1×1 path: identical ordering and allocation to the previous
         // main.rs path, using the same rectangle and image component.
+        let mut grid_icon_rect = None;
         if options.show_info {
             if let Some(view) = active_view {
                 if active_session.shown().is_some() {
                     let info_prefix = options.info_prefix;
                     let window_display = options.window_display;
-                    if let Some(actions) = options.actions.as_mut() {
-                        let _ = draw_info_frame(
+                    grid_icon_rect = if let Some(actions) = options.actions.as_mut() {
+                        draw_info_frame(
                             ui,
                             &view.frame,
                             info_prefix,
                             window_display,
                             Some(&mut **actions),
-                            false,
-                        );
+                            true,
+                        )
                     } else {
-                        let _ = draw_info_frame(
-                            ui,
-                            &view.frame,
-                            info_prefix,
-                            window_display,
-                            None,
-                            false,
-                        );
-                    }
+                        draw_info_frame(ui, &view.frame, info_prefix, window_display, None, true)
+                    };
                 }
             }
         }
@@ -565,6 +573,21 @@ pub(super) fn draw_directory_places(
         }
         let available = ui.available_size();
         let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+        let grid_icon_rect = match grid_icon_rect {
+            Some(rect) => Some(rect),
+            None => draw_grid_icon_at(
+                ui,
+                egui::Rect::from_min_size(
+                    egui::pos2(area.max.x - 28.0, area.min.y + 6.0),
+                    egui::vec2(22.0, 18.0),
+                ),
+            ),
+        };
+        if let Some(rect) = grid_icon_rect {
+            outcome
+                .pointer_map
+                .push_action(grid_rect_of(rect), PointerAction::OpenLayoutChooser);
+        }
         if let Some(view) = active_view {
             if active_session.shown().is_some() {
                 let camera = directory.workspace.active_place().camera();
@@ -574,7 +597,7 @@ pub(super) fn draw_directory_places(
                     Some(view.texture.id()),
                     &camera,
                     options.show_zoom_frame,
-                    options.overlay,
+                    overlay_for(active),
                     area,
                     None,
                 );
@@ -654,7 +677,6 @@ pub(super) fn draw_directory_places(
         directory.workspace.visible().to_vec()
     };
     let catalog = directory.workspace.catalog();
-    let empty_overlay = ToolOverlay::default();
     let hover = ui.input(|input| input.pointer.hover_pos());
     let over_grid_icon = |hover: Option<egui::Pos2>| {
         hover.is_some_and(|pos| grid_icon_rect.is_some_and(|rect| rect.contains(pos)))
@@ -688,11 +710,7 @@ pub(super) fn draw_directory_places(
 
         if display.shows_frame() {
             if let (Some(view), Some(shown)) = (view, session.shown()) {
-                let overlay = if place_id == active {
-                    options.overlay
-                } else {
-                    &empty_overlay
-                };
+                let overlay = overlay_for(place_id);
                 let camera = place.camera();
                 let drawn = draw_frame_image_in_area(
                     ui,

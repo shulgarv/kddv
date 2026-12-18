@@ -525,8 +525,20 @@ impl MprLoader {
     /// A cached volume is kept only for the same key; a changed series or study
     /// drops the previous volume before the new request is queued.
     pub fn submit(&self, key: MprSeriesKey, series: Series) -> u64 {
+        self.submit_with_reserve(key, series, 0)
+    }
+
+    /// Request preparation while already-reserved shared CPU allocations
+    /// (hidden 2D places, shown frames, thumbnails and in-flight decodes) keep
+    /// their bytes. The resource snapshot is still taken once per request.
+    pub fn submit_with_reserve(
+        &self,
+        key: MprSeriesKey,
+        series: Series,
+        reserved_bytes: usize,
+    ) -> u64 {
         let snapshot = self.memory.as_ref()();
-        let budget_bytes = policy_budget_bytes(snapshot);
+        let budget_bytes = policy_budget_bytes(snapshot).saturating_sub(reserved_bytes);
         self.submit_with_budget(key, series, budget_bytes)
     }
 
@@ -1257,6 +1269,46 @@ mod tests {
         let allocation = MprLoadError::AllocationFailed.message();
         assert!(allocation.contains("выделить"));
         assert_ne!(allocation, planning.message());
+    }
+
+    #[test]
+    fn n14f_submit_with_reserve_subtracts_shared_reservations_once() {
+        let snapshot = MemorySnapshot {
+            available_bytes: Some(4 * crate::memory::MIN_OS_UI_RESERVE_BYTES),
+            ..Default::default()
+        };
+        let policy = policy_budget_bytes(snapshot);
+        assert!(policy > 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let memory = fixed_memory_snapshot(snapshot.available_bytes.unwrap(), Arc::clone(&calls));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let loader = MprLoader::spawn_with_resources(
+            "kddv-test-n14f-reserve",
+            || {},
+            counting_reader([2, 2, 2], Arc::clone(&reads), usize::MAX),
+            memory,
+        )
+        .unwrap();
+        let key = MprSeriesKey {
+            generation: 1,
+            series: 0,
+        };
+        loader.submit_with_reserve(key, test_series("reserve", [2, 2, 2]), policy);
+        let outcome = outcome_timeout(&loader);
+        match outcome.result.unwrap_err() {
+            MprLoadError::BudgetExceeded {
+                stage,
+                budget_bytes,
+                ..
+            } => {
+                assert_eq!(stage, BudgetStage::Planning);
+                assert_eq!(budget_bytes, 0);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(reads.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(!loader.has_cached_volume(key));
     }
 
     #[test]

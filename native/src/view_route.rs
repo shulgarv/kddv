@@ -27,6 +27,9 @@ pub enum PointerAction {
     ExpandPlace(PlaceId),
     ToggleExpand,
     OpenLayoutChooser,
+    /// Explicit return from the temporary single-series MPR opened from a grid
+    /// back to the original 2D grid context.
+    ReturnTo2D,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

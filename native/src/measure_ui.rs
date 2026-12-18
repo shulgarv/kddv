@@ -681,6 +681,67 @@ impl KddvApp {
         overlay
     }
 
+    /// Prepare fixed measurements and ellipse statistics for every 2D place
+    /// that is actually drawn. Keys include the generation, series and plane,
+    /// so equal geometry of another series never shares readings or cache
+    /// entries, while a repeated view of the same series/plane reuses the
+    /// pinned measurements. Only the active place may show a tool draft.
+    pub(super) fn prepare_directory_overlays(&mut self) -> [ToolOverlay; 4] {
+        let mut result: [ToolOverlay; 4] = std::array::from_fn(|_| ToolOverlay::default());
+        let generation = self.generation;
+        let KddvApp {
+            state,
+            measurements,
+            active_tool,
+            ellipse_cache,
+            viewer_settings,
+            ..
+        } = self;
+        let ViewState::Directory(directory) = state else {
+            return result;
+        };
+        let active_place = directory.workspace.active();
+        let expanded = directory.workspace.expanded();
+        let places: Vec<PlaceId> = if expanded {
+            vec![active_place]
+        } else {
+            directory.workspace.visible().to_vec()
+        };
+        let mut required_all = Vec::new();
+        for place_id in places {
+            let Some(shown) = directory.workspace.place(place_id).session().shown() else {
+                continue;
+            };
+            let Some(view) = directory.view(place_id) else {
+                continue;
+            };
+            let key = FrameKey::Series {
+                generation,
+                series: shown.position.series,
+                slice: shown.position.slice,
+            };
+            let image = view.frame.image();
+            let fixed = measurements.get(key).to_vec();
+            let active = active_tool
+                .as_ref()
+                .filter(|tool| place_id == active_place && tool.key == key)
+                .map(|tool| (tool.kind, tool.draft));
+            let (overlay, required) = build_tool_overlay(
+                key,
+                image,
+                &fixed,
+                active,
+                ellipse_cache,
+                viewer_settings.density,
+                viewer_settings.colors,
+            );
+            required_all.extend(required);
+            result[place_id.index()] = overlay;
+        }
+        ellipse_cache.retain(|cache_key, _| required_all.contains(cache_key));
+        result
+    }
+
     pub(super) fn draft_endpoint_at(
         &self,
         pos: egui::Pos2,
