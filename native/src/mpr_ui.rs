@@ -383,6 +383,7 @@ pub(super) struct MprUi {
     texture_limit: usize,
     display_backup: Option<MprDisplayBackup>,
     pub(super) stats: Option<slab_stats::Probe>,
+    slab_ctx: Option<egui::Context>,
     slab_pool: Option<LatestPool<MprSlabRequest, MprSlabResponse>>,
     slab_pending: Option<MprSlabPending>,
     slab_next_id: u64,
@@ -509,6 +510,7 @@ impl MprUi {
             texture_limit: usize::MAX,
             display_backup: None,
             stats: slab_stats::Probe::enabled(),
+            slab_ctx: None,
             slab_pool: None,
             slab_pending: None,
             slab_next_id: 0,
@@ -811,7 +813,17 @@ impl MprUi {
                     }
                     result
                 });
-            self.slab_pool = LatestPool::spawn("kddv-mpr-slab", 1, || {}, job);
+            let ctx = self.slab_ctx.clone();
+            self.slab_pool = LatestPool::spawn(
+                "kddv-mpr-slab",
+                1,
+                move || {
+                    if let Some(ctx) = &ctx {
+                        ctx.request_repaint();
+                    }
+                },
+                job,
+            );
         }
         let Some(pool) = self.slab_pool.as_ref() else {
             return Err(self.sync_failure("Не удалось запустить расчёт толстого слоя.".to_string()));
@@ -2577,11 +2589,10 @@ impl KddvApp {
             return false;
         };
         let continuing = mpr.slab_pending.as_ref().is_some_and(|pending| {
-            let axis = MprProjection::Axial;
+            let axis = mpr.view.active_projection();
             let previous = pending.ahead.as_ref().unwrap_or(&pending.view);
             mpr.layout == MprLayout::Single
                 && mpr.last_valid_layout == MprLayout::Single
-                && mpr.view.active_projection() == axis
                 && !mpr.view.is_oblique()
                 && previous.same_display_state(&mpr.view)
                 && mpr.last_valid_view.active_projection() == axis
@@ -2726,6 +2737,7 @@ impl KddvApp {
                 return;
             }
             let mut mpr = MprUi::from_view(view, MprLayout::Single, outcome.budget_bytes);
+            mpr.slab_ctx = Some(ctx.clone());
             let active = mpr.active_projection();
             let image_width = entry.columns as f64 * entry.column_spacing_mm;
             let image_height = entry.rows as f64 * entry.row_spacing_mm;
@@ -2806,6 +2818,7 @@ impl KddvApp {
             pending.initial_layout,
             outcome.budget_bytes,
         );
+        mpr.slab_ctx = Some(ctx.clone());
         let (slot, values) = match &self.state {
             ViewState::Directory(directory) => {
                 let place = directory.workspace.place(owner);

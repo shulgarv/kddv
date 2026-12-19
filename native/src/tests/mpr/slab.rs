@@ -354,6 +354,68 @@ fn n17k2_aligned_matches_cropped_general_rays_and_negative_reference() {
 }
 
 #[test]
+fn transverse_slabs_match_general_rays_and_keep_negative_edge_peaks() {
+    let volume = regular_volume([7, 7, 5], [1.0; 3], |x, y, z| {
+        let peak = if x == 6 || y == 6 { 400.0 } else { 0.0 };
+        -900.0 + peak + ((x * 3 + y * 5 + z * 7) % 11) as f64 + z as f64 * 0.25
+    });
+    let cancel = CancelFlag::new();
+    for sagittal in [false, true] {
+        let mut spec = PlaneSampleSpec {
+            origin: if sagittal {
+                [3.25, 6.0, 4.0]
+            } else {
+                [6.0, 3.25, 4.0]
+            },
+            column_dir: if sagittal {
+                [0.0, -1.0, 0.0]
+            } else {
+                [-1.0, 0.0, 0.0]
+            },
+            row_dir: [0.0, 0.0, -1.0],
+            column_step_mm: 1.0,
+            row_step_mm: 0.5,
+            columns: 7,
+            rows: 9,
+        };
+        for mode in [SlabProjection::Mip, SlabProjection::Average] {
+            for mm in [0.5, 3.75, 100.0] {
+                let mut fast = false;
+                let image = volume
+                    .sample_slab_observed(&spec, slab(mode, mm), usize::MAX, &cancel, |used| {
+                        fast = used
+                    })
+                    .unwrap();
+                assert!(fast);
+                let mut cropped = spec;
+                cropped.columns -= 1;
+                let reference = volume
+                    .sample_slab_plane_spec(&cropped, slab(mode, mm), usize::MAX, &cancel)
+                    .unwrap();
+                for y in 0..spec.rows {
+                    for x in 0..cropped.columns {
+                        let value = image.hu_at(x, y).unwrap();
+                        assert!(value < 0.0);
+                        // The generic clip admits the N11h tolerance band at the outer knot.
+                        assert_close(
+                            value,
+                            reference.hu_at(x, y).unwrap(),
+                            if mm == 100.0 { 1e-4 } else { 1e-8 },
+                            "transverse",
+                        );
+                    }
+                }
+            }
+        }
+        spec.origin[if sagittal { 0 } else { 1 }] = -1.0;
+        let outside = volume
+            .sample_slab_plane_spec(&spec, slab(SlabProjection::Mip, 100.0), usize::MAX, &cancel)
+            .unwrap();
+        assert!(outside.hu_at(2, 2).is_none());
+    }
+}
+
+#[test]
 fn n17h_variable_frame_distances_weight_by_physical_length() {
     let depths = [0.0, 1.0, 4.0, 5.5];
     let frame_values = [0.0, 30.0, 120.0, 165.0];

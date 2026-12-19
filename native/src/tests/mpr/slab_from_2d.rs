@@ -491,6 +491,46 @@ fn n17k2_continuous_source_scroll_preserves_progress_and_reverses() {
 }
 
 #[test]
+fn slab_tab_cycle_keeps_inflight_steps_and_discards_reversed_targets() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([21, 21, 21]);
+    let loader = MprLoader::spawn_with_reader("slab-cycle", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 10, loader);
+    let mut at = 10;
+    open_slab_choice(&mut app, &ctx, &mut at, egui::Key::Num3);
+    assert!(wait_for_slab_entry(&mut app, &ctx));
+    for axis in [
+        MprProjection::Sagittal,
+        MprProjection::Coronal,
+        MprProjection::Axial,
+    ] {
+        app.handle_mpr_tab();
+        wait_for_slab_update(&mut app, &ctx);
+        let ui = app.mpr.as_ref().unwrap();
+        assert_eq!(ui.active_projection(), axis);
+        let start = ui.view.active_plane_index();
+        let jobs = ui.slab_jobs_submitted;
+        for _ in 0..3 {
+            assert!(app.mpr_scroll(1, 1));
+            app.flush_mpr_target();
+        }
+        assert_eq!(app.mpr.as_ref().unwrap().slab_jobs_submitted, jobs + 1);
+        wait_for_slab_update(&mut app, &ctx);
+        assert_eq!(app.mpr.as_ref().unwrap().slab_jobs_submitted, jobs + 2);
+        for delta in [1, 1, -3] {
+            assert!(app.mpr_scroll(delta, 1));
+            app.flush_mpr_target();
+        }
+        wait_for_slab_update(&mut app, &ctx);
+        assert_eq!(
+            app.mpr.as_ref().unwrap().view.active_plane_index(),
+            start + 2
+        );
+        assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
+    }
+}
+
+#[test]
 fn n17j_scroll_then_return_maps_to_corresponding_real_frame() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([7, 6, 5]);

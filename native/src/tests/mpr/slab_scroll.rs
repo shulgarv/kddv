@@ -50,60 +50,90 @@ fn scroll_route(mode: MprSlabMode, thickness: usize) {
     settle(&mut app, &ctx, clock);
 
     let builds = |app: &KddvApp| app.mpr.as_ref().unwrap().plane_builds.iter().sum::<u64>();
-    let initial = builds(&app);
-    let ui = app.mpr.as_ref().unwrap();
-    let submitted = ui.slab_jobs_submitted;
-    let cancelled = ui.slab_jobs_cancelled;
-    let start = Instant::now();
-    let mut last = start;
-    let mut during = 0;
-    for step in 0..18 {
-        if step != 0 {
-            while last.elapsed() < ms(25) {
-                std::thread::sleep(ms(2));
-                pump(&mut app, &ctx, clock);
+    for axis in MprProjection::ALL {
+        if axis != MprProjection::Axial {
+            app.handle_mpr_tab();
+            settle(&mut app, &ctx, clock);
+        }
+        let view = &app.mpr.as_ref().unwrap().view;
+        assert_eq!(view.active_projection(), axis);
+        let start_index = view.active_plane_index();
+        let initial = builds(&app);
+        let ui = app.mpr.as_ref().unwrap();
+        let submitted = ui.slab_jobs_submitted;
+        let cancelled = ui.slab_jobs_cancelled;
+        let start = Instant::now();
+        let mut last = start;
+        let mut during = 0;
+        for step in 0..18 {
+            if step != 0 {
+                while last.elapsed() < ms(25) {
+                    std::thread::sleep(ms(2));
+                    pump(&mut app, &ctx, clock);
+                }
+            }
+            let key = if step < 12 {
+                egui::Key::K
+            } else {
+                egui::Key::J
+            };
+            during = builds(&app) - initial;
+            last = Instant::now();
+            app.process_early_input(&[press(key, Some(key))], clock.elapsed(), &ctx);
+            app.process_early_input(&[release_key(key)], clock.elapsed(), &ctx);
+            pump(&mut app, &ctx, clock);
+        }
+        settle(&mut app, &ctx, clock);
+        let tail_us = last.elapsed().as_micros();
+        let input_us = last.duration_since(start).as_micros();
+        let ui = app.mpr.as_ref().unwrap();
+        let submitted = ui.slab_jobs_submitted - submitted;
+        let cancelled = ui.slab_jobs_cancelled - cancelled;
+        let published = builds(&app) - initial;
+        assert_eq!(ui.view.slab_mode(), mode);
+        assert_eq!(ui.view.slab_thickness_mm(), thickness as f64);
+        assert_eq!(ui.shown_slab_spec(), ui.view.slab_spec());
+        assert!(published > 0);
+        assert_eq!(ui.view.active_plane_index(), start_index + 6);
+        if axis == MprProjection::Axial {
+            let ViewState::Directory(directory) = &app.state else {
+                panic!("lost source session");
+            };
+            assert_eq!(directory.session().shown().unwrap().position.slice, 70);
+            // Linear phantom, fully covered interval: mean at centre, max at upper end.
+            let z = if mode == MprSlabMode::Mip {
+                70 + thickness * 2 / 5
+            } else {
+                70
+            };
+            let image = app.current_image_ref().unwrap();
+            assert_eq!((image.columns(), image.rows()), (512, 512));
+            for (i, &hu) in image.hu().iter().enumerate() {
+                assert!((hu - phantom.hu([i % 512, i / 512, z])).abs() < 1e-5);
+            }
+        } else {
+            let image = app.current_image_ref().unwrap();
+            assert_eq!((image.columns(), image.rows()), (512, 128));
+            let sagittal = axis == MprProjection::Sagittal;
+            let slope = if sagittal { 1.0 / 0.6 } else { 10.0 / 0.8 };
+            let gain = if mode == MprSlabMode::Mip {
+                slope * thickness as f64 * 0.5
+            } else {
+                0.0
+            };
+            for (i, &hu) in image.hu().iter().enumerate() {
+                let (mut x, mut y) = (i % 512, start_index + 6);
+                if sagittal {
+                    std::mem::swap(&mut x, &mut y);
+                }
+                let expected = phantom.hu([x, y, 127 - i / 512]) + gain;
+                assert!((hu - expected).abs() < 1e-5);
             }
         }
-        let key = if step < 12 {
-            egui::Key::K
-        } else {
-            egui::Key::J
-        };
-        during = builds(&app) - initial;
-        last = Instant::now();
-        app.process_early_input(&[press(key, Some(key))], clock.elapsed(), &ctx);
-        app.process_early_input(&[release_key(key)], clock.elapsed(), &ctx);
-        pump(&mut app, &ctx, clock);
-    }
-    settle(&mut app, &ctx, clock);
-    let tail_us = last.elapsed().as_micros();
-    let input_us = last.duration_since(start).as_micros();
-    let ui = app.mpr.as_ref().unwrap();
-    let submitted = ui.slab_jobs_submitted - submitted;
-    let cancelled = ui.slab_jobs_cancelled - cancelled;
-    let published = builds(&app) - initial;
-    assert_eq!(ui.view.slab_mode(), mode);
-    assert_eq!(ui.view.slab_thickness_mm(), thickness as f64);
-    assert_eq!(ui.shown_slab_spec(), ui.view.slab_spec());
-    assert!(published > 0);
-    let ViewState::Directory(directory) = &app.state else {
-        panic!("lost source session");
-    };
-    assert_eq!(directory.session().shown().unwrap().position.slice, 70);
-    // Linear phantom, fully covered interval: mean at centre, max at upper end.
-    let z = if mode == MprSlabMode::Mip {
-        70 + thickness * 2 / 5
-    } else {
-        70
-    };
-    let image = app.current_image_ref().unwrap();
-    assert_eq!((image.columns(), image.rows()), (512, 512));
-    for (i, &hu) in image.hu().iter().enumerate() {
-        assert!((hu - phantom.hu([i % 512, i / 512, z])).abs() < 1e-5);
-    }
-    println!(
-        "N17K1_SCROLL dims=512x512x128 spacing=0.6/0.8/1.25 mode={mode:?} mm={thickness} \
+        println!(
+        "N17K1_SCROLL dims=512x512x128 spacing=0.6/0.8/1.25 axis={axis:?} mode={mode:?} mm={thickness} \
          keys=18 events=36 interval_ms=25 poll_ms=2 input_us={input_us} submitted={submitted} \
          cancelled={cancelled} during={during} published={published} tail_us={tail_us} gpu=no"
     );
+    }
 }

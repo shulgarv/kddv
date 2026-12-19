@@ -5,6 +5,8 @@
 //!
 //! Contract, discretization and tolerances: `native/docs/mpr-slab.md`.
 
+mod transverse;
+
 use crate::cancel::CancelFlag;
 use crate::hu_store::HuStore;
 use crate::mpr::{
@@ -863,7 +865,9 @@ fn aligned_slab(
         || dot(spec.column_dir, spec.row_dir).abs() > 1e-13
         || (dot(spec.column_dir, spec.column_dir) - 1.0).abs() > 1e-13
         || (dot(spec.row_dir, spec.row_dir) - 1.0).abs() > 1e-13
-        || !aligned(cross(spec.column_dir, spec.row_dir), 1.0)
+        // A symmetric slab is independent of the stack's traversal sign.
+        || !(aligned(cross(spec.column_dir, spec.row_dir), 1.0)
+            || aligned(cross(spec.column_dir, spec.row_dir), -1.0))
         || stack.frames.iter().any(|f| {
             f.columns != spec.columns
                 || f.rows != spec.rows
@@ -1015,7 +1019,8 @@ fn sample_observed(
         .try_reserve_exact(pixels)
         .map_err(|_| SlabError::AllocationFailed)?;
     values.resize(pixels, f64::NAN);
-    let aligned = aligned_slab(stack, store, spec, slab, &mut values, cancel)?;
+    let aligned = aligned_slab(stack, store, spec, slab, &mut values, cancel)?
+        || transverse::project(stack, store, spec, slab, &mut values, cancel)?;
     on_path(aligned);
     if aligned {
         for index in 0..pixels {
@@ -1027,6 +1032,8 @@ fn sample_observed(
             mask,
         });
     }
+    // A later row may have required fallback. Do not retain partial results.
+    values.fill(f64::NAN);
     let half_thickness = slab.thickness_mm * 0.5;
     for row in 0..spec.rows {
         if cancel.is_cancelled() {
@@ -1075,7 +1082,7 @@ impl MprVolume {
         self.sample_slab_observed(spec, slab, budget_bytes, cancel, |_| {})
     }
 
-    /// Notify once per plane after attempting the aligned path, before any fallback.
+    /// Notify once per plane after attempting the grid paths, before any fallback.
     pub fn sample_slab_observed(
         &self,
         spec: &PlaneSampleSpec,
