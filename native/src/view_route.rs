@@ -46,10 +46,6 @@ pub enum PointerAction {
     PairResetRotation,
     /// Single MPR: open the temporary slab mode/thickness selector.
     OpenMprSlabMenu,
-    /// Single MPR: adjust exact slab thickness by one downward step.
-    MprSlabThicknessDown,
-    /// Single MPR: adjust exact slab thickness by one upward step.
-    MprSlabThicknessUp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

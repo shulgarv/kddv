@@ -372,18 +372,20 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
         MprSlabMode::Normal
     );
 
-    // Mouse toolbar opens the same selector and +/- change exact thickness.
-    let area = egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(800.0, 600.0));
+    // The published header opens the selector even in a narrow window.
+    open_slab_mode(&mut app, &ctx, &mut at, egui::Key::Num3);
+    wait_for_slab(&mut app, &ctx);
+    let shown = app.mpr.as_ref().unwrap().shown_slab_spec().unwrap();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
-            egui::vec2(900.0, 720.0),
+            egui::vec2(180.0, 720.0),
         )),
         ..Default::default()
     };
     let mut map = PointerMap::default();
     let mut output = ctx.run_ui(input, |ui| {
-        draw_mpr_slab_toolbar(ui, area, &mut map, false);
+        draw_slab_header(ui, shown, &mut map);
     });
     output.textures_delta.clear();
     let action_pos = |map: &PointerMap, wanted: PointerAction| -> egui::Pos2 {
@@ -398,7 +400,7 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
         )
     };
     let open = action_pos(&map, PointerAction::OpenMprSlabMenu);
-    let plus = action_pos(&map, PointerAction::MprSlabThicknessUp);
+    assert_eq!(map.regions().len(), 1);
     app.pointer_map = map;
     app.view_geometry_layout = Some(Layout::Single);
     app.view_geometry_expanded = false;
@@ -414,20 +416,6 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
     assert!(app.mpr.as_ref().unwrap().slab_dialog.is_some());
     press_key(&mut app, &ctx, egui::Key::Escape, at);
     at += 1;
-
-    let before = app.mpr.as_ref().unwrap().view.slab_thickness_mm();
-    app.process_early_input(
-        &[
-            pointer_moved(plus),
-            pointer_button(plus, egui::PointerButton::Primary, true),
-        ],
-        ms(at),
-        &ctx,
-    );
-    assert_eq!(
-        app.mpr.as_ref().unwrap().view.slab_thickness_mm(),
-        before + 0.5
-    );
 
     // Exact text entry in the same menu accepts fractional millimetres.
     press_key(&mut app, &ctx, egui::Key::X, at + 1);

@@ -1144,19 +1144,6 @@ impl PairMprView {
         true
     }
 
-    pub(super) fn adjust_slab_thickness(&mut self, direction: i32, steps: u32) -> bool {
-        let next = kddv_native::mpr_view::adjusted_slab_thickness(
-            self.slab_thickness_mm,
-            direction,
-            steps,
-        );
-        if next == self.slab_thickness_mm {
-            return false;
-        }
-        self.slab_thickness_mm = next;
-        true
-    }
-
     /// Revert a refused requested slab selection to the last published view.
     pub(super) fn restore_slab_selection(&mut self) {
         self.slab_mode = self.views[0].slab_mode();
@@ -1414,9 +1401,6 @@ pub(super) fn pair_toolbar_buttons(
             (PointerAction::PairCycleProjection, "Проекция", 66.0),
             (PointerAction::PairToggleCorrection, "Поправка", 68.0),
             (PointerAction::PairToggleCrosshair, "Скрест.", 56.0),
-            (PointerAction::OpenMprSlabMenu, "Слой", 42.0),
-            (PointerAction::MprSlabThicknessDown, "−", 24.0),
-            (PointerAction::MprSlabThicknessUp, "+", 24.0),
             (PointerAction::ReturnTo2D, "2D", 32.0),
         ]
     };
@@ -1880,6 +1864,12 @@ pub(super) fn draw_pair_mode(
     notice: Option<&str>,
     place_pointer_map: &mut PointerMap,
 ) -> PairDrawOutcome {
+    if pair.correction.is_none() {
+        // The active date can be outside coverage; use either published pane.
+        if let Some(spec) = pair.ui.labels().iter().find_map(|label| label.slab) {
+            ui.horizontal(|ui| draw_slab_header(ui, spec, place_pointer_map));
+        }
+    }
     let full = ui.available_rect_before_wrap();
     let mut outcome = PairDrawOutcome {
         showed: false,

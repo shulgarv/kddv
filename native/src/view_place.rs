@@ -641,13 +641,9 @@ impl KddvApp {
                         }
                         return GridPointerRoute::Consumed;
                     }
-                    PointerRegionKind::Action(
-                        action @ (PointerAction::OpenMprSlabMenu
-                        | PointerAction::MprSlabThicknessDown
-                        | PointerAction::MprSlabThicknessUp),
-                    ) => {
+                    PointerRegionKind::Action(PointerAction::OpenMprSlabMenu) => {
                         if button == egui::PointerButton::Primary {
-                            self.apply_mpr_slab_pointer_action(action, now);
+                            self.open_mpr_slab_dialog(now);
                         }
                         return GridPointerRoute::Consumed;
                     }

@@ -396,13 +396,13 @@ fn n17k_pair_slab_keys_mouse_help_and_return_to_2d() {
     tap(&mut app, &ctx, Key::Escape, &mut now);
     assert!(app.help_modal.is_none());
 
-    // Quick preset and mouse toolbar +/- change the shared thickness.
+    // The header opens the menu and X+K changes the shared thickness.
     tap(&mut app, &ctx, Key::Period, &mut now);
     wait_pair_slab(&mut app, &ctx);
     assert_eq!(app.pair.as_ref().unwrap().slab_thickness_mm(), 20.0);
     assert_app_pair_slab(&app, SlabProjection::Mip, 20.0);
     render_pair(&ctx, &mut app, screen);
-    let open = action_rect(&app, PointerAction::OpenMprSlabMenu).expect("slab button");
+    let open = action_rect(&app, PointerAction::OpenMprSlabMenu).expect("published slab header");
     click_pos(&mut app, &ctx, open.center(), &mut now);
     assert_eq!(
         app.pair
@@ -417,8 +417,17 @@ fn n17k_pair_slab_keys_mouse_help_and_return_to_2d() {
     tap(&mut app, &ctx, Key::Escape, &mut now);
     assert!(app.pair.as_ref().unwrap().slab_dialog.is_none());
     render_pair(&ctx, &mut app, screen);
-    let plus = action_rect(&app, PointerAction::MprSlabThicknessUp).expect("plus button");
-    click_pos(&mut app, &ctx, plus.center(), &mut now);
+    app.process_early_input(
+        &[
+            press(Key::X, Some(Key::X)),
+            press(Key::K, Some(Key::K)),
+            release_key(Key::K),
+            release_key(Key::X),
+        ],
+        ms(now),
+        &ctx,
+    );
+    now += 1;
     assert_eq!(app.pair.as_ref().unwrap().slab_thickness_mm(), 20.5);
     wait_pair_slab(&mut app, &ctx);
     assert_app_pair_slab(&app, SlabProjection::Mip, 20.5);

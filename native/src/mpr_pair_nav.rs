@@ -268,18 +268,6 @@ impl PairMprController {
         Ok(true)
     }
 
-    pub(super) fn adjust_slab_thickness(
-        &mut self,
-        direction: i32,
-        steps: u32,
-    ) -> Result<bool, PairViewError> {
-        if !self.ui.view.adjust_slab_thickness(direction, steps) {
-            return Ok(false);
-        }
-        self.apply_slab_selection_change()?;
-        Ok(true)
-    }
-
     pub(super) fn rollback_textures(&mut self) -> bool {
         let rolled = self.ui.rollback_display();
         if rolled {

@@ -600,17 +600,6 @@ impl MprUi {
         mpr_crosshair_overlay(self, pane, projection)
     }
 
-    /// Visible label for one panel: the ordinary geometry label plus the
-    /// shown slab result identity, never only the pending requested state.
-    pub(super) fn pane_label(&self, projection: MprProjection) -> String {
-        let mut label = self.view.projection_label(projection);
-        if let Some(slab) = self.pane_for(projection).and_then(|pane| pane.slab) {
-            label.push_str(" · ");
-            label.push_str(&slab_spec_label(slab));
-        }
-        label
-    }
-
     pub(super) fn shown_slab_spec(&self) -> Option<SlabSpec> {
         self.active_pane().and_then(|pane| pane.slab)
     }
@@ -621,12 +610,7 @@ impl MprUi {
         } else {
             &self.view
         };
-        let mut info = displayed.info_prefix(frames);
-        if let Some(slab) = self.shown_slab_spec() {
-            info.push_str(" · ");
-            info.push_str(&slab_spec_label(slab));
-        }
-        info
+        displayed.info_prefix(frames)
     }
 
     pub(super) fn slab_measurement_refusal(&self) -> Option<String> {
@@ -1355,7 +1339,7 @@ impl KddvApp {
         Some(self.mpr.as_ref()?.active_pane()?.frame.image())
     }
 
-    pub(super) fn mpr_info_prefix(&self) -> Option<String> {
+    pub(super) fn mpr_info_prefix(&self, include_layer: bool) -> Option<String> {
         let mpr = self.mpr.as_ref()?;
         let ViewState::Directory(directory) = &self.state else {
             return None;
@@ -1368,7 +1352,14 @@ impl KddvApp {
             .catalog()
             .series
             .get(mpr.view.key.series)?;
-        Some(series.with_info(mpr.info_prefix(&series.frames)))
+        let mut info = mpr.info_prefix(&series.frames);
+        if include_layer {
+            if let Some(spec) = mpr.shown_slab_spec() {
+                info.push_str(" · ");
+                info.push_str(&slab_spec_label(spec));
+            }
+        }
+        Some(series.with_info(info))
     }
 
     fn clear_2d_after_mpr_fallback(&mut self, owner: PlaceId) {
@@ -2088,37 +2079,6 @@ impl KddvApp {
             self.flush_mpr_target();
         }
         changed
-    }
-
-    pub(super) fn adjust_mpr_slab_thickness(&mut self, direction: i32, steps: u32) -> bool {
-        let changed = self
-            .mpr
-            .as_mut()
-            .is_some_and(|mpr| mpr.view.adjust_slab_thickness(direction, steps));
-        if changed {
-            self.mpr_notice = None;
-            self.flush_mpr_target();
-        }
-        changed
-    }
-
-    pub(super) fn apply_mpr_slab_pointer_action(
-        &mut self,
-        action: PointerAction,
-        now: Duration,
-    ) -> bool {
-        match action {
-            PointerAction::OpenMprSlabMenu => return self.open_mpr_slab_dialog(now),
-            PointerAction::MprSlabThicknessDown => {
-                self.adjust_mpr_slab_thickness(-1, 1);
-                return true;
-            }
-            PointerAction::MprSlabThicknessUp => {
-                self.adjust_mpr_slab_thickness(1, 1);
-                return true;
-            }
-            _ => return false,
-        }
     }
 
     pub(super) fn poll_mpr_slab(&mut self) {
@@ -3198,50 +3158,27 @@ pub(super) fn draw_mpr_slab_modal(
     action
 }
 
-/// Compact mouse controls of single-MPR slab selection: open the selector
-/// and adjust the exact thickness by 0.5 mm. Slice wheel/drag stay unchanged.
-pub(super) fn draw_mpr_slab_toolbar(
-    ui: &egui::Ui,
-    area: egui::Rect,
-    pointer_map: &mut PointerMap,
-    reserve_2d: bool,
-) {
-    if !area.width().is_finite()
-        || !area.height().is_finite()
-        || area.width() < 80.0
-        || area.height() < 32.0
-    {
-        return;
-    }
-    let specs: [(&str, PointerAction, f32); 3] = [
-        ("Слой", PointerAction::OpenMprSlabMenu, 42.0),
-        ("−", PointerAction::MprSlabThicknessDown, 24.0),
-        ("+", PointerAction::MprSlabThicknessUp, 24.0),
-    ];
-    let gap = 4.0;
-    let total = specs.iter().map(|(_, _, width)| *width).sum::<f32>()
-        + gap * (specs.len().saturating_sub(1) as f32);
-    let right = area.max.x - 6.0 - if reserve_2d { 48.0 + gap } else { 0.0 };
-    let mut x = right - total;
-    if x < area.min.x + 6.0 {
-        return;
-    }
-    let y = area.min.y + 6.0;
-    let hover = ui.input(|input| input.pointer.hover_pos());
-    for (label, action, width) in specs {
-        let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, 22.0));
-        let hovered = hover.is_some_and(|pos| rect.contains(pos));
-        paint_compact_action(ui, rect, label, hovered);
-        pointer_map.push_action(
+/// Register only the displayed result, never a requested thickness.
+pub(super) fn draw_slab_header(ui: &mut egui::Ui, slab: SlabSpec, map: &mut PointerMap) {
+    let text = egui::RichText::new(slab_spec_label(slab))
+        .strong()
+        .color(egui::Color32::from_rgb(125, 210, 235));
+    let rect = ui
+        .add(egui::Label::new(text).truncate())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Режим и толщина (X)")
+        .rect
+        .intersect(ui.clip_rect());
+    if rect.is_positive() {
+        map.push_action(
             kddv_native::view_grid::GridRect::new(
                 f64::from(rect.min.x),
                 f64::from(rect.min.y),
                 f64::from(rect.max.x),
                 f64::from(rect.max.y),
             ),
-            action,
+            PointerAction::OpenMprSlabMenu,
         );
-        x += width + gap;
     }
 }
 
@@ -3364,7 +3301,7 @@ pub(super) fn draw_mpr_triptych(
         let Some(pane) = mpr.pane_for(projection) else {
             continue;
         };
-        let label = mpr.pane_label(projection);
+        let label = mpr.view.projection_label(projection);
         let crosshair = mpr_crosshair_overlay(mpr, pane, projection);
         let drawn = draw_mpr_panel(
             ui,

@@ -1649,19 +1649,18 @@ fn render_pair(
     let mut pointer_map = PointerMap::default();
     let mut output = ctx.run_ui(input, |ui| {
         let pair = app.pair.as_ref().expect("pair");
-        let full = ui.available_rect_before_wrap();
-        if let Some(correction) = &pair.correction {
-            let overlays = overlays_correction.as_ref().expect("correction overlays");
-            let (drawn, geometries, _) = draw_mpr_triptych(ui, &correction.ui, overlays, false);
-            correction_geometries = geometries;
-            showed = drawn;
-        } else {
-            let overlays = overlays_pane.as_ref().expect("pair overlays");
-            let (drawn, geometries) = pair.ui.draw(ui, overlays, false);
-            pane_geometries = geometries;
-            showed = drawn;
-        }
-        let _ = draw_pair_toolbar(ui, full, correction, &mut pointer_map);
+        let outcome = draw_pair_mode(
+            ui,
+            pair,
+            overlays_pane.as_ref(),
+            overlays_correction.as_ref(),
+            false,
+            None,
+            &mut pointer_map,
+        );
+        pane_geometries = outcome.panel_geometries.unwrap_or([None; 2]);
+        correction_geometries = outcome.correction_geometries.unwrap_or([None; 3]);
+        showed = outcome.showed;
     });
     output.textures_delta.clear();
     if let Some(pair) = app.pair.as_mut() {

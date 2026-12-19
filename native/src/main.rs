@@ -398,6 +398,7 @@ enum UiAction {
     PickerSetWorkingDirectory,
     PickerClearWorkingDirectory,
     OpenHelp,
+    OpenLayer,
     OpenSeriesList,
     OpenSeriesListAt(PlaceId),
 }
@@ -971,7 +972,7 @@ impl KddvApp {
     }
 
     fn current_info_prefix(&self) -> Option<String> {
-        if let Some(info) = self.mpr_info_prefix() {
+        if let Some(info) = self.mpr_info_prefix(true) {
             return Some(info);
         }
         if self.pair.is_some() {
@@ -1726,6 +1727,9 @@ impl KddvApp {
             UiAction::OpenHelp => {
                 let now = self.animation_clock.elapsed();
                 self.open_help(now);
+            }
+            UiAction::OpenLayer => {
+                self.open_layer_menu(self.animation_clock.elapsed());
             }
             UiAction::OpenSeriesList => {
                 let now = self.animation_clock.elapsed();
@@ -2588,12 +2592,14 @@ fn directory_info_prefix(
 }
 
 fn draw_series_prefix(ui: &mut egui::Ui, prefix: &str, actions: &mut Vec<UiAction>) {
-    if ui
+    let response = ui
         .add(egui::Label::new(prefix).sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
+        .on_hover_text("ЛКМ — серии, ПКМ — толстый слой");
+    if response.clicked() {
         actions.push(UiAction::OpenSeriesList);
+    } else if response.secondary_clicked() {
+        actions.push(UiAction::OpenLayer);
     }
 }
 
@@ -3060,7 +3066,11 @@ impl eframe::App for KddvApp {
                 .mpr
                 .as_ref()
                 .is_some_and(|mpr| mpr.source_entry_camera.is_some());
-        let info_prefix = self.current_info_prefix();
+        let info_prefix = if self.mpr.is_some() {
+            self.mpr_info_prefix(false)
+        } else {
+            self.current_info_prefix()
+        };
         let mpr_progress_label = self
             .mpr_progress_label()
             .or_else(|| self.pair_progress_label());
@@ -3159,16 +3169,37 @@ impl eframe::App for KddvApp {
                         showed_image = outcome.showed;
                         drawn_geometry = outcome.active_geometry;
                     } else if let Some(mpr) = mpr_ref {
-                        if mpr.layout.is_triptych() {
-                            if self.show_info {
-                                ui.horizontal_wrapped(|ui| {
-                                    if let Some(prefix) = &mpr_common_info {
+                        let slab = mpr.shown_slab_spec();
+                        if self.show_info || slab.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(spec) = slab {
+                                    draw_slab_header(ui, spec, &mut place_pointer_map);
+                                }
+                                if self.show_info {
+                                    let prefix = if mpr.layout.is_triptych() {
+                                        &mpr_common_info
+                                    } else {
+                                        &info_prefix
+                                    };
+                                    if let Some(prefix) = prefix {
                                         draw_series_prefix(ui, prefix, &mut ui_actions);
                                     }
                                     ui.label(format!("W/C {window_display}"));
-                                });
-                                ui.add_space(6.0);
-                            }
+                                    if !mpr.layout.is_triptych() {
+                                        if let Some(pane) = mpr.active_pane() {
+                                            let image = pane.frame.image();
+                                            ui.label(format!(
+                                                "{}×{}",
+                                                image.columns(),
+                                                image.rows()
+                                            ));
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                        if mpr.layout.is_triptych() {
                             let overlay_column = mpr_overlays.as_ref().expect("triptych overlays");
                             let (showed, geometries, active_geometry) =
                                 draw_mpr_triptych(ui, mpr, overlay_column, show_zoom_frame);
@@ -3184,24 +3215,7 @@ impl eframe::App for KddvApp {
                                     );
                                 }
                             }
-                            if let Some(geometry) = drawn_geometry {
-                                draw_mpr_slab_toolbar(
-                                    ui,
-                                    geometry.area,
-                                    &mut place_pointer_map,
-                                    mpr_return_available,
-                                );
-                            }
-                        } else if let Some(pane) = mpr.active_pane() {
-                            if self.show_info {
-                                draw_info_frame(
-                                    ui,
-                                    &pane.frame,
-                                    info_prefix.as_deref(),
-                                    &window_display,
-                                    Some(&mut ui_actions),
-                                );
-                            }
+                        } else if mpr.active_pane().is_some() {
                             let drawn =
                                 draw_mpr_pane(ui, mpr, &camera, show_zoom_frame, &single_overlay);
                             showed_image = drawn.showed;
@@ -3214,14 +3228,6 @@ impl eframe::App for KddvApp {
                                         &mut place_pointer_map,
                                     );
                                 }
-                            }
-                            if let Some(geometry) = drawn.geometry {
-                                draw_mpr_slab_toolbar(
-                                    ui,
-                                    geometry.area,
-                                    &mut place_pointer_map,
-                                    mpr_return_available,
-                                );
                             }
                         }
                     } else {

@@ -816,46 +816,6 @@ impl KddvApp {
         }
     }
 
-    pub(super) fn adjust_pair_slab_thickness(&mut self, direction: i32, steps: u32) -> bool {
-        let result = self
-            .pair
-            .as_mut()
-            .map(|pair| pair.adjust_slab_thickness(direction, steps));
-        match result {
-            Some(Ok(changed)) => {
-                if changed {
-                    self.pair_notice = None;
-                    self.flush_pair_target();
-                }
-                changed
-            }
-            Some(Err(error)) => {
-                self.pair_slab_failure(error);
-                false
-            }
-            None => false,
-        }
-    }
-
-    pub(super) fn apply_pair_slab_pointer_action(
-        &mut self,
-        action: PointerAction,
-        now: Duration,
-    ) -> bool {
-        match action {
-            PointerAction::OpenMprSlabMenu => return self.open_pair_slab_dialog(now),
-            PointerAction::MprSlabThicknessDown => {
-                self.adjust_pair_slab_thickness(-1, 1);
-                return true;
-            }
-            PointerAction::MprSlabThicknessUp => {
-                self.adjust_pair_slab_thickness(1, 1);
-                return true;
-            }
-            _ => false,
-        }
-    }
-
     pub(super) fn pair_slab_measurement_refusal(&self) -> Option<String> {
         let pair = self.pair.as_ref()?;
         if pair.correction_active() {
@@ -1146,9 +1106,7 @@ impl KddvApp {
                 self.reset_pair_correction_rotation();
                 true
             }
-            PointerAction::OpenMprSlabMenu
-            | PointerAction::MprSlabThicknessDown
-            | PointerAction::MprSlabThicknessUp => self.apply_pair_slab_pointer_action(action, now),
+            PointerAction::OpenMprSlabMenu => self.open_pair_slab_dialog(now),
             PointerAction::AcceptAnchorSetup
             | PointerAction::CancelAnchorSetup
             | PointerAction::OpenSyncMenu => {
@@ -1314,12 +1272,14 @@ impl KddvApp {
                             | PointerAction::PairRotateRight
                             | PointerAction::PairResetRotation
                             | PointerAction::OpenMprSlabMenu
-                            | PointerAction::MprSlabThicknessDown
-                            | PointerAction::MprSlabThicknessUp
                     ) =>
                 {
                     if button == egui::PointerButton::Primary {
                         self.apply_pair_pointer_action(action, now);
+                    } else if button == egui::PointerButton::Secondary
+                        && action == PointerAction::PairCycleProjection
+                    {
+                        self.open_pair_slab_dialog(now);
                     }
                     return Some(true);
                 }
