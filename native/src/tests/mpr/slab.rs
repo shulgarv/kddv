@@ -312,6 +312,48 @@ fn n17h_oblique_mip_finds_interior_peak_of_bilinear_cell() {
 }
 
 #[test]
+fn n17k2_aligned_matches_cropped_general_rays_and_negative_reference() {
+    let (stack, store) = stack_and_store([3, 2, 4], [1.0; 3], &[0.0, 1.0, 4.0, 5.5], |x, y, z| {
+        [-100.0, -40.0, -70.0, -10.0][z] - (x + y) as f64
+    });
+    for projection in [SlabProjection::Average, SlabProjection::Mip] {
+        for (center, width) in [(0.0, 1.0), (1.75, 2.5), (5.5, 100.0), (-1.0, 5.0)] {
+            let sample = |columns| {
+                sample_slab_plane(
+                    &stack,
+                    &store,
+                    &axial_spec([0.0, 0.0, center], columns, 2),
+                    slab(projection, width),
+                    usize::MAX,
+                    &CancelFlag::new(),
+                )
+                .unwrap()
+            };
+            let full = sample(3);
+            let cropped = sample(2);
+            for y in 0..2 {
+                for x in 0..2 {
+                    if center < 0.0 {
+                        assert!(full.hu_at(x, y).is_none());
+                        continue;
+                    }
+                    let hu = full.hu_at(x, y).unwrap();
+                    assert_close(hu, cropped.hu_at(x, y).unwrap(), 1e-8, "general ray");
+                    if center == 0.0 {
+                        let expected = if projection == SlabProjection::Mip {
+                            -70.0
+                        } else {
+                            -85.0
+                        };
+                        assert_close(hu, expected - (x + y) as f64, 1e-9, "edge");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn n17h_variable_frame_distances_weight_by_physical_length() {
     let depths = [0.0, 1.0, 4.0, 5.5];
     let frame_values = [0.0, 30.0, 120.0, 165.0];

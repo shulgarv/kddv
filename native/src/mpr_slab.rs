@@ -841,6 +841,118 @@ fn evaluate_pixel(
     accumulator.finish()
 }
 
+// When each ray follows one column of voxels, HU is piecewise linear
+// in physical depth. Traverse contiguous frames instead of solving a
+// separate cubic for every pixel and interval. No extra plane allocation.
+fn aligned_slab(
+    stack: &SliceStack,
+    store: &HuStore,
+    spec: &PlaneSampleSpec,
+    slab: SlabSpec,
+    out: &mut [f64],
+    cancel: &CancelFlag,
+) -> Result<bool, SlabError> {
+    use crate::hu_store::FrameValues;
+
+    let n = stack.normal;
+    let offset = sub(spec.origin, stack.origin);
+    let center = dot(offset, n);
+    let aligned = |v: [f64; 3], depth: f64| (0..3).all(|i| (v[i] - depth * n[i]).abs() <= 1e-10);
+    if !aligned(offset, center)
+        || bracket_at_depth(stack, center).is_none()
+        || dot(spec.column_dir, spec.row_dir).abs() > 1e-13
+        || (dot(spec.column_dir, spec.column_dir) - 1.0).abs() > 1e-13
+        || (dot(spec.row_dir, spec.row_dir) - 1.0).abs() > 1e-13
+        || !aligned(cross(spec.column_dir, spec.row_dir), 1.0)
+        || stack.frames.iter().any(|f| {
+            f.columns != spec.columns
+                || f.rows != spec.rows
+                || f.column_dir != spec.column_dir
+                || f.row_dir != spec.row_dir
+                || f.pixel_spacing != [spec.row_step_mm, spec.column_step_mm]
+                || !aligned(sub(f.position, stack.origin), f.depth_mm)
+        })
+    {
+        return Ok(false);
+    }
+    let frames = &stack.frames;
+    let lo = (center - slab.thickness_mm * 0.5).max(frames[0].depth_mm);
+    let hi = (center + slab.thickness_mm * 0.5).min(frames[frames.len() - 1].depth_mm);
+    if hi <= lo {
+        return Ok(false);
+    }
+    let mip = slab.projection == SlabProjection::Mip;
+    out.fill(if mip { f64::NEG_INFINITY } else { 0.0 });
+    for (z, f) in frames.iter().enumerate() {
+        let d = f.depth_mm;
+        let prev = frames[z.saturating_sub(1)].depth_mm;
+        let next = frames[(z + 1).min(frames.len() - 1)].depth_mm;
+        if next <= lo || prev >= hi {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(SlabError::Cancelled);
+        }
+        // Integral of the triangular basis function on each clipped side.
+        let side = |end: f64| {
+            let a = d.min(end).max(lo);
+            let b = d.max(end).min(hi);
+            if b <= a {
+                return 0.0;
+            }
+            (b - a) * ((a - end) + (b - end)) / (2.0 * (d - end))
+        };
+        let weight = (side(prev) + side(next)) / (hi - lo);
+        let data = store
+            .frame_values(z)
+            .ok_or(SlabError::UnsupportedGeometry)?;
+        match data {
+            FrameValues::F64(v) if v.iter().any(|x| !x.is_finite()) => {
+                out.fill(f64::NAN);
+                return Ok(false);
+            }
+            _ if mip && (d < lo || d > hi) => continue,
+            FrameValues::I16(v) => reduce_frame(out, v, mip, weight),
+            FrameValues::F32(v) => reduce_frame(out, v, mip, weight),
+            FrameValues::F64(v) => reduce_frame(out, v, mip, weight),
+        }
+    }
+    if mip {
+        // Interior maxima occur at knots; fractional endpoints can win too.
+        for depth in [lo, hi] {
+            let z = frames.partition_point(|f| f.depth_mm < depth);
+            if z == 0 || z == frames.len() || frames[z].depth_mm == depth {
+                continue;
+            }
+            let a = frames[z - 1].depth_mm;
+            let t = (depth - a) / (frames[z].depth_mm - a);
+            let base = z * out.len();
+            let pixels = out.len();
+            for (i, dst) in out.iter_mut().enumerate() {
+                if i % 4096 == 0 && cancel.is_cancelled() {
+                    return Err(SlabError::Cancelled);
+                }
+                let read = |j| store.hu_at_linear(j).ok_or(SlabError::UnsupportedGeometry);
+                let value = read(base - pixels + i)? * (1.0 - t) + read(base + i)? * t;
+                *dst = dst.max(value);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn reduce_frame<T: Copy + Into<f64>>(out: &mut [f64], src: &[T], mip: bool, weight: f64) {
+    if mip {
+        for (dst, &value) in out.iter_mut().zip(src) {
+            *dst = dst.max(value.into());
+        }
+    } else {
+        for (dst, &value) in out.iter_mut().zip(src) {
+            *dst += value.into() * weight;
+        }
+    }
+}
+
 /// Sample one thick-slab plane from a validated stack and compact HU store.
 /// The center plane is clipped to source coverage, not expanded by the slab.
 /// Validation and budget checks precede any output-plane allocation.
@@ -891,6 +1003,16 @@ pub fn sample_slab_plane(
         .try_reserve_exact(pixels)
         .map_err(|_| SlabError::AllocationFailed)?;
     values.resize(pixels, f64::NAN);
+    if aligned_slab(stack, store, spec, slab, &mut values, cancel)? {
+        for index in 0..pixels {
+            mask.mark_valid(index);
+        }
+        return Ok(SampledPlane {
+            spec: *spec,
+            values,
+            mask,
+        });
+    }
     let half_thickness = slab.thickness_mm * 0.5;
     for row in 0..spec.rows {
         if cancel.is_cancelled() {

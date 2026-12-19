@@ -132,10 +132,21 @@ pub(super) struct MprSlabResponse {
     pub(super) result: Result<Vec<MprSlabPlaneResponse>, SlabError>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct MprSlabPending {
-    pub(super) id: u64,
-    pub(super) key: MprSlabRequestKey,
+struct MprSlabPending {
+    id: u64,
+    key: MprSlabRequestKey,
+    view: MprView,
+    ahead: Option<MprView>,
+}
+
+impl MprSlabPending {
+    fn follows(&self, view: &MprView, layout: MprLayout) -> bool {
+        layout == MprLayout::Single
+            && self
+                .ahead
+                .as_ref()
+                .is_some_and(|next| next.same_display_state(view))
+    }
 }
 
 /// Temporary thick-slab selector dialog. Values are a draft until Enter or
@@ -605,7 +616,12 @@ impl MprUi {
     }
 
     pub(super) fn info_prefix(&self, frames: &[kddv_native::series::FrameRef]) -> String {
-        let mut info = self.view.info_prefix(frames);
+        let displayed = if self.slab_pending() && self.valid_state {
+            &self.last_valid_view
+        } else {
+            &self.view
+        };
+        let mut info = displayed.info_prefix(frames);
         if let Some(slab) = self.shown_slab_spec() {
             info.push_str(" · ");
             info.push_str(&slab_spec_label(slab));
@@ -745,7 +761,7 @@ impl MprUi {
         if self
             .slab_pending
             .as_ref()
-            .is_some_and(|pending| pending.key == key)
+            .is_some_and(|pending| pending.key == key || pending.follows(&self.view, self.layout))
         {
             return Ok(());
         }
@@ -812,7 +828,12 @@ impl MprUi {
             self.slab_jobs_cancelled += u64::from(self.slab_pending.is_some());
         }
         pool.submit(id, request);
-        self.slab_pending = Some(MprSlabPending { id, key });
+        self.slab_pending = Some(MprSlabPending {
+            id,
+            key,
+            view: self.view.clone(),
+            ahead: None,
+        });
         Ok(())
     }
 
@@ -945,7 +966,7 @@ impl MprUi {
         values: WindowValues,
     ) -> Option<MprSyncFailure> {
         let (id, response) = self.slab_pool.as_ref()?.take_result()?;
-        let pending = self.slab_pending?;
+        let pending = self.slab_pending.as_ref()?;
         if pending.id != id || pending.key != response.key {
             return None;
         }
@@ -956,6 +977,22 @@ impl MprUi {
         if slab != response.slab {
             self.slab_pending = None;
             return None;
+        }
+        // Publish the in-flight step under its own geometry, then immediately
+        // schedule only the furthest requested step. Never replay a queue.
+        if pending.follows(&self.view, self.layout) {
+            let pending = self.slab_pending.take()?;
+            let next = std::mem::replace(&mut self.view, pending.view);
+            match response.result {
+                Ok(planes) => {
+                    if let Some(error) = self.publish_slab_panes(planes, slab, slot, values) {
+                        return Some(error);
+                    }
+                }
+                Err(error) => return Some(self.sync_failure(slab_failure_message(error))),
+            }
+            self.view = next;
+            return self.sync_slab_frames(slab).err();
         }
         let current_key = match self.planned_slab_planes(slab) {
             Ok((key, _)) => key,
@@ -2525,8 +2562,31 @@ impl KddvApp {
         let Some(mpr) = self.mpr.as_mut() else {
             return false;
         };
+        let continuing = mpr.slab_pending.as_ref().is_some_and(|pending| {
+            let axis = MprProjection::Axial;
+            let previous = pending.ahead.as_ref().unwrap_or(&pending.view);
+            mpr.layout == MprLayout::Single
+                && mpr.last_valid_layout == MprLayout::Single
+                && mpr.view.active_projection() == axis
+                && !mpr.view.is_oblique()
+                && previous.same_display_state(&mpr.view)
+                && mpr.last_valid_view.active_projection() == axis
+                && mpr.last_valid_view.slab_spec() == mpr.view.slab_spec()
+                && pending
+                    .view
+                    .plane_index(axis)
+                    .cmp(&mpr.last_valid_view.plane_index(axis))
+                    == delta.cmp(&0)
+        });
         if !mpr.view.scroll_active(delta, steps) {
             return false;
+        }
+        if let Some(pending) = mpr.slab_pending.as_mut() {
+            if continuing {
+                pending.ahead = Some(mpr.view.clone());
+            } else if pending.ahead.is_some() {
+                mpr.cancel_slab_pending();
+            }
         }
         if self.active_tool.is_some() {
             self.reset_gestures();

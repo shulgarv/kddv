@@ -407,6 +407,35 @@ fn n17j_cancel_loading_memory_shortage_f5_and_series_switch() {
 }
 
 #[test]
+fn n17k2_continuous_source_scroll_preserves_progress_and_reverses() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([7, 6, 16]);
+    let loader = MprLoader::spawn_with_reader("n17k2", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 2, loader);
+    let mut at = 10;
+    open_slab_choice(&mut app, &ctx, &mut at, egui::Key::Num3);
+    assert!(wait_for_slab_entry(&mut app, &ctx));
+    let before = app.mpr.as_ref().unwrap().slab_jobs_submitted;
+    // No polling between inputs: even an already completed answer must survive.
+    for _ in 0..4 {
+        assert!(app.mpr_scroll(1, 1));
+        app.flush_mpr_target();
+    }
+    assert_eq!(app.mpr.as_ref().unwrap().slab_jobs_submitted, before + 1);
+    wait_for_slab_update(&mut app, &ctx);
+    assert_eq!(app.mpr.as_ref().unwrap().slab_jobs_submitted, before + 2);
+    assert_eq!(app.mpr.as_ref().unwrap().view.nearest_voxel()[2], 6);
+    assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
+    for delta in [1, 1, -3] {
+        assert!(app.mpr_scroll(delta, 1));
+        app.flush_mpr_target();
+    }
+    wait_for_slab_update(&mut app, &ctx);
+    assert_eq!(app.mpr.as_ref().unwrap().view.nearest_voxel()[2], 5);
+    assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
+}
+
+#[test]
 fn n17j_scroll_then_return_maps_to_corresponding_real_frame() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([7, 6, 5]);
