@@ -1,10 +1,11 @@
 //! Thick-slab projections (N17h): average HU and MIP along a symmetric
-//! physical ray through a validated parallel source stack. The module is CPU
-//! calculation only: no egui, GPU, W/C or second volume. The regular plane
+//! physical ray through a validated parallel source stack. The CPU reference and
+//! optional GPU worker both return HU before windowing. The regular plane
 //! path in `mpr.rs` is untouched.
 //!
 //! Contract, discretization and tolerances: `native/docs/mpr-slab.md`.
 
+pub mod gpu;
 mod transverse;
 
 use crate::cancel::CancelFlag;

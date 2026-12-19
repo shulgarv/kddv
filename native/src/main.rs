@@ -666,6 +666,7 @@ impl KddvApp {
         scroll_trace_enabled: bool,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        mpr_ui::install_slab_device(cc);
         let list_wake = {
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
@@ -3487,7 +3488,7 @@ fn main() -> eframe::Result {
         eprintln!("SLAB STATS ON");
     }
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
@@ -3497,6 +3498,19 @@ fn main() -> eframe::Result {
         system_font_fallback: false,
         ..Default::default()
     };
+
+    if std::env::var_os("KDDV_SLAB_GPU").as_deref() != Some(std::ffi::OsStr::new("0")) {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
+        {
+            let previous = setup.device_descriptor.clone();
+            setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+                let mut descriptor = previous(adapter);
+                descriptor.required_features |=
+                    adapter.features() & eframe::wgpu::Features::SHADER_F64;
+                descriptor
+            });
+        }
+    }
 
     eframe::run_native(
         WINDOW_TITLE,

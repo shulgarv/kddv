@@ -289,10 +289,25 @@ fn source_entry_plane_matches(view: &MprView, entry: &MprSourceEntry) -> bool {
         && (plane.point_pixel[1] - entry.center_pixel[1]).abs() <= 1e-4
 }
 
+type SlabDevice = (eframe::wgpu::Device, eframe::wgpu::Queue);
+type SlabGpu = std::sync::Mutex<kddv_native::mpr_slab::gpu::GpuSlab>;
+
+pub(super) fn install_slab_device(cc: &eframe::CreationContext<'_>) {
+    if let Some(state) = &cc.wgpu_render_state {
+        cc.egui_ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("slab-wgpu"),
+                (state.device.clone(), state.queue.clone()),
+            )
+        });
+    }
+}
+
 fn run_slab_request(
     request: &MprSlabRequest,
     cancel: &CancelFlag,
     probe: Option<&slab_stats::JobProbe>,
+    gpu: Option<&SlabGpu>,
 ) -> Option<MprSlabResponse> {
     #[cfg(test)]
     if request.delay_ms > 0 {
@@ -315,17 +330,38 @@ fn run_slab_request(
             return None;
         }
         let spec = plane.plane.spec();
-        let sampled = match request.volume.sample_slab_observed(
-            &spec,
-            request.slab,
-            request.budget_bytes,
-            cancel,
-            |aligned| {
-                if let Some(p) = probe {
-                    p.path(aligned);
-                }
-            },
-        ) {
+        let accelerated = if request.planes.len() == 1 {
+            gpu.ok_or("off").and_then(|gpu| {
+                gpu.lock().map_err(|_| "worker")?.sample(
+                    &request.volume,
+                    &spec,
+                    request.slab,
+                    request.budget_bytes,
+                    cancel,
+                )
+            })
+        } else {
+            Err("layout")
+        };
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if let Some(p) = probe {
+            p.gpu(accelerated.as_ref().err().copied());
+        }
+        let sampled = match accelerated.or_else(|_| {
+            request.volume.sample_slab_observed(
+                &spec,
+                request.slab,
+                request.budget_bytes,
+                cancel,
+                |aligned| {
+                    if let Some(p) = probe {
+                        p.path(aligned);
+                    }
+                },
+            )
+        }) {
             Ok(sampled) => sampled,
             Err(SlabError::Cancelled) => return None,
             Err(error) => {
@@ -801,13 +837,22 @@ impl MprUi {
             return Err(self.sync_failure(error.message()));
         }
         if self.slab_pool.is_none() {
+            let gpu = self
+                .slab_ctx
+                .as_ref()
+                .and_then(|ctx| {
+                    ctx.data(|data| data.get_temp::<SlabDevice>(egui::Id::new("slab-wgpu")))
+                })
+                .map(|(device, queue)| {
+                    SlabGpu::new(kddv_native::mpr_slab::gpu::GpuSlab::new(device, queue))
+                });
             let probe = self.stats.as_ref().map(slab_stats::Probe::job);
             let job: kddv_native::pool::JobFn<MprSlabRequest, MprSlabResponse> =
                 Arc::new(move |request, cancel| {
                     if let Some(p) = &probe {
                         p.start();
                     }
-                    let result = run_slab_request(request, cancel, probe.as_ref());
+                    let result = run_slab_request(request, cancel, probe.as_ref(), gpu.as_ref());
                     if let Some(p) = &probe {
                         p.finish(result.as_ref().map(|r| r.result.is_ok()));
                     }

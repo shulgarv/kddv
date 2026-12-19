@@ -10,6 +10,8 @@ struct Worker {
     done: u64,
     fast: u64,
     general: u64,
+    gpu: u64,
+    fallback: Option<&'static str>,
     finished: Option<Instant>,
     compute: Duration,
     running: Option<Instant>,
@@ -37,6 +39,12 @@ impl JobProbe {
         let mut w = self.0.lock().unwrap();
         w.started += 1;
         w.running = Some(Instant::now());
+    }
+
+    pub fn gpu(&self, fallback: Option<&'static str>) {
+        let mut w = self.0.lock().unwrap();
+        w.fallback = fallback;
+        w.gpu += u64::from(fallback.is_none());
     }
 
     pub fn path(&self, aligned: bool) {
@@ -96,8 +104,13 @@ impl Probe {
         };
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let w = self.worker.lock().unwrap();
-        format!("SLAB CPU | {profile}\nFAST {}  GENERAL {}  running {:.1} ms\nflush {} ({:.1} ms total)  submit {}  revoke {}\nstart {}  stop {}  done {}  take {}  publish {}  upload {}\nlast ms: work {:.1}  wait UI {:.1}  texture {:.1}",
-            w.fast, w.general, ms(w.running.map_or(Duration::ZERO, |t| t.elapsed())),
+        let path = match w.fallback {
+            Some(reason) => format!("CPU ({reason})"),
+            None if w.gpu > 0 => "GPU".to_owned(),
+            None => "CPU".to_owned(),
+        };
+        format!("SLAB {path} | GPU {} | {profile}\nFAST {}  GENERAL {}  running {:.1} ms\nflush {} ({:.1} ms total)  submit {}  revoke {}\nstart {}  stop {}  done {}  take {}  publish {}  upload {}\nlast ms: work {:.1}  wait UI {:.1}  texture {:.1}",
+            w.gpu, w.fast, w.general, ms(w.running.map_or(Duration::ZERO, |t| t.elapsed())),
             self.flushes, ms(self.flush_time), self.submitted, self.revoked,
             w.started, w.stopped, w.done, self.taken, self.published, self.uploads,
             ms(w.compute), ms(self.wait), ms(self.texture))

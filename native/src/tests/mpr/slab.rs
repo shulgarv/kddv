@@ -111,6 +111,72 @@ fn assert_close(actual: f64, expected: f64, tolerance: f64, label: &str) {
 }
 
 #[test]
+#[ignore = "release GPU parity on a Vulkan adapter with shader-f64"]
+fn n17_gpu_slab_matches_cpu_without_fallback() {
+    use eframe::wgpu as w;
+    use kddv_native::mpr_slab::gpu::GpuSlab;
+    use std::sync::Arc;
+    let instance = w::Instance::default();
+    let adapters = pollster::block_on(instance.enumerate_adapters(w::Backends::VULKAN));
+    let Some(adapter) = adapters
+        .into_iter()
+        .find(|a| a.features().contains(w::Features::SHADER_F64))
+    else {
+        println!("N17_GPU skipped=no-f64");
+        return;
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+        required_features: w::Features::SHADER_F64,
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut gpu = GpuSlab::new(device, queue);
+    let cancel = CancelFlag::new();
+    let volume = Arc::new(regular_volume([11, 9, 7], [1.0; 3], |x, y, z| {
+        if x == 3 && y == 5 && z == 4 {
+            512.5
+        } else {
+            -900.0 + ((3 * x + 11 * y + 7 * z) % 83) as f64
+        }
+    }));
+    let axial = axial_spec([-1.0, 0.0, 3.25], 13, 9);
+    let coronal = PlaneSampleSpec {
+        origin: [0.0, 4.5, 6.0],
+        row_dir: [0.0, 0.0, -1.0],
+        rows: 13,
+        row_step_mm: 0.5,
+        columns: 11,
+        ..axial
+    };
+    let sagittal = PlaneSampleSpec {
+        origin: [3.25, 8.0, 6.0],
+        column_dir: [0.0, -1.0, 0.0],
+        columns: 9,
+        ..coronal
+    };
+    for plane in [axial, coronal, sagittal] {
+        for mode in [SlabProjection::Average, SlabProjection::Mip] {
+            for mm in [0.5, 3.75, 100.0] {
+                let spec = slab(mode, mm);
+                let cpu = volume
+                    .sample_slab_plane_spec(&plane, spec, usize::MAX, &cancel)
+                    .unwrap();
+                let result = gpu
+                    .sample(&volume, &plane, spec, usize::MAX, &cancel)
+                    .expect("GPU path required");
+                assert_eq!(cpu.mask, result.mask);
+                for i in 0..cpu.len() {
+                    if cpu.mask.is_valid(i) {
+                        assert_close(result.values[i], cpu.values[i], 1e-9, "GPU HU");
+                    }
+                }
+            }
+        }
+    }
+    println!("N17_GPU parity=ok planes=18");
+}
+
+#[test]
 fn n17h_constant_and_negative_hu_average_and_mip_with_regular_volume() {
     let volume = regular_volume([4, 4, 8], [0.5, 0.6, 1.0], |_, _, _| -1000.0);
     let mut spec = axial_spec([0.0, 0.0, 3.0], 4, 4);

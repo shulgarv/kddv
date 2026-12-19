@@ -1272,6 +1272,7 @@ dependencies = [
  "dicom-object",
  "eframe",
  "flate2",
+ "pollster",
 ]
 
 [[package]]
