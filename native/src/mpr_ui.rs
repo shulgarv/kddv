@@ -296,7 +296,7 @@ pub(super) fn install_slab_device(cc: &eframe::CreationContext<'_>) {
     if let Some(state) = &cc.wgpu_render_state {
         cc.egui_ctx.data_mut(|data| {
             data.insert_temp(
-                egui::Id::new("slab-wgpu"),
+                egui::Id::unique("slab-wgpu"),
                 (state.device.clone(), state.queue.clone()),
             )
         });
@@ -841,7 +841,7 @@ impl MprUi {
                 .slab_ctx
                 .as_ref()
                 .and_then(|ctx| {
-                    ctx.data(|data| data.get_temp::<SlabDevice>(egui::Id::new("slab-wgpu")))
+                    ctx.data(|data| data.get_temp::<SlabDevice>(egui::Id::unique("slab-wgpu")))
                 })
                 .map(|(device, queue)| {
                     SlabGpu::new(kddv_native::mpr_slab::gpu::GpuSlab::new(device, queue))

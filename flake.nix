@@ -72,6 +72,8 @@
             pkgs.stdenv.cc
           ];
           shellHook = ''
+            # cargo test запускает wgpu без обёртки приложения Native.
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             echo "KDDV dev shell: python $(python3 -V 2>&1 | cut -d' ' -f2), node $(node -v)"
             echo "  KDDV_SITE=\$PWD/www cargo run --manifest-path server/Cargo.toml  # сервер"
             echo "  KDDV_SITE=\$PWD/www nix run .  # запустить пакет из flake"

@@ -118,13 +118,19 @@ fn n17_gpu_slab_matches_cpu_without_fallback() {
     use std::sync::Arc;
     let instance = w::Instance::default();
     let adapters = pollster::block_on(instance.enumerate_adapters(w::Backends::VULKAN));
+    if adapters.is_empty() {
+        println!("N17_GPU skipped=no-vulkan-adapter");
+        return;
+    }
     let Some(adapter) = adapters
         .into_iter()
-        .find(|a| a.features().contains(w::Features::SHADER_F64))
+        .filter(|a| a.features().contains(w::Features::SHADER_F64))
+        .min_by_key(|a| a.get_info().device_type == w::DeviceType::Cpu)
     else {
         println!("N17_GPU skipped=no-f64");
         return;
     };
+    println!("N17_GPU adapter={:?}", adapter.get_info().device_type);
     let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
         required_features: w::Features::SHADER_F64,
         ..Default::default()
