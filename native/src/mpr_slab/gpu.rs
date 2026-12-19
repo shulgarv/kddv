@@ -6,7 +6,32 @@ use eframe::wgpu::{self as w, util::DeviceExt};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+mod display;
 mod shader;
+pub use display::GpuPlane;
+
+fn map(d: &w::Device, staging: &w::Buffer, id: w::SubmissionIndex) -> ResultGpu<w::BufferView> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.map_async(w::MapMode::Read, .., move |r| {
+        let _ = tx.send(r);
+    });
+    wait(d, id)?;
+    rx.recv_timeout(Duration::from_secs(1))
+        .map_err(|_| "map")?
+        .map_err(|_| "map")?;
+    staging.get_mapped_range(..).map_err(|_| "map")
+}
+
+fn decode(bytes: &[u8]) -> ResultGpu<Option<f64>> {
+    let v = f64::from_le_bytes(bytes.try_into().map_err(|_| "map")?);
+    if v == -1e100 {
+        Ok(None)
+    } else if v.is_finite() && v.abs() <= f32::MAX as f64 {
+        Ok(Some(v))
+    } else {
+        Err("result")
+    }
+}
 
 type ResultGpu<T> = Result<T, &'static str>;
 const MAX_TEXTURE: usize = 768 << 20;
@@ -23,6 +48,7 @@ struct Resident {
     owner: Weak<MprVolume>,
     texture: w::Texture,
     pipeline: w::ComputePipeline,
+    window: w::ComputePipeline,
     uploaded: usize,
 }
 
@@ -75,7 +101,7 @@ impl GpuSlab {
         slab: SlabSpec,
         budget: usize,
         cancel: &CancelFlag,
-    ) -> ResultGpu<SampledPlane> {
+    ) -> ResultGpu<GpuPlane> {
         if let Some(reason) = self.disabled {
             return Err(reason);
         }
@@ -103,7 +129,7 @@ impl GpuSlab {
         let params = parameters(&stack, spec, slab)?;
         let result = self
             .execute(volume, spec, &params, cancel)
-            .and_then(|plane| {
+            .and_then(|(plane, checks)| {
                 // Catch invalid readbacks and driver errors before publishing. These
                 // sentinels do not replace full-plane parity on the synthetic volume.
                 let sampler = StackSampler::new(&stack, volume.hu_store()).map_err(|_| "stack")?;
@@ -127,7 +153,7 @@ impl GpuSlab {
                         point,
                         n,
                     );
-                    match (cpu, plane.hu_at(x, y)) {
+                    match (cpu, checks[k - 1]) {
                         (None, None) => (),
                         // Generic rays admit the N11h tolerance band at the outer knot.
                         (Some(a), Some(b)) if (a - b).abs() <= 1e-4 => (),
@@ -151,7 +177,7 @@ impl GpuSlab {
         spec: &PlaneSampleSpec,
         params: &[u8],
         cancel: &CancelFlag,
-    ) -> ResultGpu<SampledPlane> {
+    ) -> ResultGpu<(GpuPlane, [Option<f64>; 3])> {
         let d = &self.device;
         let q = &self.queue;
         if !self
@@ -169,13 +195,13 @@ impl GpuSlab {
         }
         let pixels = spec.columns * spec.rows;
         let size = (pixels * 8) as u64;
-        let (staging, id) = checked(d, "dispatch", || {
+        let (output, staging, id) = checked(d, "dispatch", || {
             let args = d.create_buffer_init(&w::util::BufferInitDescriptor {
                 label: None,
                 contents: params,
                 usage: w::BufferUsages::STORAGE,
             });
-            let buffer = |usage| {
+            let buffer = |size, usage| {
                 d.create_buffer(&w::BufferDescriptor {
                     label: None,
                     size,
@@ -183,8 +209,8 @@ impl GpuSlab {
                     mapped_at_creation: false,
                 })
             };
-            let out = buffer(w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC);
-            let staging = buffer(w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ);
+            let out = buffer(size, w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC);
+            let staging = buffer(24, w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ);
             let view = resident.texture.create_view(&Default::default());
             let group = d.create_bind_group(&w::BindGroupDescriptor {
                 label: None,
@@ -215,42 +241,33 @@ impl GpuSlab {
                     1,
                 );
             }
-            encoder.copy_buffer_to_buffer(&out, 0, &staging, 0, size);
-            Ok((staging, q.submit([encoder.finish()])))
-        })?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        staging.map_async(w::MapMode::Read, .., move |r| {
-            let _ = tx.send(r);
-        });
-        wait(d, id)?;
-        rx.recv_timeout(Duration::from_secs(1))
-            .map_err(|_| "map")?
-            .map_err(|_| "map")?;
-        if cancel.is_cancelled() {
-            return Err("cancel");
-        }
-        let data = staging.get_mapped_range(..).map_err(|_| "map")?;
-        let mut values = Vec::new();
-        values.try_reserve_exact(pixels).map_err(|_| "memory")?;
-        let mut mask = PlaneMask::empty(pixels).map_err(|_| "memory")?;
-        for (i, b) in data.chunks_exact(8).enumerate() {
-            let v = f64::from_le_bytes(b.try_into().unwrap());
-            if v == -1e100 {
-                values.push(f64::NAN);
-            } else if v.is_finite() && v.abs() <= f32::MAX as f64 {
-                mask.mark_valid(i);
-                values.push(v);
-            } else {
-                return Err("result");
+            for k in 1..=3 {
+                let x = k * spec.columns / 4;
+                let y = k * spec.rows / 4;
+                encoder.copy_buffer_to_buffer(
+                    &out,
+                    ((y * spec.columns + x) * 8) as u64,
+                    &staging,
+                    ((k - 1) * 8) as u64,
+                    8,
+                );
             }
+            Ok((out, staging, q.submit([encoder.finish()])))
+        })?;
+        let data = map(d, &staging, id)?;
+        let mut checks = [None; 3];
+        for (dst, bytes) in checks.iter_mut().zip(data.chunks_exact(8)) {
+            *dst = decode(bytes)?;
         }
-        drop(data);
-        staging.unmap();
-        Ok(SampledPlane {
+        let plane = GpuPlane {
             spec: *spec,
-            values,
-            mask,
-        })
+            device: d.clone(),
+            queue: q.clone(),
+            output,
+            window: resident.window.clone(),
+            resolved: std::sync::OnceLock::new(),
+        };
+        Ok((plane, checks))
     }
 }
 
@@ -302,6 +319,7 @@ impl Resident {
             owner: Arc::downgrade(volume),
             texture,
             pipeline,
+            window: display::pipeline(d)?,
             uploaded: 0,
         })
     }
@@ -438,6 +456,10 @@ fn parameters(stack: &SliceStack, s: &PlaneSampleSpec, slab: SlabSpec) -> Result
         let [x, y, _] = project(sub(frame.position, stack.origin), 1.0);
         args.extend([frame.depth_mm, x, y]);
     }
+    let common = args[20..]
+        .chunks_exact(3)
+        .all(|f| f[1] == args[21] && f[2] == args[22]);
+    args.push(if common { 1.0 } else { 0.0 });
     if args.iter().any(|a| !a.is_finite()) {
         return Err("grid");
     }

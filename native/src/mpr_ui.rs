@@ -71,6 +71,7 @@ pub(super) struct MprPane {
     pub(super) slab: Option<SlabSpec>,
     pub(super) frame: FrameState,
     pub(super) texture: Option<egui::TextureHandle>,
+    native: Option<NativeSlabTexture>,
     pub(super) texture_dirty: bool,
 }
 
@@ -289,17 +290,45 @@ fn source_entry_plane_matches(view: &MprView, entry: &MprSourceEntry) -> bool {
         && (plane.point_pixel[1] - entry.center_pixel[1]).abs() <= 1e-4
 }
 
-type SlabDevice = (eframe::wgpu::Device, eframe::wgpu::Queue);
+type SlabDevice = eframe::egui_wgpu::RenderState;
+
+// User texture registrations are not owned by an egui TextureHandle.
+// Keep the registration with its pane, including during display rollback.
+struct NativeSlabTexture {
+    state: SlabDevice,
+    id: egui::TextureId,
+}
+
+impl NativeSlabTexture {
+    fn new(ctx: &egui::Context, frame: &FrameState) -> Option<Self> {
+        let gpu = frame.image().gpu_plane()?;
+        let state = ctx.data(|data| data.get_temp::<SlabDevice>(egui::Id::unique("slab-wgpu")))?;
+        let texture = gpu
+            .render(
+                frame.values(),
+                [BACKGROUND.r(), BACKGROUND.g(), BACKGROUND.b()],
+            )
+            .ok()?;
+        let view = texture.create_view(&Default::default());
+        let id = state.renderer.write().register_native_texture(
+            &state.device,
+            &view,
+            eframe::wgpu::FilterMode::Linear,
+        );
+        Some(Self { state, id })
+    }
+}
+impl Drop for NativeSlabTexture {
+    fn drop(&mut self) {
+        self.state.renderer.write().free_texture(&self.id);
+    }
+}
 type SlabGpu = std::sync::Mutex<kddv_native::mpr_slab::gpu::GpuSlab>;
 
 pub(super) fn install_slab_device(cc: &eframe::CreationContext<'_>) {
     if let Some(state) = &cc.wgpu_render_state {
-        cc.egui_ctx.data_mut(|data| {
-            data.insert_temp(
-                egui::Id::unique("slab-wgpu"),
-                (state.device.clone(), state.queue.clone()),
-            )
-        });
+        cc.egui_ctx
+            .data_mut(|data| data.insert_temp(egui::Id::unique("slab-wgpu"), state.clone()));
     }
 }
 
@@ -349,20 +378,23 @@ fn run_slab_request(
         if let Some(p) = probe {
             p.gpu(accelerated.as_ref().err().copied());
         }
-        let sampled = match accelerated.or_else(|_| {
-            request.volume.sample_slab_observed(
-                &spec,
-                request.slab,
-                request.budget_bytes,
-                cancel,
-                |aligned| {
-                    if let Some(p) = probe {
-                        p.path(aligned);
-                    }
-                },
-            )
+        let image = match accelerated.map(|plane| plane.into_image()).or_else(|_| {
+            request
+                .volume
+                .sample_slab_observed(
+                    &spec,
+                    request.slab,
+                    request.budget_bytes,
+                    cancel,
+                    |aligned| {
+                        if let Some(p) = probe {
+                            p.path(aligned);
+                        }
+                    },
+                )
+                .and_then(|plane| plane.into_image().ok_or(SlabError::InvalidPlane))
         }) {
-            Ok(sampled) => sampled,
+            Ok(image) => image,
             Err(SlabError::Cancelled) => return None,
             Err(error) => {
                 return Some(MprSlabResponse {
@@ -371,13 +403,6 @@ fn run_slab_request(
                     result: Err(error),
                 })
             }
-        };
-        let Some(image) = sampled.into_image() else {
-            return Some(MprSlabResponse {
-                key: request.key,
-                slab: request.slab,
-                result: Err(SlabError::InvalidPlane),
-            });
         };
         results.push(MprSlabPlaneResponse {
             projection: plane.projection,
@@ -448,6 +473,15 @@ fn plane_display_size(geometry: &kddv_native::mpr::PlaneGeometry) -> (f64, f64) 
 }
 
 impl MprPane {
+    fn texture_id(&self) -> Option<egui::TextureId> {
+        if self.texture_dirty {
+            return None;
+        }
+        self.native
+            .as_ref()
+            .map(|t| t.id)
+            .or_else(|| self.texture.as_ref().map(|t| t.id()))
+    }
     /// Build one display pane from an image with optional coverage mask.
     /// Reused for direct N10/N11b planes and sampled N11h/N11i planes; an
     /// existing texture handle is kept when dimensions match and marked dirty
@@ -468,6 +502,7 @@ impl MprPane {
             plane: None,
             geometry_key: None,
             slab: None,
+            native: None,
             frame: FrameState::from_image_with_window(image, slot, values),
             texture: previous_texture,
             texture_dirty: true,
@@ -494,6 +529,7 @@ impl MprPane {
             plane: Some(plane),
             geometry_key,
             slab,
+            native: None,
             frame: FrameState::from_image_with_window(image, slot, values),
             texture: previous_texture,
             texture_dirty: true,
@@ -843,8 +879,11 @@ impl MprUi {
                 .and_then(|ctx| {
                     ctx.data(|data| data.get_temp::<SlabDevice>(egui::Id::unique("slab-wgpu")))
                 })
-                .map(|(device, queue)| {
-                    SlabGpu::new(kddv_native::mpr_slab::gpu::GpuSlab::new(device, queue))
+                .map(|state| {
+                    SlabGpu::new(kddv_native::mpr_slab::gpu::GpuSlab::new(
+                        state.device,
+                        state.queue,
+                    ))
                 });
             let probe = self.stats.as_ref().map(slab_stats::Probe::job);
             let job: kddv_native::pool::JobFn<MprSlabRequest, MprSlabResponse> =
@@ -1280,7 +1319,7 @@ impl MprUi {
                 self.rollback_display();
                 return Err("Плоскость MPR не соответствует точке");
             }
-            if pane.texture.is_none() || pane.texture_dirty {
+            if pane.texture_id().is_none() {
                 needs_upload = true;
             }
             let image = pane.frame.image();
@@ -1304,20 +1343,28 @@ impl MprUi {
                         Some(key) => expected_key == Some(key),
                         None => pane.index == index,
                     };
-                if matches && (pane.texture.is_none() || pane.texture_dirty) {
-                    let (columns, rows) = {
-                        let image = pane.frame.image();
-                        (image.columns(), image.rows())
-                    };
-                    let gray = gray_image(&pane.frame);
-                    if let Some(texture) = &mut pane.texture {
-                        texture.set(gray, egui::TextureOptions::LINEAR);
+                if matches && pane.texture_id().is_none() {
+                    pane.native = NativeSlabTexture::new(ctx, &pane.frame);
+                    if pane.native.is_some() {
+                        pane.texture = None;
+                        if let Some(stats) = &mut self.stats {
+                            stats.direct += 1;
+                        }
                     } else {
-                        pane.texture = Some(ctx.load_texture(
-                            format!("mpr-{}-{}x{}", projection.index(), columns, rows),
-                            gray,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                        let (columns, rows) = {
+                            let image = pane.frame.image();
+                            (image.columns(), image.rows())
+                        };
+                        let gray = gray_image(&pane.frame);
+                        if let Some(texture) = &mut pane.texture {
+                            texture.set(gray, egui::TextureOptions::LINEAR);
+                        } else {
+                            pane.texture = Some(ctx.load_texture(
+                                format!("mpr-{}-{}x{}", projection.index(), columns, rows),
+                                gray,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
                     }
                     pane.texture_dirty = false;
                     #[cfg(test)]
@@ -3310,11 +3357,7 @@ pub(super) fn draw_mpr_pane(
     let available = ui.available_size();
     let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
     let crosshair = mpr_crosshair_overlay(mpr, pane, mpr.active_projection());
-    let texture = pane
-        .texture
-        .as_ref()
-        .filter(|_| !pane.texture_dirty)
-        .map(|texture| texture.id());
+    let texture = pane.texture_id();
     draw_frame_image_in_area(
         ui,
         &pane.frame,
@@ -3339,11 +3382,7 @@ fn draw_mpr_panel(
     active: bool,
     crosshair: Option<CrosshairOverlay>,
 ) -> ImageDraw {
-    let texture = pane
-        .texture
-        .as_ref()
-        .filter(|_| !pane.texture_dirty)
-        .map(|texture| texture.id());
+    let texture = pane.texture_id();
     let drawn = draw_frame_image_in_area(
         ui,
         &pane.frame,

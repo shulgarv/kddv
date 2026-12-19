@@ -51,6 +51,26 @@ fn axial(q: vec3<f64>, initial: Reduction) -> Reduction {
     let lo = max(depth(0u), q.z-p[3]);
     let hi = min(depth(u32(p[2])-1u), q.z+p[3]);
     var z = lower(lo);
+    // Common in-plane grid: clip only the two boundary cells. Interior
+    // maximum needs one load and no physical-depth division per knot.
+    let v = xy(q,z);
+    if p[20u+3u*u32(p[2])] > 0.0lf && all(abs(v-round(v))<=vec2<f64>(p[6],p[7])) {
+        let c = vec2<i32>(round(v));
+        var prev = read_hu(c.x,c.y,z);
+        while z+1u < u32(p[2]) && depth(z) < hi {
+            let b = read_hu(c.x,c.y,z+1u);
+            let d = depth(z);
+            let e = depth(z+1u);
+            var left = prev;
+            var right = b;
+            if lo>d { left = lerp(prev,b,(lo-d)/(e-d)); }
+            if hi<e { right = lerp(prev,b,(hi-d)/(e-d)); }
+            r = add(r,left,right,min(hi,e)-max(lo,d));
+            prev = b;
+            z += 1u;
+        }
+        return r;
+    }
     var a = sample_frame(xy(q,z),z);
     while z+1u < u32(p[2]) && depth(z) < hi {
         let b = sample_frame(xy(q,z+1u),z+1u);
@@ -86,6 +106,24 @@ fn transverse(q: vec3<f64>, z: u32, other: u32, initial: Reduction) -> Reduction
     var na = floor(a[axis]+s)+1.0lf-a[axis];
     var nb = floor(b[axis]+s)+1.0lf-b[axis];
     var v = along(a,b,z,other,t,s*dir);
+    // A common orthogonal grid has one sequence of integer knots.
+    // Interpolate depths before reducing even in this specialized loop.
+    let across = 1u-axis;
+    if all(a==b) && abs(a[across]-round(a[across])) <= p[6u+across] && end>s {
+        var c = vec2<i32>(round(a));
+        var j = i32(floor(a[axis]+s))+1;
+        while f64(j) < a[axis]+end {
+            c[axis] = j;
+            var w = read_hu(c.x,c.y,z);
+            if z!=other { w = lerp(w,read_hu(c.x,c.y,other),t); }
+            let pos = f64(j)-a[axis];
+            r = add(r,v,w,pos-s);
+            s = pos;
+            v = w;
+            j += 1;
+        }
+        return add(r,v,along(a,b,z,other,t,end*dir),end-s);
+    }
     while s < end {
         let next = min(end,min(na,nb));
         if next > s {

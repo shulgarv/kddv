@@ -25,6 +25,7 @@ pub(super) struct Probe {
     pub taken: u64,
     pub published: u64,
     pub uploads: u64,
+    pub direct: u64,
     pub flushes: u64,
     pub flush_time: Duration,
     wait: Duration,
@@ -109,8 +110,8 @@ impl Probe {
             None if w.gpu > 0 => "GPU".to_owned(),
             None => "CPU".to_owned(),
         };
-        format!("SLAB {path} | GPU {} | {profile}\nFAST {}  GENERAL {}  running {:.1} ms\nflush {} ({:.1} ms total)  submit {}  revoke {}\nstart {}  stop {}  done {}  take {}  publish {}  upload {}\nlast ms: work {:.1}  wait UI {:.1}  texture {:.1}",
-            w.gpu, w.fast, w.general, ms(w.running.map_or(Duration::ZERO, |t| t.elapsed())),
+        format!("SLAB {path} | GPU {} direct {} | {profile}\nFAST {}  GENERAL {}  running {:.1} ms\nflush {} ({:.1} ms total)  submit {}  revoke {}\nstart {}  stop {}  done {}  take {}  publish {}  upload {}\nlast ms: work {:.1}  wait UI {:.1}  texture {:.1}",
+            w.gpu, self.direct, w.fast, w.general, ms(w.running.map_or(Duration::ZERO, |t| t.elapsed())),
             self.flushes, ms(self.flush_time), self.submitted, self.revoked,
             w.started, w.stopped, w.done, self.taken, self.published, self.uploads,
             ms(w.compute), ms(self.wait), ms(self.texture))

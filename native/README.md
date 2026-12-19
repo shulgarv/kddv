@@ -30,7 +30,8 @@ git pull --ff-only && nix run .#kddv-native
 nix run .#kddv-native -- --synthetic
 ```
 
-Прямой одиночный слой: Vulkan с shader-f64 или CPU (`KDDV_SLAB_GPU=0` — только CPU).
+Одиночный прямой слой и W/C: Vulkan с shader-f64 или CPU (`KDDV_SLAB_GPU=0`).
+При измерении возможна задержка первого чтения HU с GPU.
 [Счётчики слоя](docs/mpr-slab.md#диагностика) без записи на диск: `KDDV_SLAB_STATS=1 nix run .#kddv-native`.
 
 ### Сборка и графика

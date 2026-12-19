@@ -136,7 +136,7 @@ fn n17_gpu_slab_matches_cpu_without_fallback() {
         ..Default::default()
     }))
     .unwrap();
-    let mut gpu = GpuSlab::new(device, queue);
+    let mut gpu = GpuSlab::new(device.clone(), queue.clone());
     let cancel = CancelFlag::new();
     let volume = Arc::new(regular_volume([11, 9, 7], [1.0; 3], |x, y, z| {
         if x == 3 && y == 5 && z == 4 {
@@ -170,16 +170,69 @@ fn n17_gpu_slab_matches_cpu_without_fallback() {
                 let result = gpu
                     .sample(&volume, &plane, spec, usize::MAX, &cancel)
                     .expect("GPU path required");
-                assert_eq!(cpu.mask, result.mask);
-                for i in 0..cpu.len() {
-                    if cpu.mask.is_valid(i) {
-                        assert_close(result.values[i], cpu.values[i], 1e-9, "GPU HU");
+                use kddv_native::frame::{FrameState, WindowSlot, WindowValues};
+                let mut frame = FrameState::from_image(result.into_image());
+                for (width, center) in [(2048, -256), (1, -850)] {
+                    let wc = WindowValues::new(width, center).unwrap();
+                    let _ = frame.set_preset(WindowSlot::default(), wc);
+                    let gpu_plane = frame.image().gpu_plane().unwrap();
+                    let background = [20, 20, 22];
+                    let texture = gpu_plane.render(wc, background).unwrap();
+                    assert!(!gpu_plane.has_readback());
+                    // Test only: verify the actual RGBA texture, including uncovered pixels.
+                    let stride = w::COPY_BYTES_PER_ROW_ALIGNMENT;
+                    assert!(4 * texture.width() <= stride);
+                    let staging = device.create_buffer(&w::BufferDescriptor {
+                        label: None,
+                        size: u64::from(stride * texture.height()),
+                        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    });
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    encoder.copy_texture_to_buffer(
+                        texture.as_image_copy(),
+                        w::TexelCopyBufferInfo {
+                            buffer: &staging,
+                            layout: w::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(stride),
+                                rows_per_image: None,
+                            },
+                        },
+                        texture.size(),
+                    );
+                    let id = queue.submit([encoder.finish()]);
+                    staging.map_async(w::MapMode::Read, .., |r| r.unwrap());
+                    device
+                        .poll(w::PollType::Wait {
+                            submission_index: Some(id),
+                            timeout: Some(std::time::Duration::from_secs(5)),
+                        })
+                        .unwrap();
+                    let bytes = staging.get_mapped_range(..).unwrap();
+                    for i in 0..cpu.len() {
+                        let offset = i / plane.columns * stride as usize + i % plane.columns * 4;
+                        let rgb = if cpu.mask.is_valid(i) {
+                            [wc.window().gray(cpu.values[i]); 3]
+                        } else {
+                            background
+                        };
+                        assert_eq!(&bytes[offset..offset + 3], &rgb);
+                        assert_eq!(bytes[offset + 3], 255);
                     }
                 }
+                for i in 0..cpu.len() {
+                    let hu = frame.image().hu_at(i % plane.columns, i / plane.columns);
+                    assert_eq!(cpu.mask.is_valid(i), hu.is_some());
+                    if let Some(value) = hu {
+                        assert_close(value, cpu.values[i], 1e-9, "GPU HU");
+                    }
+                }
+                assert!(frame.image().gpu_plane().unwrap().has_readback());
             }
         }
     }
-    println!("N17_GPU parity=ok planes=18");
+    println!("N17_GPU parity=ok planes=18 textures=36");
 }
 
 #[test]

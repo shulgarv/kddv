@@ -442,6 +442,7 @@ pub struct Image {
     hu: Vec<f64>,
     instance_number: Option<i64>,
     coverage: Option<CoverageMask>,
+    gpu: Option<std::sync::Arc<crate::mpr_slab::gpu::GpuPlane>>,
 }
 
 impl Image {
@@ -469,13 +470,45 @@ impl Image {
             hu,
             instance_number: None,
             coverage: None,
+            gpu: None,
         })
+    }
+
+    pub(crate) fn from_gpu(
+        spec: crate::mpr::PlaneSampleSpec,
+        plane: std::sync::Arc<crate::mpr_slab::gpu::GpuPlane>,
+    ) -> Self {
+        Self {
+            columns: spec.columns,
+            rows: spec.rows,
+            pixel_spacing: [spec.row_step_mm, spec.column_step_mm],
+            hu: Vec::new(),
+            coverage: None,
+            instance_number: None,
+            gpu: Some(plane),
+        }
+    }
+
+    pub fn gpu_plane(&self) -> Option<&crate::mpr_slab::gpu::GpuPlane> {
+        self.gpu.as_deref()
+    }
+
+    /// Geometry and memory queries never force a measurement readback.
+    fn stored(&self) -> &Self {
+        self.gpu_plane().map_or(self, |plane| plane.cpu_image())
     }
 
     /// Attach a coverage mask after validating its length against the image.
     /// An all-valid mask is dropped: fully covered images allocate no second
     /// array. Use `Image::new` for regular 2D and orthogonal MPR frames.
     pub fn with_coverage(mut self, mask: CoverageMask) -> Option<Self> {
+        if let Some(plane) = self.gpu.take() {
+            let image = plane
+                .cpu_image()
+                .clone()
+                .with_instance_number(self.instance_number);
+            return image.with_coverage(mask);
+        }
         if mask.len() != self.hu.len() {
             return None;
         }
@@ -488,17 +521,15 @@ impl Image {
     }
 
     pub fn coverage(&self) -> Option<&CoverageMask> {
-        self.coverage.as_ref()
+        self.stored().coverage.as_ref()
     }
 
     /// Row-major coverage of one stored pixel. Unmasked images are covered.
     pub fn is_covered_index(&self, index: usize) -> bool {
-        if index >= self.hu.len() {
+        if index >= self.columns * self.rows {
             return false;
         }
-        self.coverage
-            .as_ref()
-            .is_none_or(|mask| mask.is_valid(index))
+        self.coverage().is_none_or(|mask| mask.is_valid(index))
     }
 
     pub fn is_pixel_covered(&self, column: usize, row: usize) -> bool {
@@ -545,11 +576,14 @@ impl Image {
         if !self.is_covered_index(index) {
             return None;
         }
-        self.hu.get(index).copied()
+        self.hu().get(index).copied()
     }
 
-    /// Controlled CPU bytes: HU storage plus the optional coverage mask.
+    /// CPU bytes for HU and coverage, reserving the full readback for a GPU plane.
     pub fn bytes_used(&self) -> usize {
+        if self.gpu.is_some() {
+            return crate::mpr::plane_sample_bytes(self.columns, self.rows).unwrap_or(usize::MAX);
+        }
         self.hu
             .capacity()
             .saturating_mul(std::mem::size_of::<f64>())
@@ -581,7 +615,7 @@ impl Image {
     }
 
     pub fn hu(&self) -> &[f64] {
-        &self.hu
+        &self.stored().hu
     }
 
     /// Physical width on screen: `Columns * PixelSpacing[1]`.
@@ -603,6 +637,9 @@ impl Image {
     /// Uncovered slots become `0` here and are never passed to the window; the
     /// display uses `render_rgb`/the cached coverage to paint them as background.
     pub fn render(&self, window: LinearWindow) -> Vec<u8> {
+        if self.gpu.is_some() {
+            return self.stored().render(window);
+        }
         let mut pixels = Vec::with_capacity(self.hu.len());
         for (index, &value) in self.hu.iter().enumerate() {
             pixels.push(if self.is_covered_index(index) {
@@ -618,6 +655,9 @@ impl Image {
     /// pixels receive `background` verbatim for every W/C and never read the
     /// raw HU slot.
     pub fn render_rgb(&self, window: LinearWindow, background: [u8; 3]) -> Vec<u8> {
+        if self.gpu.is_some() {
+            return self.stored().render_rgb(window, background);
+        }
         let mut pixels = Vec::with_capacity(self.hu.len().saturating_mul(3));
         for (index, &value) in self.hu.iter().enumerate() {
             if self.is_covered_index(index) {
@@ -709,7 +749,7 @@ pub struct FrameState {
     slot: WindowSlot,
     values: WindowValues,
     image: Image,
-    pixels: Vec<u8>,
+    pixels: std::sync::OnceLock<Vec<u8>>,
 }
 
 impl Default for FrameState {
@@ -736,7 +776,7 @@ impl FrameState {
     /// Decoded image rendered through the given slot and current window values.
     /// Used when a new slice arrives while the user already changed W/C.
     pub fn from_image_with_window(image: Image, slot: WindowSlot, values: WindowValues) -> Self {
-        let pixels = image.render(values.window());
+        let pixels = Self::initial_pixels(&image, values);
         Self {
             slot,
             values,
@@ -758,7 +798,16 @@ impl FrameState {
     }
 
     pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+        self.pixels
+            .get_or_init(|| self.image.render(self.values.window()))
+    }
+
+    fn initial_pixels(image: &Image, values: WindowValues) -> std::sync::OnceLock<Vec<u8>> {
+        if image.gpu.is_some() {
+            std::sync::OnceLock::new()
+        } else {
+            std::sync::OnceLock::from(image.render(values.window()))
+        }
     }
 
     /// Switch slots and/or update the numbers under the same slot. Returns
@@ -771,7 +820,7 @@ impl FrameState {
         }
         self.slot = slot;
         self.values = values;
-        self.pixels = self.image.render(values.window());
+        self.pixels = Self::initial_pixels(&self.image, values);
         true
     }
 }

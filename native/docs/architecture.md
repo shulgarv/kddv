@@ -37,8 +37,8 @@
   поправка — свои.
 - `camera.rs`: размеры, общий/независимый масштаб (точки/мм); resize/раскрытие хранят
   уровень и центр; зум/сдвиг не меняют HU. `frame.rs` отделяет кадр и W/C от чтения;
-  `LinearWindow` в `lib.rs` переводит HU. `CoverageMask` — маска N11i0; `hu_at` —
-  `None` вне покрытия, фон — `render_rgb`/`gray_image`.
+  `LinearWindow` переводит HU; вне `CoverageMask` — фон, `hu_at` возвращает `None`.
+  GPU-слой: `mpr_slab/gpu/display.rs` → W/C → текстура egui; `Image` читает HU лениво.
 
 ## MPR: от серии до текстуры
 
