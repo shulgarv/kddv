@@ -65,9 +65,15 @@ impl JobProbe {
 }
 
 impl Probe {
+    pub fn requested() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("KDDV_SLAB_STATS").as_deref() == Some(std::ffi::OsStr::new("1"))
+        })
+    }
+
     pub fn enabled() -> Option<Self> {
-        (std::env::var_os("KDDV_SLAB_STATS").as_deref() == Some(std::ffi::OsStr::new("1")))
-            .then(Self::default)
+        Self::requested().then(Self::default)
     }
 
     pub fn job(&self) -> JobProbe {
@@ -97,14 +103,28 @@ impl Probe {
             ms(w.compute), ms(self.wait), ms(self.texture))
     }
 
-    pub fn draw(&self, ctx: &egui::Context) {
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("slab_stats"),
-        ));
-        let screen = ctx.content_rect().shrink(8.0);
+    // Draw after CentralPanel on the root layer without adding a hit region.
+    pub fn draw(ui: &egui::Ui, mpr: Option<&super::MprUi>) {
+        let text = match mpr.and_then(|m| m.stats.as_ref().map(|stats| (m, stats))) {
+            Some((m, stats)) => {
+                let basis = if m.view.is_oblique() {
+                    "OBLIQUE"
+                } else {
+                    "BASE"
+                };
+                format!(
+                    "{:?} {:?} {basis}\n{}",
+                    m.layout,
+                    m.active_projection(),
+                    stats.summary()
+                )
+            }
+            None => "SLAB STATS ON | waiting for single MPR".to_owned(),
+        };
+        let painter = ui.painter();
+        let screen = ui.clip_rect().shrink(8.0);
         let galley = painter.layout(
-            self.summary(),
+            text,
             egui::FontId::monospace(13.0),
             egui::Color32::WHITE,
             screen.width().max(1.0),

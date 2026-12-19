@@ -3398,8 +3398,8 @@ impl eframe::App for KddvApp {
                 );
             }
         }
-        if let Some(stats) = self.mpr.as_ref().and_then(|mpr| mpr.stats.as_ref()) {
-            stats.draw(&ctx);
+        if slab_stats::Probe::requested() {
+            slab_stats::Probe::draw(ui, self.mpr.as_ref());
         }
         let mut apply_after_draw = early.apply_settings;
         if let Some(dialog) = self.settings_modal.as_mut() {
@@ -3483,6 +3483,9 @@ fn main() -> eframe::Result {
         scroll_trace,
     } = parse_args(std::env::args_os().skip(1));
     let trace_start = trace.then_some(start);
+    if slab_stats::Probe::requested() {
+        eprintln!("SLAB STATS ON");
+    }
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
