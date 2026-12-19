@@ -138,6 +138,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         max_texture_side: usize::MAX,
         mpr_notice: None,
         slab_entry_dialog: None,
+        slab_hold: None,
         mpr_prepared_ui: None,
         pair: None,
         pair_pending: None,

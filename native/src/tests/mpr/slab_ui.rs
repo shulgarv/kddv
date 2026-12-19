@@ -31,6 +31,9 @@ fn wait_for_slab(app: &mut KddvApp, ctx: &egui::Context) {
 
 fn press_key(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, at: u64) {
     app.process_early_input(&[press(key, Some(key))], ms(at), ctx);
+    if key == egui::Key::X {
+        app.process_early_input(&[release_key(key)], ms(at), ctx);
+    }
 }
 
 fn open_slab_mode(app: &mut KddvApp, ctx: &egui::Context, at: &mut u64, mode: egui::Key) {

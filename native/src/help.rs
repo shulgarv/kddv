@@ -652,6 +652,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Mpr,
         section: "Толстый слой MPR",
+        action: "Удерживайте X: K увеличивает толщину, J уменьшает на 0.5 мм, ЛКМ вверх/вниз без прокрутки. Из обычного среза включается MIP, ниже 0.5 мм — обычный",
+        keys: "X+K / X+J / X+ЛКМ",
+        keywords: "толщина слой 2d mpr пара mip среднее протяжка удержание",
+    },
+    HelpEntry {
+        topic: HelpTopic::Mpr,
+        section: "Толстый слой MPR",
         action: "Толстый слой MPR: вернуть обычный срез одним действием",
         keys: "N",
         keywords: "mpr толстый слой обычный срез вернуть возврат одним действием n",
@@ -1552,6 +1559,9 @@ mod tests {
                     .any(|action| action.contains("Из MPR в сетку")),
                 "{query:?}"
             );
+        }
+        for query in ["X+K", "X+J", "X+ЛКМ"] {
+            assert!(actions(query).iter().any(|a| a.contains("Удерживайте X")));
         }
         for query in ["толстый слой", "MIP", "среднее", "толщина", "X", "Слой"]
         {

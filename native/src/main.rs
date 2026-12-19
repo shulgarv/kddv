@@ -81,6 +81,7 @@ use settings_ui::*;
 mod decode_ui;
 mod dialogs_ui;
 use dialogs_ui::*;
+mod slab_gesture;
 mod view_place;
 mod viewer_input;
 use view_place::GridPointerRoute;
@@ -636,6 +637,7 @@ struct KddvApp {
     mpr_notice: Option<String>,
     /// Thick-slab selector opened directly from ordinary 2D.
     slab_entry_dialog: Option<MprSlabDialog>,
+    slab_hold: Option<slab_gesture::SlabHold>,
     /// Prepared slab UI waiting for its first coherent pane set; 2D stays
     /// visible until it is ready.
     mpr_prepared_ui: Option<Box<MprUi>>,
@@ -755,6 +757,7 @@ impl KddvApp {
             max_texture_side: usize::MAX,
             mpr_notice: None,
             slab_entry_dialog: None,
+            slab_hold: None,
             mpr_prepared_ui: None,
             pair: None,
             pair_pending: None,

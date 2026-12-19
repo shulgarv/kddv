@@ -146,30 +146,7 @@ impl KddvApp {
         Some(blocking)
     }
 
-    pub(super) fn open_slab_entry_dialog_early_input(
-        &mut self,
-        events: &[egui::Event],
-        now: Duration,
-    ) -> Option<EarlyInput> {
-        if !plain_key_pressed_once(events, egui::Key::X) || !self.open_slab_entry_dialog(now) {
-            return None;
-        }
-        Some(EarlyInput {
-            blocking: true,
-            close_window: false,
-            apply_settings: false,
-            apply_windows: false,
-        })
-    }
-
-    /// Single-MPR slab shortcuts: X opens the temporary selector, N returns
-    /// to the ordinary slice in one action, comma/period step quick presets.
-    /// Slice navigation and thickness are independent.
-    pub(super) fn handle_mpr_slab_early_shortcuts(
-        &mut self,
-        events: &[egui::Event],
-        now: Duration,
-    ) -> bool {
+    pub(super) fn handle_mpr_slab_early_shortcuts(&mut self, events: &[egui::Event]) -> bool {
         if self.pair.is_some() {
             if self
                 .pair
@@ -177,9 +154,6 @@ impl KddvApp {
                 .is_some_and(|pair| pair.slab_dialog.is_some() || pair.correction_active())
             {
                 return false;
-            }
-            if plain_key_pressed_once(events, egui::Key::X) {
-                return self.open_pair_slab_dialog(now);
             }
             if plain_key_pressed_once(events, egui::Key::N) {
                 let _ = self.set_pair_slab_mode(MprSlabMode::Normal);
@@ -203,9 +177,6 @@ impl KddvApp {
                 .is_some_and(|mpr| mpr.slab_dialog.is_some())
         {
             return false;
-        }
-        if plain_key_pressed_once(events, egui::Key::X) {
-            return self.open_mpr_slab_dialog(now);
         }
         if plain_key_pressed_once(events, egui::Key::N) {
             let _ = self.set_mpr_slab_mode(MprSlabMode::Normal);
@@ -240,6 +211,9 @@ impl KddvApp {
         let f5 = key_pressed_once(events, egui::Key::F5);
         let escape = key_pressed_once(events, egui::Key::Escape);
         let enter = key_pressed_once(events, egui::Key::Enter);
+        if f1 || f2 || f5 || f12 || escape {
+            self.slab_hold = None;
+        }
         if let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) {
             self.last_pointer_pos = Some([f64::from(pos.x), f64::from(pos.y)]);
         }
@@ -399,16 +373,17 @@ impl KddvApp {
         {
             return early;
         }
-        if self.handle_mpr_slab_early_shortcuts(events, now) {
+        if !f5
+            && !escape
+            && (self.handle_layer_hold(events, now, ctx)
+                || self.handle_mpr_slab_early_shortcuts(events))
+        {
             return EarlyInput {
                 blocking: true,
                 close_window: false,
                 apply_settings: false,
                 apply_windows: false,
             };
-        }
-        if let Some(early) = self.open_slab_entry_dialog_early_input(events, now) {
-            return early;
         }
         if escape && self.sync_route.correction_latched().is_some() {
             self.sync_route.clear_correction();

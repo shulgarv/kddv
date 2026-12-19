@@ -12,6 +12,9 @@ use std::sync::{Condvar, Mutex};
 
 fn press_key(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, at: u64) {
     app.process_early_input(&[press(key, Some(key))], ms(at), ctx);
+    if key == egui::Key::X {
+        app.process_early_input(&[release_key(key)], ms(at), ctx);
+    }
 }
 
 fn wait_for_slab_entry(app: &mut KddvApp, ctx: &egui::Context) -> bool {
@@ -404,6 +407,58 @@ fn n17j_cancel_loading_memory_shortage_f5_and_series_switch() {
         app.current_image_ref().unwrap().hu(),
         synthetic.slice_hu(0).as_slice()
     );
+}
+
+#[test]
+fn n17k3_source_hold_repeat_drag_and_cancel() {
+    use egui::Key::{J, K, X};
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([7, 6, 9]);
+    let loader = MprLoader::spawn_with_reader("n17k3", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 4, loader);
+    let pos = app.view_geometry.unwrap().area.center();
+    let down = |k| press(k, Some(k));
+    app.process_early_input(&[down(X), down(K)], ms(10), &ctx);
+    assert!(app.slab_entry_dialog.is_none());
+    app.process_early_input(&[], ms(320), &ctx);
+    app.process_early_input(&[release_key(X), release_key(K)], ms(321), &ctx);
+    assert!(wait_for_slab_entry(&mut app, &ctx));
+    let view = &app.mpr.as_ref().unwrap().view;
+    assert_eq!(view.slab_mode(), MprSlabMode::Mip);
+    assert_eq!(view.slab_thickness_mm(), 1.0);
+    assert_eq!(view.nearest_voxel()[2], 4);
+    let primary = egui::PointerButton::Primary;
+    app.process_early_input(
+        &[
+            down(X),
+            pointer_button(pos, primary, true),
+            pointer_moved(pos - egui::vec2(0.0, 12.0)),
+            pointer_button(pos, primary, false),
+            release_key(X),
+        ],
+        ms(3000),
+        &ctx,
+    );
+    assert_eq!(app.mpr.as_ref().unwrap().view.slab_thickness_mm(), 2.5);
+    app.process_early_input(
+        &[down(X), down(J), release_key(J), release_key(X)],
+        ms(3010),
+        &ctx,
+    );
+    let ui = app.mpr.as_ref().unwrap();
+    assert_eq!(ui.view.slab_thickness_mm(), 2.0);
+    assert_eq!(ui.view.nearest_voxel()[2], 4);
+    assert!(ui.slab_dialog.is_none());
+    for event in [egui::Event::WindowFocused(false), down(egui::Key::Escape)] {
+        app.process_early_input(&[down(X)], ms(3020), &ctx);
+        app.process_early_input(&[event], ms(3021), &ctx);
+        app.process_early_input(&[release_key(X)], ms(3022), &ctx);
+        assert!(app.mpr.as_ref().unwrap().slab_dialog.is_none());
+    }
+    app.process_early_input(&[down(X)], ms(3030), &ctx);
+    app.process_early_input(&[down(egui::Key::F5)], ms(3031), &ctx);
+    assert!(app.slab_hold.is_none());
+    assert!(app.mpr.is_none());
 }
 
 #[test]
