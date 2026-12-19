@@ -74,6 +74,25 @@ fn assert_same_hu(actual: &frame::Image, expected: &frame::Image) {
 }
 
 #[test]
+fn slab_probe_distinguishes_flushes_from_jobs() {
+    let ctx = egui::Context::default();
+    let mut app = slab_app(&ctx, "slab-probe", [7, 6, 9]);
+    app.mpr.as_mut().unwrap().stats = Some(Default::default());
+    let mut at = 10;
+    open_slab_mode(&mut app, &ctx, &mut at, egui::Key::Num3);
+    wait_for_slab(&mut app, &ctx);
+    let s = app.mpr.as_ref().unwrap().stats.as_ref().unwrap();
+    assert_eq!((s.submitted, s.taken, s.published, s.uploads), (1, 1, 1, 1));
+    let before = s.flushes;
+    app.flush_mpr_target();
+    app.ensure_mpr_textures(&ctx);
+    let s = app.mpr.as_ref().unwrap().stats.as_ref().unwrap();
+    assert_eq!(s.flushes, before + 1);
+    assert_eq!((s.submitted, s.revoked, s.uploads), (1, 0, 1));
+    assert!(s.summary().contains("start 1  stop 0  done 1"));
+}
+
+#[test]
 fn n17i_three_modes_labels_measurements_return_and_scroll_step() {
     let ctx = egui::Context::default();
     let mut app = slab_app(&ctx, "kddv-test-n17i-modes", [7, 6, 9]);

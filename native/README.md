@@ -30,6 +30,8 @@ git pull --ff-only && nix run .#kddv-native
 nix run .#kddv-native -- --synthetic
 ```
 
+[Счётчики слоя](docs/mpr-slab.md#диагностика) без записи на диск: `KDDV_SLAB_STATS=1 nix run .#kddv-native`.
+
 ### Сборка и графика
 
 Нужны графическая сессия и Vulkan-драйвер хоста. [Сборка, подключение к NixOS и проверка графики](docs/nixos.md).

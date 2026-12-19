@@ -964,6 +964,18 @@ pub fn sample_slab_plane(
     budget_bytes: usize,
     cancel: &CancelFlag,
 ) -> Result<SampledPlane, SlabError> {
+    sample_observed(stack, store, spec, slab, budget_bytes, cancel, |_| {})
+}
+
+fn sample_observed(
+    stack: &SliceStack,
+    store: &HuStore,
+    spec: &PlaneSampleSpec,
+    slab: SlabSpec,
+    budget_bytes: usize,
+    cancel: &CancelFlag,
+    on_path: impl FnOnce(bool),
+) -> Result<SampledPlane, SlabError> {
     if cancel.is_cancelled() {
         return Err(SlabError::Cancelled);
     }
@@ -1003,7 +1015,9 @@ pub fn sample_slab_plane(
         .try_reserve_exact(pixels)
         .map_err(|_| SlabError::AllocationFailed)?;
     values.resize(pixels, f64::NAN);
-    if aligned_slab(stack, store, spec, slab, &mut values, cancel)? {
+    let aligned = aligned_slab(stack, store, spec, slab, &mut values, cancel)?;
+    on_path(aligned);
+    if aligned {
         for index in 0..pixels {
             mask.mark_valid(index);
         }
@@ -1058,7 +1072,27 @@ impl MprVolume {
         budget_bytes: usize,
         cancel: &CancelFlag,
     ) -> Result<SampledPlane, SlabError> {
+        self.sample_slab_observed(spec, slab, budget_bytes, cancel, |_| {})
+    }
+
+    /// Notify once per plane after attempting the aligned path, before any fallback.
+    pub fn sample_slab_observed(
+        &self,
+        spec: &PlaneSampleSpec,
+        slab: SlabSpec,
+        budget_bytes: usize,
+        cancel: &CancelFlag,
+        on_path: impl FnOnce(bool),
+    ) -> Result<SampledPlane, SlabError> {
         let stack = self.slab_stack().ok_or(SlabError::UnsupportedGeometry)?;
-        sample_slab_plane(&stack, self.hu_store(), spec, slab, budget_bytes, cancel)
+        sample_observed(
+            &stack,
+            self.hu_store(),
+            spec,
+            slab,
+            budget_bytes,
+            cancel,
+            on_path,
+        )
     }
 }

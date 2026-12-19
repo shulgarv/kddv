@@ -289,7 +289,11 @@ fn source_entry_plane_matches(view: &MprView, entry: &MprSourceEntry) -> bool {
         && (plane.point_pixel[1] - entry.center_pixel[1]).abs() <= 1e-4
 }
 
-fn run_slab_request(request: &MprSlabRequest, cancel: &CancelFlag) -> Option<MprSlabResponse> {
+fn run_slab_request(
+    request: &MprSlabRequest,
+    cancel: &CancelFlag,
+    probe: Option<&slab_stats::JobProbe>,
+) -> Option<MprSlabResponse> {
     #[cfg(test)]
     if request.delay_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(request.delay_ms));
@@ -311,11 +315,16 @@ fn run_slab_request(request: &MprSlabRequest, cancel: &CancelFlag) -> Option<Mpr
             return None;
         }
         let spec = plane.plane.spec();
-        let sampled = match request.volume.sample_slab_plane_spec(
+        let sampled = match request.volume.sample_slab_observed(
             &spec,
             request.slab,
             request.budget_bytes,
             cancel,
+            |aligned| {
+                if let Some(p) = probe {
+                    p.path(aligned);
+                }
+            },
         ) {
             Ok(sampled) => sampled,
             Err(SlabError::Cancelled) => return None,
@@ -373,6 +382,7 @@ pub(super) struct MprUi {
     valid_state: bool,
     texture_limit: usize,
     display_backup: Option<MprDisplayBackup>,
+    pub(super) stats: Option<slab_stats::Probe>,
     slab_pool: Option<LatestPool<MprSlabRequest, MprSlabResponse>>,
     slab_pending: Option<MprSlabPending>,
     slab_next_id: u64,
@@ -498,6 +508,7 @@ impl MprUi {
             valid_state: false,
             texture_limit: usize::MAX,
             display_backup: None,
+            stats: slab_stats::Probe::enabled(),
             slab_pool: None,
             slab_pending: None,
             slab_next_id: 0,
@@ -676,6 +687,9 @@ impl MprUi {
 
     fn cancel_slab_pending(&mut self) {
         if self.slab_pending.take().is_some() {
+            if let Some(s) = &mut self.stats {
+                s.revoked += 1;
+            }
             #[cfg(test)]
             {
                 self.slab_jobs_cancelled += 1;
@@ -785,8 +799,18 @@ impl MprUi {
             return Err(self.sync_failure(error.message()));
         }
         if self.slab_pool.is_none() {
+            let probe = self.stats.as_ref().map(slab_stats::Probe::job);
             let job: kddv_native::pool::JobFn<MprSlabRequest, MprSlabResponse> =
-                Arc::new(run_slab_request);
+                Arc::new(move |request, cancel| {
+                    if let Some(p) = &probe {
+                        p.start();
+                    }
+                    let result = run_slab_request(request, cancel, probe.as_ref());
+                    if let Some(p) = &probe {
+                        p.finish(result.as_ref().map(|r| r.result.is_ok()));
+                    }
+                    result
+                });
             self.slab_pool = LatestPool::spawn("kddv-mpr-slab", 1, || {}, job);
         }
         let Some(pool) = self.slab_pool.as_ref() else {
@@ -810,6 +834,10 @@ impl MprUi {
             self.slab_jobs_submitted += 1;
             // LatestPool invalidates even a completed but uncollected reply.
             self.slab_jobs_cancelled += u64::from(self.slab_pending.is_some());
+        }
+        if let Some(s) = &mut self.stats {
+            s.submitted += 1;
+            s.revoked += u64::from(self.slab_pending.is_some());
         }
         pool.submit(id, request);
         self.slab_pending = Some(MprSlabPending {
@@ -935,6 +963,9 @@ impl MprUi {
                 self.panes[index] = Some(pane);
             }
         }
+        if let Some(s) = &mut self.stats {
+            s.published += 1;
+        }
         self.plane_keys = updated_keys;
         self.last_valid_view = self.view.clone();
         self.last_valid_layout = self.layout;
@@ -950,6 +981,11 @@ impl MprUi {
         values: WindowValues,
     ) -> Option<MprSyncFailure> {
         let (id, response) = self.slab_pool.as_ref()?.take_result()?;
+        if response.result.is_ok() {
+            if let Some(s) = &mut self.stats {
+                s.received();
+            }
+        }
         let pending = self.slab_pending.as_ref()?;
         if pending.id != id || pending.key != response.key {
             return None;
@@ -1168,6 +1204,7 @@ impl MprUi {
         max_texture_side: usize,
     ) -> Result<(), &'static str> {
         let mut needs_upload = false;
+        let timing = self.stats.as_ref().map(|_| Instant::now());
         let mut exceeds_limit = false;
         for projection in self.visible_projections() {
             let slot_index = projection.index();
@@ -1235,6 +1272,12 @@ impl MprUi {
             #[cfg(test)]
             if uploaded {
                 self.texture_loads[projection.index()] += 1;
+            }
+        }
+        if needs_upload && self.shown_slab_spec().is_some() {
+            if let (Some(s), Some(start)) = (&mut self.stats, timing) {
+                s.uploads += 1;
+                s.texture = start.elapsed();
             }
         }
         self.commit_display();
@@ -1596,8 +1639,19 @@ impl KddvApp {
         if self.mpr.is_none() {
             return;
         }
+        let timing = self
+            .mpr
+            .as_ref()
+            .and_then(|m| m.stats.as_ref())
+            .map(|_| Instant::now());
         self.sync_mpr_frames();
         self.sync_mpr_session();
+        if let Some(start) = timing {
+            if let Some(s) = self.mpr.as_mut().and_then(|m| m.stats.as_mut()) {
+                s.flushes += 1;
+                s.flush_time += start.elapsed();
+            }
+        }
         // A draft belongs to one actual plane geometry. Keep it on the
         // unchanged active plane, cancel it when that plane changed.
         let draft_mismatch = self

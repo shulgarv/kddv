@@ -82,6 +82,7 @@ mod decode_ui;
 mod dialogs_ui;
 use dialogs_ui::*;
 mod slab_gesture;
+mod slab_stats;
 mod view_place;
 mod viewer_input;
 use view_place::GridPointerRoute;
@@ -3396,6 +3397,9 @@ impl eframe::App for KddvApp {
                     egui::Color32::from_gray(235),
                 );
             }
+        }
+        if let Some(stats) = self.mpr.as_ref().and_then(|mpr| mpr.stats.as_ref()) {
+            stats.draw(&ctx);
         }
         let mut apply_after_draw = early.apply_settings;
         if let Some(dialog) = self.settings_modal.as_mut() {
