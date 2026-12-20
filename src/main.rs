@@ -829,13 +829,6 @@ impl KddvApp {
         self.submit_picker_request(path, false);
     }
 
-    fn ensure_picker_listing(&mut self) {
-        if !self.picker.is_listed() && !self.picker.is_loading() {
-            let path = self.picker.current_folder();
-            self.submit_picker_request(path, true);
-        }
-    }
-
     fn reset_w_gesture(&mut self) {
         self.w_held = false;
         self.w_anchor = None;
@@ -1525,10 +1518,10 @@ impl KddvApp {
         self.reset_thumbnails(self.generation);
         self.state = ViewState::Picker;
         self.loader_visual = None;
-        if self.picker.current_folder() != target {
-            self.request_picker_directory(target);
-        } else {
-            self.ensure_picker_listing();
+        let same_folder = self.picker.current_path() == target;
+        // Keep a usable listing only if the listing worker is unavailable.
+        if self.list_pool.is_some() || !same_folder || !self.picker.is_listed() {
+            self.submit_picker_request(target, same_folder);
         }
         ctx.request_repaint();
     }

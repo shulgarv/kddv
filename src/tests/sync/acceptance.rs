@@ -138,7 +138,7 @@ impl Run {
         if self.mouse {
             self.click_label(name, true);
             assert_eq!(self.app.picker.marked_count(), 1);
-            self.click_label("Открыть выбранные (1) (Enter)", false);
+            self.click_label("Открыть отмеченные (1)", false);
         } else {
             self.key(Key::Space);
             self.key(Key::Enter);

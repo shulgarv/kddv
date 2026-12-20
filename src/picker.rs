@@ -13,7 +13,7 @@ use crate::dicom::LoadError;
 use crate::open::is_zip_path;
 use crate::pool::{JobFn, LatestPool};
 
-/// Kind of entry shown in the picker. Folders always sort before files.
+/// Kind of entry shown in the picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     Directory,
@@ -76,29 +76,27 @@ pub fn list_directory(path: &Path, cancel: &CancelFlag) -> Option<Result<Vec<Ent
         } else {
             continue;
         };
-        entries.push(Entry {
-            path,
-            name: entry.file_name(),
-            kind,
-        });
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        entries.push((
+            modified,
+            Entry {
+                path,
+                name: entry.file_name(),
+                kind,
+            },
+        ));
     }
     if cancel.is_cancelled() {
         return None;
     }
-    entries.sort_by(|a, b| {
-        let rank = |kind| match kind {
-            EntryKind::Directory => 0u8,
-            EntryKind::File => 1u8,
-        };
-        rank(a.kind)
-            .cmp(&rank(b.kind))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.path.cmp(&b.path))
+    // Newest first across folders and ZIPs; unknown timestamps sort last.
+    entries.sort_unstable_by(|(left, a), (right, b)| {
+        right.cmp(left).then_with(|| a.name.cmp(&b.name))
     });
     if cancel.is_cancelled() {
         return None;
     }
-    Some(Ok(entries))
+    Some(Ok(entries.into_iter().map(|(_, entry)| entry).collect()))
 }
 
 /// Persistent bounded pool for directory listing requests.
@@ -699,11 +697,13 @@ mod tests {
         let entries = list_directory(&temp.0, &CancelFlag::new())
             .unwrap()
             .expect("listing succeeded");
+        let mut entries = entries;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
         let names: Vec<String> = entries.iter().map(Entry::display_name).collect();
-        assert_eq!(names, vec!["alpha", "zeta", "read.ZIP", "scan.zip"]);
+        assert_eq!(names, vec!["alpha", "read.ZIP", "scan.zip", "zeta"]);
         assert_eq!(entries[0].kind, EntryKind::Directory);
-        assert_eq!(entries[2].kind, EntryKind::File);
-        assert_eq!(entries[2].path, temp.0.join("read.ZIP"));
+        assert_eq!(entries[1].kind, EntryKind::File);
+        assert_eq!(entries[1].path, temp.0.join("read.ZIP"));
     }
 
     #[test]
@@ -729,9 +729,13 @@ mod tests {
     fn filtering_preserves_focus_and_marks_by_full_path() {
         let temp = TempDir::new("filtered-indices");
         std::fs::create_dir_all(temp.0.join("alpha")).unwrap();
-        std::fs::create_dir_all(temp.0.join("zeta")).unwrap();
-        for name in ["read.ZIP", "scan.zip", "ignore.txt", "image.dcm"] {
-            std::fs::write(temp.0.join(name), b"x").unwrap();
+        // Equal, older timestamps exercise the name tie-break without sleeps.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for name in ["scan.zip", "read.ZIP", "ignore.txt", "image.dcm"] {
+            File::create(temp.0.join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
         }
         let mut picker = PickerModel::new(temp.0.clone());
         let id = picker.request(temp.0.clone());
@@ -745,18 +749,23 @@ mod tests {
                 .iter()
                 .map(Entry::display_name)
                 .collect::<Vec<_>>(),
-            vec!["alpha", "zeta", "read.ZIP", "scan.zip"]
+            vec!["alpha", "read.ZIP", "scan.zip"]
         );
-        assert!(picker.move_selection(2));
+        assert!(picker.move_selection(1));
         assert!(picker.toggle_mark_selected());
         assert!(picker.is_marked(&temp.0.join("read.ZIP")));
         assert!(!picker.is_marked(&temp.0.join("scan.zip")));
         picker.select(0);
         assert!(picker.toggle_mark_selected());
-        picker.select(2);
+        picker.select(1);
 
         std::fs::write(temp.0.join("aaa.txt"), b"x").unwrap();
-        std::fs::write(temp.0.join("aaa.ZIP"), b"x").unwrap();
+        let newer = temp.0.join("alpha").metadata().unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(60);
+        File::create(temp.0.join("zzz.ZIP"))
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
         let id = picker.request(temp.0.clone());
         let entries = list_directory(&temp.0, &CancelFlag::new())
             .unwrap()
@@ -768,16 +777,16 @@ mod tests {
                 .iter()
                 .map(Entry::display_name)
                 .collect::<Vec<_>>(),
-            vec!["alpha", "zeta", "aaa.ZIP", "read.ZIP", "scan.zip"]
+            vec!["zzz.ZIP", "alpha", "read.ZIP", "scan.zip"]
         );
-        assert_eq!(picker.selected(), Some(3));
+        assert_eq!(picker.selected(), Some(2));
         assert_eq!(
             picker.selected_entry().map(|entry| entry.path.clone()),
             Some(temp.0.join("read.ZIP"))
         );
         assert!(picker.is_marked(&temp.0.join("alpha")));
         assert!(picker.is_marked(&temp.0.join("read.ZIP")));
-        assert!(!picker.is_marked(&temp.0.join("aaa.ZIP")));
+        assert!(!picker.is_marked(&temp.0.join("zzz.ZIP")));
         assert_eq!(
             picker.marked_paths(),
             vec![temp.0.join("alpha"), temp.0.join("read.ZIP")]

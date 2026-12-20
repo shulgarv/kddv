@@ -177,6 +177,15 @@ fn visible_names(picker: &PickerModel) -> Vec<String> {
     picker.entries().iter().map(Entry::display_name).collect()
 }
 
+fn set_modified(path: &Path, time: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
 fn load_picker_listing(app: &mut KddvApp, root: &Path) {
     app.state = ViewState::Picker;
     app.picker = PickerModel::new(root.to_path_buf());
@@ -240,6 +249,8 @@ fn picker_keyboard_route_opens_two_dates_from_marked_folder_and_zip_and_f5_retur
     );
     let archive = root.join("second.ZIP");
     std::fs::write(&archive, stored_zip(&[("second.dcm", second.as_slice())])).unwrap();
+    let folder_time = folder.metadata().unwrap().modified().unwrap();
+    set_modified(&archive, folder_time - Duration::from_secs(60));
     std::fs::write(root.join("image.dcm"), b"ignored").unwrap();
     std::fs::write(root.join("notes.txt"), b"ignored").unwrap();
 
@@ -320,21 +331,31 @@ fn picker_keyboard_route_opens_two_dates_from_marked_folder_and_zip_and_f5_retur
     assert!(app.series_list_modal.is_none());
     assert!(matches!(app.state, ViewState::Directory(_)));
 
+    // A download finishes while the viewer is open, shifting the selected row.
+    std::fs::copy(&archive, root.join("new.zip")).unwrap();
+    set_modified(&root.join("new.zip"), folder_time + Duration::from_secs(60));
+    app.list_pool = ListPool::spawn(|| {});
     let generation = app.generation;
     app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(7), &ctx);
     assert!(matches!(app.state, ViewState::Picker));
     assert_eq!(app.generation, generation + 1);
-    assert_eq!(visible_names(&app.picker), vec!["dates-a", "second.ZIP"]);
-    assert_eq!(app.picker.selected(), Some(1));
+    wait_picker_listing(&mut app);
+    assert_eq!(
+        visible_names(&app.picker),
+        vec!["new.zip", "dates-a", "second.ZIP"]
+    );
+    assert_eq!(app.picker.selected(), Some(2));
     assert_eq!(app.picker.selected_file(), Some(archive));
     assert!(!app.picker.has_marks());
-    app.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
+    app.apply_ui_action(UiAction::PickerToggleMark(1), &ctx);
     assert_eq!(app.picker.marked_paths(), vec![folder.clone()]);
     app.apply_ui_action(UiAction::PickerInput(PickerInput::ClearMarks), &ctx);
     assert!(!app.picker.has_marks());
     app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(8), &ctx);
-    assert_eq!(app.picker.selected(), Some(0));
     assert_eq!(app.picker.selected_directory(), Some(folder));
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(9), &ctx);
+    assert_eq!(app.picker.selected(), Some(0));
+    assert_eq!(app.picker.selected_file(), Some(root.join("new.zip")));
 }
 
 #[test]
@@ -345,6 +366,10 @@ fn picker_opens_damaged_zip_as_error_and_f5_returns_to_filtered_list() {
     std::fs::create_dir_all(root.join("folder")).unwrap();
     let broken = root.join("broken.ZIP");
     std::fs::write(&broken, b"not a ZIP").unwrap();
+    set_modified(
+        &broken,
+        std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+    );
     std::fs::write(root.join("ignored.txt"), b"ignored").unwrap();
 
     let mut app = directory_app(1);
@@ -520,7 +545,9 @@ fn picker_session_history_prefers_frequent_folder_for_f5_not_navigation() {
     );
     wait_picker_listing(&mut app);
     assert_eq!(app.picker.current_path(), root);
-    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(31), &ctx);
+    if app.picker.selected_directory().as_ref() == Some(&dir_a) {
+        app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(31), &ctx);
+    }
     assert_eq!(app.picker.selected_directory(), Some(dir_b.clone()));
     let ctrl_enter = key_event(
         egui::Key::Enter,

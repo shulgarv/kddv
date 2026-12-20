@@ -99,22 +99,22 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Opening,
         section: "Выбор файлов",
-        action: "В списке видны папки и архивы ZIP (расширение без учёта регистра)",
+        action: "Папки и архивы ZIP: сначала недавно изменённые, затем более старые",
         keys: "—",
-        keywords: "выбор фильтр список папки zip архивы файлы скрыть регистр",
+        keywords: "выбор фильтр список папки zip архивы файлы скрыть регистр сортировка новые сверху дата изменения",
     },
     HelpEntry {
         topic: HelpTopic::Opening,
         section: "Рабочая папка",
         action: "Сделать текущую папку рабочей",
-        keys: "Кнопка",
+        keys: "Меню «Рабочая папка»",
         keywords: "рабочая папка текущая кнопка workdir запуск старт выбор",
     },
     HelpEntry {
         topic: HelpTopic::Opening,
         section: "Рабочая папка",
         action: "Сбросить рабочую папку",
-        keys: "Кнопка",
+        keys: "Меню «Рабочая папка»",
         keywords: "рабочая папка сбросить удалить кнопка workdir",
     },
     HelpEntry {
@@ -134,7 +134,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Opening,
         section: "Выбор файлов",
-        action: "Отметить или снять отметку кликом по квадрату",
+        action: "Клик по квадрату меняет отметку. Квадрат виден при наведении, выборе или отметке",
         keys: "Клик по квадрату",
         keywords: "мышь выбор файл папка квадрат чекбокс click клик отметить отметка mouse",
     },
@@ -155,7 +155,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Opening,
         section: "Выбор файлов",
-        action: "Вернуться к выбору исследования (камера сбрасывается)",
+        action: "Вернуться к выбору и обновить список папок и ZIP (камера сбрасывается)",
         keys: "F5",
         keywords: "выбор исследование назад сменить f5 picker reset",
     },
@@ -1324,7 +1324,13 @@ mod tests {
             .any(|action| action.contains("Настроить окна")));
         assert!(actions("F5")
             .iter()
-            .any(|action| action.contains("Вернуться к выбору")));
+            .any(|action| action.contains("Вернуться к выбору и обновить список")));
+        assert!(filter("обновить список")
+            .iter()
+            .any(|entry| entry.keys == "F5"));
+        assert!(actions("меню рабочая")
+            .iter()
+            .any(|action| action.contains("Сбросить рабочую папку")));
         for query in ["список серий", "временный список", "S", "Серии"]
         {
             assert!(!filter(query).is_empty(), "{query:?}");
@@ -1336,7 +1342,10 @@ mod tests {
         assert!(actions("чекбокс").iter().any(|a| a.contains("квадрату")));
         assert!(actions("фильтр")
             .iter()
-            .any(|action| action.contains("папки и архивы ZIP")));
+            .any(|action| action.contains("Папки и архивы ZIP")));
+        assert!(actions("сортировка")
+            .iter()
+            .any(|action| action.contains("недавно изменённые")));
         assert!(actions("рабочая")
             .iter()
             .any(|action| action.contains("рабочей")));
