@@ -621,18 +621,11 @@ fn n13f_keyboard_and_mouse_two_date_flow_keeps_isolation_and_cancels() {
             vec![first.clone(), second.clone()]
         );
         let generation_before = app.generation;
-        match route {
-            AcceptanceRoute::Keyboard => {
-                app.process_early_input(
-                    &[press(egui::Key::Enter, Some(egui::Key::Enter))],
-                    at(3),
-                    &ctx,
-                );
-            }
-            AcceptanceRoute::Mouse => {
-                app.apply_ui_action(UiAction::PickerInput(PickerInput::Activate), &ctx);
-            }
-        }
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            at(3),
+            &ctx,
+        );
         assert!(matches!(app.state, ViewState::Loading));
         assert_eq!(app.generation, generation_before + 1);
         assert!(!app.picker.has_marks());
@@ -660,18 +653,17 @@ fn n13f_keyboard_and_mouse_two_date_flow_keeps_isolation_and_cancels() {
                     &ctx,
                 );
                 assert_eq!(app.picker.marked_paths(), vec![first.clone()]);
-                app.process_early_input(
-                    &[press(egui::Key::Enter, Some(egui::Key::Enter))],
-                    at(7),
-                    &ctx,
-                );
             }
             AcceptanceRoute::Mouse => {
                 app.apply_ui_action(UiAction::PickerToggleMark(0), &ctx);
                 assert_eq!(app.picker.marked_paths(), vec![first.clone()]);
-                app.apply_ui_action(UiAction::PickerInput(PickerInput::Activate), &ctx);
             }
         }
+        app.process_early_input(
+            &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+            at(7),
+            &ctx,
+        );
         assert!(matches!(app.state, ViewState::Loading));
         assert_eq!(app.generation, generation_before + 3);
         assert!(!app.picker.has_marks());
@@ -890,18 +882,11 @@ fn n13f_keyboard_and_mouse_two_date_flow_keeps_isolation_and_cancels() {
         assert!(!app.picker.has_marks());
         assert!(app.mpr.is_none());
         let generation_single = app.generation;
-        match route {
-            AcceptanceRoute::Keyboard => {
-                app.process_early_input(
-                    &[press(egui::Key::Num2, Some(egui::Key::Num2))],
-                    at(29),
-                    &ctx,
-                );
-            }
-            AcceptanceRoute::Mouse => {
-                app.apply_ui_action(UiAction::PickerInput(PickerInput::OpenFolder), &ctx);
-            }
-        }
+        app.process_early_input(
+            &[press(egui::Key::Num2, Some(egui::Key::Num2))],
+            at(29),
+            &ctx,
+        );
         assert!(matches!(app.state, ViewState::Loading));
         assert_eq!(app.generation, generation_single + 1);
         assert!(!app.picker.has_marks());

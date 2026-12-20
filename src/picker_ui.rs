@@ -1,7 +1,5 @@
 //! Source picker rendering; selection and marks live in PickerModel.
 
-use std::path::Path;
-
 use super::*;
 
 fn draw_entry_icon(painter: &egui::Painter, rect: egui::Rect, kind: picker::EntryKind) {
@@ -26,78 +24,21 @@ fn draw_entry_icon(painter: &egui::Painter, rect: egui::Rect, kind: picker::Entr
 pub(super) fn draw_picker(
     ui: &mut egui::Ui,
     picker: &PickerModel,
-    working_directory: Option<&Path>,
     working_notice: Option<&'static str>,
     scroll_to_selection: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let marked = picker.marked_count();
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Наверх").on_hover_text("Backspace").clicked() {
-            actions.push(UiAction::PickerInput(PickerInput::Up));
-        }
-        ui.strong(picker.current_path().display().to_string());
-    });
-    ui.horizontal_wrapped(|ui| {
-        if picker.selected_directory().is_some() {
-            if ui.button("Войти").on_hover_text("Ctrl+Enter").clicked() {
-                actions.push(UiAction::PickerInput(PickerInput::EnterDirectory));
-            }
-        } else if picker.selected_file().is_some()
-            && ui.button("Открыть ZIP").on_hover_text("1").clicked()
-        {
-            actions.push(UiAction::PickerInput(PickerInput::OpenFile));
-        }
-        if ui
-            .button("Открыть текущую папку")
-            .on_hover_text("2")
-            .clicked()
-        {
-            actions.push(UiAction::PickerInput(PickerInput::OpenFolder));
-        }
-        if marked > 0 {
-            if ui
-                .button(format!("Открыть отмеченные ({marked})"))
-                .on_hover_text("Enter")
-                .clicked()
-            {
-                actions.push(UiAction::PickerInput(PickerInput::Activate));
-            }
-            if ui.button("Снять все").on_hover_text("Delete").clicked() {
-                actions.push(UiAction::PickerInput(PickerInput::ClearMarks));
-            }
-        }
-        ui.menu_button("Рабочая папка", |ui| {
-            if let Some(path) = working_directory {
-                ui.label(path.display().to_string());
-            } else {
-                ui.label("Не задана");
-            }
-            if ui.button("Сделать текущую рабочей").clicked() {
-                actions.push(UiAction::PickerSetWorkingDirectory);
-                ui.close();
-            }
-            if working_directory.is_some() && ui.button("Сбросить").clicked() {
-                actions.push(UiAction::PickerClearWorkingDirectory);
-                ui.close();
-            }
-        });
-        if ui.button("Справка (F1)").clicked() {
-            actions.push(UiAction::OpenHelp);
-        }
+    ui.horizontal(|ui| {
         if let Some(notice) = working_notice {
             ui.label(notice);
         }
+        let path = picker.current_path().display().to_string();
+        ui.add(egui::Label::new(egui::RichText::new(path).strong()).truncate());
     });
     ui.separator();
 
     if let Some(message) = picker.error_message() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(message);
-            if picker.back_target().is_some() && ui.button("Назад").clicked() {
-                actions.push(UiAction::PickerBack);
-            }
-        });
+        ui.label(message);
     }
 
     let entries = picker.entries();

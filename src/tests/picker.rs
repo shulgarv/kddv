@@ -349,7 +349,7 @@ fn picker_keyboard_route_opens_two_dates_from_marked_folder_and_zip_and_f5_retur
     assert!(!app.picker.has_marks());
     app.apply_ui_action(UiAction::PickerToggleMark(1), &ctx);
     assert_eq!(app.picker.marked_paths(), vec![folder.clone()]);
-    app.apply_ui_action(UiAction::PickerInput(PickerInput::ClearMarks), &ctx);
+    app.apply_picker_input(PickerInput::ClearMarks);
     assert!(!app.picker.has_marks());
     app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(8), &ctx);
     assert_eq!(app.picker.selected_directory(), Some(folder));
@@ -413,7 +413,7 @@ fn picker_help_action_opens_opening_topic_and_keeps_focus_and_marks() {
     let marked = app.picker.marked_paths();
     let selected = app.picker.selected();
 
-    app.apply_ui_action(UiAction::OpenHelp, &ctx);
+    app.process_early_input(&[press(egui::Key::F1, Some(egui::Key::F1))], ms(0), &ctx);
     let dialog = app.help_modal.as_ref().expect("help opened from picker");
     assert_eq!(dialog.topic, help::HelpTopic::Opening);
     assert!(dialog.query.is_empty());
@@ -431,7 +431,23 @@ fn picker_help_action_opens_opening_topic_and_keeps_focus_and_marks() {
 }
 
 #[test]
-fn picker_workdir_buttons_save_and_clear_without_touching_settings() {
+fn picker_ctrl_backspace_returns_from_a_listing_error() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("picker-back");
+    let mut app = directory_app(1);
+    load_picker_listing(&mut app, dir.path());
+    let id = app.picker.request(dir.path().join("missing"));
+    assert!(app.picker.apply_result(id, Err(LoadError::Io)));
+    app.list_pool = ListPool::spawn(|| {});
+    let back = key_event(egui::Key::Backspace, None, true, egui::Modifiers::CTRL);
+    app.process_early_input(&[back], ms(0), &ctx);
+    wait_picker_listing(&mut app);
+    assert_eq!(app.picker.current_path(), dir.path());
+    assert!(app.picker.error_message().is_none());
+}
+
+#[test]
+fn picker_workdir_shortcuts_save_and_clear_without_touching_settings() {
     let ctx = egui::Context::default();
     let dir = TestDir::new("n17e-workdir-ui");
     let work = dir.path().join("work");
@@ -454,7 +470,14 @@ fn picker_workdir_buttons_save_and_clear_without_touching_settings() {
     let selected = app.picker.selected();
     let marked = app.picker.marked_paths();
 
-    app.apply_ui_action(UiAction::PickerSetWorkingDirectory, &ctx);
+    let ctrl = egui::Modifiers::CTRL;
+    let shortcut = |modifiers| key_event(egui::Key::D, Some(egui::Key::D), true, modifiers);
+    for modifiers in [egui::Modifiers::NONE, ctrl | egui::Modifiers::ALT] {
+        app.process_early_input(&[shortcut(modifiers)], ms(0), &ctx);
+        assert!(app.workdir.directory().is_none());
+        assert!(!workdir_file.exists());
+    }
+    app.process_early_input(&[shortcut(ctrl)], ms(1), &ctx);
     assert_eq!(app.workdir.directory(), Some(work.as_path()));
     assert_eq!(app.workdir.notice(), Some("Рабочая папка сохранена"));
     assert_eq!(
@@ -477,7 +500,7 @@ fn picker_workdir_buttons_save_and_clear_without_touching_settings() {
     assert_eq!(fresh.directory(), Some(work.as_path()));
     assert_eq!(fresh.notice(), None);
 
-    app.apply_ui_action(UiAction::PickerClearWorkingDirectory, &ctx);
+    app.process_early_input(&[shortcut(ctrl | egui::Modifiers::SHIFT)], ms(2), &ctx);
     assert_eq!(app.workdir.directory(), None);
     assert_eq!(app.workdir.notice(), Some("Рабочая папка сброшена"));
     assert!(!workdir_file.exists());

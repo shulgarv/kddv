@@ -107,15 +107,15 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         topic: HelpTopic::Opening,
         section: "Рабочая папка",
         action: "Сделать текущую папку рабочей",
-        keys: "Меню «Рабочая папка»",
-        keywords: "рабочая папка текущая кнопка workdir запуск старт выбор",
+        keys: "Ctrl+D",
+        keywords: "рабочая папка текущая сохранить workdir запуск старт выбор",
     },
     HelpEntry {
         topic: HelpTopic::Opening,
         section: "Рабочая папка",
         action: "Сбросить рабочую папку",
-        keys: "Меню «Рабочая папка»",
-        keywords: "рабочая папка сбросить удалить кнопка workdir",
+        keys: "Ctrl+Shift+D",
+        keywords: "рабочая папка сбросить удалить workdir",
     },
     HelpEntry {
         topic: HelpTopic::Opening,
@@ -130,6 +130,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         action: "Подняться на уровень выше",
         keys: "Backspace",
         keywords: "выбор папка назад наверх up backspace",
+    },
+    HelpEntry {
+        topic: HelpTopic::Opening,
+        section: "Выбор файлов",
+        action: "После ошибки чтения вернуться в последнюю доступную папку",
+        keys: "Ctrl+Backspace",
+        keywords: "выбор папка назад ошибка доступа back",
     },
     HelpEntry {
         topic: HelpTopic::Opening,
@@ -1328,9 +1335,11 @@ mod tests {
         assert!(filter("обновить список")
             .iter()
             .any(|entry| entry.keys == "F5"));
-        assert!(actions("меню рабочая")
+        assert!(actions("Ctrl+D").contains(&"Сделать текущую папку рабочей"));
+        assert!(actions("Ctrl+Shift+D").contains(&"Сбросить рабочую папку"));
+        assert!(actions("Ctrl+Backspace")
             .iter()
-            .any(|action| action.contains("Сбросить рабочую папку")));
+            .any(|action| action.contains("После ошибки чтения")));
         for query in ["список серий", "временный список", "S", "Серии"]
         {
             assert!(!filter(query).is_empty(), "{query:?}");

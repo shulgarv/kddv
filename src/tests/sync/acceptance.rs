@@ -73,14 +73,7 @@ impl Run {
             },
             |ui| {
                 if picker {
-                    draw_picker(
-                        ui,
-                        &self.app.picker,
-                        self.app.workdir.directory(),
-                        self.app.workdir.notice(),
-                        false,
-                        &mut actions,
-                    );
+                    draw_picker(ui, &self.app.picker, None, false, &mut actions);
                 } else {
                     modal = self.app.draw_series_list(ui.ctx());
                 }
@@ -138,11 +131,10 @@ impl Run {
         if self.mouse {
             self.click_label(name, true);
             assert_eq!(self.app.picker.marked_count(), 1);
-            self.click_label("Открыть отмеченные (1)", false);
         } else {
             self.key(Key::Space);
-            self.key(Key::Enter);
         }
+        self.key(Key::Enter);
         wait_for_open(&mut self.app, &self.ctx, &mut self.now);
         assert!(self.app.series_list_modal.is_some());
         self.assign(PlaceId::ONE);

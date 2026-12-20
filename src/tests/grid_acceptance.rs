@@ -395,7 +395,7 @@ fn open_fixture_source(
         AcceptanceRoute::Mouse => {
             app.apply_ui_action(UiAction::PickerToggleMark(index), ctx);
             assert_eq!(app.picker.marked_paths().len(), 1);
-            app.apply_ui_action(UiAction::PickerInput(PickerInput::Activate), ctx);
+            tap_key(app, ctx, egui::Key::Enter, now);
         }
     }
     assert!(matches!(app.state, ViewState::Loading));

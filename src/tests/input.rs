@@ -533,7 +533,7 @@ fn picker_marks_keyboard_mouse_change_folder_double_click_and_reopen() {
     );
     assert!(!keyboard.picker.has_marks());
     assert_eq!(keyboard.picker.selected(), selected_before);
-    mouse.apply_ui_action(UiAction::PickerInput(PickerInput::ClearMarks), &ctx);
+    mouse.apply_picker_input(PickerInput::ClearMarks);
     assert!(!mouse.picker.has_marks());
     assert_eq!(mouse.picker.selected(), Some(0));
 
@@ -586,7 +586,7 @@ fn picker_marks_keyboard_mouse_change_folder_double_click_and_reopen() {
     assert_eq!(opening.generation, generation_before + 2);
     assert!(!opening.picker.has_marks());
     opening.picker.select(0);
-    opening.apply_ui_action(UiAction::PickerInput(PickerInput::ToggleMark), &ctx);
+    opening.apply_picker_input(PickerInput::ToggleMark);
     assert!(opening.picker.has_marks());
     opening.process_early_input(
         &[press(egui::Key::Enter, Some(egui::Key::Enter))],

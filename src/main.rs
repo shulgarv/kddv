@@ -386,19 +386,17 @@ enum PickerInput {
     ToggleMark,
     ClearMarks,
     EnterDirectory,
+    Back,
+    SetWorkingDirectory,
+    ClearWorkingDirectory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum UiAction {
     ResetToPicker,
-    PickerInput(PickerInput),
     PickerSelect(usize),
     PickerActivate(usize),
     PickerToggleMark(usize),
-    PickerBack,
-    PickerSetWorkingDirectory,
-    PickerClearWorkingDirectory,
-    OpenHelp,
     OpenLayer,
     OpenSeriesList,
     OpenSeriesListAt(PlaceId),
@@ -585,6 +583,7 @@ struct KddvApp {
     picker: PickerModel,
     picker_fallback: Option<PathBuf>,
     workdir: PickerWorkdir,
+    workdir_notice_until: Duration,
     picker_history: PickerHistory,
     pending_picker_folder: Option<PathBuf>,
     open_pool: Option<OpenPool>,
@@ -707,6 +706,7 @@ impl KddvApp {
             picker: PickerModel::new(start_dir.clone()),
             picker_fallback: fallback,
             workdir,
+            workdir_notice_until: Duration::ZERO,
             picker_history: PickerHistory::default(),
             pending_picker_folder: None,
             open_pool,
@@ -1641,6 +1641,21 @@ impl KddvApp {
                     self.request_picker_directory(parent);
                 }
             }
+            PickerInput::Back => {
+                if self.picker.error_message().is_some() {
+                    if let Some(path) = self.picker.back_target() {
+                        self.request_picker_directory(path);
+                    }
+                }
+            }
+            PickerInput::SetWorkingDirectory | PickerInput::ClearWorkingDirectory => {
+                if input == PickerInput::SetWorkingDirectory {
+                    self.workdir.set_current(self.picker.current_path());
+                } else {
+                    self.workdir.clear();
+                }
+                self.workdir_notice_until = self.animation_clock.elapsed() + Duration::from_secs(2);
+            }
             PickerInput::OpenFile => {
                 if let Some(path) = self.picker.selected_file() {
                     self.open_study_from_picker(path);
@@ -1671,11 +1686,6 @@ impl KddvApp {
                     self.return_to_picker(ctx);
                 }
             }
-            UiAction::PickerInput(input) => {
-                if matches!(self.state, ViewState::Picker) {
-                    self.apply_picker_input(input);
-                }
-            }
             UiAction::PickerSelect(index) => {
                 if matches!(self.state, ViewState::Picker) {
                     self.picker.select(index);
@@ -1700,28 +1710,6 @@ impl KddvApp {
                         self.picker.toggle_mark(&path);
                     }
                 }
-            }
-            UiAction::PickerBack => {
-                if matches!(self.state, ViewState::Picker) {
-                    if let Some(path) = self.picker.back_target() {
-                        self.request_picker_directory(path);
-                    }
-                }
-            }
-            UiAction::PickerSetWorkingDirectory => {
-                if matches!(self.state, ViewState::Picker) {
-                    let folder = self.picker.current_folder();
-                    self.workdir.set_current(&folder);
-                }
-            }
-            UiAction::PickerClearWorkingDirectory => {
-                if matches!(self.state, ViewState::Picker) {
-                    self.workdir.clear();
-                }
-            }
-            UiAction::OpenHelp => {
-                let now = self.animation_clock.elapsed();
-                self.open_help(now);
             }
             UiAction::OpenLayer => {
                 self.open_layer_menu(self.animation_clock.elapsed());
@@ -2919,7 +2907,7 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
 }
 
 /// Parse picker navigation in event order using physical key positions and
-/// rejecting modified presses. Digit presses here are picker actions only and
+/// explicit modifier combinations. Digit presses here are picker actions only and
 /// must not be treated as W/C presets by the caller.
 fn picker_inputs_from_events(events: &[egui::Event]) -> Vec<PickerInput> {
     let mut inputs = Vec::new();
@@ -2942,8 +2930,7 @@ fn picker_inputs_from_events(events: &[egui::Event]) -> Vec<PickerInput> {
             continue;
         };
         let no_modifiers = *modifiers == egui::Modifiers::NONE;
-        let ctrl_only =
-            ctrl_modifier(*modifiers) && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd;
+        let ctrl = ctrl_modifier(*modifiers) && !modifiers.alt && !modifiers.mac_cmd;
         let input = if no_modifiers {
             match effective_key {
                 egui::Key::J | egui::Key::ArrowDown => Some(PickerInput::Move(1)),
@@ -2956,8 +2943,14 @@ fn picker_inputs_from_events(events: &[egui::Event]) -> Vec<PickerInput> {
                 egui::Key::Delete => Some(PickerInput::ClearMarks),
                 _ => None,
             }
-        } else if ctrl_only && effective_key == egui::Key::Enter {
-            Some(PickerInput::EnterDirectory)
+        } else if ctrl {
+            match (effective_key, modifiers.shift) {
+                (egui::Key::Enter, false) => Some(PickerInput::EnterDirectory),
+                (egui::Key::Backspace, false) => Some(PickerInput::Back),
+                (egui::Key::D, false) => Some(PickerInput::SetWorkingDirectory),
+                (egui::Key::D, true) => Some(PickerInput::ClearWorkingDirectory),
+                _ => None,
+            }
         } else {
             None
         };
@@ -3107,11 +3100,16 @@ impl eframe::App for KddvApp {
             .frame(egui::Frame::NONE.fill(BACKGROUND))
             .show(ui, |ui| match &self.state {
                 ViewState::Picker => {
+                    let notice = if now < self.workdir_notice_until {
+                        ctx.request_repaint_after(self.workdir_notice_until - now);
+                        self.workdir.notice()
+                    } else {
+                        None
+                    };
                     draw_picker(
                         ui,
                         &self.picker,
-                        self.workdir.directory(),
-                        self.workdir.notice(),
+                        notice,
                         scroll_to_selection,
                         &mut ui_actions,
                     );
