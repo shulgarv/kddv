@@ -33,7 +33,9 @@ home.packages = [
 ```
 
 Для существующих ярлыков оставлены атрибуты `kddv-native` и ссылка
-`bin/kddv-native` на обёрнутый бинарник. Пакеты `kddv-desktop`, `kddv-local`
+`bin/kddv-native` на обёрнутый бинарник. Если ярлык указывает на ветку
+`github:shulgarv/kddv/kddv-native`, замените её на `github:shulgarv/kddv`,
+чтобы получать обновления из `main`. Пакеты `kddv-desktop`, `kddv-local`
 и `kddv-server` доступны только в архиве OHIF. При обновлении внешнего flake
 сначала замените ссылки на них или закрепите старый input отдельно.
 

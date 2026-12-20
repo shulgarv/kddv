@@ -9,7 +9,7 @@
 
 ## Автоматический проход на ноутбуке
 
-В чистом клоне ветки `kddv-native` после `git pull --ff-only`:
+В чистом клоне ветки `main` после `git pull --ff-only`:
 
 ```sh
 nix develop -c python3 verification/native-check.py full

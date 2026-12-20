@@ -12,10 +12,10 @@
 `--refresh` обновляет кеш ссылки на ветку:
 
 ```sh
-nix run --refresh github:shulgarv/kddv/kddv-native
+nix run --refresh github:shulgarv/kddv
 ```
 
-В локальном клоне сначала `git fetch origin` и `git switch kddv-native`.
+В локальном клоне сначала `git fetch origin` и `git switch main`.
 Для обновления и запуска из корня:
 
 ```sh
