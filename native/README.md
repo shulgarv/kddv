@@ -99,10 +99,11 @@ nix run .#kddv-native -- --synthetic
 
 ## Ограничения
 
-Поддерживается однокадровая CT Image Storage, Explicit VR Little Endian,
-MONOCHROME2, 16 бит, signed или unsigned. ZIP (Stored/Deflate) не означает
-поддержку сжатых DICOM-пикселей. Для файла DICOM действуют пределы 64 МиБ
-и 16 млн пикселей. Открытие в 2D не гарантирует пригодности для MPR.
+Поддерживается однокадровая CT Image Storage, Explicit VR Little Endian
+и Implicit VR Little Endian, MONOCHROME2, 16 бит, signed или unsigned.
+ZIP (Stored/Deflate) не означает поддержку сжатых DICOM-пикселей. Для файла
+DICOM действуют пределы 64 МиБ и 16 млн пикселей. Открытие в 2D не гарантирует
+пригодности для MPR.
 
 MPR строит ортогональные сечения сетки, а при сдвиге/переменном шаге — сагиттальную
 и корональную реконструкции по фактическим положениям кадров. Исходная

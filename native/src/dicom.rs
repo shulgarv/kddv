@@ -2,12 +2,12 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
 
 use dicom_core::value::{PrimitiveValue, Value};
 use dicom_object::file::ReadPreamble;
-use dicom_object::{DefaultDicomObject, FileMetaTable, OpenFileOptions, ReadError, Tag};
+use dicom_object::{DefaultDicomObject, OpenFileOptions, ReadError, Tag};
 
 use crate::frame::Image;
 use crate::source::FrameSource;
@@ -21,6 +21,7 @@ pub const MAX_SERIES_DESCRIPTION_CHARS: usize = 64;
 
 const CT_IMAGE_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.2";
 const EXPLICIT_VR_LITTLE_ENDIAN_UID: &str = "1.2.840.10008.1.2.1";
+const IMPLICIT_VR_LITTLE_ENDIAN_UID: &str = "1.2.840.10008.1.2";
 
 const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
@@ -151,6 +152,169 @@ pub fn load_source(source: &FrameSource) -> Result<Image, LoadError> {
     }
 }
 
+fn supported_transfer_syntax(uid: &str) -> bool {
+    uid == EXPLICIT_VR_LITTLE_ENDIAN_UID || uid == IMPLICIT_VR_LITTLE_ENDIAN_UID
+}
+
+fn is_long_vr(vr: [u8; 2]) -> bool {
+    matches!(
+        vr,
+        [b'O', b'B']
+            | [b'O', b'W']
+            | [b'O', b'F']
+            | [b'O', b'D']
+            | [b'O', b'L']
+            | [b'O', b'V']
+            | [b'S', b'Q']
+            | [b'U', b'T']
+            | [b'U', b'N']
+            | [b'U', b'C']
+            | [b'U', b'R']
+            | [b'S', b'V']
+            | [b'U', b'V']
+    )
+}
+
+struct FileMetaHeader {
+    /// Preamble, DICM and a normalized file meta group for dicom-rs.
+    prefix: Vec<u8>,
+    transfer_syntax: String,
+    media_storage_sop_class_uid: String,
+}
+
+fn meta_uid(value: &[u8]) -> Result<String, LoadError> {
+    let text = std::str::from_utf8(value).map_err(|_| LoadError::Corrupt)?;
+    if !text
+        .chars()
+        .all(|c| c == '.' || c.is_ascii_digit() || c == '\0' || c.is_ascii_whitespace())
+    {
+        return Err(LoadError::Corrupt);
+    }
+    Ok(trim_text(text))
+}
+
+struct NormalizedMeta {
+    body: Vec<u8>,
+    transfer_syntax: String,
+    media_storage_sop_class_uid: String,
+}
+
+fn normalize_file_meta(meta: &[u8]) -> Result<NormalizedMeta, LoadError> {
+    let mut normalized = Vec::with_capacity(meta.len());
+    let mut transfer_syntax = None;
+    let mut media_storage_sop_class_uid = None;
+    let mut pos = 0usize;
+    while pos < meta.len() {
+        let remaining = meta.len() - pos;
+        if remaining < 8 || meta[pos] != 0x02 || meta[pos + 1] != 0x00 {
+            return Err(LoadError::Corrupt);
+        }
+        let element = u16::from_le_bytes([meta[pos + 2], meta[pos + 3]]);
+        let vr = [meta[pos + 4], meta[pos + 5]];
+        let (header_len, value_len) = if is_long_vr(vr) {
+            if remaining < 12 {
+                return Err(LoadError::Corrupt);
+            }
+            let len =
+                u32::from_le_bytes([meta[pos + 8], meta[pos + 9], meta[pos + 10], meta[pos + 11]]);
+            (
+                12usize,
+                usize::try_from(len).map_err(|_| LoadError::TooLarge)?,
+            )
+        } else {
+            (
+                8usize,
+                usize::from(u16::from_le_bytes([meta[pos + 6], meta[pos + 7]])),
+            )
+        };
+        let value_end = pos
+            .checked_add(header_len)
+            .and_then(|start| start.checked_add(value_len))
+            .ok_or(LoadError::Corrupt)?;
+        if value_end > meta.len() {
+            return Err(LoadError::Corrupt);
+        }
+        let value = &meta[pos + header_len..value_end];
+        if element == 0x0001 && value_len != 2 {
+            // Some GE scanners write FileMetaInformationVersion with a
+            // non-standard length (for example 4 bytes "0 1\0").
+            normalized.extend_from_slice(&[
+                0x02, 0x00, 0x01, 0x00, b'O', b'B', 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01,
+            ]);
+        } else {
+            if element == 0x0002 {
+                media_storage_sop_class_uid = Some(meta_uid(value)?);
+            } else if element == 0x0010 {
+                transfer_syntax = Some(meta_uid(value)?);
+            }
+            normalized.extend_from_slice(&meta[pos..value_end]);
+        }
+        pos = value_end;
+    }
+    Ok(NormalizedMeta {
+        body: normalized,
+        transfer_syntax: transfer_syntax.ok_or(LoadError::Corrupt)?,
+        media_storage_sop_class_uid: media_storage_sop_class_uid.unwrap_or_default(),
+    })
+}
+
+/// Read preamble and file meta group while normalizing non-conformant meta
+/// elements before dicom-rs parses them.
+fn read_file_meta<R: Read>(mut reader: R) -> Result<(FileMetaHeader, R), LoadError> {
+    let mut preamble = [0u8; 132];
+    reader
+        .read_exact(&mut preamble)
+        .map_err(|_| LoadError::Unsupported)?;
+    if &preamble[128..132] != b"DICM" {
+        return Err(LoadError::Unsupported);
+    }
+
+    let mut length_element = [0u8; 12];
+    reader
+        .read_exact(&mut length_element)
+        .map_err(|_| LoadError::Corrupt)?;
+    if length_element[..4] != [0x02, 0x00, 0x00, 0x00]
+        || &length_element[4..6] != b"UL"
+        || u16::from_le_bytes([length_element[6], length_element[7]]) != 4
+    {
+        return Err(LoadError::Corrupt);
+    }
+    let group_length = u32::from_le_bytes([
+        length_element[8],
+        length_element[9],
+        length_element[10],
+        length_element[11],
+    ]);
+    if u64::from(group_length) > MAX_FILE_BYTES {
+        return Err(LoadError::TooLarge);
+    }
+    let group_length = usize::try_from(group_length).map_err(|_| LoadError::TooLarge)?;
+    let mut meta = Vec::new();
+    meta.try_reserve_exact(group_length)
+        .map_err(|_| LoadError::TooLarge)?;
+    meta.resize(group_length, 0);
+    reader
+        .read_exact(&mut meta)
+        .map_err(|_| LoadError::Corrupt)?;
+    let meta = normalize_file_meta(&meta)?;
+    let normalized_len = u32::try_from(meta.body.len()).map_err(|_| LoadError::TooLarge)?;
+
+    let mut prefix = Vec::with_capacity(132 + 12 + meta.body.len());
+    prefix.extend_from_slice(&[0u8; 128]);
+    prefix.extend_from_slice(b"DICM");
+    prefix.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, b'U', b'L', 0x04, 0x00]);
+    prefix.extend_from_slice(&normalized_len.to_le_bytes());
+    prefix.extend_from_slice(&meta.body);
+    Ok((
+        FileMetaHeader {
+            prefix,
+            transfer_syntax: meta.transfer_syntax,
+            media_storage_sop_class_uid: meta.media_storage_sop_class_uid,
+        },
+        reader,
+    ))
+}
+
 /// Read only the header up to (excluding) PixelData, never the pixel buffer.
 /// The file limits and format checks are shared with `load_path`.
 pub fn load_header(path: &Path) -> Result<HeaderMeta, LoadError> {
@@ -161,63 +325,26 @@ pub fn load_header(path: &Path) -> Result<HeaderMeta, LoadError> {
     if metadata.len() > MAX_FILE_BYTES {
         return Err(LoadError::TooLarge);
     }
-
-    let mut file = File::open(path).map_err(|_| LoadError::Io)?;
-    let mut preamble = [0u8; 132];
-    file.read_exact(&mut preamble)
-        .map_err(|_| LoadError::Unsupported)?;
-    if &preamble[128..132] != b"DICM" {
-        return Err(LoadError::Unsupported);
-    }
-
-    // `FileMetaTable::from_reader` expects the DICM magic prefix, so rewind
-    // to offset 128 (the prefix is part of the reader input).
-    file.seek(SeekFrom::Start(128)).map_err(|_| LoadError::Io)?;
-    // Reject unsupported transfer syntaxes and non-CT objects before the dataset
-    // parser, as in `parse_bytes`.
-    let meta = FileMetaTable::from_reader(&mut file).map_err(|_| LoadError::Corrupt)?;
-    if meta.transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
-        return Err(LoadError::Unsupported);
-    }
-    if meta.media_storage_sop_class_uid() != CT_IMAGE_STORAGE_UID {
-        return Err(LoadError::Unsupported);
-    }
-
-    file.seek(SeekFrom::Start(0)).map_err(|_| LoadError::Io)?;
-    let limited = file.take(MAX_FILE_BYTES + 1);
-    let obj = OpenFileOptions::new()
-        .read_preamble(ReadPreamble::Always)
-        .read_until(TAG_PIXEL_DATA)
-        .from_reader(limited)
-        .map_err(map_read_error)?;
-    if obj.meta().transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
-        return Err(LoadError::Unsupported);
-    }
-    validate_header_dataset(&obj)
+    let file = File::open(path).map_err(|_| LoadError::Io)?;
+    parse_header_reader(file.take(MAX_FILE_BYTES + 1))
 }
 
 /// Parse a DICOM Part 10 header from a streaming source, stopping before the
 /// PixelData value. Used by ZIP indexing so pixels are never inflated.
-pub fn parse_header_reader<R: Read>(mut reader: R) -> Result<HeaderMeta, LoadError> {
-    let mut preamble = [0u8; 132];
-    reader
-        .read_exact(&mut preamble)
-        .map_err(|_| LoadError::Unsupported)?;
-    if &preamble[128..132] != b"DICM" {
+pub fn parse_header_reader<R: Read>(reader: R) -> Result<HeaderMeta, LoadError> {
+    let (meta, remaining) = read_file_meta(reader)?;
+    if !supported_transfer_syntax(&meta.transfer_syntax)
+        || meta.media_storage_sop_class_uid != CT_IMAGE_STORAGE_UID
+    {
         return Err(LoadError::Unsupported);
     }
-    let mut lead = [0u8; 132];
-    lead[128..132].copy_from_slice(b"DICM");
-    let chained = std::io::Cursor::new(lead).chain(reader);
+    let stream = std::io::Cursor::new(meta.prefix).chain(remaining);
     let obj = OpenFileOptions::new()
         .read_preamble(ReadPreamble::Always)
         .read_until(TAG_PIXEL_DATA)
-        .from_reader(chained)
+        .from_reader(stream)
         .map_err(map_read_error)?;
-    if obj.meta().transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
-        return Err(LoadError::Unsupported);
-    }
-    if obj.meta().media_storage_sop_class_uid() != CT_IMAGE_STORAGE_UID {
+    if !supported_transfer_syntax(obj.meta().transfer_syntax()) {
         return Err(LoadError::Unsupported);
     }
     validate_header_dataset(&obj)
@@ -231,25 +358,20 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Image, LoadError> {
     if bytes.len() < 132 || &bytes[128..132] != b"DICM" {
         return Err(LoadError::Unsupported);
     }
-
-    // Check the file meta group before decoding the data set, so unsupported
-    // transfer syntaxes never reach a dataset parser or a codec.
-    let meta = FileMetaTable::from_reader(&bytes[128..]).map_err(|_| LoadError::Corrupt)?;
-    if meta.transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
+    let (meta, remaining) = read_file_meta(bytes)?;
+    if !supported_transfer_syntax(&meta.transfer_syntax)
+        || meta.media_storage_sop_class_uid != CT_IMAGE_STORAGE_UID
+    {
         return Err(LoadError::Unsupported);
     }
-    if meta.media_storage_sop_class_uid() != CT_IMAGE_STORAGE_UID {
-        return Err(LoadError::Unsupported);
-    }
-
+    let stream = std::io::Cursor::new(meta.prefix).chain(remaining);
     let obj = OpenFileOptions::new()
         .read_preamble(ReadPreamble::Always)
-        .from_reader(bytes)
+        .from_reader(stream)
         .map_err(map_read_error)?;
-    if obj.meta().transfer_syntax() != EXPLICIT_VR_LITTLE_ENDIAN_UID {
+    if !supported_transfer_syntax(obj.meta().transfer_syntax()) {
         return Err(LoadError::Unsupported);
     }
-
     validate_dataset(&obj)
 }
 
@@ -869,6 +991,7 @@ mod tests {
         modality: String,
         sop_class: String,
         transfer_syntax: String,
+        meta_information_version: Vec<u8>,
         samples_per_pixel: u16,
         photometric: String,
         bits_allocated: u16,
@@ -905,6 +1028,7 @@ mod tests {
                 modality: "CT".to_string(),
                 sop_class: CT_IMAGE_STORAGE_UID.to_string(),
                 transfer_syntax: EXPLICIT_VR_LITTLE_ENDIAN_UID.to_string(),
+                meta_information_version: vec![0, 1],
                 samples_per_pixel: 1,
                 photometric: "MONOCHROME2".to_string(),
                 bits_allocated: 16,
@@ -945,7 +1069,11 @@ mod tests {
 
         fn meta_bytes(&self) -> Vec<u8> {
             let mut body = Vec::new();
-            body.extend_from_slice(&elem_long((0x0002, 0x0001), b"OB", &[0, 1]));
+            body.extend_from_slice(&elem_long(
+                (0x0002, 0x0001),
+                b"OB",
+                &self.meta_information_version,
+            ));
             body.extend_from_slice(&elem_ui((0x0002, 0x0002), self.sop_class.as_bytes()));
             body.extend_from_slice(&elem_ui((0x0002, 0x0003), self.sop_instance_uid.as_bytes()));
             body.extend_from_slice(&elem_ui((0x0002, 0x0010), self.transfer_syntax.as_bytes()));
@@ -1133,7 +1261,11 @@ mod tests {
             for (_, bytes) in elements {
                 out.extend_from_slice(&bytes);
             }
-            out
+            if self.transfer_syntax == IMPLICIT_VR_LITTLE_ENDIAN_UID {
+                explicit_to_implicit(&out)
+            } else {
+                out
+            }
         }
     }
 
@@ -1175,6 +1307,36 @@ mod tests {
     fn elem_text(tag: (u16, u16), vr: &[u8; 2], value: &[u8], pad: u8) -> Vec<u8> {
         let value = pad_to_even(value, pad);
         elem_short(tag, vr, &value)
+    }
+
+    fn explicit_to_implicit(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let vr = [bytes[pos + 4], bytes[pos + 5]];
+            let (header_len, value_len) = if is_long_vr(vr) {
+                let len = u32::from_le_bytes(
+                    bytes[pos + 8..pos + 12].try_into().expect("long VR length"),
+                ) as usize;
+                (12usize, len)
+            } else {
+                let len = usize::from(u16::from_le_bytes(
+                    bytes[pos + 6..pos + 8].try_into().expect("short VR length"),
+                ));
+                (8usize, len)
+            };
+            let value_start = pos + header_len;
+            let value_end = value_start + value_len;
+            out.extend_from_slice(&bytes[pos..pos + 4]);
+            out.extend_from_slice(
+                &u32::try_from(value_len)
+                    .expect("element length fits u32")
+                    .to_le_bytes(),
+            );
+            out.extend_from_slice(&bytes[value_start..value_end]);
+            pos = value_end;
+        }
+        out
     }
 
     fn parse_valid(dicom: &TestDicom) -> Image {
@@ -1325,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_multiframe_and_unsupported_syntax() {
+    fn rejects_multiframe_and_compressed_syntax() {
         let mut multiframe = TestDicom::valid();
         multiframe.number_of_frames = Some("2".to_string());
         assert_eq!(
@@ -1333,16 +1495,47 @@ mod tests {
             Err(LoadError::Unsupported)
         );
 
-        let mut implicit = TestDicom::valid();
-        implicit.transfer_syntax = "1.2.840.10008.1.2".to_string();
-        assert_eq!(parse_bytes(&implicit.build()), Err(LoadError::Unsupported));
-
         let mut compressed = TestDicom::valid();
         compressed.transfer_syntax = "1.2.840.10008.1.2.4.50".to_string();
         assert_eq!(
             parse_bytes(&compressed.build()),
             Err(LoadError::Unsupported)
         );
+    }
+
+    #[test]
+    fn accepts_implicit_vr_little_endian() {
+        let mut dicom = TestDicom::valid();
+        dicom.transfer_syntax = IMPLICIT_VR_LITTLE_ENDIAN_UID.to_string();
+        let bytes = dicom.build();
+        let header = parse_header_reader(bytes.as_slice()).expect("implicit header");
+        assert_eq!(header.rows, 2);
+        assert_eq!(header.columns, 2);
+        assert_eq!(header.pixel_spacing, [1.0, 1.0]);
+        let path = temp_header_path("implicit");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            load_header(&path)
+                .expect("load implicit header")
+                .series_number,
+            Some(1)
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(parse_valid(&dicom).hu(), &[-1000.0, 40.0, 500.0, 1024.0]);
+    }
+
+    #[test]
+    fn normalizes_nonstandard_file_meta_version_length() {
+        let mut dicom = TestDicom::valid();
+        dicom.meta_information_version = b"0 1\0".to_vec();
+        let bytes = dicom.build();
+        let header = parse_header_reader(bytes.as_slice()).expect("normalized header");
+        assert_eq!(header.series_description.as_deref(), Some("Chest CT"));
+        let path = temp_header_path("meta-version");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(load_header(&path).expect("load normalized header").rows, 2);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(parse_valid(&dicom).hu(), &[-1000.0, 40.0, 500.0, 1024.0]);
     }
 
     #[test]
