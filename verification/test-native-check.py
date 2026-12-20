@@ -56,6 +56,30 @@ class Check(unittest.TestCase):
         self.assertEqual(Path(viewer.kwargs["env"]["XDG_CONFIG_HOME"]), root.parent / "config")
         self.assertFalse(root.exists())
 
+    def workspace(self, relative):
+        def simulate(args, *, check, env):
+            if args[0] == "nix":
+                config = Path(env["XDG_CONFIG_HOME"])
+                target = config / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"synthetic")
+
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run", simulate), \
+                patch("builtins.print") as output:
+            run("manual-workspace", Path(tmp))
+            return output.call_args.args[0]
+
+    def test_workspace_shared_xdg(self):
+        self.assertEqual(self.workspace("other/config"),
+                         "N17l: profile=unchanged other_xdg_entries=1")
+
+    def test_workspace_profile_change(self):
+        for name in ("scroll.conf", "windows.conf", "nested/unexpected"):
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, "профиль KDDV"):
+                self.workspace("kddv-native/" + name)
+        with self.assertRaisesRegex(SystemExit, "рабочей папки"):
+            self.workspace("kddv-native-workdir")
+
     def test_full_summary_and_failure(self):
         with tempfile.TemporaryDirectory() as tmp, patch("subprocess.run") as stub, \
                 patch("builtins.print") as output:

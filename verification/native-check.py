@@ -42,10 +42,18 @@ def run(mode, root, *, details=False):
             workdir.write_text(str(fixtures), encoding="utf-8")
             print("N17l: папка → F5 → ZIP | newer one 6/11 + older one 5/9", flush=True)
             call("nix", "run", ".#kddv-native")
-            if workdir.read_text(encoding="utf-8") != str(fixtures) or any(
-                p != workdir and p.is_file() for p in config.rglob("*")
-            ):
-                raise SystemExit("N17l: временный профиль изменился")
+            # XDG_CONFIG_HOME is shared with the launcher and desktop services.
+            # Check both Native storage locations without logging paths or content.
+            if (workdir.is_symlink() or not workdir.is_file()
+                    or workdir.read_bytes() != str(fixtures).encode("utf-8")):
+                raise SystemExit("N17l: изменён файл рабочей папки")
+            profile = config / "kddv-native"
+            if profile.is_symlink() or (profile.exists() and (
+                not profile.is_dir() or any(profile.iterdir())
+            )):
+                raise SystemExit("N17l: временный профиль KDDV не пуст")
+            outside = any(p not in (profile, workdir) for p in config.iterdir())
+            print(f"N17l: profile=unchanged other_xdg_entries={int(outside)}")
             return
         print("V → 2 | S: newer one (6/11), newer two (2/3) | C → Enter", flush=True)
         call("nix", "run", ".#kddv-native", "--", str(fixtures / "sync-two-dates"))
