@@ -900,7 +900,7 @@ fn mouse_return_from_mpr(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) 
     *now += 1;
 }
 
-fn wait_for_mpr(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) -> bool {
+pub(super) fn wait_for_mpr(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         app.poll_mpr(ctx, ms(*now));

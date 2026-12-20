@@ -29,8 +29,24 @@ def run(mode, root, *, details=False):
 
     fixtures = root / "fixtures"
     fixtures.mkdir()
-    if mode == "manual-sync":
+    if mode in ("manual-sync", "manual-workspace"):
         call(sys.executable, "verification/make-import-fixtures.py", str(fixtures), "--manual-sync")
+        if mode == "manual-workspace":
+            # Use only the temporary synthetic root for the two picker runs.
+            folder = fixtures / "sync-two-dates"
+            call(sys.executable, "-m", "zipfile", "-c", str(fixtures / "sync-two-dates.zip"),
+                 folder)
+            config = Path(env["XDG_CONFIG_HOME"])
+            config.mkdir(exist_ok=True)
+            workdir = config / "kddv-native-workdir"
+            workdir.write_text(str(fixtures), encoding="utf-8")
+            print("N17l: папка → F5 → ZIP | newer one 6/11 + older one 5/9", flush=True)
+            call("nix", "run", ".#kddv-native")
+            if workdir.read_text(encoding="utf-8") != str(fixtures) or any(
+                p != workdir and p.is_file() for p in config.rglob("*")
+            ):
+                raise SystemExit("N17l: временный профиль изменился")
+            return
         print("V → 2 | S: newer one (6/11), newer two (2/3) | C → Enter", flush=True)
         call("nix", "run", ".#kddv-native", "--", str(fixtures / "sync-two-dates"))
         return
@@ -71,7 +87,8 @@ def revision():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("quick", "full", "bench", "manual", "manual-sync"))
+    parser.add_argument("mode", choices=("quick", "full", "bench", "manual", "manual-sync",
+                                        "manual-workspace"))
     parser.add_argument("--details", action="store_true", help="include benchmark lines in full")
     args = parser.parse_args()
     mode = args.mode
@@ -90,7 +107,7 @@ def main():
         return error.returncode
     if revision() != sha:
         raise SystemExit("Revision changed during verification")
-    status = "windows closed" if mode in ("manual", "manual-sync") else "OK"
+    status = "windows closed" if mode.startswith("manual") else "OK"
     print(f"Native {mode} {status} {sha}")
     return 0
 

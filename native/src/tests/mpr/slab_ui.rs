@@ -110,14 +110,16 @@ fn n17i_three_modes_labels_measurements_return_and_scroll_step() {
     let camera_before = app.camera();
     let window_before = app.current_window_values();
     let slice_before = app.mpr.as_ref().unwrap().view.point_patient();
-    assert!(app.measurements.push(
-        ordinary_key,
-        Measurement::Line(LineMeasurement {
-            a: [1.0, 1.0],
-            b: [3.0, 1.0],
-        }),
-    ));
-    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    let cobb = Measurement::CobbAngle(
+        CobbAngleMeasurement::from_points([1.0, 1.0], [3.0, 1.0], [1.0, 2.0], [3.0, 3.0]).unwrap(),
+    );
+    assert!(app.measurements.push(ordinary_key, cobb));
+    let line = Measurement::Line(LineMeasurement {
+        a: [1.0, 1.0],
+        b: [3.0, 1.0],
+    });
+    assert!(app.measurements.push(ordinary_key, line));
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 2);
 
     let mut at = 10u64;
     // Average applies asynchronously; before publication the visible label
@@ -139,7 +141,7 @@ fn n17i_three_modes_labels_measurements_return_and_scroll_step() {
     assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
     let average_hu = app.current_image_ref().unwrap().hu().to_vec();
     assert!(app.prepare_tool_overlay().fixed.is_empty());
-    assert_eq!(app.measurements.get(ordinary_key).len(), 1);
+    assert_eq!(app.measurements.get(ordinary_key), &[cobb, line]);
 
     // A new measurement is refused with an explicit explanation.
     let shift_d = key_event(
@@ -164,6 +166,7 @@ fn n17i_three_modes_labels_measurements_return_and_scroll_step() {
     let mip_key = app.current_frame_key().expect("mip key");
     assert!(mip_key.is_slab());
     assert_ne!(mip_key, average_key);
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
     let mip_hu = app.current_image_ref().unwrap().hu().to_vec();
     assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
     assert_ne!(mip_hu, average_hu);
@@ -197,8 +200,10 @@ fn n17i_three_modes_labels_measurements_return_and_scroll_step() {
     );
     assert_eq!(app.current_frame_key(), Some(ordinary_key));
     assert_eq!(app.current_info_prefix(), Some(ordinary_info));
-    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
-    assert_eq!(app.measurements.get(ordinary_key).len(), 1);
+    let restored = app.prepare_tool_overlay();
+    assert_eq!(restored.fixed.len(), 2);
+    assert!(restored.fixed.iter().any(|item| item.measurement == cobb));
+    assert_eq!(app.measurements.get(ordinary_key), &[cobb, line]);
     assert_eq!(app.camera(), camera_before);
     assert_eq!(app.current_window_values(), window_before);
     assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), slice_before);

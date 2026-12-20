@@ -31,7 +31,7 @@ nix run .#kddv-native -- --synthetic
 ```
 
 Одиночный прямой слой и W/C: Vulkan с shader-f64 или CPU (`KDDV_SLAB_GPU=0`).
-При измерении возможна задержка первого чтения HU с GPU.
+На слое измерения недоступны; проверка HU не требует покадрового чтения всей текстуры.
 [Счётчики слоя](docs/mpr-slab.md#диагностика) без записи на диск: `KDDV_SLAB_STATS=1 nix run .#kddv-native`.
 
 ### Сборка и графика
@@ -132,4 +132,4 @@ UID, даты, номера или близости. Парный MPR — тол
 
 ## История
 
-Исторические записи, не инструкции: [окно и загрузка](docs/history/N01-N05.md), [навигация и настройки](docs/history/N06.md), [ZIP](docs/history/N07.md), [измерения](docs/history/N09.md), [геометрия и MPR](docs/history/N10.md), [косые плоскости](docs/history/N11.md), [плавность MPR](docs/history/N12.md), [каталог серий](docs/history/N13.md), [окна N14](docs/history/N14.md), [связь N15](docs/history/N15.md), [парный MPR N16](docs/history/N16.md).
+Исторические записи, не инструкции: [окно и загрузка](docs/history/N01-N05.md), [навигация и настройки](docs/history/N06.md), [ZIP](docs/history/N07.md), [измерения](docs/history/N09.md), [геометрия и MPR](docs/history/N10.md), [косые плоскости](docs/history/N11.md), [плавность MPR](docs/history/N12.md), [каталог серий](docs/history/N13.md), [окна N14](docs/history/N14.md), [связь N15](docs/history/N15.md), [парный MPR N16](docs/history/N16.md), [слой N17](docs/history/N17.md).

@@ -236,6 +236,51 @@ fn n17_gpu_slab_matches_cpu_without_fallback() {
 }
 
 #[test]
+fn n17l_edge_peak_in_all_axes() {
+    let volume = regular_volume([5; 3], [1.0; 3], |x, y, z| {
+        if [x, y, z] == [1; 3] {
+            300.0
+        } else {
+            -900.0
+        }
+    });
+    let axial = axial_spec([0.0; 3], 5, 5);
+    let coronal = PlaneSampleSpec {
+        row_dir: [0.0, 0.0, 1.0],
+        ..axial
+    };
+    let sagittal = PlaneSampleSpec {
+        column_dir: [0.0, 1.0, 0.0],
+        ..coronal
+    };
+    // Clipped ray from 0 to min(mm/2,4): the unit triangle has
+    // area 1/8 at 0.5, 1/2 at 1, and 1 from 2 onwards.
+    for plane in [axial, coronal, sagittal] {
+        for (mm, mean, max) in [
+            (1.0, -600.0, -300.0),
+            (2.0, -300.0, 300.0),
+            (4.0, -300.0, 300.0),
+            (100.0, -600.0, 300.0),
+        ] {
+            for (mode, target) in [(SlabProjection::Average, mean), (SlabProjection::Mip, max)] {
+                let result = volume
+                    .sample_slab_plane_spec(&plane, slab(mode, mm), usize::MAX, &CancelFlag::new())
+                    .unwrap();
+                for i in 0..25 {
+                    let expected = if i == 6 { target } else { -900.0 };
+                    assert_close(
+                        result.hu_at(i % 5, i / 5).unwrap(),
+                        expected,
+                        1e-8,
+                        "edge peak",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn n17h_constant_and_negative_hu_average_and_mip_with_regular_volume() {
     let volume = regular_volume([4, 4, 8], [0.5, 0.6, 1.0], |_, _, _| -1000.0);
     let mut spec = axial_spec([0.0, 0.0, 3.0], 4, 4);

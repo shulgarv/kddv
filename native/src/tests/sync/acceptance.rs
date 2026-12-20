@@ -16,6 +16,8 @@ use kddv_native::picker::{Entry, EntryKind};
 use kddv_native::sync_route::SyncMenuAction;
 use kddv_native::view_route::PointerAction;
 
+mod workspace;
+
 // Newer and older dates first, followed by their second phases.
 fn reference(place: PlaceId) -> ExpectedSeries {
     let mut series = EXPECTED_SERIES.into_iter();

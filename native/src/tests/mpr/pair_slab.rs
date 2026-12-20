@@ -19,8 +19,15 @@ use std::time::{Duration, Instant};
 const HUGE_BUDGET: usize = 1 << 40;
 
 fn load_reference_volumes(pair: &ReferencePair) -> (Arc<MprVolume>, Arc<MprVolume>) {
+    load_with_reader(pair, pair.reader())
+}
+
+fn load_with_reader(
+    pair: &ReferencePair,
+    reader: kddv_native::mpr_load::FrameReader,
+) -> (Arc<MprVolume>, Arc<MprVolume>) {
     let loader =
-        MprLoader::spawn_with_reader("kddv-test-n17k-pair", || {}, pair.reader()).expect("loader");
+        MprLoader::spawn_with_reader("kddv-test-n17k-pair", || {}, reader).expect("loader");
     let inputs = [
         PairMprSeries {
             place: PlaceId::ONE,
@@ -195,6 +202,79 @@ fn assert_slab_pair(
     };
     assert!(text[0].contains(suffix), "{}", text[0]);
     assert!(text[1].contains(suffix), "{}", text[1]);
+}
+
+// Single bright sample at depth h: the linear reconstruction above -900
+// is a triangle of height 1200, supported on [0,2h]. Its primitive is
+// independent of the production ray traversal and clipping code.
+fn triangle(center: f64, h: f64, last: f64, mm: f64, mode: MprSlabMode) -> f64 {
+    let a = (center - mm / 2.0).max(0.0);
+    let b = (center + mm / 2.0).min(last);
+    let area = |z: f64| {
+        if z <= h {
+            z * z / (2.0 * h)
+        } else {
+            h - (2.0 * h - z).max(0.0).powi(2) / (2.0 * h)
+        }
+    };
+    let weight = if mode == MprSlabMode::Mip {
+        (1.0 - (h - h.clamp(a, b)).abs() / h).max(0.0)
+    } else {
+        (area(b) - area(a)) / (b - a)
+    };
+    -900.0 + 1200.0 * weight
+}
+
+#[test]
+fn n17l_pair_thin_sheet_at_edge_and_shifted_date() {
+    let pair = reference_pair();
+    let (a, b) = load_with_reader(
+        &pair,
+        Arc::new(|frame, _| {
+            let value = if frame.instance_number == Some(2) {
+                300.0
+            } else {
+                -900.0
+            };
+            Ok(Image::new(
+                frame.columns,
+                frame.rows,
+                frame.pixel_spacing,
+                vec![value; frame.columns * frame.rows],
+            )
+            .unwrap())
+        }),
+    );
+    let dates = pair_dates(&pair, a, b);
+    for name in ["anchor", "out_low"] {
+        let mut c = controller_at(&pair, dates.clone(), name, MprProjection::Axial);
+        let point = landmark(name);
+        for mode in [MprSlabMode::Average, MprSlabMode::Mip] {
+            for mm in [0.5, 3.75, 100.0] {
+                assert!(c.set_slab_choice(mode, mm).unwrap());
+                wait_controller_slab(&mut c).unwrap();
+                for (place, target, h, last) in [
+                    (PlaceId::ONE, point.older, 1.25, 8.75),
+                    (PlaceId::TWO, point.newer, 2.0, 8.0),
+                ] {
+                    let pane = c.ui.view.pane(place).unwrap();
+                    if !target.covered {
+                        assert!(pane.out_of_coverage());
+                        continue;
+                    }
+                    // The central ray stays within the common in-plane footprint
+                    // even on the laterally shifted stack.
+                    let image = pane.ready().unwrap().image();
+                    let actual = image.hu_at(image.columns() / 2, image.rows() / 2).unwrap();
+                    let expected = triangle(target.local_mm[2], h, last, mm, mode);
+                    assert!(
+                        (actual - expected).abs() < 1e-6,
+                        "{name} {place:?} {mode:?} {mm}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

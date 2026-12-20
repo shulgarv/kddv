@@ -893,6 +893,7 @@ impl PairMprView {
         });
         #[cfg(test)]
         {
+            self.transition_peak_bytes = peak;
             self.slab_jobs_submitted += 1;
         }
         Ok(PairUpdate {

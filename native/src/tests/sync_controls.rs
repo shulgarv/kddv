@@ -1612,7 +1612,7 @@ fn assert_point_close(actual: [f64; 3], expected: [f64; 3], what: &str) {
     }
 }
 
-fn wait_for_pair(app: &mut KddvApp, ctx: &egui::Context) -> bool {
+pub(super) fn wait_for_pair(app: &mut KddvApp, ctx: &egui::Context) -> bool {
     for step in 0..600 {
         app.poll_pair_mpr(ctx, ms(100 + step));
         if app.pair.is_some() || app.pair_pending.is_none() {
@@ -1623,7 +1623,7 @@ fn wait_for_pair(app: &mut KddvApp, ctx: &egui::Context) -> bool {
     false
 }
 
-fn render_pair(
+pub(super) fn render_pair(
     ctx: &egui::Context,
     app: &mut KddvApp,
     screen: egui::Vec2,
