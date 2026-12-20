@@ -1,0 +1,20 @@
+[package]
+name = "kddv"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "kddv_native"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = [
+    "default_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+dicom-core = "0.10.1"
+dicom-object = "0.10.1"
+flate2 = "1.1.11"
+pollster = "1.0.3"

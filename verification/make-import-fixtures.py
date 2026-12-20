@@ -1,5 +1,4 @@
-"""Create synthetic browser regression inputs, without copying patient data."""
-import importlib.util
+"""Create synthetic KDDV regression inputs, without copying patient data."""
 import io
 import shutil
 import struct
@@ -7,14 +6,9 @@ import sys
 from pathlib import Path
 
 import pydicom
+import synthetic_dicom as fixtures
 from pydicom.uid import UID
 
-root = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(root))
-spec = importlib.util.spec_from_file_location('fixtures', root / 'test-local-metadata.py')
-assert spec and spec.loader
-fixtures = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fixtures)
 target = Path(sys.argv[1])
 for name in ('directory', 'charset', 'mixed', 'invalid', 'directory-only', 'mpr', 'mpr-slab',
             'mpr-superior', 'mpr-inferior', 'two-series', 'two-dates', 'two-dates-grid',

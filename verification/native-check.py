@@ -6,8 +6,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-MANIFEST = ["--manifest-path", "native/Cargo.toml"]
-
 
 def run(mode, root, *, details=False):
     env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"))
@@ -17,8 +15,8 @@ def run(mode, root, *, details=False):
     def call(*args):
         subprocess.run(args, check=True, env=env)
 
-    call("cargo", "fmt", *MANIFEST, "--check")
-    test = ["cargo", "test", "--quiet", "--locked", *MANIFEST]
+    call("cargo", "fmt", "--check")
+    test = ["cargo", "test", "--quiet", "--locked"]
     if mode == "quick":
         call(*test)
         return
@@ -41,9 +39,9 @@ def run(mode, root, *, details=False):
             workdir = config / "kddv-native-workdir"
             workdir.write_text(str(fixtures), encoding="utf-8")
             print("N17l: папка → F5 → ZIP | newer one 6/11 + older one 5/9", flush=True)
-            call("nix", "run", ".#kddv-native")
+            call("nix", "run", ".")
             # XDG_CONFIG_HOME is shared with the launcher and desktop services.
-            # Check both Native storage locations without logging paths or content.
+            # Check both KDDV storage locations without logging paths or content.
             if (workdir.is_symlink() or not workdir.is_file()
                     or workdir.read_bytes() != str(fixtures).encode("utf-8")):
                 raise SystemExit("N17l: изменён файл рабочей папки")
@@ -56,7 +54,7 @@ def run(mode, root, *, details=False):
             print(f"N17l: profile=unchanged other_xdg_entries={int(outside)}")
             return
         print("V → 2 | S: newer one (6/11), newer two (2/3) | C → Enter", flush=True)
-        call("nix", "run", ".#kddv-native", "--", str(fixtures / "sync-two-dates"))
+        call("nix", "run", ".", "--", str(fixtures / "sync-two-dates"))
         return
     for kind in ("import", "zip"):
         call(sys.executable, f"verification/make-{kind}-fixtures.py", str(fixtures))
@@ -66,7 +64,7 @@ def run(mode, root, *, details=False):
     if mode == "manual":
         for case in ("mpr-inferior", "inferior.zip", "two-series"):
             print(f"Close the window to continue: {case}", flush=True)
-            call("nix", "run", ".#kddv-native", "--", str(fixtures / case))
+            call("nix", "run", ".", "--", str(fixtures / case))
         return
     for number in ("03", "04", "07"):
         env[f"KDDV_N{number}_FIXTURES"] = str(fixtures)
@@ -89,7 +87,7 @@ def run(mode, root, *, details=False):
 def revision():
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if subprocess.check_output(["git", "status", "--porcelain"]):
-        raise SystemExit("Native check requires a clean working tree")
+        raise SystemExit("KDDV check requires a clean working tree")
     return sha
 
 
@@ -106,17 +104,17 @@ def main():
                for line in Path('/etc/os-release').read_text().splitlines()):
         raise SystemExit("Run on the NixOS laptop only")
     sha = revision()
-    print(f"Native {mode} {sha}", flush=True)
+    print(f"KDDV {mode} {sha}", flush=True)
     try:
         with tempfile.TemporaryDirectory(prefix="kddv-check-") as tmp:
             run(mode, Path(tmp), details=args.details)
     except subprocess.CalledProcessError as error:
-        print(f"Native {mode} FAILED {sha}", file=sys.stderr)
+        print(f"KDDV {mode} FAILED {sha}", file=sys.stderr)
         return error.returncode
     if revision() != sha:
         raise SystemExit("Revision changed during verification")
     status = "windows closed" if mode.startswith("manual") else "OK"
-    print(f"Native {mode} {status} {sha}")
+    print(f"KDDV {mode} {status} {sha}")
     return 0
 
 

@@ -19,7 +19,8 @@ class Check(unittest.TestCase):
     def test_quick(self):
         calls = self.exercise("quick")
         self.assertEqual(len(calls), 2)
-        self.assertNotIn("--release", calls[-1].args[0])
+        self.assertEqual(calls[0].args[0], ("cargo", "fmt", "--check"))
+        self.assertEqual(calls[-1].args[0], ("cargo", "test", "--quiet", "--locked"))
 
     def test_full(self):
         calls = self.exercise("full")
@@ -51,7 +52,7 @@ class Check(unittest.TestCase):
         self.assertEqual(generate.args[0][1], "verification/make-import-fixtures.py")
         self.assertEqual(generate.args[0][-1], "--manual-sync")
         root = Path(generate.args[0][2])
-        self.assertEqual(viewer.args[0], ("nix", "run", ".#kddv-native", "--",
+        self.assertEqual(viewer.args[0], ("nix", "run", ".", "--",
                                           str(root / "sync-two-dates")))
         self.assertEqual(Path(viewer.kwargs["env"]["XDG_CONFIG_HOME"]), root.parent / "config")
         self.assertFalse(root.exists())

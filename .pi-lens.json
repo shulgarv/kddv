@@ -1,7 +1,5 @@
 {
   "ignore": [
-    "www/**",
-    "compatibility/vendor/**",
     "backups/**",
     "**/target/**",
     ".pi/**",

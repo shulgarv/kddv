@@ -1,43 +1,27 @@
-# Сборка вьюера теперь лежит в git: она заморожена и служит единственным
-# источником для установки (см. README.md). Пересборка из образа ohif/app
-# осталась только как инструмент обслуживания — install-viewer.py.
-# Старые служебные каталоги по-прежнему локальные:
-/.image-cache/
-
-# Виртуальное окружение: python3 -m venv .venv + pip install -r requirements-conversion.txt
+# Rust, Nix, Python
+/target/
+/result
+/result-*
 /.venv/
 __pycache__/
 *.py[cod]
 
-# Сессионные архивы и состояние распаковки: локальная страховка, не исходники
+# Исследования и временные данные не коммитить
+*.dcm
+*.DCM
+*.zip
+*.ZIP
 /backups/
-/zip-unpack-state.json
-/zip-unpack-state.lock
-
-# Результаты браузерных проверок на реальных исследованиях: содержат номера
-# исследований и служебные хеши, воспроизводятся локально. Код проверок — коммитим.
 /verification/*.json
 /verification/*.png
 /verification/diagnosis-*/
 
-# Медицинские данные и архивы исследований не публикуются никогда
-*.dcm
-*.DCM
-*.zip
-
-# Оболочка Electron: зависимости ставятся в CI, сборка — в dist/
+# Локальные остатки предыдущей версии
+/.image-cache/
+/zip-unpack-state.json
+/zip-unpack-state.lock
 /desktop/node_modules/
 /desktop/dist/
-# Замороженный сервер для Windows-сборки (PyInstaller на windows-раннере)
 /server-dist/
-# Сборка Rust-сервера
 /server/target/
 /native/target/
-
-# Симлинки на результаты nix build (result, result-local, …)
-/result
-/result-*
-
-# `nix build .` создаёт ./result -> /nix/store/... (локальный GC-корень)
-/result
-/result-*

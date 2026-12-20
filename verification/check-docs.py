@@ -11,13 +11,13 @@ from urllib.parse import unquote
 # Мягкий и жёсткий пределы: строки, затем символы (не байты).
 BUDGETS = {
     "AGENTS.md": (120, 150, 7200, 9000),
-    "native/README.md": (150, 180, 9000, 10800),
-    "native/docs/architecture.md": (150, 200, 9000, 12000),
-    "native/docs/testing.md": (160, 220, 9600, 13200),
-    "native/docs/development.md": (80, 120, 4800, 7200),
+    "README.md": (150, 180, 9000, 10800),
+    "docs/architecture.md": (150, 200, 9000, 12000),
+    "docs/testing.md": (160, 220, 9600, 13200),
+    "docs/development.md": (80, 120, 4800, 7200),
 }
 CONTEXT_WARNING = 15000
-TASKS = "native/tasks/"
+TASKS = "tasks/"
 ROW = re.compile(r"\|\s*([☑☐])\s*\|\s*\[(N\d+[a-z]+\d*)\b[^]]*]\(\2\.md\)\s*\|\s*([^|]+)\|")
 STATUS = re.compile(
     r"(?:активная|следующая)\s+(?:карточка|задача)\s*[:—-]?\s*N\d+[a-z]+"
@@ -114,11 +114,11 @@ def dependencies(package, field):
 def check_packages(docs, pages, errors, warnings):
     tasks = {Path(p).stem: p for p in pages if p.startswith(TASKS)}
     current = [
-        match[1] for _, line in pages.get("native/README.md", [])
+        match[1] for _, line in pages.get("README.md", [])
         if (match := re.search(r"Текущий пакет:.*?\[(N\d+)\b[^]]*\]\(tasks/\1\.md\)", line))
     ]
     if len(current) != 1:
-        errors.append("native/README.md: нужна одна ссылка «Текущий пакет»")
+        errors.append("README.md: нужна одна ссылка «Текущий пакет»")
     # N06a–N06d1 предшествуют появлению пакетов. Новая карточка без
     # родительского пакета — ошибка, как и удаление таблицы целиком.
     packages = set(current)
@@ -213,12 +213,10 @@ def main():
                 re.match(r"\|\s*[☑☐]", line) and not re.fullmatch(TASKS + r"N\d+\.md", path)
             ):
                 errors.append(f"{path}:{number}: статус карточки хранится только в таблице пакета")
-            if path in BUDGETS or path == "README.md":
+            if path in BUDGETS:
                 for module in re.findall(r"`([\w/]+\.rs)`", line):
-                    if path == "README.md" and not module.startswith("native/src/"):
-                        continue
-                    target = module.removeprefix("native/").removeprefix("src/")
-                    if "native/src/" + target not in files:
+                    target = module.removeprefix("src/")
+                    if "src/" + target not in files:
                         errors.append(f"{path}:{number}: нет модуля {module}")
     check_links(files, pages, errors)
     check_packages(docs, pages, errors, warnings)

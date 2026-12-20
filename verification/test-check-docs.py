@@ -28,12 +28,12 @@ class DocsTest(unittest.TestCase):
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.git("init", "-q")
         self.write("AGENTS.md", "# Правила\n")
-        self.write("native/README.md", "**Текущий пакет:** [N12](tasks/N12.md)\n")
+        self.write("README.md", "**Текущий пакет:** [N12](tasks/N12.md)\n")
         for name in ("architecture", "development", "testing"):
-            self.write(f"native/docs/{name}.md", "# Документ\n")
-        self.write("native/tasks/N12.md", PACKAGE)
+            self.write(f"docs/{name}.md", "# Документ\n")
+        self.write("tasks/N12.md", PACKAGE)
         for card in ("N12r0", "N12r1", "N12a", "N12b"):
-            self.write(f"native/tasks/{card}.md", f"# {card} — пример\n")
+            self.write(f"tasks/{card}.md", f"# {card} — пример\n")
 
     def git(self, *args):
         subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True)
@@ -54,10 +54,10 @@ class DocsTest(unittest.TestCase):
             self.assertIn(message, run.stdout)
 
     def test_links_anchors_and_examples(self):
-        self.write("README.md", "# Обзор КТ\n# Обзор КТ\n[тест](#обзор-кт-1)\n"
+        self.write("sample.md", "# Обзор КТ\n# Обзор КТ\n[тест](#обзор-кт-1)\n"
                    "[внешняя](https://example.org)\n```\n[пример](missing.md)\n```\n")
         self.check_docs(0, "Контекст N12a", "предупреждений: 0")
-        self.write("README.md", "[1](missing.md) [2](native/README.md#нет)\n")
+        self.write("sample.md", "[1](missing.md) [2](README.md#нет)\n")
         self.check_docs(1, "нет цели missing.md", "нет якоря")
 
     def test_budgets(self):
@@ -68,12 +68,12 @@ class DocsTest(unittest.TestCase):
                 self.check_docs(status, "Ошибка:" if status else "Предупреждение:")
 
     def test_history_and_requirements_are_not_capped(self):
-        self.write("native/docs/history/N12.md", "N12a выполнена\n" * 2000)
-        self.write("native/tasks/N12a.md", "# N12a\n" + "Условие\n" * 2000)
+        self.write("docs/history/N12.md", "N12a выполнена\n" * 2000)
+        self.write("tasks/N12a.md", "# N12a\n" + "Условие\n" * 2000)
         self.check_docs(0, "Предупреждение: N12a: обязательный контекст")
 
     def test_status_and_module(self):
-        self.write("native/docs/architecture.md", "Активная карточка — [N12a](../tasks/N12a.md)\n"
+        self.write("docs/architecture.md", "Активная карточка — [N12a](../tasks/N12a.md)\n"
                    "`tests/unknown.rs`\n")
         self.check_docs(1, "статус карточки", "нет модуля tests/unknown.rs")
 
@@ -86,23 +86,23 @@ class DocsTest(unittest.TestCase):
             ("[N12b](N12b.md)", "[N12b](N12a.md)", "неверная строка"),
         ]:
             with self.subTest(after=after):
-                self.write("native/tasks/N12.md", PACKAGE.replace(before, after))
+                self.write("tasks/N12.md", PACKAGE.replace(before, after))
                 self.check_docs(1, error)
 
     def test_closed_package_and_next_package(self):
-        self.write("native/tasks/N12.md", PACKAGE.replace("☐", "☑"))
+        self.write("tasks/N12.md", PACKAGE.replace("☐", "☑"))
         self.check_docs(0, "Пакет закрыт")
-        self.write("native/tasks/N13.md", PACKAGE.replace("N12", "N13").replace("— |", "N12 |"))
+        self.write("tasks/N13.md", PACKAGE.replace("N12", "N13").replace("— |", "N12 |"))
         for card in ("N13r0", "N13r1", "N13a", "N13b"):
-            self.write(f"native/tasks/{card}.md", f"# {card} — пример\n")
-        self.write("native/README.md", "**Текущий пакет:** [N13](tasks/N13.md)\n")
+            self.write(f"tasks/{card}.md", f"# {card} — пример\n")
+        self.write("README.md", "**Текущий пакет:** [N13](tasks/N13.md)\n")
         self.check_docs(0, "Контекст N13a")
-        self.write("native/tasks/N12.md", PACKAGE)
+        self.write("tasks/N12.md", PACKAGE)
         self.check_docs(1, "до завершения N12")
 
     def test_missing_and_orphan_cards(self):
-        (self.root / "native/tasks/N12a.md").unlink()
-        self.write("native/tasks/N12c.md", "# N12c\n")
+        (self.root / "tasks/N12a.md").unlink()
+        self.write("tasks/N12c.md", "# N12c\n")
         self.check_docs(1, "нет файла N12a", "в таблице нет N12c")
 
     def test_hook_checks_index_not_worktree(self):
