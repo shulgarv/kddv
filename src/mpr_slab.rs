@@ -533,7 +533,7 @@ impl Accumulator {
     }
 }
 
-fn sample_ray(
+fn sample_ray<const ENDPOINT: bool>(
     sampler: &StackSampler<'_>,
     p0: [f64; 3],
     normal: [f64; 3],
@@ -547,7 +547,11 @@ fn sample_ray(
         p0[1] + normal[1] * position,
         p0[2] + normal[2] * position,
     ];
-    sampler.sample_patient(point)
+    if ENDPOINT {
+        sampler.sample_clipped_endpoint(point)
+    } else {
+        sampler.sample_patient(point)
+    }
 }
 
 fn eval_cubic(v0: f64, a1: f64, a2: f64, a3: f64, u: f64) -> f64 {
@@ -576,9 +580,9 @@ fn process_cell(
     }
     let mut values = [0.0; 4];
     for (slot, t) in [0.2, 0.4, 0.6, 0.8].into_iter().enumerate() {
-        let Some(value) = sample_ray(sampler, p0, normal, start + length * t) else {
+        let Some(value) = sample_ray::<false>(sampler, p0, normal, start + length * t) else {
             let midpoint = start + length * 0.5;
-            if let Some(fallback) = sample_ray(sampler, p0, normal, midpoint) {
+            if let Some(fallback) = sample_ray::<false>(sampler, p0, normal, midpoint) {
                 accumulator.add_length(length);
                 match accumulator.projection {
                     SlabProjection::Average => accumulator.integral += fallback * length,
@@ -610,12 +614,12 @@ fn process_cell(
             for value in values {
                 accumulator.add_max_candidate(value);
             }
-            if let Some(value) = sample_ray(sampler, p0, normal, start) {
+            if let Some(value) = sample_ray::<true>(sampler, p0, normal, start) {
                 accumulator.add_max_candidate(value);
             } else {
                 accumulator.add_max_candidate(eval_cubic(v0, a1, a2, a3, -1.0));
             }
-            if let Some(value) = sample_ray(sampler, p0, normal, end) {
+            if let Some(value) = sample_ray::<true>(sampler, p0, normal, end) {
                 accumulator.add_max_candidate(value);
             } else {
                 accumulator.add_max_candidate(eval_cubic(v0, a1, a2, a3, 4.0));
@@ -656,7 +660,7 @@ fn process_cell(
                 if root.is_finite() && root >= -1.0 && root <= 4.0 {
                     let t = (0.2 + 0.2 * root).clamp(0.0, 1.0);
                     let position = start + length * t;
-                    if let Some(value) = sample_ray(sampler, p0, normal, position) {
+                    if let Some(value) = sample_ray::<false>(sampler, p0, normal, position) {
                         accumulator.add_max_candidate(value);
                     } else {
                         accumulator.add_max_candidate(eval_cubic(v0, a1, a2, a3, root));

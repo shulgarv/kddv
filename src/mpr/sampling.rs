@@ -740,6 +740,16 @@ impl<'a> StackSampler<'a> {
     /// coverage; it is never replaced with zero HU. Stored non-finite values
     /// are returned as data at covered points and are not used as a mask.
     pub fn sample_patient(&self, patient: [f64; 3]) -> Option<f64> {
+        self.sample_point::<false>(patient)
+    }
+
+    /// Only for a ray already clipped to the active frames. Reprojecting its
+    /// endpoint can put it a few ulps past the inclusive pixel tolerance.
+    pub(crate) fn sample_clipped_endpoint(&self, patient: [f64; 3]) -> Option<f64> {
+        self.sample_point::<true>(patient)
+    }
+
+    fn sample_point<const CLIPPED: bool>(&self, patient: [f64; 3]) -> Option<f64> {
         if !finite3(patient) {
             return None;
         }
@@ -749,7 +759,21 @@ impl<'a> StackSampler<'a> {
         }
         let bracket = self.bracket_depth(depth)?;
         self.sample_bracket(bracket, |frame_index| {
-            self.frames.get(frame_index)?.patient_to_pixel(patient)
+            let frame = self.frames.get(frame_index)?;
+            let mut xy = frame.patient_to_pixel(patient)?;
+            if CLIPPED {
+                let restore = |v: f64, max: f64, tol: f64| {
+                    let bound = v.clamp(-tol, max + tol);
+                    if (v - bound).abs() <= 16.0 * f64::EPSILON * max.max(1.0) {
+                        bound
+                    } else {
+                        v
+                    }
+                };
+                xy[0] = restore(xy[0], frame.max_column, frame.tol_column);
+                xy[1] = restore(xy[1], frame.max_row, frame.tol_row);
+            }
+            Some(xy)
         })
     }
 

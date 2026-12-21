@@ -453,6 +453,31 @@ fn n17h_single_peak_is_not_missed_and_average_does_not_mix_zero() {
 }
 
 #[test]
+fn oblique_mip_clamps_the_clipped_endpoint_instead_of_extrapolating() {
+    let volume = regular_volume([3, 3, 2], [1.0; 3], |x, y, z| {
+        -900.0 + (3 * x + 11 * y + 7 * z) as f64
+    });
+    let plane = PlaneSampleSpec {
+        column_dir: [0.6, 0.8, 0.0],
+        row_dir: [0.0, 0.0, 1.0],
+        ..axial_spec([0.31, 0.27, 0.13], 1, 1)
+    };
+    let mip = volume
+        .sample_slab_plane_spec(
+            &plane,
+            slab(SlabProjection::Mip, 3.75),
+            usize::MAX,
+            &CancelFlag::new(),
+        )
+        .unwrap();
+    // Along (0.8, -0.6, 0) the maximum is at the left endpoint.
+    // x snaps to zero, while y retains the full clipped displacement.
+    let y = 0.27 + (0.31 + 1e-7) * 0.6 / 0.8;
+    let expected = -900.0 + 11.0 * y + 7.0 * 0.13;
+    assert_close(mip.hu_at(0, 0).unwrap(), expected, 1e-9, "clipped MIP");
+}
+
+#[test]
 fn n17h_oblique_mip_finds_interior_peak_of_bilinear_cell() {
     let volume = regular_volume([3, 3, 2], [1.0, 1.0, 1.0], |x, y, z| {
         if (x, y, z) == (1, 1, 0) {
