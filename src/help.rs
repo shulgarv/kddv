@@ -926,7 +926,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         topic: HelpTopic::Measurement,
         section: "Инструменты измерений",
         action: "Листать срезы, сохраняя временную перекрёстную линейку в серии",
-        keys: "↑ / ↓",
+        keys: "Вверх / Вниз",
         keywords: "измерение перекрёстная линейка листание срезы серия временная стрелки scroll slice",
     },
     HelpEntry {
@@ -1769,9 +1769,11 @@ mod tests {
         assert!(actions("Backspace")
             .iter()
             .any(|a| a.contains("Сбросить рамку")));
-        assert!(actions("стрелки")
-            .iter()
-            .any(|a| a.contains("временную перекрёстную")));
+        for query in ["стрелки", "линейка вверх", "линейка вниз"] {
+            assert!(actions(query)
+                .iter()
+                .any(|a| a.contains("временную перекрёстную")));
+        }
         for query in ["D", "перекрёстная", "шкала", "поворот", "R+H", "R+L"]
         {
             assert!(
