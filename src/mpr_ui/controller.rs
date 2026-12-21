@@ -1354,12 +1354,10 @@ impl KddvApp {
         let continuing = mpr.slab_pending.as_ref().is_some_and(|pending| {
             let axis = mpr.view.active_projection();
             let previous = pending.ahead.as_ref().unwrap_or(&pending.view);
-            mpr.layout == MprLayout::Single
-                && mpr.last_valid_layout == MprLayout::Single
+            mpr.layout == mpr.last_valid_layout
+                && pending.layout == mpr.layout
                 && !mpr.view.is_oblique()
                 && previous.same_display_state(&mpr.view)
-                && mpr.last_valid_view.active_projection() == axis
-                && mpr.last_valid_view.slab_spec() == mpr.view.slab_spec()
                 && pending
                     .view
                     .plane_index(axis)

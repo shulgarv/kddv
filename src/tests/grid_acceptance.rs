@@ -852,54 +852,6 @@ fn double_click_image(app: &mut KddvApp, ctx: &egui::Context, place: PlaceId, no
     click_pos(app, ctx, center, now);
 }
 
-fn mouse_return_from_mpr(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) {
-    let mut map = PointerMap::default();
-    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-    let mut output = ctx.run_ui(
-        egui::RawInput {
-            screen_rect: Some(area),
-            ..Default::default()
-        },
-        |ui| {
-            assert!(draw_return_to_2d_action(ui, area, &mut map).is_some());
-        },
-    );
-    output.textures_delta.clear();
-    let button = map
-        .regions()
-        .iter()
-        .find(|region| {
-            matches!(
-                region.kind,
-                PointerRegionKind::Action(PointerAction::ReturnTo2D)
-            )
-        })
-        .expect("2D action region")
-        .rect;
-    app.pointer_map = map;
-    app.view_geometry_layout = Some(place_layout(app));
-    app.view_geometry_expanded = place_expanded(app);
-    let center = egui::pos2(
-        ((button.min_x + button.max_x) * 0.5) as f32,
-        ((button.min_y + button.max_y) * 0.5) as f32,
-    );
-    app.process_early_input(
-        &[
-            pointer_moved(center),
-            pointer_button(center, egui::PointerButton::Primary, true),
-        ],
-        ms(*now),
-        ctx,
-    );
-    *now += 1;
-    app.process_early_input(
-        &[pointer_button(center, egui::PointerButton::Primary, false)],
-        ms(*now),
-        ctx,
-    );
-    *now += 1;
-}
-
 pub(super) fn wait_for_mpr(app: &mut KddvApp, ctx: &egui::Context, now: &mut u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -940,10 +892,7 @@ fn assert_expand_mpr_and_collapse(
             expanded: true,
         })
     );
-    match route {
-        AcceptanceRoute::Keyboard => tap_key(app, ctx, egui::Key::V, now),
-        AcceptanceRoute::Mouse => mouse_return_from_mpr(app, ctx, now),
-    }
+    tap_key(app, ctx, egui::Key::V, now);
     assert!(app.mpr.is_none());
     assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(app), PlaceId::TWO);

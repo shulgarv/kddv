@@ -860,6 +860,7 @@ impl KddvApp {
         self.last_middle_click = None;
         self.grid_click = Default::default();
         self.gg_prefix = None;
+        self.slab_hold = None;
         self.reset_w_gesture();
         self.view_route.end_capture();
     }

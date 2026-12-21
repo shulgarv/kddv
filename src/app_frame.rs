@@ -91,11 +91,6 @@ impl eframe::App for KddvApp {
             total: setup.places().len(),
             error: setup.error().map(|error| error.message()),
         });
-        let mpr_return_available = self.mpr_from_grid()
-            || self
-                .mpr
-                .as_ref()
-                .is_some_and(|mpr| mpr.source_entry_camera.is_some());
         let info_prefix = if self.mpr.is_some() {
             self.mpr_info_prefix(false)
         } else {
@@ -241,29 +236,11 @@ impl eframe::App for KddvApp {
                             mpr_panel_geometries_out = geometries;
                             showed_image = showed;
                             drawn_geometry = active_geometry;
-                            if mpr_return_available {
-                                if let Some(geometry) = drawn_geometry {
-                                    let _ = draw_return_to_2d_action(
-                                        ui,
-                                        geometry.area,
-                                        &mut place_pointer_map,
-                                    );
-                                }
-                            }
                         } else if mpr.active_pane().is_some() {
                             let drawn =
                                 draw_mpr_pane(ui, mpr, &camera, show_zoom_frame, &single_overlay);
                             showed_image = drawn.showed;
                             drawn_geometry = drawn.geometry;
-                            if mpr_return_available {
-                                if let Some(geometry) = drawn.geometry {
-                                    let _ = draw_return_to_2d_action(
-                                        ui,
-                                        geometry.area,
-                                        &mut place_pointer_map,
-                                    );
-                                }
-                            }
                         }
                     } else {
                         let layout = directory.workspace.layout();
@@ -477,7 +454,7 @@ impl eframe::App for KddvApp {
                 HelpModalAction::Close => self.close_help(&ctx),
             }
         }
-        let focused = ctx.input(|input| input.focused);
+        let focused = cursor_focus(&ctx);
         let pointer_down = ctx.input(|input| input.pointer.any_down());
         self.update_cursor_idle(&ctx, now, &events, focused, pointer_down);
         if loader_animating && self.loader_visual.is_some() {

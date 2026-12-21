@@ -26,41 +26,6 @@ pub(super) fn mpr_crosshair_overlay(
     })
 }
 
-/// Compact mouse action returning from a temporary grid-origin MPR to the
-/// saved 2D grid context. It is recorded in the same pointer map as the grid
-/// frame actions so a press is routed before any MPR gesture.
-pub(crate) fn draw_return_to_2d_action(
-    ui: &egui::Ui,
-    area: egui::Rect,
-    pointer_map: &mut PointerMap,
-) -> Option<egui::Rect> {
-    if !area.width().is_finite()
-        || !area.height().is_finite()
-        || area.width() < 56.0
-        || area.height() < 30.0
-    {
-        return None;
-    }
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(area.max.x - 56.0, area.min.y + 6.0),
-        egui::vec2(48.0, 22.0),
-    );
-    let hovered = ui
-        .input(|input| input.pointer.hover_pos())
-        .is_some_and(|pos| rect.contains(pos));
-    paint_compact_action(ui, rect, "2D", hovered);
-    pointer_map.push_action(
-        kddv_native::view_grid::GridRect::new(
-            f64::from(rect.min.x),
-            f64::from(rect.min.y),
-            f64::from(rect.max.x),
-            f64::from(rect.max.y),
-        ),
-        PointerAction::ReturnTo2D,
-    );
-    Some(rect)
-}
-
 pub(crate) fn mpr_slab_thickness_id() -> egui::Id {
     egui::Id::unique("kddv-mpr-slab-thickness")
 }

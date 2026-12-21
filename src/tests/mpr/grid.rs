@@ -205,11 +205,11 @@ fn n14f_mpr_from_grid_uses_active_owner_and_restores_context_on_v() {
 }
 
 #[test]
-fn n14f_mouse_2d_action_returns_from_expanded_grid_mpr() {
+fn n14f_v_returns_from_expanded_grid_mpr() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([5, 4, 4]);
     let loader =
-        MprLoader::spawn_with_reader("kddv-test-n14f-grid-mouse", || {}, synthetic.reader())
+        MprLoader::spawn_with_reader("kddv-test-n14f-grid-expanded", || {}, synthetic.reader())
             .unwrap();
     let mut app = grid_mpr_app(&ctx, &synthetic, loader);
     if let ViewState::Directory(directory) = &mut app.state {
@@ -224,46 +224,7 @@ fn n14f_mouse_2d_action_returns_from_expanded_grid_mpr() {
             expanded: true,
         })
     );
-    let mut map = PointerMap::default();
-    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-    let mut output = ctx.run_ui(
-        egui::RawInput {
-            screen_rect: Some(area),
-            ..Default::default()
-        },
-        |ui| {
-            let drawn = draw_return_to_2d_action(ui, area, &mut map);
-            assert!(drawn.is_some());
-        },
-    );
-    output.textures_delta.clear();
-    let button = map
-        .regions()
-        .iter()
-        .find(|region| {
-            matches!(
-                region.kind,
-                PointerRegionKind::Action(PointerAction::ReturnTo2D)
-            )
-        })
-        .expect("2D action region")
-        .rect;
-    assert!(button.has_positive_area());
-    app.pointer_map = map;
-    app.view_geometry_layout = Some(Layout::Grid);
-    app.view_geometry_expanded = true;
-    let center = egui::pos2(
-        ((button.min_x + button.max_x) * 0.5) as f32,
-        ((button.min_y + button.max_y) * 0.5) as f32,
-    );
-    app.process_early_input(
-        &[
-            pointer_moved(center),
-            pointer_button(center, egui::PointerButton::Primary, true),
-        ],
-        ms(20),
-        &ctx,
-    );
+    app.process_early_input(&[press(egui::Key::V, Some(egui::Key::V))], ms(20), &ctx);
     assert!(app.mpr.is_none());
     assert!(app.mpr_origin().is_none());
     assert_eq!(active_place(&app), PlaceId::TWO);

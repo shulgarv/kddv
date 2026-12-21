@@ -301,6 +301,100 @@ fn n17i_thickness_scroll_reverse_and_late_response_keep_latest_result() {
 }
 
 #[test]
+fn n17i_triptych_slab_scroll_publishes_intermediate_and_final_steps() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([7, 6, 9]);
+    let mut app = mpr_app(&ctx, "kddv-test-n17i-triptych-scroll", &synthetic, 1, true);
+    let mut at = 10u64;
+    open_slab_mode(&mut app, &ctx, &mut at, egui::Key::Num3);
+    wait_for_slab(&mut app, &ctx);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().shown_slab_spec(),
+        Some(SlabSpec {
+            projection: SlabProjection::Mip,
+            thickness_mm: 10.0,
+        })
+    );
+    let point_before = app.mpr.as_ref().unwrap().view.point_patient();
+    let submitted_before = app.mpr.as_ref().unwrap().slab_jobs_submitted;
+    let cancelled_before = app.mpr.as_ref().unwrap().slab_jobs_cancelled;
+    app.mpr.as_mut().unwrap().slab_delay_ms = 40;
+
+    assert!(app.mpr_scroll(1, 1));
+    app.flush_mpr_target();
+    assert!(app.mpr.as_ref().unwrap().slab_pending());
+    assert_eq!(
+        app.mpr.as_ref().unwrap().slab_jobs_submitted,
+        submitted_before + 1
+    );
+    assert!(app.mpr_scroll(1, 1));
+    app.flush_mpr_target();
+    // While the first result is in flight, the second step is folded into
+    // the pending target instead of revoking it.
+    assert_eq!(
+        app.mpr.as_ref().unwrap().slab_jobs_submitted,
+        submitted_before + 1
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().slab_jobs_cancelled,
+        cancelled_before
+    );
+    let expected_point = app.mpr.as_ref().unwrap().view.point_patient();
+    assert_ne!(expected_point, point_before);
+
+    wait_for_slab(&mut app, &ctx);
+    let mpr = app.mpr.as_ref().unwrap();
+    assert_eq!(mpr.view.point_patient(), expected_point);
+    assert_eq!(mpr.slab_jobs_cancelled, cancelled_before);
+    assert_eq!(mpr.slab_jobs_submitted, submitted_before + 2);
+    assert_eq!(
+        mpr.shown_slab_spec(),
+        Some(SlabSpec {
+            projection: SlabProjection::Mip,
+            thickness_mm: 10.0,
+        })
+    );
+    assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
+}
+
+#[test]
+fn n17i_triptych_scroll_before_first_slab_publish_coalesces() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([7, 6, 9]);
+    let mut app = mpr_app(&ctx, "kddv-test-n17i-triptych-pending", &synthetic, 1, true);
+    app.mpr.as_mut().unwrap().slab_delay_ms = 40;
+    let mut at = 10u64;
+    open_slab_mode(&mut app, &ctx, &mut at, egui::Key::Num3);
+    assert!(app.mpr.as_ref().unwrap().slab_pending());
+    let submitted = app.mpr.as_ref().unwrap().slab_jobs_submitted;
+    let cancelled = app.mpr.as_ref().unwrap().slab_jobs_cancelled;
+
+    assert!(app.mpr_scroll(1, 1));
+    app.flush_mpr_target();
+    let submitted_after_first = app.mpr.as_ref().unwrap().slab_jobs_submitted;
+    assert_eq!(submitted_after_first, submitted + 1);
+    let cancelled_after_first = app.mpr.as_ref().unwrap().slab_jobs_cancelled;
+    assert_eq!(cancelled_after_first, cancelled + 1);
+
+    assert!(app.mpr_scroll(1, 1));
+    app.flush_mpr_target();
+    assert_eq!(
+        app.mpr.as_ref().unwrap().slab_jobs_submitted,
+        submitted_after_first
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().slab_jobs_cancelled,
+        cancelled_after_first
+    );
+    wait_for_slab(&mut app, &ctx);
+    assert!(app
+        .current_info_prefix()
+        .as_deref()
+        .is_some_and(|info| info.contains("MIP · 10 мм")));
+    assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
+}
+
+#[test]
 fn n17i_refusal_keeps_last_accepted_view_and_recovers() {
     let ctx = egui::Context::default();
     let mut app = slab_app(&ctx, "kddv-test-n17i-refusal", [7, 6, 9]);

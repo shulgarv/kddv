@@ -206,6 +206,57 @@ fn n11d_only_pointer_inside_viewport_and_no_modal_or_gesture_hides() {
 }
 
 #[test]
+fn n11d_hidden_cursor_sets_icon_and_explicit_viewport_visibility() {
+    let ctx = egui::Context::default();
+    let mut app = cursor_app();
+    idle_at(&mut app, &ctx, 0, &[], true, false);
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let frame = app.update_cursor_idle(ui.ctx(), ms(1000), &[], true, false);
+        assert!(frame.hidden);
+    });
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::None);
+    let root = output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .expect("root viewport output");
+    assert!(root
+        .commands
+        .iter()
+        .any(|command| matches!(command, egui::ViewportCommand::CursorVisible(false))));
+
+    let moved = [pointer_moved(egui::pos2(120.0, 120.0))];
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let frame = app.update_cursor_idle(ui.ctx(), ms(1001), &moved, true, false);
+        assert!(!frame.hidden);
+    });
+    assert_ne!(output.platform_output.cursor_icon, egui::CursorIcon::None);
+    let root = output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .expect("root viewport output");
+    assert!(root
+        .commands
+        .iter()
+        .any(|command| matches!(command, egui::ViewportCommand::CursorVisible(true))));
+}
+
+#[test]
+fn n11d_cursor_focus_prefers_viewport_flag_over_stale_raw_input() {
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.focused = false;
+    raw.viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .expect("root viewport")
+        .focused = Some(true);
+    let mut focused = false;
+    let _output = ctx.run_ui(raw, |ui| {
+        focused = cursor_focus(ui.ctx());
+    });
+    assert!(focused);
+}
+
+#[test]
 fn n11d_disabled_setting_never_hides_and_reenabling_restarts() {
     let ctx = egui::Context::default();
     let mut app = cursor_app();

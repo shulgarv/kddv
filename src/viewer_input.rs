@@ -1131,11 +1131,14 @@ impl KddvApp {
                     let committed = self.commit_active_tool();
                     if !committed
                         && self.active_tool.is_none()
-                        && self.mpr.is_none()
                         && self.pair.is_none()
                         && self.pair_pending.is_none()
                     {
-                        self.toggle_view_expand(now);
+                        if self.mpr.is_some() {
+                            self.toggle_mpr_layout();
+                        } else {
+                            self.toggle_view_expand(now);
+                        }
                     }
                 }
                 ViewerEvent::DeleteLast => {

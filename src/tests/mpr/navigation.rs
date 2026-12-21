@@ -389,6 +389,47 @@ fn n10a_unavailable_cancel_repeated_tab_and_retry_after_error() {
 }
 
 #[test]
+fn n10b_enter_expands_active_mpr_panel_and_returns_triptych() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([8, 6, 5]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-n10b-enter-expand", || {}, synthetic.reader())
+            .unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 2, loader);
+    app.process_early_input(&[press(egui::Key::M, Some(egui::Key::M))], ms(0), &ctx);
+    assert!(wait_for_mpr(&mut app, &ctx));
+    let mpr = app.mpr.as_ref().unwrap();
+    assert!(mpr.layout.is_triptych());
+    let active = mpr.view.active_projection();
+    let point = mpr.view.point_patient();
+    let camera = app.camera();
+
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(1),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::Enter)], ms(2), &ctx);
+    let mpr = app.mpr.as_ref().unwrap();
+    assert!(!mpr.layout.is_triptych());
+    assert_eq!(mpr.view.active_projection(), active);
+    assert_eq!(mpr.view.point_patient(), point);
+    assert_eq!(app.camera(), camera);
+
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(3),
+        &ctx,
+    );
+    app.process_early_input(&[release_key(egui::Key::Enter)], ms(4), &ctx);
+    let mpr = app.mpr.as_ref().unwrap();
+    assert!(mpr.layout.is_triptych());
+    assert_eq!(mpr.view.active_projection(), active);
+    assert_eq!(mpr.view.point_patient(), point);
+    assert_eq!(app.camera(), camera);
+}
+
+#[test]
 fn n10b_m_direct_triptych_equal_panels_hl_tab_click_and_cameras() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([8, 6, 4]);

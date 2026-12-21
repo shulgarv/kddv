@@ -20,7 +20,7 @@ pub(super) struct MprPending {
     pub(super) request_id: u64,
     pub(super) initial_projection: MprProjection,
     pub(super) initial_layout: MprLayout,
-    /// Owner, layout and expansion returned by `V`/2D or a fallback.
+    /// Owner, layout and expansion returned by `V` or a fallback.
     pub(super) origin: MprOrigin,
     /// Exact 2D source context for the slab entry; `None` for ordinary MPR.
     pub(super) slab_entry: Option<MprSourceEntry>,
@@ -135,13 +135,14 @@ pub(super) struct MprSlabResponse {
 struct MprSlabPending {
     id: u64,
     key: MprSlabRequestKey,
+    layout: MprLayout,
     view: MprView,
     ahead: Option<MprView>,
 }
 
 impl MprSlabPending {
     fn follows(&self, view: &MprView, layout: MprLayout) -> bool {
-        layout == MprLayout::Single
+        self.layout == layout
             && self
                 .ahead
                 .as_ref()
@@ -938,6 +939,7 @@ impl MprUi {
         self.slab_pending = Some(MprSlabPending {
             id,
             key,
+            layout: self.layout,
             view: self.view.clone(),
             ahead: None,
         });

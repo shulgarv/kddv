@@ -21,6 +21,7 @@ pub(super) struct CursorFrame {
 pub(super) struct CursorAutoHide {
     hidden: bool,
     deadline: Option<Duration>,
+    applied_hidden: bool,
 }
 
 impl CursorAutoHide {
@@ -30,6 +31,18 @@ impl CursorAutoHide {
 
     pub(super) fn deadline(&self) -> Option<Duration> {
         self.deadline
+    }
+
+    /// Apply the OS cursor visibility explicitly on every state transition,
+    /// in addition to egui's per-frame cursor icon.
+    pub(super) fn apply_visibility(&mut self, ctx: &egui::Context, hidden: bool) {
+        if self.applied_hidden != hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!hidden));
+            self.applied_hidden = hidden;
+        }
+        if hidden {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
     }
 
     /// One update at monotonic time `now`.
@@ -93,15 +106,20 @@ impl CursorAutoHide {
     }
 }
 
-/// Only mouse movement, buttons and the wheel reset the cursor countdown.
+/// Only pointer movement, buttons and the wheel reset the cursor countdown.
+/// Raw device motion without a pointer move must not keep the cursor visible.
 pub(super) fn cursor_mouse_activity(events: &[egui::Event]) -> bool {
     events.iter().any(|event| match event {
-        egui::Event::PointerMoved(_)
-        | egui::Event::MouseMoved(_)
-        | egui::Event::PointerButton { .. } => true,
+        egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } => true,
         egui::Event::MouseWheel { delta, .. } => *delta != egui::Vec2::ZERO,
         _ => false,
     })
+}
+
+/// Prefer the per-viewport focus flag refreshed by the backend; RawInput's
+/// global flag can remain stale on some window managers.
+pub(super) fn cursor_focus(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.viewport().focused.unwrap_or(input.focused))
 }
 
 impl KddvApp {
@@ -171,9 +189,7 @@ impl KddvApp {
         let frame = self
             .cursor_auto_hide
             .update(now, enabled, can_hide, activity);
-        if frame.hidden {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-        }
+        self.cursor_auto_hide.apply_visibility(ctx, frame.hidden);
         if let Some(wait) = frame.repaint_after {
             if !wait.is_zero() {
                 ctx.request_repaint_after(wait);
