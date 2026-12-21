@@ -55,7 +55,7 @@ fn wait_for_slab_update(app: &mut KddvApp, ctx: &egui::Context) {
 }
 
 fn open_slab_choice(app: &mut KddvApp, ctx: &egui::Context, at: &mut u64, mode: egui::Key) {
-    press_key(app, ctx, egui::Key::X, *at);
+    assert!(app.open_layer_menu(ms(*at)));
     *at += 1;
     assert!(app.slab_entry_dialog.is_some());
     press_key(app, ctx, mode, *at);
@@ -427,19 +427,26 @@ fn n17k3_source_hold_repeat_drag_and_cancel() {
     assert_eq!(view.slab_mode(), MprSlabMode::Mip);
     assert_eq!(view.slab_thickness_mm(), 1.0);
     assert_eq!(view.nearest_voxel()[2], 4);
-    let primary = egui::PointerButton::Primary;
+    app.process_early_input(&[pointer_moved(pos), down(X)], ms(2998), &ctx);
+    app.process_early_input(&[pointer_moved(pos - egui::vec2(0.0, 3.0))], ms(2999), &ctx);
     app.process_early_input(
-        &[
-            down(X),
-            pointer_button(pos, primary, true),
-            pointer_moved(pos - egui::vec2(0.0, 12.0)),
-            pointer_button(pos, primary, false),
-            release_key(X),
-        ],
+        &[pointer_moved(pos - egui::vec2(0.0, 12.0)), release_key(X)],
         ms(3000),
         &ctx,
     );
     assert_eq!(app.mpr.as_ref().unwrap().view.slab_thickness_mm(), 2.5);
+    app.process_early_input(
+        &[
+            pointer_moved(pos),
+            down(X),
+            pointer_moved(pos + egui::vec2(0.0, 4.0)),
+            pointer_moved(pos),
+            release_key(X),
+        ],
+        ms(3005),
+        &ctx,
+    );
+    assert!(app.mpr.as_ref().unwrap().slab_dialog.is_none());
     app.process_early_input(
         &[down(X), down(J), release_key(J), release_key(X)],
         ms(3010),
@@ -585,8 +592,13 @@ fn n17j_controls_mouse_dialog_and_help_search() {
     let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 1, loader);
     let mut at = 10u64;
 
-    // X opens Average/10 mm by default; Esc cancels without loading.
     press_key(&mut app, &ctx, egui::Key::X, at);
+    assert!(app.slab_hold.is_none());
+    assert!(app.slab_entry_dialog.is_none());
+    assert!(app.mpr_pending.is_none());
+
+    // The header menu defaults to Average/10 mm; Esc cancels without loading.
+    assert!(app.open_layer_menu(ms(at)));
     at += 1;
     let dialog = app.slab_entry_dialog.as_ref().expect("dialog");
     assert_eq!(dialog.mode, MprSlabMode::Average);
@@ -604,7 +616,7 @@ fn n17j_controls_mouse_dialog_and_help_search() {
     assert!(app.mpr.is_none());
 
     // Normal mode is rejected in the 2D entry dialog and keeps it open.
-    press_key(&mut app, &ctx, egui::Key::X, at);
+    assert!(app.open_layer_menu(ms(at)));
     at += 1;
     press_key(&mut app, &ctx, egui::Key::Num1, at);
     at += 1;
@@ -621,7 +633,7 @@ fn n17j_controls_mouse_dialog_and_help_search() {
     at += 1;
 
     // Fractional thickness through the same text field and keyboard.
-    press_key(&mut app, &ctx, egui::Key::X, at);
+    assert!(app.open_layer_menu(ms(at)));
     at += 1;
     app.slab_entry_dialog.as_mut().unwrap().thickness_text = "7.25".to_string();
     press_key(&mut app, &ctx, egui::Key::Num2, at);
@@ -642,7 +654,7 @@ fn n17j_controls_mouse_dialog_and_help_search() {
     let loader =
         MprLoader::spawn_with_reader("kddv-test-n17j-mouse", || {}, synthetic.reader()).unwrap();
     let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 1, loader);
-    press_key(&mut app, &ctx, egui::Key::X, 10);
+    assert!(app.open_layer_menu(ms(10)));
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 720.0));
     let modal = mpr_slab_modal_geometry(screen);
     let click = |events: Vec<egui::Event>, app: &mut KddvApp| {
@@ -714,7 +726,7 @@ fn n17j_controls_mouse_dialog_and_help_search() {
     let help = kddv_native::help::filter("толстый слой из 2d");
     assert!(help
         .iter()
-        .any(|entry| entry.action.contains("X открывает выбор")));
+        .any(|entry| entry.action.contains("ПКМ по строке серии открывает выбор")));
     assert!(help
         .iter()
         .any(|entry| entry.action.contains("сохранить серию")));

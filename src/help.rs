@@ -281,6 +281,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Viewing,
         section: "Масштаб и перемещение",
+        action: "Удерживая Z, ведите мышь без кнопок: вверх — приблизить, вниз — отдалить",
+        keys: "Z+мышь",
+        keywords: "масштаб зум zoom мышью без лкм",
+    },
+    HelpEntry {
+        topic: HelpTopic::Viewing,
+        section: "Масштаб и перемещение",
         action: "Приблизить без Z (удержание повторяется)",
         keys: "+ / =",
         keywords: "зум zoom масштаб приблизить zoom in плюс равно plus equals",
@@ -653,14 +660,14 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         topic: HelpTopic::Mpr,
         section: "Толстый слой MPR",
         action: "Толстый слой MPR: открыть выбор режима (обычный срез, среднее, MIP) и толщины 0.5–100 мм",
-        keys: "X / клик по толщине",
-        keywords: "mpr толстый слой проекция режим обычный среднее mip толщина мм x слой кнопка выбор",
+        keys: "Клик по толщине",
+        keywords: "mpr толстый слой проекция режим обычный среднее mip толщина мм слой кнопка выбор",
     },
     HelpEntry {
         topic: HelpTopic::Mpr,
         section: "Толстый слой MPR",
-        action: "Удерживайте X: K увеличивает толщину, J уменьшает на 0.5 мм, ЛКМ вверх/вниз без прокрутки. Из обычного среза включается MIP, ниже 0.5 мм — обычный",
-        keys: "X+K / X+J / X+ЛКМ",
+        action: "Удерживайте X: K увеличивает толщину, J уменьшает на 0.5 мм; мышь вверх/вниз без кнопок и прокрутки. Из обычного среза включается MIP, ниже 0.5 мм — обычный",
+        keys: "X+K / X+J / X+мышь",
         keywords: "толщина слой 2d mpr пара mip среднее протяжка удержание",
     },
     HelpEntry {
@@ -715,9 +722,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Mpr,
         section: "Толстый слой из 2D",
-        action: "Толстый слой из 2D: X открывает выбор среднего или MIP и толщины и готовит объём на исходном срезе без меню MPR",
-        keys: "X, 2 / 3, Enter",
-        keywords: "2d толстый слой из 2d среднее mip толщина x слой исходный срез объём загрузка enter 2 3",
+        action: "Толстый слой из 2D: ПКМ по строке серии открывает выбор среднего или MIP и толщины и готовит объём на исходном срезе без меню MPR",
+        keys: "ПКМ по строке серии, 2 / 3, Enter",
+        keywords: "2d толстый слой из 2d среднее mip толщина пкм слой исходный срез объём загрузка enter 2 3",
     },
     HelpEntry {
         topic: HelpTopic::Mpr,
@@ -863,8 +870,8 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         topic: HelpTopic::Mpr,
         section: "Парный MPR",
         action: "Парный MPR: согласованный толстый слой — один режим и одна толщина в мм для двух дат, подписи и панели только после общей подготовки",
-        keys: "X / ПКМ по «Проекция», N, , / .",
-        keywords: "парный mpr толстый слой согласованный слой две даты даты один режим одна толщина мм среднее mip обычный срез x пкм проекция верхняя строка n запятая точка пресеты",
+        keys: "ПКМ по «Проекция», N, , / .",
+        keywords: "парный mpr толстый слой согласованный слой две даты даты один режим одна толщина мм среднее mip обычный срез пкм проекция верхняя строка n запятая точка пресеты",
     },
     HelpEntry {
         topic: HelpTopic::Mpr,
@@ -904,16 +911,16 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Measurement,
         section: "Инструменты измерений",
-        action: "Двигать центр перекрёстной линейки",
-        keys: "H / J / K / L",
+        action: "Двигать центр перекрёстной линейки клавишами или мышью по изображению",
+        keys: "H / J / K / L или тянуть ЛКМ",
         keywords: "измерение перекрёстная линейка центр двигать влево вниз вверх вправо h j k l move",
     },
     HelpEntry {
         topic: HelpTopic::Measurement,
         section: "Инструменты измерений",
         action: "Повернуть перекрёстную линейку на 1° вокруг центра",
-        keys: "Shift+H / Shift+L",
-        keywords: "измерение перекрёстная линейка поворот повернуть угол градус shift+h shift+l rotate",
+        keys: "R+H / R+L",
+        keywords: "измерение перекрёстная линейка поворот повернуть угол градус rotate",
     },
     HelpEntry {
         topic: HelpTopic::Measurement,
@@ -1581,10 +1588,13 @@ mod tests {
         assert!(actions("верхняя строка")
             .iter()
             .any(|a| a.contains("клик по толщине")));
-        for query in ["X+K", "X+J", "X+ЛКМ"] {
+        for query in ["X+K", "X+J", "X+мышь"] {
             assert!(actions(query).iter().any(|a| a.contains("Удерживайте X")));
         }
-        for query in ["толстый слой", "MIP", "среднее", "толщина", "X", "Слой"]
+        assert!(!actions("X")
+            .iter()
+            .any(|a| a.contains("открыть выбор режима")));
+        for query in ["толстый слой", "MIP", "среднее", "толщина", "Слой"]
         {
             assert!(
                 actions(query)
@@ -1733,7 +1743,12 @@ mod tests {
                 "{query:?}"
             );
         }
-        for query in ["D", "перекрёстная", "шкала", "поворот"] {
+        assert!(actions("Z+мышь").iter().any(|a| a.contains("без кнопок")));
+        assert!(actions("тянуть ЛКМ")
+            .iter()
+            .any(|a| a.contains("центр перекрёстной")));
+        for query in ["D", "перекрёстная", "шкала", "поворот", "R+H", "R+L"]
+        {
             assert!(
                 filter(query)
                     .iter()

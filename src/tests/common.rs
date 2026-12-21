@@ -95,6 +95,8 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         single_window: WindowChoice::default(),
         window_levels: WindowLevels::default(),
         w_held: false,
+        z_mouse_held: false,
+        zoom_y: None,
         w_anchor: None,
         last_pointer_pos: None,
         trace_start: None,

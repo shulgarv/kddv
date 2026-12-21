@@ -1203,6 +1203,51 @@ fn n09c_d_shift_d_start_distinct_tools_and_cancel_without_double_esc() {
 }
 
 #[test]
+fn mouse_zoom_and_cross_drag_do_not_scroll() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app(64, 64, [0.8, 0.6]);
+    let geometry = app.view_geometry.unwrap();
+    let pos = geometry.area.center();
+    let slice = requested_position(&app).slice;
+    let zoom = app.camera().zoom();
+    app.process_early_input(
+        &[pointer_moved(pos), press(egui::Key::Z, Some(egui::Key::Z))],
+        ms(0),
+        &ctx,
+    );
+    app.process_early_input(&[pointer_moved(pos - egui::vec2(0.0, 40.0))], ms(1), &ctx);
+    let enlarged = app.camera().zoom();
+    assert!(enlarged > zoom);
+    app.process_early_input(
+        &[release_key(egui::Key::Z), pointer_moved(pos)],
+        ms(2),
+        &ctx,
+    );
+    assert_eq!(app.camera().zoom(), enlarged);
+
+    app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(3), &ctx);
+    let before = active_cross(&app);
+    let start = app.pixel_screen_pos(before.center, geometry).unwrap() + egui::vec2(2.0, 0.0);
+    let end = start + egui::vec2(4.0, 3.0);
+    let primary = egui::PointerButton::Primary;
+    app.process_early_input(
+        &[
+            pointer_button(start, primary, true),
+            pointer_moved(end),
+            pointer_button(end, primary, false),
+        ],
+        ms(4),
+        &ctx,
+    );
+    let after = active_cross(&app);
+    let center = app.pixel_screen_pos(after.center, geometry).unwrap();
+    assert!(center.distance(end - egui::vec2(2.0, 0.0)) < 0.1);
+    assert_eq!(after.angle_deg, before.angle_deg);
+    assert!(app.tool_drag.is_none());
+    assert_eq!(requested_position(&app).slice, slice);
+}
+
+#[test]
 fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
     let ctx = egui::Context::default();
     let mut app = measurement_app(64, 64, [0.8, 0.6]);
@@ -1221,36 +1266,28 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
     assert_eq!(moved.center[1], initial.center[1]);
     assert_eq!(moved.angle_deg, 0.0);
 
-    let shift_l = key_event(
-        egui::Key::L,
-        Some(egui::Key::L),
-        true,
-        egui::Modifiers::SHIFT,
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(3),
+        &ctx,
     );
-    app.process_early_input(&[shift_l.clone()], ms(3), &ctx);
     app.process_early_input(&[release_key(egui::Key::L)], ms(4), &ctx);
     assert_eq!(active_cross(&app).angle_deg, 1.0);
     assert_eq!(active_cross(&app).center, moved.center);
 
-    let shift_h = key_event(
-        egui::Key::H,
-        Some(egui::Key::H),
-        true,
-        egui::Modifiers::SHIFT,
-    );
-    app.process_early_input(&[shift_h], ms(5), &ctx);
+    app.process_early_input(&[press(egui::Key::H, Some(egui::Key::H))], ms(5), &ctx);
     app.process_early_input(&[release_key(egui::Key::H)], ms(6), &ctx);
     assert_eq!(active_cross(&app).angle_deg, 0.0);
 
     // Hold with A repeats rotation without touching slices.
-    let shift_l = key_event(
-        egui::Key::L,
-        Some(egui::Key::L),
-        true,
-        egui::Modifiers::SHIFT,
-    );
     app.process_early_input(
-        &[press(egui::Key::A, Some(egui::Key::A)), shift_l],
+        &[
+            press(egui::Key::A, Some(egui::Key::A)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
         ms(7),
         &ctx,
     );
@@ -1261,7 +1298,11 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
     app.auto_scroll_step(ms(8) + due);
     assert_eq!(active_cross(&app).angle_deg, 2.0);
     app.process_early_input(
-        &[release_key(egui::Key::L), release_key(egui::Key::A)],
+        &[
+            release_key(egui::Key::L),
+            release_key(egui::Key::A),
+            release_key(egui::Key::R),
+        ],
         ms(9),
         &ctx,
     );
@@ -1371,14 +1412,19 @@ fn n09c_shift_jk_scroll_preserves_temp_scale_and_fixed_stays_on_own_frame() {
         slice: 1,
     };
     app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(0), &ctx);
-    let shift_l = key_event(
-        egui::Key::L,
-        Some(egui::Key::L),
-        true,
-        egui::Modifiers::SHIFT,
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(1),
+        &ctx,
     );
-    app.process_early_input(&[shift_l], ms(1), &ctx);
-    app.process_early_input(&[release_key(egui::Key::L)], ms(2), &ctx);
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::R)],
+        ms(2),
+        &ctx,
+    );
     app.process_early_input(
         &[press(egui::Key::Enter, Some(egui::Key::Enter))],
         ms(3),
@@ -1949,9 +1995,9 @@ fn n10r2_f12_color_fields_validation_apply_reset_cancel_and_restart() {
     app.process_early_input(&f12, ms(2), &ctx);
     {
         let dialog = app.settings_modal.as_mut().expect("F12 open");
-        assert_eq!(dialog.line_color_text, "#7FD7AB");
-        assert_eq!(dialog.ruler_color_text, "#7FD7AB");
-        assert_eq!(dialog.ellipse_color_text, "#7FD7AB");
+        assert_eq!(dialog.line_color_text, "#FFB84D");
+        assert_eq!(dialog.ruler_color_text, "#FFB84D");
+        assert_eq!(dialog.ellipse_color_text, "#FFB84D");
         dialog.line_color_text = "#ff0000".into();
         dialog.ruler_color_text = " 0, 255, 0 ".into();
         dialog.ellipse_color_text = "0000FF".into();
@@ -2042,9 +2088,9 @@ fn n10r2_f12_color_fields_validation_apply_reset_cancel_and_restart() {
         let dialog = app.settings_modal.as_mut().expect("F12 reopen");
         dialog.line_color_text = "#123456".into();
         dialog.reset_defaults();
-        assert_eq!(dialog.line_color_text, "#7FD7AB");
-        assert_eq!(dialog.ruler_color_text, "#7FD7AB");
-        assert_eq!(dialog.ellipse_color_text, "#7FD7AB");
+        assert_eq!(dialog.line_color_text, "#FFB84D");
+        assert_eq!(dialog.ruler_color_text, "#FFB84D");
+        assert_eq!(dialog.ellipse_color_text, "#FFB84D");
         assert_eq!(dialog.parsed(), Ok(ViewerSettings::default()));
     }
     let early = app.process_early_input(&enter, ms(9), &ctx);

@@ -476,10 +476,7 @@ impl KddvApp {
                         // commands and gestures wait for publication.
                         return EarlyInput::none();
                     }
-                    // Pointer and held-W state are processed before key/wheel
-                    // gestures so the same frame cannot both start a mouse
-                    // gesture and correct W/C, or scroll with the wheel while
-                    // W owns the mouse.
+                    // Resolve held W/Z before wheel gestures: each owns the mouse.
                     self.process_pointer_events(events, now);
                     let viewer_events = if ctx.memory(|memory| memory.focused().is_some()) {
                         let filtered: Vec<egui::Event> = events
@@ -1034,8 +1031,7 @@ impl KddvApp {
                 }
                 ViewerEvent::WheelSlice(delta) => {
                     self.gg_prefix = None;
-                    if self.w_held {
-                        // While physical W is held the mouse belongs to W/C.
+                    if self.w_held || self.z_mouse_held {
                         continue;
                     }
                     if let Some(place) = self.sync_correction_place() {
@@ -1074,7 +1070,7 @@ impl KddvApp {
                 }
                 ViewerEvent::AltWheel(direction) => {
                     self.gg_prefix = None;
-                    if self.w_held {
+                    if self.w_held || self.z_mouse_held {
                         continue;
                     }
                     if let Some(place) = self.pair_alt_correction_place() {
@@ -1214,9 +1210,12 @@ impl KddvApp {
                     modifiers,
                 } => {
                     self.set_sync_alt_state(modifiers.alt || modifiers.mac_cmd, now);
-                    // Physical W (Ц on the Russian layout) owns the mouse
-                    // while held. Repeats never start or resume the gesture.
-                    if physical_key.unwrap_or(*key) != egui::Key::W || *repeat {
+                    let key = physical_key.unwrap_or(*key);
+                    let zoom = key == egui::Key::Z;
+                    if *repeat
+                        || (!zoom && key != egui::Key::W)
+                        || (zoom && *pressed && (!modifiers.is_none() || self.w_held))
+                    {
                         continue;
                     }
                     if self.sync_setup.is_some() {
@@ -1225,8 +1224,8 @@ impl KddvApp {
                     if *pressed {
                         self.flush_mpr_target();
                         self.flush_pair_target();
-                        // Pressing W cancels any mouse gesture already begun so
-                        // movement cannot zoom/pan/scroll and correct W/C at once.
+                        // A held mouse mode owns movement exclusively.
+                        self.reset_w_gesture();
                         self.pointer_gesture = None;
                         self.tool_drag = None;
                         self.last_middle_click = None;
@@ -1238,21 +1237,24 @@ impl KddvApp {
                             self.reset_w_gesture();
                             continue;
                         }
-                        self.w_held = true;
-                        self.w_anchor = None;
+                        self.w_held = !zoom;
+                        self.z_mouse_held = zoom;
                         self.begin_pointer_capture();
                         if let (Some(geometry), Some(pointer)) = (geometry, self.last_pointer_pos) {
                             let pos = egui::pos2(pointer[0] as f32, pointer[1] as f32);
                             if geometry.area.contains(pos) {
+                                if zoom {
+                                    self.zoom_y = Some(pointer[1]);
+                                    continue;
+                                }
                                 self.w_anchor = Some(WindowDragAnchor {
                                     pointer,
                                     base: self.current_window_values(),
                                 });
                             }
                         }
-                    } else {
-                        self.w_held = false;
-                        self.w_anchor = None;
+                    } else if (zoom && self.z_mouse_held) || (!zoom && self.w_held) {
+                        self.reset_w_gesture();
                         self.end_pointer_capture();
                     }
                 }
@@ -1270,7 +1272,7 @@ impl KddvApp {
                     // before tool/panel actions read shown pixels.
                     self.flush_mpr_target();
                     self.flush_pair_target();
-                    if self.w_held {
+                    if self.w_held || self.z_mouse_held {
                         self.pointer_gesture = None;
                         self.last_middle_click = None;
                         continue;
@@ -1428,7 +1430,7 @@ impl KddvApp {
                                             continue;
                                         };
                                         if ellipse.contains_pixel(pixel, spacing) {
-                                            self.tool_drag = Some(ToolDragState::EllipseMove {
+                                            self.tool_drag = Some(ToolDragState::CenterMove {
                                                 start_center: ellipse.center,
                                                 start_pixel: pixel,
                                             });
@@ -1452,7 +1454,22 @@ impl KddvApp {
                                             }
                                         }
                                     }
-                                    ToolKind::CrossRuler => continue,
+                                    ToolKind::CrossRuler => {
+                                        if let (
+                                            Some(start_pixel),
+                                            Some(ToolDraft::CrossRuler(ruler)),
+                                        ) = (
+                                            self.pointer_image_pixel(*pos, geometry),
+                                            self.active_tool.map(|tool| tool.draft),
+                                        ) {
+                                            self.tool_drag = Some(ToolDragState::CenterMove {
+                                                start_center: ruler.center,
+                                                start_pixel,
+                                            });
+                                            self.pointer_gesture = Some(PointerGesture::ToolDrag);
+                                        }
+                                        continue;
+                                    }
                                 }
                             } else if !tool_active
                                 && self.pointer_gesture.is_none()
@@ -1655,6 +1672,20 @@ impl KddvApp {
                 egui::Event::PointerMoved(pos) => {
                     let pointer = [f64::from(pos.x), f64::from(pos.y)];
                     self.last_pointer_pos = Some(pointer);
+                    if self.z_mouse_held {
+                        if has_image && geometry.is_some_and(|g| g.area.contains(*pos)) {
+                            if let Some(y) = self.zoom_y.replace(pointer[1]) {
+                                if y != pointer[1] {
+                                    self.zoom_camera_by_factor(camera::drag_zoom_factor(
+                                        pointer[1] - y,
+                                    ));
+                                }
+                            }
+                        } else {
+                            self.zoom_y = None;
+                        }
+                        continue;
+                    }
                     if self.w_held {
                         self.pointer_gesture = None;
                         if has_image {
@@ -1977,6 +2008,7 @@ impl KddvApp {
                     self.tool_drag = None;
                     self.last_middle_click = None;
                     self.w_anchor = None;
+                    self.zoom_y = None;
                     self.end_pointer_capture();
                     self.mpr_clear_pointer_panel();
                     self.clear_pair_pointer_panel();
@@ -1985,7 +2017,7 @@ impl KddvApp {
                         // W physically held; returning inside re-anchors.
                         self.last_pointer_pos = None;
                     } else {
-                        self.w_held = false;
+                        self.reset_w_gesture();
                         self.clear_correction_on_focus_loss();
                         self.finish_correction_modifier(now);
                     }

@@ -364,9 +364,11 @@ fn n17k_pair_slab_keys_mouse_help_and_return_to_2d() {
     let ordinary_keys = app.pair.as_ref().unwrap().ui.view.shown_plane_keys();
     render_pair(&ctx, &mut app, screen);
 
-    // Keyboard opens the shared slab menu, applies MIP 10 mm to both dates
-    // and keeps the previous ordinary pair visible while pending.
     tap(&mut app, &ctx, Key::X, &mut now);
+    assert!(app.pair.as_ref().unwrap().slab_dialog.is_none());
+    // Apply MIP to both dates from the header menu.
+    let header = action_rect(&app, PointerAction::OpenMprSlabMenu).unwrap();
+    click_pos(&mut app, &ctx, header.center(), &mut now);
     assert_eq!(
         app.pair
             .as_ref()
@@ -441,7 +443,7 @@ fn n17k_pair_slab_keys_mouse_help_and_return_to_2d() {
         app.pair.as_ref().unwrap().ui.view.shown_plane_keys(),
         ordinary_keys
     );
-    tap(&mut app, &ctx, Key::X, &mut now);
+    assert!(app.open_layer_menu(ms(now)));
     tap(&mut app, &ctx, Key::Num2, &mut now);
     tap(&mut app, &ctx, Key::Enter, &mut now);
     wait_pair_slab(&mut app, &ctx);

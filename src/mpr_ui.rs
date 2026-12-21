@@ -3325,7 +3325,7 @@ pub(super) fn draw_slab_header(ui: &mut egui::Ui, slab: SlabSpec, map: &mut Poin
     let rect = ui
         .add(egui::Label::new(text).truncate())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Режим и толщина (X)")
+        .on_hover_text("Режим и толщина")
         .rect
         .intersect(ui.clip_rect());
     if rect.is_positive() {

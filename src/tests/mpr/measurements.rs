@@ -295,20 +295,14 @@ fn n11l_measurements_remain_on_unchanged_active_plane_and_d_tool_keeps_priority(
         before_source
     );
 
-    // The D cross ruler keeps H/L and Shift+H/L even while R is held; the
-    // rotated MPR orientation never changes from D's scale rotation.
+    // The D ruler owns R+H/L without rotating the MPR planes.
     app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(20), &ctx);
     let cross_before = active_cross(&app);
     let point_before = app.mpr.as_ref().unwrap().view.point_patient();
     app.process_early_input(
         &[
             press(egui::Key::R, Some(egui::Key::R)),
-            key_event(
-                egui::Key::H,
-                Some(egui::Key::H),
-                true,
-                egui::Modifiers::SHIFT,
-            ),
+            press(egui::Key::H, Some(egui::Key::H)),
         ],
         ms(21),
         &ctx,

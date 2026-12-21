@@ -593,6 +593,8 @@ struct KddvApp {
     single_window: WindowChoice,
     window_levels: WindowLevels,
     w_held: bool,
+    z_mouse_held: bool,
+    zoom_y: Option<f64>,
     w_anchor: Option<WindowDragAnchor>,
     last_pointer_pos: Option<[f64; 2]>,
     trace_start: Option<Instant>,
@@ -716,6 +718,8 @@ impl KddvApp {
             single_window: WindowChoice::default(),
             window_levels,
             w_held: false,
+            z_mouse_held: false,
+            zoom_y: None,
             w_anchor: None,
             last_pointer_pos: None,
             trace_start,
@@ -830,6 +834,8 @@ impl KddvApp {
     }
 
     fn reset_w_gesture(&mut self) {
+        self.z_mouse_held = false;
+        self.zoom_y = None;
         self.w_held = false;
         self.w_anchor = None;
     }
@@ -1120,13 +1126,21 @@ impl KddvApp {
     }
 
     fn zoom_camera(&mut self, direction: i32, steps: u32) -> bool {
+        self.zoom_camera_by_factor(camera::zoom_factor(
+            direction,
+            steps,
+            self.viewer_settings.zoom_step_percent,
+        ))
+    }
+
+    fn zoom_camera_by_factor(&mut self, factor: f64) -> bool {
         let Some(geometry) = self.active_view_geometry() else {
             return false;
         };
         if self.sync_correction_place().is_some() {
             return false;
         }
-        if let Some(changed) = self.pair_zoom_camera(direction, steps) {
+        if let Some(changed) = self.pair_zoom_camera(factor) {
             return changed;
         }
         if let Some(place) = self.ensure_linked_camera() {
@@ -1136,8 +1150,6 @@ impl KddvApp {
                 self.tool_anchor_viewport()
                     .unwrap_or_else(|| geometry.center_anchor())
             };
-            let factor =
-                camera::zoom_factor(direction, steps, self.viewer_settings.zoom_step_percent);
             let viewport = [geometry.viewport_width(), geometry.viewport_height()];
             let ViewState::Directory(directory) = &mut self.state else {
                 return false;
@@ -1154,10 +1166,8 @@ impl KddvApp {
                 .unwrap_or_else(|| geometry.center_anchor())
         };
         let mut camera = self.camera();
-        let changed = camera.zoom_by_steps(
-            direction,
-            steps,
-            self.viewer_settings.zoom_step_percent,
+        let changed = camera.zoom_by_factor(
+            factor,
             geometry.image_width,
             geometry.image_height,
             geometry.viewport_width(),

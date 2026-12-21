@@ -38,7 +38,8 @@ const VERSION_V2: u32 = 2;
 const VERSION_V3: u32 = 3;
 const VERSION_V4: u32 = 4;
 const VERSION_V5: u32 = 5;
-const VERSION: u32 = 6;
+const VERSION_V6: u32 = 6;
+const VERSION: u32 = 7;
 const APP_DIR: &str = "kddv-native";
 const FILE_NAME: &str = "scroll.conf";
 const WINDOWS_FILE_NAME: &str = "windows.conf";
@@ -72,9 +73,9 @@ impl RgbColor {
 }
 
 /// N09 palette entry used when no user colour was chosen.
-pub const DEFAULT_LINE_COLOR: RgbColor = RgbColor::new(127, 215, 171);
-pub const DEFAULT_RULER_COLOR: RgbColor = RgbColor::new(127, 215, 171);
-pub const DEFAULT_ELLIPSE_COLOR: RgbColor = RgbColor::new(127, 215, 171);
+pub const DEFAULT_LINE_COLOR: RgbColor = RgbColor::new(255, 184, 77);
+pub const DEFAULT_RULER_COLOR: RgbColor = DEFAULT_LINE_COLOR;
+pub const DEFAULT_ELLIPSE_COLOR: RgbColor = DEFAULT_LINE_COLOR;
 
 fn parse_hex_component(text: &str) -> Option<u8> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -465,15 +466,25 @@ fn parse_v6<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<ViewerSettin
 fn parse_checked(text: &str) -> Option<ViewerSettings> {
     let mut lines = text.lines();
     let version = parse_value(lines.next()?, "version=")?;
-    match version {
+    let mut settings = match version {
         VERSION_V1 => parse_v1(lines),
         VERSION_V2 => parse_v2(lines),
         VERSION_V3 => parse_v3(lines),
         VERSION_V4 => parse_v4(lines),
         VERSION_V5 => parse_v5(lines),
-        VERSION => parse_v6(lines),
+        VERSION_V6 | VERSION => parse_v6(lines),
         _ => None,
+    }?;
+    // Older files stored the default as literal RGB. In v7 mint is selectable again.
+    if version <= VERSION_V6 {
+        let colors = &mut settings.colors;
+        for color in [&mut colors.line, &mut colors.ruler, &mut colors.ellipse] {
+            if *color == Some(RgbColor::new(127, 215, 171)) {
+                *color = None;
+            }
+        }
     }
+    Some(settings)
 }
 
 /// Parse saved text; malformed or unsafe data becomes `ViewerSettings::default()`.
@@ -806,7 +817,7 @@ mod tests {
         let text = format(settings);
         assert_eq!(
             text,
-            "version=6\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\nhide_cursor=0\n"
+            "version=7\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\nhide_cursor=0\n"
         );
         assert_eq!(parse(&text), settings);
         assert_eq!(
@@ -858,7 +869,7 @@ mod tests {
         save_to(&path, updated).expect("write v3");
         assert_eq!(
             fs::read_to_string(&path).expect("read v3"),
-            "version=6\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#7FD7AB\nruler_color=#7FD7AB\nellipse_color=#7FD7AB\nellipse_move_px=1\nellipse_resize_mm=1\nellipse_scale_percent=10\nhide_cursor=1\n"
+            "version=7\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=7\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=0\ndensity_sd=0\ndensity_area=0\nline_color=#FFB84D\nruler_color=#FFB84D\nellipse_color=#FFB84D\nellipse_move_px=1\nellipse_resize_mm=1\nellipse_scale_percent=10\nhide_cursor=1\n"
         );
         assert_eq!(load_from(&path), updated);
     }
@@ -1036,7 +1047,7 @@ mod tests {
         assert_eq!(load_from(&path), settings);
         assert_eq!(
             fs::read_to_string(&path).expect("read saved file"),
-            "version=6\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\nhide_cursor=0\n"
+            "version=7\nstart_ms=120\ninterval_ms=30\nzoom_step_percent=10\ninvert_pan=1\ndensity_mean=1\ndensity_min=0\ndensity_max=1\ndensity_sd=0\ndensity_area=1\nline_color=#010203\nruler_color=#FF8000\nellipse_color=#000000\nellipse_move_px=0.3\nellipse_resize_mm=2.5\nellipse_scale_percent=25\nhide_cursor=0\n"
         );
         let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -1278,7 +1289,7 @@ mod tests {
             ..ViewerSettings::default()
         };
         let text = format(custom);
-        assert!(text.starts_with("version=6\n"));
+        assert!(text.starts_with("version=7\n"));
         assert!(text.contains("line_color=#010203\n"));
         assert!(text.contains("ruler_color=#040506\n"));
         assert!(text.contains("ellipse_color=#FAFBFC\n"));
@@ -1289,9 +1300,9 @@ mod tests {
         // colour, keeping the fixed/temporary two-tone palette.
         let defaults = ViewerSettings::default();
         let text = format(defaults);
-        assert!(text.contains("line_color=#7FD7AB\n"));
-        assert!(text.contains("ruler_color=#7FD7AB\n"));
-        assert!(text.contains("ellipse_color=#7FD7AB\n"));
+        assert!(text.contains("line_color=#FFB84D\n"));
+        assert!(text.contains("ruler_color=#FFB84D\n"));
+        assert!(text.contains("ellipse_color=#FFB84D\n"));
         assert_eq!(parse(&text), defaults);
 
         for bad in [
@@ -1304,6 +1315,16 @@ mod tests {
         }
     }
     #[test]
+    fn mint_is_a_default_only_in_legacy_profiles() {
+        let text = format(ViewerSettings::default()).replace("#FFB84D", "#7FD7AB");
+        assert_eq!(parse(&text).colors.line, Some(RgbColor::new(127, 215, 171)));
+        assert_eq!(
+            parse(&text.replace("version=7", "version=6")).colors,
+            MeasurementColors::default()
+        );
+    }
+
+    #[test]
     fn hide_cursor_roundtrips_and_old_profiles_default_enabled() {
         let defaults = ViewerSettings::default();
         assert!(defaults.hide_cursor);
@@ -1314,7 +1335,7 @@ mod tests {
         assert_eq!(loaded.colors.line, Some(RgbColor::new(1, 2, 3)));
         assert_eq!(loaded.ellipse_speed.move_px, 0.3);
         let migrated = format(loaded);
-        assert!(migrated.starts_with("version=6\n"));
+        assert!(migrated.starts_with("version=7\n"));
         assert!(migrated.ends_with("hide_cursor=1\n"));
         assert_eq!(parse(&migrated), loaded);
 

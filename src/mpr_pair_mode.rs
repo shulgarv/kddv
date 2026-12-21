@@ -267,11 +267,10 @@ impl KddvApp {
     }
 
     /// Pair common zoom when no correction triptych owns the app camera.
-    pub(super) fn pair_zoom_camera(&mut self, direction: i32, steps: u32) -> Option<bool> {
+    pub(super) fn pair_zoom_camera(&mut self, factor: f64) -> Option<bool> {
         if self.pair.is_none() || self.pair_correction_active() {
             return None;
         }
-        let factor = camera::zoom_factor(direction, steps, self.viewer_settings.zoom_step_percent);
         let result = self.pair.as_mut().map(|pair| pair.zoom_by_factor(factor));
         let changed = match result {
             Some(Ok(changed)) => {

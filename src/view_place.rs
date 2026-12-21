@@ -557,6 +557,7 @@ impl KddvApp {
                 ..
             } if modifiers.is_none()
                 && !self.w_held
+                && !self.z_mouse_held
                 && self.active_tool.is_none()
                 && self.mpr.is_none()
                 && self.mpr_pending.is_none()

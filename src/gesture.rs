@@ -34,7 +34,7 @@ pub enum GestureAction {
     /// Image-only pan in logical screen points: `dx`, `dy` (y down).
     Pan(i32, i32),
     /// Tool-mode step for H/J/K/L or +/-. The active measurement decides
-    /// what the key does; `shift` keeps Shift+H/J/K/L distinguishable.
+    /// what the key does; the flag selects resize (Shift) or cross-ruler rotation (R).
     Tool(ViewerKey, bool),
     /// MPR in-plane common-point step: (column/right, row/down) in voxels.
     MovePoint(i32, i32),
@@ -150,7 +150,7 @@ impl GestureController {
     }
 
     /// In the cross-ruler tool, Shift+J/K still pages slices (as in OHIF)
-    /// while plain H/J/K/L move the scale and Shift+H/L rotate it.
+    /// while plain H/J/K/L move the scale and R+H/L rotate it.
     pub fn set_tool_slice_keys(&mut self, enabled: bool) {
         if self.tool_slice_keys != enabled {
             self.tool_slice_keys = enabled;
@@ -323,6 +323,9 @@ impl GestureController {
                     }
                 } else if self.tool_mode {
                     match key {
+                        ViewerKey::H | ViewerKey::L if self.tool_slice_keys => {
+                            Some(GestureAction::Tool(key, self.r_held))
+                        }
                         ViewerKey::J if shift && self.tool_slice_keys => {
                             Some(GestureAction::Slice(-1))
                         }

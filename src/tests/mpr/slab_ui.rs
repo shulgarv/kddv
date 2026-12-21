@@ -37,7 +37,7 @@ fn press_key(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, at: u64) {
 }
 
 fn open_slab_mode(app: &mut KddvApp, ctx: &egui::Context, at: &mut u64, mode: egui::Key) {
-    press_key(app, ctx, egui::Key::X, *at);
+    assert!(app.open_layer_menu(ms(*at)));
     *at += 1;
     assert!(app
         .mpr
@@ -387,8 +387,9 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
     let mut app = slab_app(&ctx, "kddv-test-n17i-input", [7, 6, 9]);
     let mut at = 10u64;
 
-    // X opens, Esc cancels without changing the requested mode.
     press_key(&mut app, &ctx, egui::Key::X, at);
+    assert!(app.mpr.as_ref().unwrap().slab_dialog.is_none());
+    assert!(app.open_layer_menu(ms(at)));
     at += 1;
     assert!(app.mpr.as_ref().unwrap().slab_dialog.is_some());
     press_key(&mut app, &ctx, egui::Key::Num3, at);
@@ -451,7 +452,7 @@ fn n17i_keyboard_mouse_dialog_and_esc_cancel() {
     at += 1;
 
     // Exact text entry in the same menu accepts fractional millimetres.
-    press_key(&mut app, &ctx, egui::Key::X, at + 1);
+    assert!(app.open_layer_menu(ms(at + 1)));
     app.mpr
         .as_mut()
         .unwrap()

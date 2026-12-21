@@ -141,6 +141,8 @@ impl KddvApp {
         if !focused
             || pointer_down
             || self.w_held
+            || self.z_mouse_held
+            || self.slab_hold.is_some()
             || self.pointer_gesture.is_some()
             || self.tool_drag.is_some()
             || self.viewer_modal_open()

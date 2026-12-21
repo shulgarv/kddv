@@ -296,11 +296,22 @@ fn n10c_in_plane_shift_moves_point_with_hold_priority_and_clamps() {
         ms(103),
         &ctx,
     );
-    // D ruler rotates with Shift+H/L, point stays.
+    // D ruler rotates with R+H/L, point stays.
     app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(104), &ctx);
     let cross_before = active_cross(&app);
-    app.process_early_input(&[shift(egui::Key::H)], ms(105), &ctx);
-    app.process_early_input(&[release_key(egui::Key::H)], ms(106), &ctx);
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::H, Some(egui::Key::H)),
+        ],
+        ms(105),
+        &ctx,
+    );
+    app.process_early_input(
+        &[release_key(egui::Key::H), release_key(egui::Key::R)],
+        ms(106),
+        &ctx,
+    );
     assert_eq!(
         app.mpr.as_ref().unwrap().view.nearest_voxel(),
         point_before_tool

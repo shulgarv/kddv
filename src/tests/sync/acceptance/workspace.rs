@@ -61,7 +61,8 @@ fn n17l_workspace() {
                 (MprSlabMode::Mip, Some(Key::Num3)),
             ] {
                 if let Some(choice) = choice {
-                    for k in [Key::X, choice, Key::Enter] {
+                    assert!(run.app.open_layer_menu(ms(run.now)));
+                    for k in [choice, Key::Enter] {
                         run.key(k);
                     }
                     run.ready_pair();

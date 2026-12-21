@@ -7,8 +7,8 @@ use kddv_native::label;
 pub(super) const ZOOM_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(250, 192, 56);
 // Temporary measurement mode frame and overlay colours.
 pub(super) const TOOL_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(190, 140, 255);
-pub(super) const MEASURE_LINE_COLOR: egui::Color32 = egui::Color32::from_rgb(127, 215, 171);
-pub(super) const MEASURE_FIXED_COLOR: egui::Color32 = egui::Color32::from_rgb(186, 224, 208);
+pub(super) const MEASURE_LINE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 184, 77);
+pub(super) const MEASURE_FIXED_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 209, 137);
 pub(super) const MEASURE_ACTIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 228, 150);
 pub(super) const MEASURE_MARKER_RADIUS: f32 = 4.0;
 pub(super) const MEASURE_HIT_RADIUS: f32 = 10.0;
@@ -22,7 +22,7 @@ pub(super) enum ToolDragState {
     CobbEndpoint {
         previous: CobbAngleDraft,
     },
-    EllipseMove {
+    CenterMove {
         start_center: [f64; 2],
         start_pixel: [f64; 2],
     },
@@ -237,6 +237,16 @@ pub(super) fn measurement_color(
     }
 }
 
+// A narrow dark edge keeps bright measurements legible over white anatomy.
+fn contrast_stroke(stroke: egui::Stroke) -> egui::Stroke {
+    egui::Stroke::new(stroke.width + 1.5, egui::Color32::from_black_alpha(170))
+}
+
+fn measure_segment(painter: &egui::Painter, points: [egui::Pos2; 2], stroke: egui::Stroke) {
+    painter.line_segment(points, contrast_stroke(stroke));
+    painter.line_segment(points, stroke);
+}
+
 pub(super) fn draw_measure_line(
     painter: &egui::Painter,
     line: &LineMeasurement,
@@ -249,7 +259,8 @@ pub(super) fn draw_measure_line(
     let (Some(a), Some(b)) = (to_screen(line.a), to_screen(line.b)) else {
         return;
     };
-    painter.line_segment(
+    measure_segment(
+        painter,
         [a, b],
         egui::Stroke::new(if draft { 2.0 } else { 1.5 }, color),
     );
@@ -386,7 +397,7 @@ fn draw_cobb_lines(
             },
             color,
         );
-        painter.line_segment([a, b], stroke);
+        measure_segment(painter, [a, b], stroke);
         for (end_index, point) in [(0usize, a), (1usize, b)] {
             let is_active = active == Some((*line_index, end_index));
             painter.circle_filled(
@@ -584,10 +595,9 @@ pub(super) fn draw_measure_ellipse(
         };
         points.push(screen);
     }
-    painter.add(egui::Shape::line(
-        points.clone(),
-        egui::Stroke::new(if draft { 2.0 } else { 1.5 }, color),
-    ));
+    let stroke = egui::Stroke::new(if draft { 2.0 } else { 1.5 }, color);
+    painter.add(egui::Shape::line(points.clone(), contrast_stroke(stroke)));
+    painter.add(egui::Shape::line(points.clone(), stroke));
     if draft {
         for point in [
             [ellipse.center[0] - rx_px, ellipse.center[1]],
@@ -782,7 +792,7 @@ pub(super) fn draw_measure_cross(
             center[0] + dir_screen[0] * t_max,
             center[1] + dir_screen[1] * t_max,
         );
-        painter.line_segment([start, end], stroke);
+        measure_segment(painter, [start, end], stroke);
         let perpendicular = [-dir_screen[1], dir_screen[0]];
         let tick_points = (tick_step * scale) as f32;
         if !(tick_points > 0.0 && tick_points.is_finite()) {
@@ -809,7 +819,8 @@ pub(super) fn draw_measure_cross(
                 CROSS_MINOR_TICK_HALF
             };
             let offset = [perpendicular[0] * half, perpendicular[1] * half];
-            painter.line_segment(
+            measure_segment(
+                painter,
                 [
                     egui::pos2(point.x - offset[0], point.y - offset[1]),
                     egui::pos2(point.x + offset[0], point.y + offset[1]),
@@ -1633,7 +1644,22 @@ impl KddvApp {
         match &mut tool.draft {
             ToolDraft::RulerPending => false,
             ToolDraft::Ruler(draft) => draft.set_active_point(pixel, columns, rows),
-            ToolDraft::CrossRuler(_) => false,
+            ToolDraft::CrossRuler(ruler) => {
+                let ToolDragState::CenterMove {
+                    start_center,
+                    start_pixel,
+                } = drag
+                else {
+                    return false;
+                };
+                ruler.center = start_center;
+                ruler.move_center(
+                    pixel[0] - start_pixel[0],
+                    pixel[1] - start_pixel[1],
+                    columns,
+                    rows,
+                )
+            }
             ToolDraft::CobbAngle(draft) => match drag {
                 ToolDragState::CobbEndpoint { .. } => {
                     covered && draft.set_active_point(pixel, columns, rows)
@@ -1642,7 +1668,7 @@ impl KddvApp {
             },
             ToolDraft::Ellipse(ellipse) => match drag {
                 ToolDragState::LineEndpoint | ToolDragState::CobbEndpoint { .. } => false,
-                ToolDragState::EllipseMove {
+                ToolDragState::CenterMove {
                     start_center,
                     start_pixel,
                 } => {

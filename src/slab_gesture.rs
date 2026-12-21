@@ -1,4 +1,4 @@
-//! X is a tap until a thickness key or primary drag claims it.
+//! X only modifies thickness keys and vertical mouse movement.
 use super::*;
 use kddv_native::mpr_view::MprSlabMode;
 
@@ -107,7 +107,6 @@ impl KddvApp {
         }
         let mut hold = self.slab_hold.take();
         let mut steps = 0;
-        let mut open = false;
         let direction = |key| if key == Key::K { 1 } else { -1 };
         for event in events {
             match event {
@@ -127,9 +126,20 @@ impl KddvApp {
                     if key == Key::X {
                         if *pressed && !*repeat && modifiers.is_none() {
                             self.stop_gestures_for_modal(now);
-                            hold = Some(SlabHold::default());
+                            self.activate_place_under_pointer(now);
+                            let drag_y = self.last_pointer_pos.and_then(|[x, y]| {
+                                let pos = egui::pos2(x as f32, y as f32);
+                                self.active_view_geometry()?
+                                    .area
+                                    .contains(pos)
+                                    .then_some(pos.y)
+                            });
+                            hold = Some(SlabHold {
+                                drag_y,
+                                ..Default::default()
+                            });
                         } else if !*pressed {
-                            open = hold.take().is_some_and(|h| !h.used);
+                            hold = None;
                         }
                     } else if let Some(h) = &mut hold {
                         if matches!(key, Key::J | Key::K) {
@@ -148,22 +158,29 @@ impl KddvApp {
                 Event::PointerButton {
                     pos,
                     button: PointerButton::Primary,
-                    pressed,
                     ..
                 } => {
                     if let Some(h) = &mut hold {
                         h.used = true;
-                        h.drag_y = (*pressed
-                            && self
-                                .view_geometry
-                                .as_ref()
-                                .is_some_and(|g| g.area.contains(*pos)))
-                        .then_some(pos.y);
+                        h.drag_y = self
+                            .active_view_geometry()
+                            .filter(|g| g.area.contains(*pos))
+                            .map(|_| pos.y);
                     }
                 }
                 Event::PointerMoved(pos) => {
-                    if let Some(y) = hold.as_mut().and_then(|h| h.drag_y.as_mut()) {
+                    self.last_pointer_pos = Some([f64::from(pos.x), f64::from(pos.y)]);
+                    if let Some(h) = &mut hold {
+                        if h.drag_y.is_none()
+                            && !self
+                                .active_view_geometry()
+                                .is_some_and(|g| g.area.contains(*pos))
+                        {
+                            continue;
+                        }
+                        let y = h.drag_y.get_or_insert(pos.y);
                         let count = ((*y - pos.y) / 4.0).trunc() as i32;
+                        h.used |= count != 0;
                         *y -= count as f32 * 4.0;
                         steps += count;
                     }
@@ -180,8 +197,6 @@ impl KddvApp {
         }
         if steps != 0 {
             self.change_layer(steps, now);
-        } else if open {
-            self.open_layer_menu(now);
         }
         self.slab_hold = hold;
         true
