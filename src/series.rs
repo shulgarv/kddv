@@ -123,7 +123,7 @@ impl Series {
 
 /// Result of indexing a directory. `skipped` counts files not represented by
 /// any shown frame (unreadable, non-DICOM, DICOMDIR, unsupported, corrupt,
-/// duplicate SOP, or a rejected geometry group).
+/// duplicate SOP, or a geometry outlier rejected from its series).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Catalog {
     pub series: Vec<Series>,
@@ -276,7 +276,9 @@ pub(crate) fn build_catalog_with_sources(
     let mut series_list = Vec::new();
     for ((study_uid, series_uid), group) in groups {
         // Duplicate SOPInstanceUID in one series keeps the lexicographically
-        // first path and does not add a second frame.
+        // first path and does not add a second frame. Incompatible geometry
+        // splits a series into clusters: the largest compatible subset stays
+        // visible and only outlier frames are counted as skipped.
         let mut seen_sop = BTreeSet::new();
         let mut frames: Vec<(PathBuf, FrameSource, HeaderMeta)> = Vec::new();
         for (path, source, header) in group {
@@ -290,6 +292,36 @@ pub(crate) fn build_catalog_with_sources(
             continue;
         }
 
+        let mut clusters: Vec<Vec<(PathBuf, FrameSource, HeaderMeta)>> = Vec::new();
+        for frame in frames {
+            if normal_from_orientation(frame.2.orientation).is_none() {
+                skipped += 1;
+                continue;
+            }
+            match clusters
+                .iter_mut()
+                .find(|cluster| geometry_compatible(&cluster[0].2, &frame.2))
+            {
+                Some(cluster) => cluster.push(frame),
+                None => clusters.push(vec![frame]),
+            }
+        }
+        if clusters.is_empty() {
+            continue;
+        }
+        let mut selected = 0usize;
+        for index in 1..clusters.len() {
+            if clusters[index].len() > clusters[selected].len() {
+                selected = index;
+            }
+        }
+        for (index, cluster) in clusters.iter().enumerate() {
+            if index != selected {
+                skipped += cluster.len();
+            }
+        }
+        let frames = std::mem::take(&mut clusters[selected]);
+
         let first = &frames[0].2;
         let Some(normal) = normal_from_orientation(first.orientation) else {
             skipped += frames.len();
@@ -299,27 +331,17 @@ pub(crate) fn build_catalog_with_sources(
             skipped += frames.len();
             continue;
         }
-        if frames.iter().any(|(_, _, header)| {
-            normal_from_orientation(header.orientation).is_none()
-                || !geometry_compatible(first, header)
-        }) {
-            skipped += frames.len();
-            continue;
-        }
 
-        let frames_len = frames.len();
-        let mut projected = Vec::with_capacity(frames_len);
-        let mut bad_projection = false;
+        let mut projected = Vec::with_capacity(frames.len());
         for (path, source, header) in frames {
             let projection = dot(header.position, normal);
             if !projection.is_finite() {
-                bad_projection = true;
-                break;
+                skipped += 1;
+                continue;
             }
             projected.push((projection, path, source, header));
         }
-        if bad_projection {
-            skipped += frames_len;
+        if projected.is_empty() {
             continue;
         }
 
@@ -936,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_geometry_rejects_only_that_group() {
+    fn incompatible_geometry_keeps_compatible_frames_instead_of_whole_group() {
         let mut valid = header("ok", [0.0, 0.0, 0.0]);
         valid.series_instance_uid = "series.ok".to_string();
         let make_pair = |alter: &dyn Fn(&mut HeaderMeta)| {
@@ -983,10 +1005,47 @@ mod tests {
             ),
         ] {
             let catalog = build_catalog(make_pair(&*alter), 0);
-            assert_eq!(catalog.series.len(), 1, "case: {tag}");
-            assert_eq!(catalog.series[0].series_instance_uid, "series.ok");
-            assert_eq!(catalog.skipped, 2, "case: {tag}");
+            assert_eq!(catalog.series.len(), 2, "case: {tag}");
+            let bad = catalog
+                .series
+                .iter()
+                .find(|series| series.series_instance_uid == "series.bad")
+                .expect("incompatible series should keep its compatible frame");
+            assert_eq!(bad.frames.len(), 1, "case: {tag}");
+            assert_eq!(
+                bad.frames[0].path,
+                PathBuf::from("bad-a.dcm"),
+                "case: {tag}"
+            );
+            let ok = catalog
+                .series
+                .iter()
+                .find(|series| series.series_instance_uid == "series.ok");
+            assert!(ok.is_some(), "case: {tag}");
+            assert_eq!(catalog.skipped, 1, "case: {tag}");
         }
+    }
+
+    #[test]
+    fn incompatible_geometry_keeps_the_largest_compatible_subset() {
+        let mut bad = header("bad", [0.0, 0.0, 2.0]);
+        bad.series_instance_uid = "series.mixed".to_string();
+        bad.pixel_spacing = [1.0, 1.01];
+        let mut a = header("sop.a", [0.0, 0.0, 0.0]);
+        a.series_instance_uid = "series.mixed".to_string();
+        let mut b = header("sop.b", [0.0, 0.0, 1.0]);
+        b.series_instance_uid = "series.mixed".to_string();
+        let catalog = build_catalog(
+            vec![
+                (PathBuf::from("0-bad.dcm"), bad),
+                (PathBuf::from("a.dcm"), a),
+                (PathBuf::from("b.dcm"), b),
+            ],
+            0,
+        );
+        assert_eq!(catalog.series.len(), 1);
+        assert_eq!(order(&catalog, 0), vec!["sop.a", "sop.b"]);
+        assert_eq!(catalog.skipped, 1);
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub const MAX_SERIES_DESCRIPTION_CHARS: usize = 64;
 const CT_IMAGE_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.2";
 const EXPLICIT_VR_LITTLE_ENDIAN_UID: &str = "1.2.840.10008.1.2.1";
 const IMPLICIT_VR_LITTLE_ENDIAN_UID: &str = "1.2.840.10008.1.2";
+const JPEG_LOSSLESS_SV1_UID: &str = "1.2.840.10008.1.2.4.70";
 
 const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
@@ -153,7 +154,9 @@ pub fn load_source(source: &FrameSource) -> Result<Image, LoadError> {
 }
 
 fn supported_transfer_syntax(uid: &str) -> bool {
-    uid == EXPLICIT_VR_LITTLE_ENDIAN_UID || uid == IMPLICIT_VR_LITTLE_ENDIAN_UID
+    uid == EXPLICIT_VR_LITTLE_ENDIAN_UID
+        || uid == IMPLICIT_VR_LITTLE_ENDIAN_UID
+        || uid == JPEG_LOSSLESS_SV1_UID
 }
 
 fn is_long_vr(vr: [u8; 2]) -> bool {
@@ -875,45 +878,88 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
 fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
     let common = validate_common(obj)?;
     let instance_number = optional_instance_number(obj);
+    let compressed = obj.meta().transfer_syntax() == JPEG_LOSSLESS_SV1_UID;
 
     let pixel_element = obj.get(TAG_PIXEL_DATA).ok_or(LoadError::Corrupt)?;
-    match pixel_element.header().len.get() {
-        Some(length) if length == common.expected_bytes_u32 => {}
-        Some(_) => return Err(LoadError::Corrupt),
-        None => return Err(LoadError::Unsupported),
-    }
+    let hu = if compressed {
+        let fragments = pixel_element
+            .value()
+            .fragments()
+            .ok_or(LoadError::Corrupt)?;
+        if fragments.is_empty() {
+            return Err(LoadError::Corrupt);
+        }
+        let total = fragments
+            .iter()
+            .try_fold(0usize, |sum, fragment| sum.checked_add(fragment.len()))
+            .ok_or(LoadError::TooLarge)?;
+        let mut stream = Vec::new();
+        stream
+            .try_reserve_exact(total)
+            .map_err(|_| LoadError::TooLarge)?;
+        for fragment in fragments {
+            stream.extend_from_slice(fragment);
+        }
+        let mut hu = Vec::new();
+        hu.try_reserve_exact(common.pixel_count)
+            .map_err(|_| LoadError::TooLarge)?;
+        crate::jpeg_lossless::decode(
+            &stream,
+            common.rows,
+            common.columns,
+            |raw: u16| -> Result<(), LoadError> {
+                let value = stored_to_hu(
+                    raw,
+                    common.bits_stored,
+                    common.signed,
+                    common.slope,
+                    common.intercept,
+                )
+                .ok_or(LoadError::Corrupt)?;
+                hu.push(value);
+                Ok(())
+            },
+        )?;
+        hu
+    } else {
+        match pixel_element.header().len.get() {
+            Some(length) if length == common.expected_bytes_u32 => {}
+            Some(_) => return Err(LoadError::Corrupt),
+            None => return Err(LoadError::Unsupported),
+        }
 
-    let hu = match pixel_element.value() {
-        Value::Primitive(PrimitiveValue::U16(words)) => {
-            if words.len() != common.pixel_count {
-                return Err(LoadError::Corrupt);
+        match pixel_element.value() {
+            Value::Primitive(PrimitiveValue::U16(words)) => {
+                if words.len() != common.pixel_count {
+                    return Err(LoadError::Corrupt);
+                }
+                convert_pixels(
+                    words.iter().copied(),
+                    common.pixel_count,
+                    common.bits_stored,
+                    common.signed,
+                    common.slope,
+                    common.intercept,
+                )?
             }
-            convert_pixels(
-                words.iter().copied(),
-                common.pixel_count,
-                common.bits_stored,
-                common.signed,
-                common.slope,
-                common.intercept,
-            )?
-        }
-        Value::Primitive(PrimitiveValue::U8(bytes)) => {
-            if bytes.len() != common.expected_bytes {
-                return Err(LoadError::Corrupt);
+            Value::Primitive(PrimitiveValue::U8(bytes)) => {
+                if bytes.len() != common.expected_bytes {
+                    return Err(LoadError::Corrupt);
+                }
+                convert_pixels(
+                    bytes
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+                    common.pixel_count,
+                    common.bits_stored,
+                    common.signed,
+                    common.slope,
+                    common.intercept,
+                )?
             }
-            convert_pixels(
-                bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
-                common.pixel_count,
-                common.bits_stored,
-                common.signed,
-                common.slope,
-                common.intercept,
-            )?
+            Value::Primitive(PrimitiveValue::Empty) => return Err(LoadError::Corrupt),
+            _ => return Err(LoadError::Unsupported),
         }
-        Value::Primitive(PrimitiveValue::Empty) => return Err(LoadError::Corrupt),
-        _ => return Err(LoadError::Unsupported),
     };
 
     Image::new(common.columns, common.rows, common.pixel_spacing, hu)
@@ -1247,14 +1293,16 @@ mod tests {
                 elements.push(((0x0028, 0x3000), elem_long((0x0028, 0x3000), b"SQ", &[])));
             }
 
-            let mut pixel_bytes = Vec::with_capacity(self.pixels.len() * 2);
-            for pixel in &self.pixels {
-                pixel_bytes.extend_from_slice(&pixel.to_le_bytes());
-            }
-            elements.push((
-                (0x7FE0, 0x0010),
-                elem_long((0x7FE0, 0x0010), b"OW", &pixel_bytes),
-            ));
+            let pixel_element = if self.transfer_syntax == JPEG_LOSSLESS_SV1_UID {
+                encapsulated_pixel_data(&self.pixels, self.rows, self.columns)
+            } else {
+                let mut pixel_bytes = Vec::with_capacity(self.pixels.len() * 2);
+                for pixel in &self.pixels {
+                    pixel_bytes.extend_from_slice(&pixel.to_le_bytes());
+                }
+                elem_long((0x7FE0, 0x0010), b"OW", &pixel_bytes)
+            };
+            elements.push(((0x7FE0, 0x0010), pixel_element));
 
             elements.sort_by_key(|(tag, _)| *tag);
             let mut out = Vec::new();
@@ -1267,6 +1315,138 @@ mod tests {
                 out
             }
         }
+    }
+
+    #[derive(Default)]
+    struct TestBitWriter {
+        byte: u8,
+        bits: u8,
+        out: Vec<u8>,
+    }
+
+    impl TestBitWriter {
+        fn write_bits(&mut self, value: u32, count: u8) {
+            for shift in (0..count).rev() {
+                let bit = ((value >> shift) & 1) as u8;
+                self.byte = (self.byte << 1) | bit;
+                self.bits += 1;
+                if self.bits == 8 {
+                    self.push_byte();
+                }
+            }
+        }
+
+        fn push_byte(&mut self) {
+            self.out.push(self.byte);
+            if self.byte == 0xFF {
+                self.out.push(0x00);
+            }
+            self.byte = 0;
+            self.bits = 0;
+        }
+
+        fn finish(mut self, out: &mut Vec<u8>) {
+            if self.bits != 0 {
+                let pad = 8 - self.bits;
+                self.byte = (self.byte << pad) | ((1u16 << pad) - 1) as u8;
+                self.push_byte();
+            }
+            out.extend_from_slice(&self.out);
+        }
+    }
+
+    fn encode_jpeg_lossless(pixels: &[u16], rows: u16, columns: u16) -> Vec<u8> {
+        let width = usize::from(columns);
+        let height = usize::from(rows);
+        let precision = 16u8;
+        let mut out = vec![0xFF, 0xD8];
+
+        let mut sof = Vec::new();
+        sof.push(precision);
+        sof.extend_from_slice(&rows.to_be_bytes());
+        sof.extend_from_slice(&columns.to_be_bytes());
+        sof.extend_from_slice(&[1, 0, 0x11, 0]);
+        out.extend_from_slice(&[0xFF, 0xC3]);
+        out.extend_from_slice(&((sof.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&sof);
+
+        let mut dht = vec![0x00];
+        let mut counts = [0u8; 16];
+        counts[4] = 17;
+        dht.extend_from_slice(&counts);
+        dht.extend(0u8..=16);
+        out.extend_from_slice(&[0xFF, 0xC4]);
+        out.extend_from_slice(&((dht.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&dht);
+
+        let sos = [1u8, 0, 0, 1, 0, 0];
+        out.extend_from_slice(&[0xFF, 0xDA]);
+        out.extend_from_slice(&((sos.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&sos);
+
+        let mut writer = TestBitWriter::default();
+        for y in 0..height {
+            for x in 0..width {
+                let sample = i32::from(pixels[y * width + x]);
+                let prediction = if x == 0 {
+                    if y == 0 {
+                        1i32 << (precision - 1)
+                    } else {
+                        i32::from(pixels[(y - 1) * width])
+                    }
+                } else {
+                    i32::from(pixels[y * width + x - 1])
+                };
+                let raw = (sample - prediction) & 0xFFFF;
+                if raw == 0x8000 {
+                    writer.write_bits(16, 5);
+                } else {
+                    let difference = if raw > 0x7FFF { raw - 0x10000 } else { raw };
+                    let magnitude = difference.unsigned_abs();
+                    let category = if magnitude == 0 {
+                        0u8
+                    } else {
+                        (32 - magnitude.leading_zeros()) as u8
+                    };
+                    writer.write_bits(u32::from(category), 5);
+                    if category > 0 {
+                        let amplitude = if difference < 0 {
+                            difference + ((1i32 << category) - 1)
+                        } else {
+                            difference
+                        };
+                        writer.write_bits(amplitude as u32, category);
+                    }
+                }
+            }
+        }
+        writer.finish(&mut out);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    fn encapsulated_pixel_data(pixels: &[u16], rows: u16, columns: u16) -> Vec<u8> {
+        let mut jpeg = encode_jpeg_lossless(pixels, rows, columns);
+        if jpeg.len() % 2 == 1 {
+            jpeg.push(0);
+        }
+        let mut value = Vec::new();
+        value.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        value.extend_from_slice(&0u32.to_le_bytes());
+        value.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        value.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        value.extend_from_slice(&jpeg);
+        value.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0]);
+        value.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut element = Vec::new();
+        element.extend_from_slice(&0x7FE0u16.to_le_bytes());
+        element.extend_from_slice(&0x0010u16.to_le_bytes());
+        element.extend_from_slice(b"OB");
+        element.extend_from_slice(&[0, 0]);
+        element.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        element.extend_from_slice(&value);
+        element
     }
 
     fn pad_to_even(bytes: &[u8], pad: u8) -> Vec<u8> {
@@ -1487,7 +1667,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_multiframe_and_compressed_syntax() {
+    fn rejects_multiframe_and_unsupported_compressed_syntax() {
         let mut multiframe = TestDicom::valid();
         multiframe.number_of_frames = Some("2".to_string());
         assert_eq!(
@@ -1501,6 +1681,28 @@ mod tests {
             parse_bytes(&compressed.build()),
             Err(LoadError::Unsupported)
         );
+    }
+
+    #[test]
+    fn decodes_jpeg_lossless_sv1_encapsulated_pixels() {
+        let mut dicom = TestDicom::valid();
+        dicom.transfer_syntax = JPEG_LOSSLESS_SV1_UID.to_string();
+        dicom.bits_stored = 12;
+        dicom.high_bit = 11;
+        dicom.pixels = vec![0, 24, 1064, 4095];
+        let bytes = dicom.build();
+
+        let header = parse_header_reader(bytes.as_slice()).expect("lossless header");
+        assert_eq!(header.rows, 2);
+        assert_eq!(header.columns, 2);
+
+        let image = parse_bytes(&bytes).expect("lossless decode");
+        assert_eq!(image.hu(), &[-1024.0, -1000.0, 40.0, 3071.0]);
+
+        let path = temp_header_path("lossless");
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = load_path(&path).expect("load lossless file");
+        assert_eq!(loaded.hu(), image.hu());
     }
 
     #[test]

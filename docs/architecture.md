@@ -12,8 +12,11 @@
   прогресс, отмена (`cancel.rs`), `sources_failed`/`sources_total`. `source.rs`: порядок
   и бюджет; `zip.rs`: лимиты без распаковки на диск.
 - `dicom.rs`: формат, BitsStored/HighBit/знак, rescale один раз (эталон Image::hu
-  в `frame.rs`). `series.rs`: UID, порядок по IPP на нормаль IOP, не InstanceNumber;
-  IPP/IOP, PixelSpacing, размеры (для сдвига и переменного шага см. `SampledGeometry` ниже). Даты/описания — на
+  в `frame.rs`); `jpeg_lossless.rs`: JPEG Lossless Process 14 SV1 для
+  encapsulated PixelData. `series.rs`: UID, порядок по IPP на нормаль IOP, не
+  InstanceNumber; IPP/IOP, PixelSpacing, размеры (для сдвига и переменного шага
+  см. `SampledGeometry` ниже); несовместимые кадры серии отбрасываются по
+  одному, остаётся самая большая совместимая группа. Даты/описания — на
   серию; `SliceThickness` — не геометрия.
 - `series_list.rs`/`series_list_ui.rs`: группы и выбор по UID; `thumbnail.rs`:
   средний кадр; `pool.rs`: LatestPool кадра и BoundedPool миниатюр (2 потока,

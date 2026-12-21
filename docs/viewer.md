@@ -118,9 +118,12 @@
 
 ## Ограничения
 
-Поддерживается однокадровая CT Image Storage, Explicit VR Little Endian
-и Implicit VR Little Endian, MONOCHROME2, 16 бит, signed или unsigned.
-ZIP (Stored/Deflate) не означает поддержку сжатых DICOM-пикселей. Для файла
+Поддерживается однокадровая CT Image Storage, Explicit или Implicit VR
+Little Endian, а также JPEG Lossless (Process 14, Selection Value 1),
+MONOCHROME2, 16 бит, signed или unsigned. ZIP (Stored/Deflate) работает и с
+JPEG Lossless; другие сжатые синтаксисы не поддерживаются. Если в одной
+серии встречаются файлы с несовместимой геометрией, показывается самая
+большая совместимая часть, остальные кадры считаются пропущенными. Для файла
 DICOM действуют пределы 64 МиБ и 16 млн пикселей. Открытие в 2D не гарантирует
 пригодности для MPR.
 
