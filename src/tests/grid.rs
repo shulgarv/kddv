@@ -539,7 +539,7 @@ fn n14c_grid_draws_compact_labels_clips_each_image_and_marks_active_place() {
     let overlay = ToolOverlay::default();
     let window_display = "тест".to_string();
     let mut outcome = None;
-    let output = ctx.run_ui(input, |ui| {
+    let mut output = ctx.run_ui(input, |ui| {
         let ViewState::Directory(directory) = &app.state else {
             panic!("not directory");
         };
@@ -556,6 +556,7 @@ fn n14c_grid_draws_compact_labels_clips_each_image_and_marks_active_place() {
         };
         outcome = Some(draw_directory_places(ui, directory, &mut options));
     });
+    output.textures_delta.clear();
     let outcome = outcome.expect("drawn");
     let one = outcome.geometries[PlaceId::ONE.index()].expect("one geometry");
     let two = outcome.geometries[PlaceId::TWO.index()].expect("two geometry");

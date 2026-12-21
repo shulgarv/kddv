@@ -67,10 +67,11 @@ fn slab_probe_distinguishes_flushes_from_jobs() {
     assert_eq!((s.submitted, s.revoked, s.uploads), (1, 0, 1));
     assert!(s.summary().contains("start 1  stop 0  done 1"));
     for (mpr, marker) in [(None, "SLAB STATS ON"), (app.mpr.as_ref(), "SLAB CPU")] {
-        let output = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             egui::CentralPanel::default().show(ui, |_| {});
             crate::slab_stats::Probe::draw(ui, mpr);
         });
+        output.textures_delta.clear();
         assert!(output.shapes.iter().any(|item| matches!(
             &item.shape, egui::Shape::Text(t) if t.galley.text().contains(marker)
         )));

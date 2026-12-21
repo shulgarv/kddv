@@ -435,12 +435,13 @@ fn focused_series_prefix_ignores_space_and_enter_but_accepts_pointer_clicks() {
             events,
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             actions.clear();
             let id = ui.next_auto_id();
             draw_series_prefix(ui, "Серия 1/2", &mut actions);
             response = ctx.read_response(id);
         });
+        output.textures_delta.clear();
         (response.unwrap(), actions)
     };
     for key in [egui::Key::Space, egui::Key::Enter] {
