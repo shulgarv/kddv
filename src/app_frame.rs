@@ -2,6 +2,27 @@
 
 use super::*;
 
+impl KddvApp {
+    fn repeat_blocked(&self) -> bool {
+        self.settings_modal.is_some() || self.help_modal.is_some() || self.windows_modal.is_some()
+    }
+
+    // Polling a ready slab starts the deferred target immediately. Fold a due
+    // slice repeat into that target first. Some(None) means the hold ended.
+    pub(super) fn poll_mpr_with_repeat(
+        &mut self,
+        ctx: &egui::Context,
+        now: Duration,
+    ) -> Option<Option<Duration>> {
+        let fold = self.gestures.is_slice_active()
+            && !self.repeat_blocked()
+            && self.mpr.as_ref().is_some_and(MprUi::has_deferred_slab_step);
+        let repeat = fold.then(|| self.auto_scroll_step(now));
+        self.poll_mpr(ctx, now);
+        repeat
+    }
+}
+
 impl eframe::App for KddvApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -17,12 +38,11 @@ impl eframe::App for KddvApp {
 
         // Explicit input and any new request are processed before applying
         // worker responses, so stale results can never overwrite newer
-        // targets. The automatic scroll step comes after a ready response has
-        // reached the screen.
+        // targets. 2D repeat still waits for the decoder.
         self.poll_list();
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
-        self.poll_mpr(&ctx, now);
+        let folded_repeat = self.poll_mpr_with_repeat(&ctx, now);
         self.poll_pair_mpr(&ctx, now);
         self.warm_mpr_if_idle(&ctx, now, !events.is_empty());
         if self.series_list_modal.is_some() {
@@ -30,10 +50,9 @@ impl eframe::App for KddvApp {
         }
         self.flush_mpr_target();
         self.flush_pair_target();
-        let scroll_repaint = if self.settings_modal.is_some()
-            || self.help_modal.is_some()
-            || self.windows_modal.is_some()
-        {
+        let scroll_repaint = if let Some(delay) = folded_repeat {
+            delay
+        } else if self.repeat_blocked() {
             None
         } else {
             self.auto_scroll_step(now)

@@ -302,6 +302,34 @@ fn n17i_thickness_scroll_reverse_and_late_response_keep_latest_result() {
 }
 
 #[test]
+fn axial_mip_due_repeat_joins_deferred_target_before_poll() {
+    let ctx = egui::Context::default();
+    let mut app = slab_app(&ctx, "slab-repeat", [7, 6, 21]);
+    let mut at = 10;
+    open_slab_mode(&mut app, &ctx, &mut at, egui::Key::Num3);
+    wait_for_slab(&mut app, &ctx);
+    let ui = app.mpr.as_ref().unwrap();
+    let start = ui.view.active_plane_index();
+    let submitted = ui.slab_jobs_submitted;
+    let cancelled = ui.slab_jobs_cancelled;
+    press_key(&mut app, &ctx, egui::Key::K, 100);
+    app.flush_mpr_target();
+    // Do not collect the first result until two repeat deadlines have passed.
+    let _ = app.auto_scroll_step(ms(115));
+    app.flush_mpr_target();
+    assert!(app.mpr.as_ref().unwrap().has_deferred_slab_step());
+    assert!(app.poll_mpr_with_repeat(&ctx, ms(130)).is_some());
+    app.flush_mpr_target();
+    app.process_early_input(&[release_key(egui::Key::K)], ms(131), &ctx);
+    wait_for_slab(&mut app, &ctx);
+    let ui = app.mpr.as_ref().unwrap();
+    assert_eq!(ui.view.active_plane_index(), start + 3);
+    assert_eq!(ui.slab_jobs_submitted, submitted + 2);
+    assert_eq!(ui.slab_jobs_cancelled, cancelled);
+    assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
+}
+
+#[test]
 fn n17i_triptych_slab_scroll_publishes_intermediate_and_final_steps() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([7, 6, 9]);

@@ -807,7 +807,21 @@ impl MprUi {
         Ok((key, planes))
     }
 
+    pub(super) fn has_deferred_slab_step(&self) -> bool {
+        self.slab_pending
+            .as_ref()
+            .is_some_and(|pending| pending.follows(&self.view, self.layout))
+    }
+
     fn sync_slab_frames(&mut self, slab: SlabSpec) -> Result<(), MprSyncFailure> {
+        // Repeated UI flushes need no plane plans for an unchanged request
+        // or a deferred target. The latter is planned once after publication.
+        if self.slab_pending.as_ref().is_some_and(|pending| {
+            pending.layout == self.layout && pending.view.same_display_state(&self.view)
+        }) || self.has_deferred_slab_step()
+        {
+            return Ok(());
+        }
         let (key, mut planes) = match self.planned_slab_planes(slab) {
             Ok(planned) => planned,
             Err(message) => return Err(self.sync_failure(message)),
@@ -827,7 +841,7 @@ impl MprUi {
         if self
             .slab_pending
             .as_ref()
-            .is_some_and(|pending| pending.key == key || pending.follows(&self.view, self.layout))
+            .is_some_and(|pending| pending.key == key)
         {
             return Ok(());
         }
