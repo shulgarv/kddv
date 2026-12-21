@@ -169,6 +169,40 @@ fn volume_fingerprint(volume: &MprVolume) -> (Vec<Option<HuFormat>>, usize, Vec<
 }
 
 #[test]
+fn large_stack_keeps_slice_order_and_exact_hu_with_read_ahead() {
+    let dimensions = [256, 256, 17];
+    let reads = Arc::new(AtomicUsize::new(0));
+    let loader = MprLoader::spawn_with_reader(
+        "mpr-ordered",
+        || {},
+        counting_reader(dimensions, Arc::clone(&reads), usize::MAX),
+    )
+    .unwrap();
+    let series = test_series("ordered", dimensions);
+    let plan = plan_single_series(&series);
+    assert_eq!(
+        build::decode_lanes(plan, plan.min_peak_bytes, 0, plan.temporary_bytes),
+        0
+    );
+    loader.submit_with_budget(
+        MprSeriesKey {
+            generation: 1,
+            series: 0,
+        },
+        series,
+        usize::MAX,
+    );
+    let volume = outcome_timeout(&loader).result.unwrap();
+    for z in 0..dimensions[2] {
+        assert_eq!(
+            volume.hu_at_index([1, 2, z]),
+            Some(100.0 * z as f64 + 21.25)
+        );
+    }
+    assert_eq!(reads.load(AtomicOrdering::SeqCst), dimensions[2]);
+}
+
+#[test]
 fn no_build_without_request_and_success_progress_cache_reuse() {
     let reads = Arc::new(AtomicUsize::new(0));
     let wake = Arc::new(AtomicUsize::new(0));

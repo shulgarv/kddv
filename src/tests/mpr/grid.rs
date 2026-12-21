@@ -172,7 +172,7 @@ fn n14f_mpr_from_grid_uses_active_owner_and_restores_context_on_v() {
     assert_eq!(active_place(&app), PlaceId::TWO);
     assert_eq!(place_layout(&app), Layout::Grid);
     assert!(!place_expanded(&app));
-    assert!(!app
+    assert!(app
         .mpr_loader
         .as_ref()
         .unwrap()
@@ -191,6 +191,17 @@ fn n14f_mpr_from_grid_uses_active_owner_and_restores_context_on_v() {
         _ => panic!("not directory"),
     };
     assert_eq!(one_pixels, one_pixels_after);
+
+    app.handle_mpr_layout_key();
+    assert!(wait_for_mpr(&mut app, &ctx));
+    assert_eq!(app.mpr.as_ref().unwrap().view.key, key_series1);
+    assert_eq!(reads.load(Ordering::SeqCst), synthetic.slices());
+    app.reset_mpr();
+    assert!(!app
+        .mpr_loader
+        .as_ref()
+        .unwrap()
+        .has_cached_volume(key_series1));
 }
 
 #[test]
@@ -393,6 +404,41 @@ fn n14f_mpr_cancel_late_owner_change_refusal_and_f5_preserve_grid() {
     assert!(app.mpr.is_none());
     assert_eq!(app.generation, generation + 1);
     assert!(!wait_for_mpr(&mut app, &ctx));
+}
+
+#[test]
+fn idle_warmup_yields_to_input_and_tab_adopts_the_same_request() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([5, 4, 4]);
+    let base = synthetic.reader();
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let reader: FrameReader = Arc::new(move |frame, cancel| {
+        gate.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        base(frame, cancel)
+    });
+    let loader = MprLoader::spawn_with_reader("mpr-warm", || {}, reader).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 0, loader);
+    app.warm_mpr_if_idle(&ctx, ms(0), false);
+    app.warm_mpr_if_idle(&ctx, ms(800), true);
+    app.warm_mpr_if_idle(&ctx, ms(1000), false);
+    assert_eq!(app.mpr_loader.as_ref().unwrap().progress().request_id, 0);
+    app.warm_mpr_if_idle(&ctx, ms(1800), false);
+    let request = app.mpr_loader.as_ref().unwrap().progress().request_id;
+    assert_ne!(request, 0);
+    assert!(app.mpr_pending.is_none() && app.mpr.is_none());
+    press_tab(&mut app, &ctx, 1801);
+    assert_eq!(app.mpr_pending.unwrap().request_id, request);
+    for _ in 0..synthetic.slices() {
+        release.send(()).unwrap();
+    }
+    assert!(wait_for_mpr(&mut app, &ctx));
+    assert!(app.return_from_mpr_to_grid());
+    app.handle_mpr_layout_key();
+    assert!(wait_for_mpr(&mut app, &ctx));
 }
 
 #[test]

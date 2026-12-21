@@ -1,7 +1,7 @@
 //! Background preparation of one dense CPU volume for MPR.
 //!
-//! Only an explicit request starts reading; the first 2D frame and ordinary
-//! scrolling never touch this module. One bounded worker (`LatestPool`) builds
+//! An explicit request or idle 2D warmup starts reading. One coordinator
+//! (`LatestPool`) with bounded parallel decoding builds
 //! at most one full volume at a time, reads frames through the existing
 //! decoder (`dicom::load_source`) without extracting ZIPs to disk, and stores
 //! each source slice independently in `hu_store::HuStore` (`i16`/`f32`/`f64`
@@ -9,7 +9,7 @@
 //! per-frame `Image` collection, no 3D texture). Results, errors and progress
 //! carry the study generation, series and request id so late work cannot
 //! replace a newer state. The byte budget is computed by the testable policy
-//! in `memory.rs` and `mpr_budget.rs` once per explicit request, including
+//! in `memory.rs` and `mpr_budget.rs` once per submitted request, including
 //! compact storage, metadata, read/decode/ZIP workspace, visible planes and
 //! one replacement plane; process RSS and GPU textures are outside that
 //! controlled estimate.
@@ -360,6 +360,7 @@ struct MprRequest {
     request_id: u64,
     series: Series,
     budget_bytes: usize,
+    defer_until: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -480,6 +481,7 @@ pub struct MprLoader {
     cache: Arc<Mutex<MprCache>>,
     pending: Mutex<Option<MprLoaderOutcome>>,
     memory: MemorySource,
+    defer_until: Arc<Mutex<Option<std::time::Instant>>>,
     next_id: AtomicU64,
 }
 
@@ -553,6 +555,9 @@ impl MprLoader {
                     }
                     if let Ok(volume) = &result {
                         let mut guard = job_cache.lock().expect("mpr cache lock");
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
                         guard.store_single(key, Arc::clone(volume));
                     }
                     let phase = if result.is_ok() {
@@ -631,6 +636,7 @@ impl MprLoader {
             cache,
             pending: Mutex::new(None),
             memory,
+            defer_until: Arc::default(),
             next_id: AtomicU64::new(0),
         })
     }
@@ -669,6 +675,7 @@ impl MprLoader {
             guard.volumes.retain(|cached| cached.key == key);
         }
         *self.pending.lock().expect("mpr pending lock") = None;
+        self.defer_warmup(false);
         self.progress.begin(key, request_id, series.frames.len());
         self.pool.submit(
             request_id,
@@ -677,6 +684,7 @@ impl MprLoader {
                 request_id,
                 series,
                 budget_bytes,
+                defer_until: Arc::clone(&self.defer_until),
             }),
         );
         request_id
@@ -765,6 +773,13 @@ impl MprLoader {
         self.pool.reset(reset_id);
         *self.pending.lock().expect("mpr pending lock") = None;
         self.progress.reset_idle();
+    }
+
+    /// Yield to active 2D interaction between slices. A short lease avoids
+    /// blocking a worker indefinitely if no further UI frame arrives.
+    pub fn defer_warmup(&self, busy: bool) {
+        *self.defer_until.lock().expect("warmup deadline") =
+            busy.then(|| std::time::Instant::now() + std::time::Duration::from_millis(250));
     }
 
     pub fn progress(&self) -> MprProgressSnapshot {

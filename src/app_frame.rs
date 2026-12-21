@@ -24,6 +24,7 @@ impl eframe::App for KddvApp {
         self.poll_decode(&ctx, now);
         self.poll_mpr(&ctx, now);
         self.poll_pair_mpr(&ctx, now);
+        self.warm_mpr_if_idle(&ctx, now, !events.is_empty());
         if self.series_list_modal.is_some() {
             self.poll_thumbnails(&ctx);
         }

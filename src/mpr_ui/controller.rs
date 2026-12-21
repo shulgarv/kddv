@@ -15,9 +15,16 @@ impl KddvApp {
     }
 
     pub(crate) fn reset_mpr(&mut self) {
+        self.leave_mpr();
+        if let Some(loader) = &self.mpr_loader {
+            loader.clear_cache();
+        }
+    }
+
+    fn leave_mpr(&mut self) {
+        self.mpr_warmup = None;
         if let Some(loader) = &self.mpr_loader {
             loader.cancel();
-            loader.clear_cache();
         }
         self.mpr_pending = None;
         self.mpr_prepared_ui = None;
@@ -398,14 +405,14 @@ impl KddvApp {
 
     /// Explicit return (V or the compact mouse action) from an MPR opened
     /// from a grid to the original 2D place, layout and expansion. The MPR
-    /// volume cache is released so hidden volumes do not linger in the grid.
+    /// panels are released; keep just the loader's volume for re-entry.
     pub(crate) fn return_from_mpr_to_grid(&mut self) -> bool {
         let Some(origin) = self.mpr.as_ref().and_then(|mpr| mpr.origin) else {
             return false;
         };
         self.flush_mpr_target();
         let restored = self.restore_2d_from_mpr();
-        self.reset_mpr();
+        self.leave_mpr();
         if let ViewState::Directory(directory) = &mut self.state {
             directory
                 .workspace
@@ -677,6 +684,7 @@ impl KddvApp {
             stats.used_cpu_bytes.saturating_sub(stats.mpr_reserve_bytes)
         });
         let request_id = loader.submit_with_reserve(key, series, reserved_bytes);
+        self.mpr_warmup = Some((key, Duration::ZERO, Some(request_id)));
         self.mpr_pending = Some(MprPending {
             key,
             request_id,
@@ -844,6 +852,69 @@ impl KddvApp {
         }
     }
 
+    /// Only the visible single series is eligible. No UI transition or
+    /// notice on speculative success/failure; poll_mpr drains the response.
+    pub(crate) fn warm_mpr_if_idle(&mut self, ctx: &egui::Context, now: Duration, input: bool) {
+        if self.mpr.is_some()
+            || self.mpr_pending.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+            || self.series_list_modal.is_some()
+        {
+            return;
+        }
+        let (ViewState::Directory(directory), Some(loader)) = (&self.state, &self.mpr_loader)
+        else {
+            return;
+        };
+        if directory.workspace.layout() != Layout::Single {
+            return;
+        }
+        let owner = directory.workspace.active();
+        let session = directory.workspace.place(owner).session();
+        let Some(shown) = session.shown() else { return };
+        let key = MprSeriesKey {
+            generation: self.generation,
+            series: shown.position.series,
+        };
+        if session.assigned_series() != Some(key.series)
+            || loader.has_cached_volume(key)
+            || directory.view(owner).is_none()
+        {
+            return;
+        }
+        let Some(series) = session.catalog().series.get(key.series) else {
+            return;
+        };
+        if series.frames.len() < 2 {
+            return;
+        }
+        let deadline = now + Duration::from_millis(900);
+        let warm = self.mpr_warmup.get_or_insert((key, deadline, None));
+        if warm.0 != key {
+            *warm = (key, deadline, None);
+        }
+        let busy = input || self.gestures.is_active();
+        if let Some(id) = warm.2 {
+            if busy && loader.progress().request_id == id {
+                loader.defer_warmup(true);
+            }
+            return;
+        }
+        if busy {
+            warm.1 = deadline;
+        }
+        if now < warm.1 {
+            ctx.request_repaint_after(warm.1 - now);
+            return;
+        }
+        let reserved = self.decode_worker.as_ref().map_or(0, |worker| {
+            let stats = worker.stats();
+            stats.used_cpu_bytes.saturating_sub(stats.mpr_reserve_bytes)
+        });
+        warm.2 = Some(loader.submit_with_reserve(key, series.clone(), reserved));
+    }
+
     fn start_mpr_request(&mut self, initial_projection: MprProjection, initial_layout: MprLayout) {
         if self.pair.is_some() || self.pair_pending.is_some() {
             self.mpr_notice = Some("MPR недоступна: активен парный MPR.".to_string());
@@ -895,7 +966,21 @@ impl KddvApp {
                     let stats = worker.stats();
                     stats.used_cpu_bytes.saturating_sub(stats.mpr_reserve_bytes)
                 });
-                let request_id = loader.submit_with_reserve(key, series, reserved_bytes);
+                loader.defer_warmup(false);
+                let request_id = self
+                    .mpr_warmup
+                    .take()
+                    .and_then(|(warm_key, _, id)| {
+                        let progress = loader.progress();
+                        id.filter(|id| {
+                            warm_key == key
+                                && *id == progress.request_id
+                                && progress.phase == kddv_native::mpr_load::MprLoadPhase::Loading
+                        })
+                    })
+                    .unwrap_or_else(|| loader.submit_with_reserve(key, series, reserved_bytes));
+                // Do not silently restart a failed or user-cancelled request.
+                self.mpr_warmup = Some((key, Duration::ZERO, Some(request_id)));
                 self.mpr_pending = Some(MprPending {
                     key,
                     request_id,

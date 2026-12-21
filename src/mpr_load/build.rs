@@ -77,6 +77,13 @@ pub(super) fn build_volume(
         .temporary_bytes
         .max(prepared.plan.plane_peak_bytes);
     let mut on_slice = |done: usize| {
+        while !cancel.is_cancelled() {
+            let until = *request.defer_until.lock().expect("warmup deadline");
+            if !until.is_some_and(|deadline| deadline > std::time::Instant::now()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
         if progress.advance(request.key, request.request_id, done) {
             wake();
         }
@@ -247,89 +254,145 @@ fn build_prepared_volume(
     }
     let [columns, rows, slices] = dimensions;
     let temporary_bytes = plan.temporary_bytes;
-    for (index, frame) in series.frames.iter().enumerate() {
+    // Reserve the worst-case (all f64) store before allowing read-ahead.
+    // Each rendezvous lane holds at most one frame, in addition to the
+    // consumer's workspace. Tight budgets retain the streaming path.
+    let lanes = decode_lanes(
+        plan,
+        budget_bytes,
+        external_reserve_bytes,
+        working_peak_bytes,
+    );
+    let decode = |frame: &FrameRef| {
+        let image = reader(frame, cancel)?;
+        let format = classify_frame(image.hu());
+        Ok::<_, LoadError>((image, format))
+    };
+    std::thread::scope(|scope| {
+        let mut streams = Vec::new();
+        for lane in 0..lanes {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let decode = &decode;
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for frame in series.frames.iter().skip(lane).step_by(lanes) {
+                    if cancel.is_cancelled() || tx.send(decode(frame)).is_err() {
+                        break;
+                    }
+                }
+            });
+            streams.push(spawned.ok().map(|_| rx));
+        }
+        // Receivers are dropped before the scope joins, even on early return.
+        for (index, frame) in series.frames.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let pre_read = match store
+                .bytes_used()
+                .checked_add(external_reserve_bytes)
+                .and_then(|bytes| bytes.checked_add(temporary_bytes))
+            {
+                Some(bytes) => bytes,
+                None => return Some(Err(MprLoadError::Overflow)),
+            };
+            if pre_read > budget_bytes {
+                return Some(Err(MprLoadError::BudgetExceeded {
+                    stage: BudgetStage::BeforeRead {
+                        slice: index + 1,
+                        slices,
+                    },
+                    required_bytes: pre_read,
+                    budget_bytes,
+                }));
+            }
+            let decoded = match streams.get(index % lanes.max(1)).and_then(Option::as_ref) {
+                Some(rx) => rx.recv().ok()?,
+                None => decode(frame),
+            };
+            let (image, format) = match decoded {
+                Ok(image) => image,
+                Err(error) => return Some(Err(MprLoadError::Frame(error))),
+            };
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if image.columns() != columns
+                || image.rows() != rows
+                || image.hu().len() != plan.frame_pixels
+                || (image.pixel_spacing()[0] - frame.pixel_spacing[0]).abs() > 1e-4
+                || (image.pixel_spacing()[1] - frame.pixel_spacing[1]).abs() > 1e-4
+            {
+                return Some(Err(MprLoadError::FrameGeometry));
+            }
+            let frame_storage_bytes = match format.encoded_bytes(image.hu().len()) {
+                Some(bytes) => bytes,
+                None => return Some(Err(MprLoadError::Overflow)),
+            };
+            let allocation_peak = match store
+                .bytes_used()
+                .checked_add(frame_storage_bytes)
+                .and_then(|bytes| bytes.checked_add(external_reserve_bytes))
+                .and_then(|bytes| bytes.checked_add(working_peak_bytes))
+            {
+                Some(bytes) => bytes,
+                None => return Some(Err(MprLoadError::Overflow)),
+            };
+            if allocation_peak > budget_bytes {
+                return Some(Err(MprLoadError::BudgetExceeded {
+                    stage: BudgetStage::Allocation {
+                        slice: index + 1,
+                        slices,
+                    },
+                    required_bytes: allocation_peak,
+                    budget_bytes,
+                }));
+            }
+            match store.push_classified(image.hu(), format) {
+                Ok(pushed) => debug_assert_eq!(pushed, format),
+                Err(HuStoreError::AllocationFailed) => {
+                    return Some(Err(MprLoadError::AllocationFailed))
+                }
+                Err(HuStoreError::Geometry) => return Some(Err(MprLoadError::FrameGeometry)),
+            }
+            on_slice(index + 1);
+        }
         if cancel.is_cancelled() {
             return None;
         }
-        let pre_read = match store
-            .bytes_used()
-            .checked_add(external_reserve_bytes)
-            .and_then(|bytes| bytes.checked_add(temporary_bytes))
-        {
-            Some(bytes) => bytes,
-            None => return Some(Err(MprLoadError::Overflow)),
-        };
-        if pre_read > budget_bytes {
-            return Some(Err(MprLoadError::BudgetExceeded {
-                stage: BudgetStage::BeforeRead {
-                    slice: index + 1,
-                    slices,
-                },
-                required_bytes: pre_read,
-                budget_bytes,
-            }));
-        }
-        let image = match reader(frame, cancel) {
-            Ok(image) => image,
-            Err(error) => return Some(Err(MprLoadError::Frame(error))),
-        };
-        if cancel.is_cancelled() {
-            return None;
-        }
-        if image.columns() != columns
-            || image.rows() != rows
-            || image.hu().len() != plan.frame_pixels
-            || (image.pixel_spacing()[0] - frame.pixel_spacing[0]).abs() > 1e-4
-            || (image.pixel_spacing()[1] - frame.pixel_spacing[1]).abs() > 1e-4
-        {
+        if store.frame_count() != slices {
             return Some(Err(MprLoadError::FrameGeometry));
         }
-        let format = classify_frame(image.hu());
-        let frame_storage_bytes = match format.encoded_bytes(image.hu().len()) {
-            Some(bytes) => bytes,
-            None => return Some(Err(MprLoadError::Overflow)),
+        let finished = store.finish();
+        let volume = match geometry {
+            BuildGeometry::Regular(geometry) => MprVolume::from_store(geometry, finished),
+            BuildGeometry::Sampled(sampled) => MprVolume::from_sampled_store(sampled, finished),
         };
-        let allocation_peak = match store
-            .bytes_used()
-            .checked_add(frame_storage_bytes)
-            .and_then(|bytes| bytes.checked_add(external_reserve_bytes))
-            .and_then(|bytes| bytes.checked_add(working_peak_bytes))
-        {
-            Some(bytes) => bytes,
-            None => return Some(Err(MprLoadError::Overflow)),
+        let Some(volume) = volume else {
+            return Some(Err(MprLoadError::FrameGeometry));
         };
-        if allocation_peak > budget_bytes {
-            return Some(Err(MprLoadError::BudgetExceeded {
-                stage: BudgetStage::Allocation {
-                    slice: index + 1,
-                    slices,
-                },
-                required_bytes: allocation_peak,
-                budget_bytes,
-            }));
-        }
-        match store.push_frame(image.hu()) {
-            Ok(pushed) => debug_assert_eq!(pushed, format),
-            Err(HuStoreError::AllocationFailed) => {
-                return Some(Err(MprLoadError::AllocationFailed))
-            }
-            Err(HuStoreError::Geometry) => return Some(Err(MprLoadError::FrameGeometry)),
-        }
-        on_slice(index + 1);
+        Some(Ok(Arc::new(volume)))
+    })
+}
+
+pub(super) fn decode_lanes(
+    plan: VolumePlan,
+    budget: usize,
+    reserve: usize,
+    working: usize,
+) -> usize {
+    if plan.voxels < 1024 * 1024 {
+        return 0;
     }
-    if cancel.is_cancelled() {
-        return None;
+    let base = plan
+        .voxels
+        .saturating_mul(8)
+        .saturating_add(plan.metadata_bytes)
+        .saturating_add(reserve)
+        .saturating_add(working);
+    let affordable = budget.saturating_sub(base) / plan.temporary_bytes;
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    match affordable.min(cores.saturating_sub(1)).min(4) {
+        0 | 1 => 0,
+        n => n,
     }
-    if store.frame_count() != slices {
-        return Some(Err(MprLoadError::FrameGeometry));
-    }
-    let finished = store.finish();
-    let volume = match geometry {
-        BuildGeometry::Regular(geometry) => MprVolume::from_store(geometry, finished),
-        BuildGeometry::Sampled(sampled) => MprVolume::from_sampled_store(sampled, finished),
-    };
-    let Some(volume) = volume else {
-        return Some(Err(MprLoadError::FrameGeometry));
-    };
-    Some(Ok(Arc::new(volume)))
 }

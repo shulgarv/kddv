@@ -639,6 +639,8 @@ struct KddvApp {
     windows_path: Option<PathBuf>,
     mpr_loader: Option<MprLoader>,
     mpr_pending: Option<MprPending>,
+    // Active 2D series, idle deadline and last attempted request.
+    mpr_warmup: Option<(MprSeriesKey, Duration, Option<u64>)>,
     mpr: Option<MprUi>,
     max_texture_side: usize,
     mpr_notice: Option<String>,
@@ -764,6 +766,7 @@ impl KddvApp {
             windows_path,
             mpr_loader,
             mpr_pending: None,
+            mpr_warmup: None,
             mpr: None,
             max_texture_side: usize::MAX,
             mpr_notice: None,

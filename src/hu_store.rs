@@ -262,7 +262,18 @@ impl HuStoreBuilder {
         if values.len() != self.frame_pixels || self.frames.len() >= self.dimensions[2] {
             return Err(HuStoreError::Geometry);
         }
-        let format = classify_frame(values);
+        self.push_classified(values, classify_frame(values))
+    }
+
+    /// The loader already classified this immutable slice for its budget check.
+    pub(crate) fn push_classified(
+        &mut self,
+        values: &[f64],
+        format: HuFormat,
+    ) -> Result<HuFormat, HuStoreError> {
+        if values.len() != self.frame_pixels || self.frames.len() >= self.dimensions[2] {
+            return Err(HuStoreError::Geometry);
+        }
         let data = FrameData::encoded(values, format)?;
         self.frames.push(data);
         Ok(format)
