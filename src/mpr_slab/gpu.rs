@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 mod display;
+mod oblique;
 mod shader;
 pub use display::GpuPlane;
 
@@ -41,6 +42,7 @@ pub struct GpuSlab {
     device: w::Device,
     queue: w::Queue,
     cached: Option<Resident>,
+    oblique_disabled: Option<&'static str>,
     disabled: Option<&'static str>,
 }
 
@@ -48,6 +50,7 @@ struct Resident {
     owner: Weak<MprVolume>,
     texture: w::Texture,
     pipeline: w::ComputePipeline,
+    oblique: Option<w::ComputePipeline>,
     window: w::ComputePipeline,
     uploaded: usize,
 }
@@ -91,6 +94,7 @@ impl GpuSlab {
             queue,
             cached: None,
             disabled: None,
+            oblique_disabled: None,
         }
     }
 
@@ -126,9 +130,14 @@ impl GpuSlab {
         }
         let stack = volume.slab_stack().ok_or("stack")?;
         validate_stack_for_slab(&stack, volume.hu_store()).map_err(|_| "stack")?;
-        let params = parameters(&stack, spec, slab)?;
+        let (params, oblique) = parameters(&stack, spec, slab)?;
+        if oblique {
+            if let Some(reason) = self.oblique_disabled {
+                return Err(reason);
+            }
+        }
         let result = self
-            .execute(volume, spec, &params, cancel)
+            .execute(volume, spec, &params, oblique, cancel)
             .and_then(|(plane, checks)| {
                 // Catch invalid readbacks and driver errors before publishing. These
                 // sentinels do not replace full-plane parity on the synthetic volume.
@@ -164,8 +173,12 @@ impl GpuSlab {
             });
         if let Err(reason) = &result {
             if *reason != "cancel" {
-                self.disabled = Some(*reason);
-                self.cached = None;
+                if oblique {
+                    self.oblique_disabled = Some(*reason);
+                } else {
+                    self.disabled = Some(*reason);
+                    self.cached = None;
+                }
             }
         }
         result
@@ -176,6 +189,7 @@ impl GpuSlab {
         volume: &Arc<MprVolume>,
         spec: &PlaneSampleSpec,
         params: &[u8],
+        oblique: bool,
         cancel: &CancelFlag,
     ) -> ResultGpu<(GpuPlane, [Option<f64>; 3])> {
         let d = &self.device;
@@ -193,6 +207,14 @@ impl GpuSlab {
         if cancel.is_cancelled() {
             return Err("cancel");
         }
+        let pipeline = if oblique {
+            if resident.oblique.is_none() {
+                resident.oblique = Some(slab_pipeline(d, oblique::SOURCE)?);
+            }
+            resident.oblique.as_ref().ok_or("pipeline")?
+        } else {
+            &resident.pipeline
+        };
         let pixels = spec.columns * spec.rows;
         let size = (pixels * 8) as u64;
         let (output, staging, id) = checked(d, "dispatch", || {
@@ -214,7 +236,7 @@ impl GpuSlab {
             let view = resident.texture.create_view(&Default::default());
             let group = d.create_bind_group(&w::BindGroupDescriptor {
                 label: None,
-                layout: &resident.pipeline.get_bind_group_layout(0),
+                layout: &pipeline.get_bind_group_layout(0),
                 entries: &[
                     w::BindGroupEntry {
                         binding: 0,
@@ -233,7 +255,7 @@ impl GpuSlab {
             let mut encoder = d.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&resident.pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(
                     (spec.columns as u32).div_ceil(8),
@@ -271,6 +293,25 @@ impl GpuSlab {
     }
 }
 
+fn slab_pipeline(d: &w::Device, projection: &str) -> ResultGpu<w::ComputePipeline> {
+    let module = checked(d, "shader", || {
+        Ok(d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("slab"),
+            source: w::ShaderSource::Wgsl([shader::COMMON, projection].concat().into()),
+        }))
+    })?;
+    checked(d, "pipeline", || {
+        Ok(d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        }))
+    })
+}
+
 impl Resident {
     fn new(d: &w::Device, volume: &Arc<MprVolume>) -> ResultGpu<Self> {
         let store = volume.hu_store();
@@ -283,22 +324,7 @@ impl Resident {
         if (0..z).any(|i| store.frame_format(i) == Some(crate::hu_store::HuFormat::F64)) {
             return Err("hu64");
         }
-        let module = checked(d, "shader", || {
-            Ok(d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("slab"),
-                source: w::ShaderSource::Wgsl(shader::SOURCE.into()),
-            }))
-        })?;
-        let pipeline = checked(d, "pipeline", || {
-            Ok(d.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                label: None,
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            }))
-        })?;
+        let pipeline = slab_pipeline(d, shader::ALIGNED)?;
         let texture = checked(d, "texture", || {
             Ok(d.create_texture(&w::TextureDescriptor {
                 label: None,
@@ -319,6 +345,7 @@ impl Resident {
             owner: Arc::downgrade(volume),
             texture,
             pipeline,
+            oblique: None,
             window: display::pipeline(d)?,
             uploaded: 0,
         })
@@ -396,9 +423,12 @@ impl Resident {
 }
 
 // Coordinate system: (continuous column, continuous row, physical depth).
-// The ray can follow either sign of one axis. Translation between frames,
-// irregular depths, reversed output and fractional sampling are allowed.
-fn parameters(stack: &SliceStack, s: &PlaneSampleSpec, slab: SlabSpec) -> ResultGpu<Vec<u8>> {
+// Axis 3 selects the separate common-grid oblique MIP pipeline.
+fn parameters(
+    stack: &SliceStack,
+    s: &PlaneSampleSpec,
+    slab: SlabSpec,
+) -> ResultGpu<(Vec<u8>, bool)> {
     let f = &stack.frames[0];
     let axes = [f.column_dir, f.row_dir, stack.normal];
     let pitch = [f.column_spacing_mm(), f.row_spacing_mm(), 1.0];
@@ -409,7 +439,7 @@ fn parameters(stack: &SliceStack, s: &PlaneSampleSpec, slab: SlabSpec) -> Result
             (0..3).all(|i| (normal[i] - a[i]).abs() < 1e-12)
                 || (0..3).all(|i| (normal[i] + a[i]).abs() < 1e-12)
         })
-        .ok_or("axis")?;
+        .unwrap_or(3);
     for (i, &a) in axes.iter().enumerate() {
         if (dot(a, a) - 1.0).abs() > 1e-12 || axes[..i].iter().any(|&b| dot(a, b).abs() > 1e-12) {
             return Err("basis");
@@ -430,7 +460,7 @@ fn parameters(stack: &SliceStack, s: &PlaneSampleSpec, slab: SlabSpec) -> Result
         s.columns as f64,
         s.rows as f64,
         stack.frames.len() as f64,
-        slab.thickness_mm * 0.5 / pitch[axis],
+        slab.thickness_mm * 0.5 / pitch[axis.min(2)],
         (f.columns - 1) as f64,
         (f.rows - 1) as f64,
         tol(pitch[0]),
@@ -460,8 +490,17 @@ fn parameters(stack: &SliceStack, s: &PlaneSampleSpec, slab: SlabSpec) -> Result
         .chunks_exact(3)
         .all(|f| f[1] == args[21] && f[2] == args[22]);
     args.push(if common { 1.0 } else { 0.0 });
+    if axis == 3 {
+        if !common || slab.projection != SlabProjection::Mip {
+            return Err("axis");
+        }
+        args.extend(project(normal, 1.0));
+    }
     if args.iter().any(|a| !a.is_finite()) {
         return Err("grid");
     }
-    Ok(args.into_iter().flat_map(f64::to_le_bytes).collect())
+    Ok((
+        args.into_iter().flat_map(f64::to_le_bytes).collect(),
+        axis == 3,
+    ))
 }

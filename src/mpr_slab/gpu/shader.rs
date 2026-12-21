@@ -1,5 +1,5 @@
 //! Inline WGSL so the native Cargo-only Nix source filter includes it.
-pub(super) const SOURCE: &str = r#"
+pub(super) const COMMON: &str = r#"
 @group(0) @binding(0) var hu: texture_3d<u32>;
 @group(0) @binding(1) var<storage, read> p: array<f64>;
 @group(0) @binding(2) var<storage, read_write> image: array<f64>;
@@ -41,6 +41,25 @@ fn sample_frame(v: vec2<f64>, z: u32) -> f64 {
     if x > f64(i) { bottom = lerp(bottom,read_hu(i+1,j+1,z),x-f64(i)); }
     return lerp(top,bottom,y-f64(j));
 }
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= u32(p[0]) || id.y >= u32(p[1]) { return; }
+    let i = id.y*u32(p[0])+id.x;
+    image[i] = -1.0e100lf;
+    let q = vec3<f64>(p[10],p[11],p[12]) +
+        f64(id.x)*vec3<f64>(p[13],p[14],p[15]) +
+        f64(id.y)*vec3<f64>(p[16],p[17],p[18]);
+    if q.z < depth(0u)-p[19] || q.z > depth(u32(p[2])-1u)+p[19] { return; }
+    var z = lower(q.z);
+    var other = z+1u;
+    if abs(q.z-depth(z)) <= p[19] { other = z; }
+    else if abs(q.z-depth(other)) <= p[19] { z = other; }
+    if !covered(xy(q,z)) || !covered(xy(q,other)) { return; }
+    project(i,q,z,other);
+}
+"#;
+
+pub(super) const ALIGNED: &str = r#"
 struct Reduction { peak: f64, integral: f64, length: f64 }
 fn add(r: Reduction, a: f64, b: f64, width: f64) -> Reduction {
     return Reduction(max(r.peak,max(a,b)),r.integral+(a+b)*0.5lf*width,r.length+width);
@@ -137,20 +156,7 @@ fn transverse(q: vec3<f64>, z: u32, other: u32, initial: Reduction) -> Reduction
     }
     return r;
 }
-@compute @workgroup_size(8,8)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= u32(p[0]) || id.y >= u32(p[1]) { return; }
-    let i = id.y*u32(p[0])+id.x;
-    image[i] = -1.0e100lf;
-    let q = vec3<f64>(p[10],p[11],p[12]) +
-        f64(id.x)*vec3<f64>(p[13],p[14],p[15]) +
-        f64(id.y)*vec3<f64>(p[16],p[17],p[18]);
-    if q.z < depth(0u)-p[19] || q.z > depth(u32(p[2])-1u)+p[19] { return; }
-    var z = lower(q.z);
-    var other = z+1u;
-    if abs(q.z-depth(z)) <= p[19] { other = z; }
-    else if abs(q.z-depth(other)) <= p[19] { z = other; }
-    if !covered(xy(q,z)) || !covered(xy(q,other)) { return; }
+fn project(i: u32, q: vec3<f64>, z: u32, other: u32) {
     var r = Reduction(-1.0e100lf,0.0lf,0.0lf);
     if p[8] == 2.0lf { r = axial(q,r); }
     else { r = transverse(q,z,other,r); }

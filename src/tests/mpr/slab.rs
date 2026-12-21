@@ -160,8 +160,29 @@ fn n17_gpu_slab_matches_cpu_without_fallback() {
         columns: 9,
         ..coronal
     };
-    for plane in [axial, coronal, sagittal] {
+    // Rotation about one axis, then a second tilt with negative depth slope.
+    let diagonal = PlaneSampleSpec {
+        origin: [0.31, 0.27, 0.13],
+        column_dir: [0.6, 0.8, 0.0],
+        row_dir: [0.0, 0.0, 1.0],
+        ..axial
+    };
+    let tilted = PlaneSampleSpec {
+        origin: [-1.23, 1.71, 0.13],
+        row_dir: [0.64, -0.48, 0.6],
+        ..diagonal
+    };
+    for (plane, oblique) in [
+        (axial, false),
+        (coronal, false),
+        (sagittal, false),
+        (diagonal, true),
+        (tilted, true),
+    ] {
         for mode in [SlabProjection::Average, SlabProjection::Mip] {
+            if oblique && mode == SlabProjection::Average {
+                continue;
+            }
             for mm in [0.5, 3.75, 100.0] {
                 let spec = slab(mode, mm);
                 let cpu = volume
@@ -232,7 +253,7 @@ fn n17_gpu_slab_matches_cpu_without_fallback() {
             }
         }
     }
-    println!("N17_GPU parity=ok planes=18 textures=36");
+    println!("N17_GPU parity=ok planes=24 textures=48");
 }
 
 #[test]
