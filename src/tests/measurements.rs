@@ -1398,7 +1398,74 @@ fn n09c_keyboard_moves_rotates_holds_zooms_and_commits_about_center() {
 }
 
 #[test]
-fn n09c_shift_jk_scroll_preserves_temp_scale_and_fixed_stays_on_own_frame() {
+fn cross_frame_moves_rotates_resets_and_commits_signed_tenths() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[3, 2], 32, 32, [0.5, 1.0]);
+    use egui::Key::*;
+    let mut time = 0;
+    let mut tap = |app: &mut KddvApp, key, modifiers| {
+        time += 1;
+        app.process_early_input(
+            &[
+                key_event(key, Some(key), true, modifiers),
+                key_event(key, Some(key), false, modifiers),
+            ],
+            ms(time),
+            &ctx,
+        );
+    };
+    let plain = egui::Modifiers::NONE;
+    let shift = egui::Modifiers::SHIFT;
+    tap(&mut app, D, plain);
+    let initial = active_cross(&app);
+    for (key, expected) in [
+        (H, [-1, 0]),
+        (J, [-1, 1]),
+        (K, [-1, 0]),
+        (K, [-1, -1]),
+        (L, [0, -1]),
+        (L, [1, -1]),
+    ] {
+        tap(&mut app, key, shift);
+        assert_eq!(active_cross(&app).frame_tenths, expected);
+    }
+    assert_eq!(requested_position(&app).slice, 0);
+    tap(&mut app, L, plain);
+    assert_ne!(active_cross(&app).center, initial.center);
+    app.process_early_input(
+        &[
+            press(R, Some(R)),
+            press(L, Some(L)),
+            release_key(L),
+            release_key(R),
+        ],
+        ms(9),
+        &ctx,
+    );
+    let moved = active_cross(&app);
+    assert_eq!(moved.frame_tenths, [1, -1]);
+    assert_eq!(moved.angle_deg, 1.0);
+    tap(&mut app, Backspace, plain);
+    assert_eq!(
+        active_cross(&app),
+        CrossRulerMeasurement {
+            frame_tenths: [0; 2],
+            ..moved
+        }
+    );
+    tap(&mut app, J, shift);
+    tap(&mut app, L, shift);
+    let fixed = active_cross(&app);
+    assert_eq!(fixed.frame_tenths, [1, 1]);
+    tap(&mut app, Enter, plain);
+    assert_eq!(
+        app.measurements.get(app.current_frame_key().unwrap()),
+        &[Measurement::CrossRuler(fixed)]
+    );
+}
+
+#[test]
+fn n09c_arrows_scroll_preserves_temp_scale_and_fixed_stays_on_own_frame() {
     let ctx = egui::Context::default();
     let mut app = measurement_app_series(&[3, 2], 32, 32, [1.0, 1.0]);
     let key0 = FrameKey::Series {
@@ -1436,29 +1503,18 @@ fn n09c_shift_jk_scroll_preserves_temp_scale_and_fixed_stays_on_own_frame() {
     };
     assert_eq!(fixed.angle_deg, 1.0);
 
-    // Temporary scale that will follow Shift+J/K scrolling in one series.
+    // Temporary scale that will follow arrow scrolling in one series.
     app.process_early_input(&[press(egui::Key::D, Some(egui::Key::D))], ms(4), &ctx);
     app.process_early_input(&[press(egui::Key::L, Some(egui::Key::L))], ms(5), &ctx);
     app.process_early_input(&[release_key(egui::Key::L)], ms(6), &ctx);
     let temp = active_cross(&app);
 
-    let shift_k = key_event(
-        egui::Key::K,
-        Some(egui::Key::K),
-        true,
-        egui::Modifiers::SHIFT,
-    );
-    app.process_early_input(&[shift_k], ms(7), &ctx);
     app.process_early_input(
-        &[key_event(
-            egui::Key::K,
-            Some(egui::Key::K),
-            false,
-            egui::Modifiers::SHIFT,
-        )],
-        ms(8),
+        &[press(egui::Key::ArrowDown, Some(egui::Key::ArrowDown))],
+        ms(7),
         &ctx,
     );
+    app.process_early_input(&[release_key(egui::Key::ArrowDown)], ms(8), &ctx);
     assert_eq!(requested_position(&app).slice, 1);
     assert_eq!(app.active_tool.expect("temp still active").key, key0);
     complete_pending_directory_frame(&mut app, &ctx, ms(9));
@@ -1475,23 +1531,12 @@ fn n09c_shift_jk_scroll_preserves_temp_scale_and_fixed_stays_on_own_frame() {
     assert!(overlay.draft.is_some());
     assert!(!app.preserve_cross_scroll);
 
-    let shift_j = key_event(
-        egui::Key::J,
-        Some(egui::Key::J),
-        true,
-        egui::Modifiers::SHIFT,
-    );
-    app.process_early_input(&[shift_j], ms(10), &ctx);
     app.process_early_input(
-        &[key_event(
-            egui::Key::J,
-            Some(egui::Key::J),
-            false,
-            egui::Modifiers::SHIFT,
-        )],
-        ms(11),
+        &[press(egui::Key::ArrowUp, Some(egui::Key::ArrowUp))],
+        ms(10),
         &ctx,
     );
+    app.process_early_input(&[release_key(egui::Key::ArrowUp)], ms(11), &ctx);
     assert_eq!(requested_position(&app).slice, 0);
     complete_pending_directory_frame(&mut app, &ctx, ms(12));
     assert_eq!(app.current_frame_key(), Some(key0));

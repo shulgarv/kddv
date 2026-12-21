@@ -926,8 +926,22 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
         topic: HelpTopic::Measurement,
         section: "Инструменты измерений",
         action: "Листать срезы, сохраняя временную перекрёстную линейку в серии",
-        keys: "Shift+J / Shift+K",
-        keywords: "измерение перекрёстная линейка листание срезы серия временная shift+j shift+k scroll slice",
+        keys: "↑ / ↓",
+        keywords: "измерение перекрёстная линейка листание срезы серия временная стрелки scroll slice",
+    },
+    HelpEntry {
+        topic: HelpTopic::Measurement,
+        section: "Инструменты измерений",
+        action: "Рамка перекрёстной линейки: ширина H/L, высота J/K, шаг 0,1 мм, удержание ускоряет. Enter закрепляет рамку или отрезок",
+        keys: "Shift+H / Shift+J / Shift+K / Shift+L",
+        keywords: "измерение перекрёстная линейка рамка границы размеры мм enter shift+h shift+j shift+k shift+l",
+    },
+    HelpEntry {
+        topic: HelpTopic::Measurement,
+        section: "Инструменты измерений",
+        action: "Сбросить рамку перекрёстной линейки, сохранив центр и угол",
+        keys: "Backspace",
+        keywords: "измерение перекрёстная линейка рамка сброс границы backspace",
     },
     HelpEntry {
         topic: HelpTopic::Measurement,
@@ -1747,6 +1761,17 @@ mod tests {
         assert!(actions("тянуть ЛКМ")
             .iter()
             .any(|a| a.contains("центр перекрёстной")));
+        for query in ["рамка", "Shift+H", "Shift+J", "Shift+K", "Shift+L"] {
+            assert!(actions(query)
+                .iter()
+                .any(|a| a.contains("Рамка перекрёстной")));
+        }
+        assert!(actions("Backspace")
+            .iter()
+            .any(|a| a.contains("Сбросить рамку")));
+        assert!(actions("стрелки")
+            .iter()
+            .any(|a| a.contains("временную перекрёстную")));
         for query in ["D", "перекрёстная", "шкала", "поворот", "R+H", "R+L"]
         {
             assert!(

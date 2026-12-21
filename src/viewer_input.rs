@@ -1105,6 +1105,15 @@ impl KddvApp {
                         ToolCommand::CobbAngle => self.toggle_tool(ToolKind::CobbAngle, now),
                     };
                 }
+                ViewerEvent::ResetFrame => {
+                    self.gg_prefix = None;
+                    if let Some(ToolDraft::CrossRuler(ruler)) =
+                        self.active_tool.as_mut().map(|tool| &mut tool.draft)
+                    {
+                        self.gestures.cancel_holds();
+                        ruler.frame_tenths = [0; 2];
+                    }
+                }
                 ViewerEvent::ToolSpace => {
                     self.gg_prefix = None;
                     self.flush_mpr_target();

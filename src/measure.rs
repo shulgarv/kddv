@@ -605,14 +605,16 @@ pub fn ellipse_stats(image: &Image, ellipse: &EllipseMeasurement) -> EllipseStat
 pub struct CrossRulerMeasurement {
     pub center: PixelPoint,
     pub angle_deg: f64,
+    /// Signed offsets along the two local axes. Integer tenths keep zero exact.
+    pub frame_tenths: [i32; 2],
 }
 
 /// Label steps from the 1/2/5 series, as in the KDDV measure mode.
 pub const CROSS_LABEL_STEPS_MM: [f64; 10] =
     [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0];
-/// Screen spacing constants in logical points, matching the OHIF measure mode.
-pub const CROSS_MIN_TICK_GAP_POINTS: f64 = 8.0;
-pub const CROSS_MIN_LABEL_GAP_POINTS: f64 = 48.0;
+/// Logical points; final label placement also checks actual text bounds.
+pub const CROSS_MIN_TICK_GAP_POINTS: f64 = 3.0;
+pub const CROSS_MIN_LABEL_GAP_POINTS: f64 = 26.0;
 
 pub fn normalize_angle_deg(angle: f64) -> f64 {
     if !angle.is_finite() {
@@ -650,6 +652,7 @@ impl CrossRulerMeasurement {
             Some(Self {
                 center,
                 angle_deg: normalize_angle_deg(angle_deg),
+                frame_tenths: [0; 2],
             })
         } else {
             None
@@ -697,6 +700,102 @@ impl CrossRulerMeasurement {
         }
         self.angle_deg = next;
         true
+    }
+
+    /// Translate the entire frame without clipping a measured side at an
+    /// image edge. A rotation about the origin must not shift that origin.
+    pub fn move_frame(
+        &mut self,
+        delta: PixelPoint,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        let before = self.center;
+        let mut candidate = *self;
+        candidate.move_center(delta[0], delta[1], columns, rows);
+        if self.frame_tenths != [0; 2] {
+            let end = [0, 1]
+                .map(|i| self.point_at_mm(spacing, i, f64::from(self.frame_tenths[i]) / 10.0));
+            for (i, count) in [columns, rows].into_iter().enumerate() {
+                let [a, b] = end.map(|p| p[i] - before[i]);
+                let low = (-0.5 - a.min(0.0) - b.min(0.0)).max(0.0);
+                let high = (count as f64 - 0.5 - a.max(0.0) - b.max(0.0)).min(count as f64 - 1.0);
+                if low > high {
+                    return false;
+                }
+                candidate.center[i] = candidate.center[i].clamp(low, high);
+            }
+        }
+        self.center = candidate.center;
+        self.center != before
+    }
+
+    pub fn rotate_frame(
+        &mut self,
+        direction: f64,
+        steps: u32,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        let mut candidate = *self;
+        if !candidate.rotate(direction, steps) {
+            return false;
+        }
+        for axis in 0..2 {
+            if candidate.adjust_frame(axis, 0, spacing, columns, rows) {
+                return false;
+            }
+        }
+        *self = candidate;
+        true
+    }
+
+    /// Keep both endpoints of the moving guide within the image. Work in
+    /// physical units so rotation also works for anisotropic pixels.
+    pub fn adjust_frame(
+        &mut self,
+        axis: usize,
+        delta: i32,
+        spacing: [f64; 2],
+        columns: usize,
+        rows: usize,
+    ) -> bool {
+        if axis > 1
+            || columns == 0
+            || rows == 0
+            || !spacing.iter().all(|s| s.is_finite() && *s > 0.0)
+        {
+            return false;
+        }
+        let other = self.point_at_mm(
+            spacing,
+            1 - axis,
+            f64::from(self.frame_tenths[1 - axis]) / 10.0,
+        );
+        let direction = cross_axis_direction(self.angle_deg, axis);
+        let mut next = self.frame_tenths[axis].saturating_add(delta);
+        for start in [self.center, other] {
+            for (i, count) in [columns, rows].into_iter().enumerate() {
+                let d = direction[i] * f64::from(next.signum());
+                if d.abs() < 1e-10 {
+                    continue;
+                }
+                let pixels = if d > 0.0 {
+                    count as f64 - 0.5 - start[i]
+                } else {
+                    start[i] + 0.5
+                };
+                let limit = (pixels * spacing[1 - i] * 10.0 / d.abs() + 1e-8)
+                    .floor()
+                    .max(0.0) as i32;
+                next = next.clamp(-limit, limit);
+            }
+        }
+        let changed = next != self.frame_tenths[axis];
+        self.frame_tenths[axis] = next;
+        changed
     }
 
     /// Pixel-centre point reached by travelling `distance_mm` along `axis`
@@ -1516,6 +1615,28 @@ mod tests {
         assert!(ruler.move_center(-50.0, -50.0, 32, 32));
         assert_eq!(ruler.center, [0.0, 0.0]);
         assert!(!ruler.move_center(-1.0, 0.0, 32, 32));
+    }
+
+    #[test]
+    fn frame_limits_follow_rotated_axes_and_non_square_spacing() {
+        let spacing = [0.5, 2.0];
+        let mut ruler = CrossRulerMeasurement::new([4.5, 4.5], 90.0).unwrap();
+        assert!(ruler.adjust_frame(0, 1000, spacing, 10, 10));
+        assert!(ruler.adjust_frame(1, -1000, spacing, 10, 10));
+        assert_eq!(ruler.frame_tenths, [25, -100]);
+        assert!(!ruler.adjust_frame(0, 1, spacing, 10, 10));
+        assert!(ruler.adjust_frame(0, -26, spacing, 10, 10));
+        assert_eq!(ruler.frame_tenths, [-1, -100]);
+
+        let mut diagonal = CrossRulerMeasurement::new([4.5, 4.5], 45.0).unwrap();
+        assert!(diagonal.adjust_frame(0, 30, [1.0; 2], 10, 10));
+        assert!(diagonal.adjust_frame(1, 100, [1.0; 2], 10, 10));
+        assert_eq!(diagonal.frame_tenths, [30, 40]);
+        assert!(diagonal.move_frame([0.0, 3.0], [1.0; 2], 10, 10));
+        assert!(diagonal.center[1] < 4.6);
+        assert_eq!(diagonal.frame_tenths, [30, 40]);
+        assert!(!diagonal.rotate_frame(-1.0, 8, [1.0; 2], 10, 10));
+        assert_eq!(diagonal.angle_deg, 45.0);
     }
 
     #[test]

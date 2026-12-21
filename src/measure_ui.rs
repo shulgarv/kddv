@@ -12,9 +12,6 @@ pub(super) const MEASURE_FIXED_COLOR: egui::Color32 = egui::Color32::from_rgb(25
 pub(super) const MEASURE_ACTIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 228, 150);
 pub(super) const MEASURE_MARKER_RADIUS: f32 = 4.0;
 pub(super) const MEASURE_HIT_RADIUS: f32 = 10.0;
-pub(super) const CROSS_MAJOR_TICK_HALF: f32 = 7.0;
-pub(super) const CROSS_MINOR_TICK_HALF: f32 = 3.5;
-pub(super) const CROSS_LABEL_OFFSET: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ToolDragState {
@@ -770,82 +767,213 @@ pub(super) fn draw_measure_cross(
     let Some(center_screen) = to_screen(ruler.center) else {
         return;
     };
-    let center = [center_screen.x, center_screen.y];
-    let mm_per_point = 1.0 / scale;
-    let label_step = cross_label_step_mm(mm_per_point, CROSS_MIN_LABEL_GAP_POINTS);
-    let tick_step = cross_tick_step_mm(label_step, mm_per_point, CROSS_MIN_TICK_GAP_POINTS);
-    if !(label_step > 0.0) || !(tick_step > 0.0) {
+    let axes = [0, 1].map(|axis| {
+        let [x, y] = cross_axis_direction(ruler.angle_deg, axis);
+        egui::vec2(x as f32, y as f32)
+    });
+    let mm = ruler.frame_tenths.map(|n| f64::from(n) / 10.0);
+    let spans = [0, 1].map(|i| axes[i] * (mm[i] * scale) as f32);
+    let outside = [0, 1].map(|i| {
+        if mm[1 - i] < 0.0 {
+            axes[1 - i]
+        } else {
+            -axes[1 - i]
+        }
+    });
+    let stroke = egui::Stroke::new(if draft { 1.5 } else { 1.25 }, color);
+    let mut labels = RulerLabels {
+        painter,
+        color,
+        pending: Vec::new(),
+    };
+    let both = mm[0] != 0.0 && mm[1] != 0.0;
+    let compact = !draft && mm != [0.0; 2];
+    let corner = center_screen + spans[0] + spans[1];
+    for i in 0..2 {
+        if mm[i] == 0.0 {
+            continue;
+        }
+        let end = center_screen + spans[i];
+        if compact {
+            measure_segment(painter, [center_screen, end], stroke);
+            if both {
+                measure_segment(painter, [end, corner], stroke);
+            } else {
+                let cap = outside[i] * 6.0;
+                for p in [center_screen, end] {
+                    measure_segment(painter, [p - cap, p + cap], stroke);
+                }
+            }
+        } else {
+            // Clip before splitting into dashes, even at extreme zoom.
+            let dir = axes[1 - i];
+            if let Some((mut lo, mut hi)) =
+                line_rect_range([end.x, end.y], [dir.x, dir.y], clip_rect)
+            {
+                if both {
+                    let extent = (mm[1 - i] * scale) as f32;
+                    lo = lo.max(extent.min(0.0));
+                    hi = hi.min(extent.max(0.0));
+                }
+                if hi > lo {
+                    let points = [end + dir * lo, end + dir * hi];
+                    let guide = egui::Stroke::new(1.0, color);
+                    for pen in [contrast_stroke(guide), guide] {
+                        painter.extend(egui::Shape::dashed_line(&points, pen, 5.0, 3.0));
+                    }
+                }
+            }
+        }
+        // Width above the first side, height beyond the opposite side.
+        let far = i == 1 && both;
+        let anchor = center_screen + spans[i] * 0.5;
+        let (base, normal) = if far {
+            (anchor + spans[0], -outside[i])
+        } else {
+            (anchor, outside[i])
+        };
+        if egui::Rect::from_two_pos(center_screen, end).intersects(clip_rect)
+            || (both
+                && egui::Rect::from_two_pos(center_screen + spans[1 - i], corner)
+                    .intersects(clip_rect))
+        {
+            labels.put(
+                base,
+                normal,
+                format!("{:.1} мм", mm[i].abs()),
+                if compact || far { 5.0 } else { 15.0 },
+                true,
+            );
+        }
+    }
+    if compact {
+        labels.paint();
         return;
     }
-    let stroke = egui::Stroke::new(if draft { 1.5 } else { 1.25 }, color);
+    let mm_per_point = 1.0 / scale;
+    let label_step = cross_label_step_mm(mm_per_point, CROSS_MIN_LABEL_GAP_POINTS).max(1.0);
+    let tick_step = if scale >= CROSS_MIN_TICK_GAP_POINTS {
+        1.0
+    } else if scale * 5.0 >= CROSS_MIN_TICK_GAP_POINTS {
+        5.0
+    } else {
+        cross_tick_step_mm(label_step, mm_per_point, CROSS_MIN_TICK_GAP_POINTS)
+    };
     let per_label = (label_step / tick_step).round().max(1.0) as i64;
-    for axis in [0usize, 1usize] {
-        let direction = cross_axis_direction(ruler.angle_deg, axis);
-        let dir_screen = [direction[0] as f32, direction[1] as f32];
-        let Some((t_min, t_max)) = line_rect_range(center, dir_screen, clip_rect) else {
+    let tick_points = (tick_step * scale) as f32;
+    if !tick_points.is_finite() || tick_points <= 0.0 {
+        return;
+    }
+    for i in 0..2 {
+        let dir = axes[i];
+        let Some((lo, hi)) = line_rect_range(
+            [center_screen.x, center_screen.y],
+            [dir.x, dir.y],
+            clip_rect,
+        ) else {
             continue;
         };
-        let start = egui::pos2(
-            center[0] + dir_screen[0] * t_min,
-            center[1] + dir_screen[1] * t_min,
+        measure_segment(
+            painter,
+            [center_screen + dir * lo, center_screen + dir * hi],
+            stroke,
         );
-        let end = egui::pos2(
-            center[0] + dir_screen[0] * t_max,
-            center[1] + dir_screen[1] * t_max,
-        );
-        measure_segment(painter, [start, end], stroke);
-        let perpendicular = [-dir_screen[1], dir_screen[0]];
-        let tick_points = (tick_step * scale) as f32;
-        if !(tick_points > 0.0 && tick_points.is_finite()) {
+        let first = (lo / tick_points).ceil() as i64;
+        let last = (hi / tick_points).floor() as i64;
+        if last.saturating_sub(first) > 20_000 {
             continue;
         }
-        let first_index = (t_min / tick_points).floor() as i64;
-        let last_index = (t_max / tick_points).ceil() as i64;
-        if last_index.saturating_sub(first_index) > 20_000 {
-            continue;
-        }
-        for index in first_index..=last_index {
+        for index in first..=last {
             if index == 0 {
                 continue;
             }
-            let distance_points = index as f32 * tick_points;
-            let point = egui::pos2(
-                center[0] + dir_screen[0] * distance_points,
-                center[1] + dir_screen[1] * distance_points,
-            );
-            let major = index % per_label == 0;
-            let half = if major {
-                CROSS_MAJOR_TICK_HALF
+            let point = center_screen + dir * (index as f32 * tick_points);
+            let value = (index as f64 * tick_step).abs();
+            let (length, width) = if value % 10.0 == 0.0 {
+                (12.0, 2.0)
+            } else if value % 5.0 == 0.0 {
+                (8.0, 1.5)
             } else {
-                CROSS_MINOR_TICK_HALF
+                (4.0, 1.0)
             };
-            let offset = [perpendicular[0] * half, perpendicular[1] * half];
             measure_segment(
                 painter,
-                [
-                    egui::pos2(point.x - offset[0], point.y - offset[1]),
-                    egui::pos2(point.x + offset[0], point.y + offset[1]),
-                ],
-                stroke,
+                [point, point + outside[i] * length],
+                egui::Stroke::new(width, color),
             );
-            if major {
-                let value_mm = (index as f64 * tick_step).abs();
-                let label_offset = CROSS_MAJOR_TICK_HALF + CROSS_LABEL_OFFSET;
-                let label_pos = egui::pos2(
-                    point.x + perpendicular[0] * label_offset,
-                    point.y + perpendicular[1] * label_offset,
-                );
-                painter.text(
-                    label_pos,
-                    egui::Align2::CENTER_CENTER,
-                    ruler_number(value_mm),
-                    egui::FontId::proportional(10.0),
-                    color,
-                );
+            if index % per_label == 0 {
+                labels.put(point, outside[i], ruler_number(value), 14.0, false);
             }
         }
     }
-    painter.circle_filled(center_screen, if draft { 3.5 } else { 2.5 }, color);
+    painter.circle_filled(center_screen, 3.0, color);
+    labels.paint();
+}
+
+struct RulerLabels<'a> {
+    painter: &'a egui::Painter,
+    color: egui::Color32,
+    pending: Vec<(egui::Rect, std::sync::Arc<egui::Galley>)>,
+}
+
+impl RulerLabels<'_> {
+    fn put(
+        &mut self,
+        base: egui::Pos2,
+        normal: egui::Vec2,
+        text: String,
+        gap: f32,
+        dimension: bool,
+    ) {
+        let font = egui::FontId::proportional(if dimension { 14.0 } else { 11.0 });
+        let galley = self.painter.layout_no_wrap(text, font, self.color);
+        let size = galley.size();
+        let clip = self.painter.clip_rect().shrink(2.0);
+        if clip.width() < size.x || clip.height() < size.y {
+            return;
+        }
+        // Project the upright text bounds onto the outward normal.
+        let radius = (size.x * normal.x.abs() + size.y * normal.y.abs()) * 0.5;
+        for extra in [0.0, 20.0, 40.0, 60.0] {
+            let mut center = base + normal * (gap + radius + extra);
+            if dimension {
+                center.x = center
+                    .x
+                    .clamp(clip.left() + size.x / 2.0, clip.right() - size.x / 2.0);
+                center.y = center
+                    .y
+                    .clamp(clip.top() + size.y / 2.0, clip.bottom() - size.y / 2.0);
+            }
+            let rect = egui::Rect::from_center_size(center, size);
+            if !clip.contains_rect(rect)
+                || self
+                    .pending
+                    .iter()
+                    .any(|(r, _)| r.expand(2.0).intersects(rect))
+            {
+                if dimension {
+                    continue;
+                }
+                return;
+            }
+            self.pending.push((rect, galley));
+            return;
+        }
+    }
+
+    // Paint after both scales, so neither axis can strike through a dimension.
+    fn paint(self) {
+        for (rect, galley) in self.pending {
+            for delta in [egui::Vec2::X, -egui::Vec2::X, egui::Vec2::Y, -egui::Vec2::Y] {
+                self.painter.galley_with_override_text_color(
+                    rect.min + delta,
+                    galley.clone(),
+                    egui::Color32::BLACK,
+                );
+            }
+            self.painter.galley(rect.min, galley, self.color);
+        }
+    }
 }
 
 /// Prepare one frame's measurement overlay and return the ellipse cache keys
@@ -1513,11 +1641,19 @@ impl KddvApp {
                         draft.move_active(dx * steps_f, dy * steps_f, columns, rows)
                     }
                     ToolDraft::CrossRuler(ruler) => {
-                        if shift && matches!(key, ViewerKey::H | ViewerKey::L) {
-                            let direction = if key == ViewerKey::H { -1.0 } else { 1.0 };
-                            ruler.rotate(direction, steps)
+                        if self.gestures.r_held() && matches!(key, ViewerKey::H | ViewerKey::L) {
+                            ruler.rotate_frame(dx, steps, spacing, columns, rows)
+                        } else if shift {
+                            let axis = usize::from(dx == 0.0);
+                            ruler.adjust_frame(
+                                axis,
+                                ((dx + dy) * steps_f) as i32,
+                                spacing,
+                                columns,
+                                rows,
+                            )
                         } else {
-                            ruler.move_center(dx * steps_f, dy * steps_f, columns, rows)
+                            ruler.move_frame([dx * steps_f, dy * steps_f], spacing, columns, rows)
                         }
                     }
                     ToolDraft::Ellipse(ellipse) => {
@@ -1653,9 +1789,9 @@ impl KddvApp {
                     return false;
                 };
                 ruler.center = start_center;
-                ruler.move_center(
-                    pixel[0] - start_pixel[0],
-                    pixel[1] - start_pixel[1],
+                ruler.move_frame(
+                    [pixel[0] - start_pixel[0], pixel[1] - start_pixel[1]],
+                    spacing,
                     columns,
                     rows,
                 )

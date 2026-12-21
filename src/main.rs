@@ -2037,6 +2037,7 @@ enum ViewerEvent {
         blocked: bool,
     },
     ToolCommand(ToolCommand),
+    ResetFrame,
     ToolSpace,
     CommitTool,
     DeleteLast,
@@ -2174,6 +2175,10 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                         continue;
                     }
                     if *modifiers == egui::Modifiers::NONE {
+                        if effective_key == Some(egui::Key::Backspace) {
+                            parsed.push(ViewerEvent::ResetFrame);
+                            continue;
+                        }
                         if effective_key == Some(egui::Key::Space) {
                             parsed.push(ViewerEvent::ToolSpace);
                             continue;

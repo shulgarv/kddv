@@ -34,7 +34,7 @@ pub enum GestureAction {
     /// Image-only pan in logical screen points: `dx`, `dy` (y down).
     Pan(i32, i32),
     /// Tool-mode step for H/J/K/L or +/-. The active measurement decides
-    /// what the key does; the flag selects resize (Shift) or cross-ruler rotation (R).
+    /// what the key does; the flag selects resize (Shift).
     Tool(ViewerKey, bool),
     /// MPR in-plane common-point step: (column/right, row/down) in voxels.
     MovePoint(i32, i32),
@@ -82,6 +82,7 @@ pub struct GestureController {
     a_held: bool,
     tool_mode: bool,
     tool_slice_keys: bool,
+    frame_press: Duration,
     mpr_plane_mode: bool,
 }
 
@@ -104,6 +105,7 @@ impl GestureController {
             a_held: false,
             tool_mode: false,
             tool_slice_keys: false,
+            frame_press: Duration::ZERO,
             mpr_plane_mode: false,
         }
     }
@@ -149,8 +151,7 @@ impl GestureController {
         }
     }
 
-    /// In the cross-ruler tool, Shift+J/K still pages slices (as in OHIF)
-    /// while plain H/J/K/L move the scale and R+H/L rotate it.
+    /// Cross ruler: arrows page slices; Shift+H/J/K/L adjust the frame.
     pub fn set_tool_slice_keys(&mut self, enabled: bool) {
         if self.tool_slice_keys != enabled {
             self.tool_slice_keys = enabled;
@@ -323,13 +324,10 @@ impl GestureController {
                     }
                 } else if self.tool_mode {
                     match key {
-                        ViewerKey::H | ViewerKey::L if self.tool_slice_keys => {
-                            Some(GestureAction::Tool(key, self.r_held))
-                        }
-                        ViewerKey::J if shift && self.tool_slice_keys => {
+                        ViewerKey::ArrowUp if self.tool_slice_keys => {
                             Some(GestureAction::Slice(-1))
                         }
-                        ViewerKey::K if shift && self.tool_slice_keys => {
+                        ViewerKey::ArrowDown if self.tool_slice_keys => {
                             Some(GestureAction::Slice(1))
                         }
                         ViewerKey::H
@@ -389,6 +387,9 @@ impl GestureController {
                     }
                 };
                 let action = action?;
+                if self.tool_slice_keys && matches!(action, GestureAction::Tool(_, true)) {
+                    self.frame_press = now;
+                }
                 self.machine
                     .press(key, action, self.a_held, self.blocked, now)
                     .map(map_step)
@@ -430,7 +431,26 @@ impl GestureController {
     }
 
     pub fn poll(&mut self, now: Duration) -> Option<GestureStep> {
-        self.machine.poll(now).map(map_step)
+        let mut step = map_step(self.machine.poll(now)?);
+        if self.tool_slice_keys
+            && !self.r_held
+            && matches!(
+                step.action,
+                GestureAction::Tool(
+                    ViewerKey::H | ViewerKey::J | ViewerKey::K | ViewerKey::L,
+                    true
+                )
+            )
+        {
+            // The common 15 ms repeat is too fast for a single precise tap.
+            let elapsed = now.saturating_sub(self.frame_press).as_millis();
+            if elapsed < 220 {
+                return None;
+            }
+            let factor = 1 + ((elapsed - 220) / 160).min(9) as u32;
+            step.steps = step.steps.min(4) * factor;
+        }
+        Some(step)
     }
 }
 
@@ -466,6 +486,29 @@ mod tests {
                 now,
             )
             .map(|step| step.action)
+    }
+
+    #[test]
+    fn frame_tap_waits_before_accelerating_and_resets_on_release() {
+        let mut controller = GestureController::default();
+        controller.set_tool_mode(true);
+        controller.set_tool_slice_keys(true);
+        let input = GestureInput::Press {
+            key: ViewerKey::L,
+            shift: true,
+            ctrl: false,
+            blocked: false,
+        };
+        let tap = controller.handle(input, ms(0)).unwrap();
+        assert_eq!(tap.action, GestureAction::Tool(ViewerKey::L, true));
+        assert_eq!(tap.steps, 1);
+        assert!(controller.poll(ms(150)).is_none());
+        assert!(controller.poll(ms(230)).is_some());
+        assert!(controller.poll(ms(900)).unwrap().steps > 1);
+        controller.handle(GestureInput::Release(ViewerKey::L), ms(901));
+        assert!(controller.poll(ms(920)).is_none());
+        assert_eq!(controller.handle(input, ms(930)).unwrap(), tap);
+        assert!(controller.poll(ms(1030)).is_none());
     }
 
     fn press_ctrl(
