@@ -207,7 +207,7 @@ where
     let mut component_id = 0u8;
     let mut dc_tables: [Option<HuffmanTable>; 4] = Default::default();
     let mut restart_interval = 0u16;
-    let mut scan_table = 0usize;
+    let scan_table;
 
     loop {
         let marker = next_marker(data, &mut pos)?;
@@ -276,10 +276,10 @@ where
                 if table >= dc_tables.len() {
                     return Err(LoadError::Corrupt);
                 }
-                scan_table = table;
                 if segment[3] != 1 || segment[4] != 0 || segment[5] != 0 {
                     return Err(LoadError::Unsupported);
                 }
+                scan_table = table;
                 break;
             }
             0xC0..=0xCF => return Err(LoadError::Unsupported),

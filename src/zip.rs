@@ -1771,9 +1771,9 @@ mod tests {
         assert_eq!(archive.series.len(), folder.series.len());
         assert_eq!(archive.skipped, folder.skipped);
         assert_eq!(archive.frame_count(), folder.frame_count());
-        // Incompatible geometry group is rejected, duplicate SOP counted skipped.
-        assert_eq!(archive.series.len(), 2);
-        assert!(archive.skipped >= 3);
+        // Incompatible geometry keeps one compatible frame; duplicate SOP counted skipped.
+        assert_eq!(archive.series.len(), 3);
+        assert_eq!(archive.skipped, 2);
         for (a, b) in archive.series.iter().zip(folder.series.iter()) {
             assert_eq!(a.series_instance_uid, b.series_instance_uid);
             assert_eq!(a.series_number, b.series_number);
@@ -1798,7 +1798,17 @@ mod tests {
         assert_eq!(varied.series_description.as_deref(), Some("Arterial"));
         assert_eq!(varied.slice_thickness, series::SliceThickness::Varying);
         assert_eq!(varied.image_count(), 2);
-        let missing = &folder.series[1];
+        let outlier = folder
+            .series
+            .iter()
+            .find(|series| series.series_instance_uid == "1.2.826.0.1.3680043.10.543.9.3")
+            .expect("incompatible series keeps its compatible frame");
+        assert_eq!(outlier.image_count(), 1);
+        let missing = folder
+            .series
+            .iter()
+            .find(|series| series.series_instance_uid == "1.2.826.0.1.3680043.10.543.9.2")
+            .expect("other series is present");
         assert_eq!(missing.study_date, series::StudyDate::Missing);
         assert_eq!(missing.series_description, None);
         assert_eq!(missing.slice_thickness, series::SliceThickness::Missing);
