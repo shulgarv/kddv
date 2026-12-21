@@ -366,9 +366,18 @@ fn n17k_pair_slab_keys_mouse_help_and_return_to_2d() {
 
     tap(&mut app, &ctx, Key::X, &mut now);
     assert!(app.pair.as_ref().unwrap().slab_dialog.is_none());
-    // Apply MIP to both dates from the header menu.
-    let header = action_rect(&app, PointerAction::OpenMprSlabMenu).unwrap();
-    click_pos(&mut app, &ctx, header.center(), &mut now);
+    // Ordinary slices have no thickness header. Right-click Projection instead.
+    let projection = action_rect(&app, PointerAction::PairCycleProjection)
+        .expect("pair projection control")
+        .center();
+    drag_pointer(
+        &mut app,
+        &ctx,
+        projection,
+        projection,
+        egui::PointerButton::Secondary,
+        &mut now,
+    );
     assert_eq!(
         app.pair
             .as_ref()
