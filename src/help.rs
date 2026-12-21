@@ -351,7 +351,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Viewing,
         section: "Масштаб и перемещение",
-        action: "Вписать текущий срез в область просмотра и отцентрировать",
+        action: "Вписать текущий срез и отцентрировать в 2D или MPR, даже если в фокусе строка серии",
         keys: "Space",
         keywords: "вписать вписывание текущий срез fit центр сброс камеры space пробел",
     },
@@ -1786,7 +1786,8 @@ mod tests {
         assert!(actions("Space")
             .iter()
             .any(|action| action.contains("активный конец")));
-        for query in ["вписать", "вписывание", "Space", "пробел"] {
+        for query in ["вписать", "вписывание", "Space", "пробел", "MPR пробел"]
+        {
             assert!(
                 actions(query)
                     .iter()

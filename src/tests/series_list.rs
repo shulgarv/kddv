@@ -426,6 +426,45 @@ fn decode_error_keeps_list_usable_and_switching_ignores_late_results() {
 }
 
 #[test]
+fn focused_series_prefix_ignores_space_but_accepts_pointer_clicks() {
+    let ctx = egui::Context::default();
+    let draw = |events| {
+        let mut actions = Vec::new();
+        let mut response = None;
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            actions.clear();
+            let id = ui.next_auto_id();
+            draw_series_prefix(ui, "Серия 1/2", &mut actions);
+            response = ctx.read_response(id);
+        });
+        (response.unwrap(), actions)
+    };
+    let (label, _) = draw(vec![]);
+    label.request_focus();
+    let (label, actions) = draw(vec![press(egui::Key::Space, Some(egui::Key::Space))]);
+    assert!(
+        label.clicked(),
+        "egui must synthesize a click for this test"
+    );
+    assert!(actions.is_empty());
+
+    let pos = label.rect.center();
+    for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+        draw(vec![pointer_moved(pos), pointer_button(pos, button, true)]);
+        let (_, actions) = draw(vec![pointer_button(pos, button, false)]);
+        if button == egui::PointerButton::Primary {
+            assert!(matches!(actions.as_slice(), [UiAction::OpenSeriesList]));
+        } else {
+            assert!(matches!(actions.as_slice(), [UiAction::OpenLayer]));
+        }
+    }
+}
+
+#[test]
 fn series_list_input_parser_only_accepts_unmodified_navigation_keys() {
     let events = [
         press(egui::Key::J, Some(egui::Key::J)),

@@ -1912,12 +1912,19 @@ fn directory_info_prefix(
     )
 }
 
+// egui treats Space on a focused label as a click. In the viewer Space
+// belongs to the camera or active tool, even after focus moves to a label.
+fn series_list_clicked(response: &egui::Response) -> bool {
+    response.clicked_by(egui::PointerButton::Primary)
+        || (response.clicked() && !response.ctx.input(|i| i.key_pressed(egui::Key::Space)))
+}
+
 fn draw_series_prefix(ui: &mut egui::Ui, prefix: &str, actions: &mut Vec<UiAction>) {
     let response = ui
         .add(egui::Label::new(prefix).sense(egui::Sense::click()))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("ЛКМ — серии, ПКМ — толстый слой");
-    if response.clicked() {
+    if series_list_clicked(&response) {
         actions.push(UiAction::OpenSeriesList);
     } else if response.secondary_clicked() {
         actions.push(UiAction::OpenLayer);

@@ -482,12 +482,12 @@ fn click_opens_series_list(ui: &egui::Ui, rect: egui::Rect, place_id: PlaceId) -
     {
         return false;
     }
-    ui.interact(
+    let response = ui.interact(
         rect,
         egui::Id::unique(("kddv-place-open-series", place_id)),
         egui::Sense::click(),
-    )
-    .clicked()
+    );
+    series_list_clicked(&response)
 }
 
 fn draw_place_placeholder(ui: &egui::Ui, area: egui::Rect, text: &str, error: bool) {
@@ -697,10 +697,8 @@ pub(super) fn draw_directory_places(
                                 .truncate()
                                 .sense(egui::Sense::click()),
                         );
-                        if response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if series_list_clicked(&response) {
                             if let Some(actions) = options.actions.as_mut() {
                                 actions.push(UiAction::OpenSeriesList);
                             }
@@ -718,10 +716,8 @@ pub(super) fn draw_directory_places(
                             .truncate()
                             .sense(egui::Sense::click()),
                     );
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if series_list_clicked(&response) {
                         if let Some(actions) = options.actions.as_mut() {
                             actions.push(UiAction::OpenSeriesList);
                         }
