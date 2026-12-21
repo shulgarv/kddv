@@ -1009,9 +1009,9 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Measurement,
         section: "Инструменты измерений",
-        action: "Зафиксировать временное измерение на показанном кадре или плоскости MPR",
+        action: "Зафиксировать временное измерение на показанном кадре или плоскости MPR, даже если в фокусе строка серии",
         keys: "Enter",
-        keywords: "измерение линейка отрезок эллипс кобб зафиксировать оставить enter фиксация плоскость mpr косая",
+        keywords: "измерение линейка отрезок эллипс кобб зафиксировать оставить enter фиксация плоскость mpr косая фокус строка серии",
     },
     HelpEntry {
         topic: HelpTopic::Measurement,
@@ -1792,6 +1792,15 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("Вписать текущий срез")),
+                "{query:?}"
+            );
+        }
+        for query in ["зафиксировать", "Enter", "MPR enter", "фокус строка серии"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("Зафиксировать временное измерение")),
                 "{query:?}"
             );
         }

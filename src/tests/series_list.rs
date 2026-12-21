@@ -426,7 +426,7 @@ fn decode_error_keeps_list_usable_and_switching_ignores_late_results() {
 }
 
 #[test]
-fn focused_series_prefix_ignores_space_but_accepts_pointer_clicks() {
+fn focused_series_prefix_ignores_space_and_enter_but_accepts_pointer_clicks() {
     let ctx = egui::Context::default();
     let draw = |events| {
         let mut actions = Vec::new();
@@ -443,15 +443,15 @@ fn focused_series_prefix_ignores_space_but_accepts_pointer_clicks() {
         });
         (response.unwrap(), actions)
     };
-    let (label, _) = draw(vec![]);
-    label.request_focus();
-    let (label, actions) = draw(vec![press(egui::Key::Space, Some(egui::Key::Space))]);
-    assert!(
-        label.clicked(),
-        "egui must synthesize a click for this test"
-    );
-    assert!(actions.is_empty());
+    for key in [egui::Key::Space, egui::Key::Enter] {
+        let (label, _) = draw(vec![]);
+        label.request_focus();
+        let (label, actions) = draw(vec![press(key, Some(key))]);
+        assert!(label.clicked(), "egui must synthesize a click for {key:?}");
+        assert!(actions.is_empty(), "focused label opened list on {key:?}");
+    }
 
+    let (label, _) = draw(vec![]);
     let pos = label.rect.center();
     for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
         draw(vec![pointer_moved(pos), pointer_button(pos, button, true)]);

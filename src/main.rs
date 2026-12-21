@@ -1912,11 +1912,15 @@ fn directory_info_prefix(
     )
 }
 
-// egui treats Space on a focused label as a click. In the viewer Space
-// belongs to the camera or active tool, even after focus moves to a label.
+// egui treats Space and Enter on a focused label as a click. In the viewer
+// both keys belong to the camera or active tool, even after focus moves to a
+// label, so series labels accept only pointer or accessibility activation.
 fn series_list_clicked(response: &egui::Response) -> bool {
     response.clicked_by(egui::PointerButton::Primary)
-        || (response.clicked() && !response.ctx.input(|i| i.key_pressed(egui::Key::Space)))
+        || (response.clicked()
+            && !response
+                .ctx
+                .input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)))
 }
 
 fn draw_series_prefix(ui: &mut egui::Ui, prefix: &str, actions: &mut Vec<UiAction>) {
