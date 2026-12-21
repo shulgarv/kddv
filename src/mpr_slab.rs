@@ -848,18 +848,16 @@ fn evaluate_pixel(
     accumulator.finish()
 }
 
-// A maximum of integer HU is exact in i16. Keep the accumulator in L1,
+// A maximum is one of its inputs: keep the original precision in L1,
 // widen once per output pixel, and still interpolate clipped ends in f64.
-fn integer_mip(
+fn tiled_mip<'a, T: Copy + PartialOrd + Into<f64> + Sync + 'a>(
     stack: &SliceStack,
-    store: &HuStore,
+    read: impl Fn(usize) -> Option<&'a [T]> + Sync,
     lo: f64,
     hi: f64,
     out: &mut [f64],
     cancel: &CancelFlag,
 ) -> Result<bool, SlabError> {
-    use crate::hu_store::FrameValues::I16;
-
     let frames = &stack.frames;
     let first = frames.partition_point(|f| f.depth_mm < lo);
     let end = frames.partition_point(|f| f.depth_mm <= hi);
@@ -868,31 +866,11 @@ fn integer_mip(
     }
     let start_frame = first - usize::from(frames[first].depth_mm > lo);
     let end_frame = end + usize::from(frames[end - 1].depth_mm < hi);
-    let read = |z| match store.frame_values(z) {
-        Some(I16(src)) => Some(src),
-        _ => None,
-    };
     if !(start_frame..end_frame).all(|z| read(z).is_some()) {
         return Ok(false);
     }
-    const TILE: usize = 2048;
-    for (tile, dst) in out.chunks_mut(TILE).enumerate() {
-        if cancel.is_cancelled() {
-            return Err(SlabError::Cancelled);
-        }
-        let base = tile * TILE;
-        let mut peaks = [i16::MIN; TILE];
-        for z in first..end {
-            let frame = read(z).ok_or(SlabError::UnsupportedGeometry)?;
-            for (peak, &v) in peaks.iter_mut().zip(&frame[base..base + dst.len()]) {
-                *peak = (*peak).max(v);
-            }
-        }
-        for (value, peak) in dst.iter_mut().zip(peaks.iter()) {
-            *value = f64::from(*peak);
-        }
-    }
-    for (depth, z) in [(lo, first), (hi, end)] {
+    let mut edges = [None; 2];
+    for (edge, (depth, z)) in edges.iter_mut().zip([(lo, first), (hi, end)]) {
         if z == 0
             || z == frames.len()
             || frames[z].depth_mm == depth
@@ -904,18 +882,42 @@ fn integer_mip(
         let t = (depth - a) / (frames[z].depth_mm - a);
         let left = read(z - 1).ok_or(SlabError::UnsupportedGeometry)?;
         let right = read(z).ok_or(SlabError::UnsupportedGeometry)?;
-        for (i, dst) in out.chunks_mut(TILE).enumerate() {
-            if cancel.is_cancelled() {
-                return Err(SlabError::Cancelled);
-            }
-            for ((value, &l), &r) in dst
-                .iter_mut()
-                .zip(&left[i * TILE..])
-                .zip(&right[i * TILE..])
-            {
-                *value = value.max(f64::from(l) * (1.0 - t) + f64::from(r) * t);
+        *edge = Some((left, right, t));
+    }
+    let initial = read(first).ok_or(SlabError::UnsupportedGeometry)?;
+    const TILE: usize = 2048;
+    let parallel = out.len().saturating_mul(end - first) >= 4 * 1024 * 1024;
+    let tiles = std::sync::Mutex::new(out.chunks_mut(TILE).enumerate());
+    run_workers(parallel, || loop {
+        let Some((tile, dst)) = tiles.lock().unwrap().next() else {
+            return;
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        let base = tile * TILE;
+        let mut peaks = [initial[base]; TILE];
+        peaks[..dst.len()].copy_from_slice(&initial[base..base + dst.len()]);
+        for z in first + 1..end {
+            // The complete range was checked against the immutable store above.
+            let frame = read(z).expect("validated MIP frame");
+            for (peak, &v) in peaks.iter_mut().zip(&frame[base..base + dst.len()]) {
+                if v > *peak {
+                    *peak = v;
+                }
             }
         }
+        for (value, peak) in dst.iter_mut().zip(peaks.iter()) {
+            *value = (*peak).into();
+        }
+        for &(left, right, t) in edges.iter().flatten() {
+            for ((value, &l), &r) in dst.iter_mut().zip(&left[base..]).zip(&right[base..]) {
+                *value = value.max(l.into() * (1.0 - t) + r.into() * t);
+            }
+        }
+    });
+    if cancel.is_cancelled() {
+        return Err(SlabError::Cancelled);
     }
     Ok(true)
 }
@@ -963,8 +965,36 @@ fn aligned_slab(
         return Ok(false);
     }
     let mip = slab.projection == SlabProjection::Mip;
-    if mip && integer_mip(stack, store, lo, hi, out, cancel)? {
-        return Ok(true);
+    if mip {
+        let first = frames.partition_point(|f| f.depth_mm < lo);
+        let done = match store.frame_values(first) {
+            Some(FrameValues::I16(_)) => tiled_mip(
+                stack,
+                |z| match store.frame_values(z)? {
+                    FrameValues::I16(v) => Some(v),
+                    _ => None,
+                },
+                lo,
+                hi,
+                out,
+                cancel,
+            )?,
+            Some(FrameValues::F32(_)) => tiled_mip(
+                stack,
+                |z| match store.frame_values(z)? {
+                    FrameValues::F32(v) => Some(v),
+                    _ => None,
+                },
+                lo,
+                hi,
+                out,
+                cancel,
+            )?,
+            _ => false,
+        };
+        if done {
+            return Ok(true);
+        }
     }
     out.fill(if mip { f64::NEG_INFINITY } else { 0.0 });
     for (z, f) in frames.iter().enumerate() {
@@ -1010,15 +1040,22 @@ fn aligned_slab(
             }
             let a = frames[z - 1].depth_mm;
             let t = (depth - a) / (frames[z].depth_mm - a);
-            let base = z * out.len();
-            let pixels = out.len();
+            let left = store
+                .frame_values(z - 1)
+                .ok_or(SlabError::UnsupportedGeometry)?;
+            let right = store
+                .frame_values(z)
+                .ok_or(SlabError::UnsupportedGeometry)?;
+            let read = |frame, i: usize| match frame {
+                FrameValues::I16(v) => f64::from(v[i]),
+                FrameValues::F32(v) => f64::from(v[i]),
+                FrameValues::F64(v) => v[i],
+            };
             for (i, dst) in out.iter_mut().enumerate() {
                 if i % 4096 == 0 && cancel.is_cancelled() {
                     return Err(SlabError::Cancelled);
                 }
-                let read = |j| store.hu_at_linear(j).ok_or(SlabError::UnsupportedGeometry);
-                let value = read(base - pixels + i)? * (1.0 - t) + read(base + i)? * t;
-                *dst = dst.max(value);
+                *dst = dst.max(read(left, i) * (1.0 - t) + read(right, i) * t);
             }
         }
     }
@@ -1051,6 +1088,27 @@ pub fn sample_slab_plane(
     sample_observed(stack, store, spec, slab, budget_bytes, cancel, |_| {})
 }
 
+fn run_workers(parallel: bool, run: impl Fn() + Sync) {
+    if !parallel {
+        run();
+        return;
+    }
+    let workers =
+        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4));
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // The caller drains any remaining work if a thread cannot start.
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, &run)
+                .is_err()
+            {
+                break;
+            }
+        }
+        run();
+    });
+}
+
 // A ray and its coverage bit belong to one worker. No partial image is
 // published and the order of arithmetic within each ray is unchanged.
 fn sample_ray_bands(
@@ -1060,11 +1118,7 @@ fn sample_ray_bands(
     sample: impl Fn(usize) -> Option<f64> + Sync,
 ) -> Result<(), SlabError> {
     const BAND: usize = 1024;
-    let workers = if values.len() < 16384 {
-        1
-    } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4))
-    };
+    let parallel = values.len() >= 16384;
     mask.fill_words(|words| {
         let bands = std::sync::Mutex::new(
             values
@@ -1086,23 +1140,48 @@ fn sample_ray_bands(
                 }
             }
         };
-        std::thread::scope(|scope| {
-            for _ in 1..workers {
-                // The caller drains any remaining work if a thread cannot start.
-                if std::thread::Builder::new()
-                    .spawn_scoped(scope, &run)
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            run();
-        });
+        run_workers(parallel, run);
     });
     if cancel.is_cancelled() {
         return Err(SlabError::Cancelled);
     }
     Ok(())
+}
+
+// For parallel source planes the in-frame coordinates are constant along
+// each ray, even when IPP shifts between frames. The interpolant between
+// their bilinear samples is linear, so only knots and clipped ends can win.
+// Missing coverage or nonfinite data requires the full interval clipper.
+fn parallel_mip(
+    sampler: &StackSampler<'_>,
+    stack: &SliceStack,
+    p0: [f64; 3],
+    normal: [f64; 3],
+    half: f64,
+) -> Option<f64> {
+    let frames = &stack.frames;
+    let center = dot(sub(p0, stack.origin), stack.normal);
+    let slope = dot(normal, stack.normal);
+    let radius = half * slope.abs();
+    let lo = (center - radius).max(frames.first()?.depth_mm);
+    let hi = (center + radius).min(frames.last()?.depth_mm);
+    if hi <= lo || !sampler.sample_patient(p0)?.is_finite() {
+        return None;
+    }
+    let endpoint = |depth| {
+        sample_ray::<true>(sampler, p0, normal, (depth - center) / slope).filter(|v| v.is_finite())
+    };
+    let mut peak = endpoint(lo)?.max(endpoint(hi)?);
+    let first = frames.partition_point(|f| f.depth_mm <= lo);
+    let end = frames.partition_point(|f| f.depth_mm < hi);
+    for z in first..end {
+        let value = sampler.sample_on_frame(z, p0)?;
+        if !value.is_finite() {
+            return None;
+        }
+        peak = peak.max(value);
+    }
+    Some(peak)
 }
 
 fn sample_observed(
@@ -1155,11 +1234,15 @@ fn sample_observed(
     values.resize(pixels, f64::NAN);
     let aligned = aligned_slab(stack, store, spec, slab, &mut values, cancel)?
         || transverse::project(stack, store, spec, slab, &mut values, cancel)?;
-    on_path(aligned);
+    let parallel = !aligned
+        && slab.projection == SlabProjection::Mip
+        && (dot(normal, stack.normal).abs() - 1.0).abs() <= 1e-13
+        && stack.frames.iter().all(|f| {
+            dot(normal, f.column_dir).abs() <= 1e-13 && dot(normal, f.row_dir).abs() <= 1e-13
+        });
+    on_path(aligned || parallel);
     if aligned {
-        for index in 0..pixels {
-            mask.mark_valid(index);
-        }
+        mask.mark_all_valid();
         return Ok(SampledPlane {
             spec: *spec,
             values,
@@ -1176,6 +1259,11 @@ fn sample_observed(
         for axis in 0..3 {
             p0[axis] += spec.column_dir[axis] * column_f * spec.column_step_mm
                 + spec.row_dir[axis] * row_f * spec.row_step_mm;
+        }
+        if parallel {
+            if let Some(value) = parallel_mip(&sampler, stack, p0, normal, half_thickness) {
+                return Some(value);
+            }
         }
         evaluate_pixel(&sampler, stack, slab.projection, half_thickness, p0, normal)
     })?;

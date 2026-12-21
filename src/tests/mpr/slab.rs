@@ -528,7 +528,63 @@ fn n17h_oblique_mip_finds_interior_peak_of_bilinear_cell() {
 }
 
 #[test]
-fn mip_integer_tiles_match_general_rays_across_mask_and_tile_boundaries() {
+fn axial_mip_parallel_tiles_keep_fractional_peaks_and_partial_last_tile() {
+    let depths: Vec<_> = (0..66).map(f64::from).collect();
+    let (stack, store) = stack_and_store([257, 257, 66], [1.0; 3], &depths, |x, y, z| {
+        let peak = if (x + y) % 2 == 0 { 65 } else { 42 };
+        if z == peak {
+            -0.25
+        } else {
+            -100.25
+        }
+    });
+    let plane = sample_slab_plane(
+        &stack,
+        &store,
+        &axial_spec([0., 0., 32.5], 257, 257),
+        slab(SlabProjection::Mip, 64.0),
+        usize::MAX,
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    assert_eq!(plane.mask.valid_count(), 257 * 257);
+    for (i, &value) in plane.values.iter().enumerate() {
+        assert_eq!(value, if i % 2 == 0 { -50.25 } else { -0.25 });
+    }
+}
+
+#[test]
+fn axial_mip_uses_frame_positions_and_preserves_partial_coverage() {
+    let (mut stack, store) = stack_and_store([6, 3, 4], [1.0; 3], &[0., 1., 3., 5.], |x, _, z| {
+        x as f64 * 2.0 + [0., 10., 30., 50.][z]
+    });
+    for f in &mut stack.frames {
+        f.position[0] = f.depth_mm * 0.25;
+        f.lateral_mm[0] = f.position[0];
+    }
+    let spec = axial_spec([0., 0., 1.], 6, 3);
+    let sample = |width| {
+        sample_slab_plane(
+            &stack,
+            &store,
+            &spec,
+            slab(SlabProjection::Mip, width),
+            usize::MAX,
+            &CancelFlag::new(),
+        )
+        .unwrap()
+    };
+    let plane = sample(6.0);
+    // z=4 lies halfway between frames at 3 and 5, with a 1 mm lateral shift.
+    assert_eq!(plane.hu_at(3, 1), Some(44.0));
+    assert_eq!(plane.hu_at(0, 1), None);
+    // At x=1 the last interval lacks coverage, so z=3 is the last valid knot.
+    assert_eq!(plane.hu_at(1, 1), Some(30.5));
+    assert_eq!(sample(0.5).hu_at(3, 1), Some(17.875));
+}
+
+#[test]
+fn mip_integer_tiles_match_parallel_rays_across_mask_and_tile_boundaries() {
     let (w, h) = (129, 129);
     let (stack, store) = stack_and_store([w, h, 5], [1.0; 3], &[0., 1., 2., 3., 4.], |x, y, z| {
         let peak = (x + y) % 5;

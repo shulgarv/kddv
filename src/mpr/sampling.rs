@@ -81,6 +81,14 @@ impl PlaneMask {
         }
     }
 
+    pub(crate) fn mark_all_valid(&mut self) {
+        self.bits.fill(u64::MAX);
+        if let Some(last) = self.bits.last_mut() {
+            *last >>= (MASK_WORD_BITS - self.len % MASK_WORD_BITS) % MASK_WORD_BITS;
+        }
+        self.valid_count = self.len;
+    }
+
     /// Give disjoint sampling bands access to whole words, then restore the count.
     pub(crate) fn fill_words(&mut self, fill: impl FnOnce(&mut [u64])) {
         fill(&mut self.bits);
@@ -643,6 +651,11 @@ impl<'a> StackSampler<'a> {
         }
         *cursor = upper;
         self.bracket_from_upper(upper, depth)
+    }
+
+    /// Project onto a known source frame without another depth search.
+    pub(crate) fn sample_on_frame(&self, index: usize, patient: [f64; 3]) -> Option<f64> {
+        self.sample_frame(index, self.frames.get(index)?.patient_to_pixel(patient)?)
     }
 
     fn sample_frame(&self, frame_index: usize, coordinates: [f64; 2]) -> Option<f64> {
