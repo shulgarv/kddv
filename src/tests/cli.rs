@@ -4,6 +4,30 @@ use super::common::*;
 use crate::*;
 
 #[test]
+fn startup_graphics_limits_windows_drivers_and_preserves_overrides() {
+    use eframe::wgpu::Backends;
+
+    let all = Backends::all();
+    assert_eq!(
+        startup_graphics(true, all, false, None),
+        (Backends::DX12, false)
+    );
+    assert_eq!(
+        startup_graphics(true, Backends::GL, true, None),
+        (Backends::GL, false)
+    );
+    assert_eq!(
+        startup_graphics(true, all, false, Some(OsStr::new("1"))),
+        (Backends::DX12, true)
+    );
+    assert_eq!(startup_graphics(false, all, false, None), (all, true));
+    assert_eq!(
+        startup_graphics(false, all, false, Some(OsStr::new("0"))),
+        (all, false)
+    );
+}
+
+#[test]
 fn cli_no_arguments_opens_picker() {
     assert_eq!(
         parse_args(args(&[])),

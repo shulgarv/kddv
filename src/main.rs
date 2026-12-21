@@ -2350,6 +2350,27 @@ fn main() -> eframe::Result {
     result
 }
 
+fn startup_graphics(
+    windows: bool,
+    backends: eframe::wgpu::Backends,
+    explicit_backend: bool,
+    slab_gpu: Option<&OsStr>,
+) -> (eframe::wgpu::Backends, bool) {
+    // Limit instance creation itself: selecting DX12 after probing other
+    // drivers would still load them before a window can be shown.
+    let backends = if windows && !explicit_backend {
+        eframe::wgpu::Backends::DX12
+    } else {
+        backends
+    };
+    let request_f64 = if windows {
+        slab_gpu == Some(OsStr::new("1"))
+    } else {
+        slab_gpu != Some(OsStr::new("0"))
+    };
+    (backends, request_f64)
+}
+
 fn run() -> eframe::Result {
     let start = Instant::now();
     let CliArgs {
@@ -2373,9 +2394,15 @@ fn run() -> eframe::Result {
         ..Default::default()
     };
 
-    if std::env::var_os("KDDV_SLAB_GPU").as_deref() != Some(std::ffi::OsStr::new("0")) {
-        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
-        {
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        let (backends, request_f64) = startup_graphics(
+            cfg!(windows),
+            setup.instance_descriptor.backends,
+            std::env::var_os("WGPU_BACKEND").is_some(),
+            std::env::var_os("KDDV_SLAB_GPU").as_deref(),
+        );
+        setup.instance_descriptor.backends = backends;
+        if request_f64 {
             let previous = setup.device_descriptor.clone();
             setup.device_descriptor = std::sync::Arc::new(move |adapter| {
                 let mut descriptor = previous(adapter);
