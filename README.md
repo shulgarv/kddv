@@ -83,7 +83,7 @@ KDDV написан на Rust с eframe/egui и wgpu. [Лицензия MIT](LIC
 
 - [Карта модулей](docs/architecture.md) · [Проверки на синтетических данных](docs/testing.md)
 - [Правила работы](AGENTS.md) · [Планирование](docs/development.md)
-- **Текущий пакет:** [N17 — доводка Native](tasks/N17.md) (завершён).
+- **Текущий пакет:** [N18 — Windows Portable](tasks/N18.md) (план).
 
 ## История
 
