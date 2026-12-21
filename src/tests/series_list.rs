@@ -76,8 +76,12 @@ fn load_catalog(ctx: &egui::Context, catalog: Catalog) -> KddvApp {
     let wake_ctx = ctx.clone();
     app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
     app.apply_loaded_target(ctx, LoadedTarget::Directory(Ok(catalog)));
-    // Opening requires a worker, but these tests inject all responses by hand.
-    // Don't let a real decode of a synthetic path race the pending requests.
+    app
+}
+
+fn catalog_with_manual_responses(ctx: &egui::Context) -> KddvApp {
+    let mut app = load_catalog(ctx, single_study_catalog());
+    // Don't let a real decode race the responses injected by these tests.
     app.decode_worker = None;
     app
 }
@@ -272,7 +276,7 @@ fn keyboard_focus_boundaries_cancel_keep_camera_tool_and_measurements() {
 #[test]
 fn list_switch_keeps_old_labels_until_frame_and_ignores_late_response() {
     let ctx = egui::Context::default();
-    let mut app = load_catalog(&ctx, single_study_catalog());
+    let mut app = catalog_with_manual_responses(&ctx);
     complete_pending_directory_frame(&mut app, &ctx, ms(0));
     assert!(app
         .current_info_prefix()
@@ -351,7 +355,7 @@ fn list_switch_keeps_old_labels_until_frame_and_ignores_late_response() {
 #[test]
 fn decode_error_keeps_list_usable_and_switching_ignores_late_results() {
     let ctx = egui::Context::default();
-    let mut app = load_catalog(&ctx, single_study_catalog());
+    let mut app = catalog_with_manual_responses(&ctx);
     complete_pending_directory_frame(&mut app, &ctx, ms(0));
     app.process_early_input(&[press(egui::Key::S, Some(egui::Key::S))], ms(1), &ctx);
     app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(2), &ctx);
