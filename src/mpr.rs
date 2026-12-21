@@ -342,20 +342,7 @@ impl VolumeGeometry {
     }
 
     fn anatomical_plane_axes(&self) -> ((usize, usize), (usize, usize)) {
-        // Returns (sagittal fixed axis, sagittal column axis) and
-        // (coronal fixed axis, coronal column axis).
-        let px = dominant_patient_axis(self.axis_x);
-        let py = dominant_patient_axis(self.axis_y);
-        let pz = dominant_patient_axis(self.axis_z);
-        if pz == Some(2) {
-            match (px, py) {
-                (Some(0), Some(1)) => ((0, 1), (1, 0)),
-                (Some(1), Some(0)) => ((1, 0), (0, 1)),
-                _ => ((0, 1), (1, 0)),
-            }
-        } else {
-            ((0, 1), (1, 0))
-        }
+        anatomical_plane_axes(&[self.axis_x, self.axis_y, self.axis_z])
     }
 
     fn layout(&self, kind: PlaneKind) -> PlaneLayout {
@@ -735,18 +722,12 @@ fn scale3(axis: [f64; 3], factor: f64) -> [f64; 3] {
     [axis[0] * factor, axis[1] * factor, axis[2] * factor]
 }
 
-fn sampled_anatomical_axes(axes: &[[f64; 3]; 3]) -> ((usize, usize), (usize, usize)) {
-    let px = dominant_patient_axis(axes[0]);
-    let py = dominant_patient_axis(axes[1]);
-    let pz = dominant_patient_axis(axes[2]);
-    if pz == Some(2) {
-        match (px, py) {
-            (Some(0), Some(1)) => ((0, 1), (1, 0)),
-            (Some(1), Some(0)) => ((1, 0), (0, 1)),
-            _ => ((0, 1), (1, 0)),
-        }
-    } else {
-        ((0, 1), (1, 0))
+/// (fixed axis, column axis) for sagittal and coronal views, respectively.
+/// Only a confidently swapped axial acquisition changes the default order.
+pub(crate) fn anatomical_plane_axes(axes: &[[f64; 3]; 3]) -> ((usize, usize), (usize, usize)) {
+    match axes.map(dominant_patient_axis) {
+        [Some(1), Some(0), Some(2)] => ((1, 0), (0, 1)),
+        _ => ((0, 1), (1, 0)),
     }
 }
 
@@ -884,7 +865,7 @@ impl SampledGeometry {
         let anatomical_axial =
             pz == Some(2) && matches!((px, py), (Some(0), Some(1)) | (Some(1), Some(0)));
         let oblique = tilt_deg > GRID_ALIGNMENT_TOLERANCE_DEG || !anatomical_axial;
-        let ((sag_fixed, sag_col), (cor_fixed, cor_col)) = sampled_anatomical_axes(&axes);
+        let ((sag_fixed, sag_col), (cor_fixed, cor_col)) = anatomical_plane_axes(&axes);
         let u_grid = (u_origin_center, u_step, u_count);
         let v_grid = (v_origin_center, v_step, v_count);
         let depth_grid = (depth_origin_center, depth_step, depth_count);
@@ -1291,23 +1272,6 @@ impl MprVolume {
     /// Actual allocated bytes of the HU storage including metadata.
     pub fn bytes_used(&self) -> usize {
         self.hu.bytes_used()
-    }
-
-    pub fn linear_index(&self, index: [usize; 3]) -> Option<usize> {
-        let [x, y, z] = index;
-        if x >= self.geometry.dimensions[0]
-            || y >= self.geometry.dimensions[1]
-            || z >= self.geometry.dimensions[2]
-        {
-            return None;
-        }
-        let [columns, rows, _] = self.geometry.dimensions;
-        Some(
-            z.checked_mul(columns)?
-                .checked_mul(rows)?
-                .checked_add(y.checked_mul(columns)?)?
-                .checked_add(x)?,
-        )
     }
 
     pub fn hu_at_index(&self, index: [usize; 3]) -> Option<f64> {
@@ -3259,6 +3223,16 @@ mod tests {
             assert_eq!(coronal.oblique, false);
             assert_eq!(axial.orientation, orientation);
         }
+    }
+
+    #[test]
+    fn anatomical_axes_swap_only_for_permuted_axial_stacks() {
+        let x = [-1.0, 0.0, 0.0];
+        let y = [0.0, 1.0, 0.0];
+        let z = [0.0, 0.0, 1.0];
+        assert_eq!(anatomical_plane_axes(&[y, x, z]), ((1, 0), (0, 1)));
+        assert_eq!(anatomical_plane_axes(&[x, y, z]), ((0, 1), (1, 0)));
+        assert_eq!(anatomical_plane_axes(&[y, z, x]), ((0, 1), (1, 0)));
     }
 
     #[test]

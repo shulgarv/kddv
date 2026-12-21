@@ -59,7 +59,6 @@ pub(super) struct MprOrigin {
 pub(super) struct MprPane {
     pub(super) projection: MprProjection,
     pub(super) index: usize,
-    #[allow(dead_code)]
     pub(super) geometry: kddv_native::mpr::PlaneGeometry,
     /// Physical oblique/direct plane actually sampled for this pane. Legacy
     /// direct construction in tests may leave it empty.

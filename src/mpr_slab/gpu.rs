@@ -188,7 +188,7 @@ impl GpuSlab {
             self.cached = None;
             self.cached = Some(Resident::new(d, volume)?);
         }
-        let resident = self.cached.as_mut().unwrap();
+        let resident = self.cached.as_mut().ok_or("resident")?;
         resident.upload(d, q, volume.hu_store(), cancel)?;
         if cancel.is_cancelled() {
             return Err("cancel");

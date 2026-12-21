@@ -55,10 +55,6 @@ impl Default for SyncMenuState {
 }
 
 impl SyncMenuState {
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
     pub fn linked(&self) -> bool {
         self.linked
     }
@@ -192,16 +188,6 @@ impl LinkStatus {
         self.members
             .iter()
             .any(|member| member.place == place && corrected(member.correction_mm))
-    }
-
-    pub fn correction_detail(&self, place: PlaceId) -> Option<String> {
-        let member = self
-            .members
-            .iter()
-            .find(|member| member.place == place && corrected(member.correction_mm))?;
-        let depth = member.correction_mm[2];
-        let shift = member.correction_mm[0].hypot(member.correction_mm[1]);
-        Some(format!("Δглубина {:+.2} мм · сдвиг {:.2} мм", depth, shift))
     }
 }
 

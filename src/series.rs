@@ -59,17 +59,6 @@ impl FrameRef {
             columns: 0,
         }
     }
-
-    pub fn file_with_instance(
-        path: impl Into<PathBuf>,
-        sop_instance_uid: impl Into<String>,
-        instance_number: Option<i64>,
-        projection_mm: f64,
-    ) -> Self {
-        let mut frame = Self::file(path, sop_instance_uid, projection_mm);
-        frame.instance_number = instance_number;
-        frame
-    }
 }
 
 /// StudyDate (0008,0020) summary across the final series frames.

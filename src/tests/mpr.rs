@@ -8,6 +8,7 @@ mod measurements;
 mod navigation;
 mod pair_budget;
 mod pair_correction;
+mod pair_fixture;
 mod pair_model;
 mod pair_nav;
 mod pair_reference;
@@ -46,7 +47,7 @@ use crate::*;
 use fixtures::{sampled_image, Synthetic};
 use kddv_native::cancel::CancelFlag;
 use kddv_native::memory::{MemorySnapshot, MemorySource};
-use kddv_native::mpr::{MprVolume, PlaneKind, VolumeGeometry};
+use kddv_native::mpr::{MprVolume, PlaneKind};
 use kddv_native::mpr_load::{FrameReader, MprLoader};
 use kddv_native::mpr_view::MprProjection;
 use kddv_native::series::{Catalog, FrameRef, Series};
@@ -54,6 +55,29 @@ use kddv_native::source::FrameSource;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+fn expected_slab_image(app: &KddvApp) -> frame::Image {
+    let mpr = app.mpr.as_ref().expect("mpr");
+    let projection = mpr.active_projection();
+    let plane = mpr.view.oblique_plane(projection).expect("plane");
+    let slab = mpr.view.slab_spec().expect("slab spec");
+    let cancel = CancelFlag::new();
+    mpr.view
+        .volume
+        .sample_slab_plane_spec(&plane.spec(), slab, usize::MAX, &cancel)
+        .expect("slab plane")
+        .into_image()
+        .expect("image")
+}
+
+fn assert_same_hu(actual: &frame::Image, expected: &frame::Image) {
+    assert_eq!(actual.columns(), expected.columns());
+    assert_eq!(actual.rows(), expected.rows());
+    assert_eq!(actual.hu().len(), expected.hu().len());
+    for (left, right) in actual.hu().iter().zip(expected.hu().iter()) {
+        assert_eq!(left.to_bits(), right.to_bits());
+    }
+}
 
 fn app_with_mpr_loader(
     ctx: &egui::Context,

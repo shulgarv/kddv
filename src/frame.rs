@@ -682,11 +682,6 @@ pub fn synthetic_image() -> Image {
     Image::new(FRAME_SIDE, FRAME_SIDE, [1.0, 1.0], hu).expect("synthetic image is valid")
 }
 
-/// Render the synthetic frame through the given window. No second normalization.
-pub fn render_frame(window: LinearWindow) -> Vec<u8> {
-    synthetic_image().render(window)
-}
-
 /// Per-place window selection: a shared preset slot plus an optional manual
 /// W/C override. Preset definitions stay in the shared `WindowLevels`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

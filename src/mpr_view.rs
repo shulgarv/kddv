@@ -142,14 +142,6 @@ impl MprSlabMode {
         }
     }
 
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Normal => "Обычный",
-            Self::Average => "Среднее",
-            Self::Mip => "MIP",
-        }
-    }
-
     pub fn ray_value_name(self) -> &'static str {
         match self {
             Self::Normal => "значение исходного среза",
@@ -412,15 +404,6 @@ impl MprView {
         true
     }
 
-    pub fn adjust_slab_thickness(&mut self, direction: i32, steps: u32) -> bool {
-        let next = adjusted_slab_thickness(self.slab_thickness_mm, direction, steps);
-        if next == self.slab_thickness_mm {
-            return false;
-        }
-        self.slab_thickness_mm = next;
-        true
-    }
-
     pub fn set_active_projection(&mut self, projection: MprProjection) {
         self.active = projection;
     }
@@ -498,10 +481,6 @@ impl MprView {
     pub fn plane_geometry(&self, projection: MprProjection) -> Option<PlaneGeometry> {
         self.volume
             .plane_geometry(projection.kind(), self.plane_index(projection))
-    }
-
-    pub fn active_plane_geometry(&self) -> Option<PlaneGeometry> {
-        self.plane_geometry(self.active)
     }
 
     /// Move the common point to a sampled reconstruction/source plane along

@@ -556,6 +556,7 @@ pub(super) fn ellipse_label_parts_for(
     parts
 }
 
+#[cfg(test)]
 pub(super) fn ellipse_label_parts(
     stats: Option<EllipseStats>,
     metrics: DensityMetrics,
@@ -563,7 +564,7 @@ pub(super) fn ellipse_label_parts(
     ellipse_label_parts_for(stats, metrics, false)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn ellipse_label(stats: Option<EllipseStats>, metrics: DensityMetrics) -> String {
     ellipse_label_parts(stats, metrics).join(" · ")
 }
@@ -1039,7 +1040,6 @@ impl KddvApp {
     /// Prepare overlays for both shown pair panes. Fixed marks stay on the
     /// exact generation/series/plane key shown by their own pane; a draft is
     /// allowed only on the active date and its currently shown plane.
-    #[allow(dead_code)]
     pub(super) fn prepare_pair_overlays(
         view: &PairMprView,
         measurements: &MeasurementStore,

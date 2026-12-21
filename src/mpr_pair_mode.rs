@@ -32,22 +32,6 @@ pub(super) struct PairMprPending {
     pub(super) approximate: bool,
 }
 
-fn plain_key_pressed_once(events: &[egui::Event], wanted: egui::Key) -> bool {
-    events.iter().any(|event| {
-        matches!(
-            event,
-            egui::Event::Key {
-                key,
-                physical_key,
-                pressed: true,
-                repeat: false,
-                modifiers,
-                ..
-            } if modifiers.is_none() && physical_key.unwrap_or(*key) == wanted
-        )
-    })
-}
-
 enum PairEntryDecision {
     NotLinked,
     Refused(String),

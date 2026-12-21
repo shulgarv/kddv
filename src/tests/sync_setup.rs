@@ -18,18 +18,18 @@ use kddv_native::workspace::{Layout, PlaceId, Workspace};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy)]
-struct AnchorSpec {
+pub(super) struct AnchorSpec {
     frames: usize,
     step: f64,
     spacing: [f64; 2],
     columns: usize,
     rows: usize,
     first: [f64; 3],
-    anchor_slice: usize,
-    anchor_pixel: [f64; 2],
+    pub(super) anchor_slice: usize,
+    pub(super) anchor_pixel: [f64; 2],
 }
 
-fn n15a_specs() -> [AnchorSpec; 4] {
+pub(super) fn n15a_specs() -> [AnchorSpec; 4] {
     [
         AnchorSpec {
             frames: 9,
@@ -107,7 +107,7 @@ fn n15a_series(index: usize) -> Series {
     }
 }
 
-fn n15a_catalog() -> Catalog {
+pub(super) fn n15a_catalog() -> Catalog {
     Catalog {
         series: (0..4).map(n15a_series).collect(),
         skipped: 0,

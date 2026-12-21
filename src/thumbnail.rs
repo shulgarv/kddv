@@ -509,10 +509,6 @@ impl Thumbnails {
         self.cache.len()
     }
 
-    pub fn cache_bytes(&self) -> usize {
-        self.cache.bytes_used()
-    }
-
     pub fn inflight_len(&self) -> usize {
         self.inflight.len()
     }

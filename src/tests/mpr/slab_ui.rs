@@ -2,7 +2,6 @@
 //! measurement hiding/return.
 
 use super::*;
-use kddv_native::cancel::CancelFlag;
 use kddv_native::mpr_slab::{SlabProjection, SlabSpec};
 use kddv_native::mpr_view::{MprSlabMode, SLAB_THICKNESS_PRESETS_MM};
 
@@ -48,29 +47,6 @@ fn open_slab_mode(app: &mut KddvApp, ctx: &egui::Context, at: &mut u64, mode: eg
     *at += 1;
     press_key(app, ctx, egui::Key::Enter, *at);
     *at += 1;
-}
-
-fn expected_slab_image(app: &KddvApp) -> frame::Image {
-    let mpr = app.mpr.as_ref().expect("mpr");
-    let projection = mpr.active_projection();
-    let plane = mpr.view.oblique_plane(projection).expect("plane");
-    let slab = mpr.view.slab_spec().expect("slab spec");
-    let cancel = CancelFlag::new();
-    mpr.view
-        .volume
-        .sample_slab_plane_spec(&plane.spec(), slab, usize::MAX, &cancel)
-        .expect("slab plane")
-        .into_image()
-        .expect("image")
-}
-
-fn assert_same_hu(actual: &frame::Image, expected: &frame::Image) {
-    assert_eq!(actual.columns(), expected.columns());
-    assert_eq!(actual.rows(), expected.rows());
-    assert_eq!(actual.hu().len(), expected.hu().len());
-    for (left, right) in actual.hu().iter().zip(expected.hu().iter()) {
-        assert_eq!(left.to_bits(), right.to_bits());
-    }
 }
 
 #[test]

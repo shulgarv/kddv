@@ -143,16 +143,6 @@ impl Synthetic {
             Ok(synthetic.image_with_instance(z, frame.instance_number))
         })
     }
-
-    #[allow(dead_code)]
-    pub(super) fn volume(&self, series: &Series) -> MprVolume {
-        let geometry = VolumeGeometry::from_series(series).expect("geometry");
-        let mut hu = Vec::with_capacity(self.columns() * self.rows() * self.slices());
-        for z in 0..self.slices() {
-            hu.extend(self.slice_hu(z));
-        }
-        MprVolume::new(geometry, hu).expect("volume")
-    }
 }
 
 pub(super) fn sampled_image(z: usize, instance: Option<i64>) -> frame::Image {

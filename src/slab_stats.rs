@@ -35,21 +35,28 @@ pub(super) struct Probe {
 #[derive(Clone)]
 pub(super) struct JobProbe(Arc<Mutex<Worker>>);
 
+// A failed worker must not take down the UI over best-effort counters.
+fn counters(worker: &Mutex<Worker>) -> std::sync::MutexGuard<'_, Worker> {
+    worker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl JobProbe {
     pub fn start(&self) {
-        let mut w = self.0.lock().unwrap();
+        let mut w = counters(&self.0);
         w.started += 1;
         w.running = Some(Instant::now());
     }
 
     pub fn gpu(&self, fallback: Option<&'static str>) {
-        let mut w = self.0.lock().unwrap();
+        let mut w = counters(&self.0);
         w.fallback = fallback;
         w.gpu += u64::from(fallback.is_none());
     }
 
     pub fn path(&self, aligned: bool) {
-        let mut w = self.0.lock().unwrap();
+        let mut w = counters(&self.0);
         if aligned {
             w.fast += 1;
         } else {
@@ -59,7 +66,7 @@ impl JobProbe {
 
     pub fn finish(&self, success: Option<bool>) {
         let now = Instant::now();
-        let mut w = self.0.lock().unwrap();
+        let mut w = counters(&self.0);
         let start = w.running.take();
         match success {
             None => w.stopped += 1,
@@ -71,6 +78,21 @@ impl JobProbe {
             Some(false) => {}
         }
     }
+}
+
+#[test]
+fn poisoned_counters_do_not_interrupt_viewing() {
+    let mut probe = Probe::default();
+    let job = probe.job();
+    let failed = std::panic::catch_unwind(|| {
+        let _guard = counters(&job.0);
+        panic!("synthetic worker failure");
+    });
+    assert!(failed.is_err());
+    job.start();
+    job.finish(Some(true));
+    probe.received();
+    assert!(probe.summary().contains("done 1  take 1"));
 }
 
 impl Probe {
@@ -92,7 +114,7 @@ impl Probe {
     // One worker; no newer job can be submitted between take_result and this call.
     pub fn received(&mut self) {
         self.taken += 1;
-        if let Some(end) = self.worker.lock().unwrap().finished {
+        if let Some(end) = counters(&self.worker).finished {
             self.wait = end.elapsed();
         }
     }
@@ -104,7 +126,7 @@ impl Probe {
             "debug assertions OFF"
         };
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        let w = self.worker.lock().unwrap();
+        let w = counters(&self.worker);
         let path = match w.fallback {
             Some(reason) => format!("CPU ({reason})"),
             None if w.gpu > 0 => "GPU".to_owned(),

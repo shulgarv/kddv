@@ -1,9 +1,9 @@
 MIT License
 
-KDDV — this repository's wrapper, server, configuration and patches:
+KDDV — native DICOM viewer:
 Copyright (c) 2026 shulgarv
 
-Bundled viewer in www/ is built from OHIF Viewer 3.13.12:
+Historical attribution for OHIF Viewer 3.13.12 (archive/kddv-ohif only):
 Copyright (c) 2017-2024 OHIF
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

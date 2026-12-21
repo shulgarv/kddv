@@ -354,15 +354,6 @@ pub enum MprLoaderOutcome {
     Pair(PairMprOutcome),
 }
 
-impl MprLoaderOutcome {
-    pub fn into_pair(self) -> Option<PairMprOutcome> {
-        match self {
-            Self::Pair(outcome) => Some(outcome),
-            Self::Single(_) => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct MprRequest {
     key: MprSeriesKey,
@@ -689,11 +680,6 @@ impl MprLoader {
             }),
         );
         request_id
-    }
-
-    /// Request preparation of both dates in one paired MPR request.
-    pub fn submit_pair(&self, places: [PairMprSeries; 2]) -> Result<PairMprAddress, MprLoadError> {
-        self.submit_pair_with_reservation(places, PairMprReservation::default())
     }
 
     /// Paired request with shared session reservations; the resource snapshot

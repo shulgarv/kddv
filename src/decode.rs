@@ -568,11 +568,6 @@ impl DecodeDispatcher {
         state.displayed_pixels[place.index()].take().is_some()
     }
 
-    pub fn clear_all_displayed(&self) {
-        let mut state = self.shared.state.lock().expect("decode dispatcher lock");
-        state.displayed_pixels = [None; 4];
-    }
-
     pub fn stats(&self) -> DecodeBudgetStats {
         self.shared
             .state

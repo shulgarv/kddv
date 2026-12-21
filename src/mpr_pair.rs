@@ -7,7 +7,7 @@
 //! each date's own basis. Camera panning/zoom is deliberately outside this
 //! module and must never be routed through the point step.
 
-use crate::mpr::GRID_ALIGNMENT_TOLERANCE_DEG;
+use crate::mpr::anatomical_plane_axes;
 use crate::mpr_orientation::PlaneAxes;
 use crate::mpr_view::{next_projection, MprProjection};
 use crate::slice_geometry::SliceStack;
@@ -42,40 +42,6 @@ fn norm(a: [f64; 3]) -> f64 {
 
 fn finite3(value: [f64; 3]) -> bool {
     value.iter().all(|component| component.is_finite())
-}
-
-fn axis_tilt_deg(axis: [f64; 3]) -> f64 {
-    let largest = axis
-        .iter()
-        .map(|component| component.abs())
-        .fold(0.0_f64, f64::max)
-        .clamp(0.0, 1.0);
-    largest.acos().to_degrees()
-}
-
-fn dominant_patient_axis(axis: [f64; 3]) -> Option<usize> {
-    let mut index = 0usize;
-    for candidate in 1..3 {
-        if axis[candidate].abs() > axis[index].abs() {
-            index = candidate;
-        }
-    }
-    (axis_tilt_deg(axis) <= GRID_ALIGNMENT_TOLERANCE_DEG).then_some(index)
-}
-
-fn anatomical_plane_axes(axes: &[[f64; 3]; 3]) -> ((usize, usize), (usize, usize)) {
-    let px = dominant_patient_axis(axes[0]);
-    let py = dominant_patient_axis(axes[1]);
-    let pz = dominant_patient_axis(axes[2]);
-    if pz == Some(2) {
-        match (px, py) {
-            (Some(0), Some(1)) => ((0, 1), (1, 0)),
-            (Some(1), Some(0)) => ((1, 0), (0, 1)),
-            _ => ((0, 1), (1, 0)),
-        }
-    } else {
-        ((0, 1), (1, 0))
-    }
 }
 
 fn sign_toward(axis: [f64; 3], desired: [f64; 3]) -> f64 {
@@ -380,15 +346,6 @@ impl PairMpr {
     /// Exact current target in the place's own stack coordinates `[u, v, depth]`.
     pub fn point_local(&self, place: PlaceId) -> Option<[f64; 3]> {
         self.member(place).ok().map(PairMember::point_local)
-    }
-
-    /// Reference point ("опора") in patient LPS from which the current shared
-    /// movement is applied. It is materialised on every correction and on
-    /// projection/leader changes so the traversed path is never replayed.
-    pub fn support_patient(&self, place: PlaceId) -> Option<[f64; 3]> {
-        self.member(place)
-            .ok()
-            .map(|member| member.support_patient_mm)
     }
 
     pub fn support_local(&self, place: PlaceId) -> Option<[f64; 3]> {

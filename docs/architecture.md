@@ -13,7 +13,7 @@
   и бюджет; `zip.rs`: лимиты без распаковки на диск.
 - `dicom.rs`: формат, BitsStored/HighBit/знак, rescale один раз (эталон Image::hu
   в `frame.rs`). `series.rs`: UID, порядок по IPP на нормаль IOP, не InstanceNumber;
-  IPP/IOP, PixelSpacing, размеры (сдвиг/переменный шаг — в 2D). Даты/описания — на
+  IPP/IOP, PixelSpacing, размеры (для сдвига и переменного шага см. `SampledGeometry` ниже). Даты/описания — на
   серию; `SliceThickness` — не геометрия.
 - `series_list.rs`/`series_list_ui.rs`: группы и выбор по UID; `thumbnail.rs`:
   средний кадр; `pool.rs`: LatestPool кадра и BoundedPool миниатюр (2 потока,
@@ -53,7 +53,7 @@
    Отказ указывает стадию и «нужно не менее … МиБ,
    бюджет … МиБ». `sync_frames` до публикации сверяет HU, старые/скрытые панели, маски и
    лимит текстур; отказ сохраняет вид, камеры, подписи, HU, ключи и пару, вход — 2D.
-   Смена серии/`F5` очищает сборки, кеш, очередь, панели и `Arc`; `submit_pair*`
+   Смена серии/`F5` очищает сборки, кеш, очередь, панели и `Arc`; `submit_pair_with_reservation`
    публикует пару целиком.
 2. `slice_geometry.rs` строит параллельные кадры по IPP/IOP,
    `PixelSpacing` и размерам (`projection_mm`/`Im`/`SliceThickness` не используются):
@@ -145,5 +145,6 @@
 `tests/gestures.rs` — ввод, `tests/loading.rs` — открытие, `tests/measurements.rs` —
 измерения, `tests/series_list.rs` — список серий, `tests/thumbnails.rs` — миниатюры,
 `tests/mpr/` — MPR и фантомы (`tests/mpr/slab.rs`, `tests/mpr/slab_ui.rs`, `tests/mpr/slab_from_2d.rs`, `tests/mpr/pair_slab.rs`),
+`tests/mpr/pair_fixture.rs` — сборка пары для тестов по эталону `tests/mpr/pair_reference.rs`,
 [приёмка пары](testing-pair.md); связь — `tests/sync*.rs`,
 сквозные маршруты — `tests/sync/acceptance.rs`, фикстуры — [проверки](testing.md).

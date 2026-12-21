@@ -6,116 +6,16 @@ use super::sync_common::{
     active_place, camera_of, is_out_of_coverage, pending_address, set_place_camera_to_pixel,
     setup_app, shown_slice, tap,
 };
+use super::sync_setup::{n15a_catalog, n15a_specs, render_grid};
 use crate::*;
 use kddv_native::camera::{drag_zoom_factor, zoom_factor, MAX_POINTS_PER_MM, MIN_POINTS_PER_MM};
 use kddv_native::decode::WorkerResponse;
 use kddv_native::measure::{FrameKey, LineMeasurement, Measurement};
-use kddv_native::series::{Catalog, FrameRef, Series};
+use kddv_native::series::Catalog;
 use kddv_native::slice_geometry::SliceStack;
-use kddv_native::source::FrameSource;
 use kddv_native::sync::{SyncController, SyncMember};
 use kddv_native::sync_view;
 use kddv_native::workspace::{Layout, PlaceId};
-use std::path::PathBuf;
-
-#[derive(Clone, Copy)]
-struct AnchorSpec {
-    frames: usize,
-    step: f64,
-    spacing: [f64; 2],
-    columns: usize,
-    rows: usize,
-    first: [f64; 3],
-    anchor_slice: usize,
-    anchor_pixel: [f64; 2],
-}
-
-fn n15a_specs() -> [AnchorSpec; 4] {
-    [
-        AnchorSpec {
-            frames: 9,
-            step: 1.25,
-            spacing: [1.0, 1.0],
-            columns: 16,
-            rows: 16,
-            first: [2.0, -13.0, -5.0],
-            anchor_slice: 4,
-            anchor_pixel: [10.0, 5.0],
-        },
-        AnchorSpec {
-            frames: 7,
-            step: 2.0,
-            spacing: [1.5, 1.25],
-            columns: 24,
-            rows: 16,
-            first: [4.5, -24.5, -6.0],
-            anchor_slice: 3,
-            anchor_pixel: [6.0, 11.0],
-        },
-        AnchorSpec {
-            frames: 11,
-            step: 1.5,
-            spacing: [0.8, 1.2],
-            columns: 20,
-            rows: 20,
-            first: [-3.6, -13.6, -7.5],
-            anchor_slice: 5,
-            anchor_pixel: [13.0, 7.0],
-        },
-        AnchorSpec {
-            frames: 3,
-            step: 2.5,
-            spacing: [1.25, 0.75],
-            columns: 16,
-            rows: 20,
-            first: [9.0, -25.5, -2.5],
-            anchor_slice: 1,
-            anchor_pixel: [4.0, 14.0],
-        },
-    ]
-}
-
-fn n15a_series(index: usize) -> Series {
-    let spec = n15a_specs()[index];
-    let frames = (0..spec.frames)
-        .map(|slice| {
-            let z = spec.first[2] + slice as f64 * spec.step;
-            let path = PathBuf::from(format!("n15e-{index}-{slice}.dcm"));
-            FrameRef {
-                path: path.clone(),
-                source: FrameSource::File(path),
-                sop_instance_uid: format!("n15e.{index}.{slice}"),
-                instance_number: Some(slice as i64 + 1),
-                projection_mm: z,
-                position: [spec.first[0], spec.first[1], z],
-                orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-                pixel_spacing: spec.spacing,
-                rows: spec.rows,
-                columns: spec.columns,
-            }
-        })
-        .collect();
-    Series {
-        study_instance_uid: if index < 2 {
-            "study.20240115".into()
-        } else {
-            "study.20240220".into()
-        },
-        series_instance_uid: format!("series.n15e.{index}"),
-        series_number: Some(if index % 2 == 0 { 1 } else { 2 }),
-        frames,
-        ..Series::default()
-    }
-}
-
-fn n15a_catalog() -> Catalog {
-    Catalog {
-        series: (0..4).map(n15a_series).collect(),
-        skipped: 0,
-        sources_total: 1,
-        sources_failed: 0,
-    }
-}
 
 fn image_for(catalog: &Catalog, series_index: usize, slice: usize) -> frame::Image {
     let frame = &catalog.series[series_index].frames[slice];
@@ -176,54 +76,6 @@ fn choice_of(app: &KddvApp, place: PlaceId) -> WindowChoice {
         panic!("not directory");
     };
     directory.workspace.place(place).window_choice()
-}
-
-fn render_grid(ctx: &egui::Context, app: &mut KddvApp, screen: egui::Vec2) {
-    let overlay = app.sync_setup.as_ref().map(|setup| AnchorSetupOverlay {
-        place: setup.current_place(),
-        step: setup.current_index(),
-        total: setup.places().len(),
-        error: setup.error().map(|error| error.message()),
-    });
-    let show_info = app.show_info;
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
-        ..Default::default()
-    };
-    let tool_overlay = ToolOverlay::default();
-    let window_display = "тест".to_string();
-    let mut outcome: Option<PlacesDrawOutcome> = None;
-    let mut output = ctx.run_ui(input, |ui| {
-        let ViewState::Directory(directory) = &app.state else {
-            panic!("not directory");
-        };
-        let mut options = PlaceDrawOptions {
-            show_info,
-            compact_labels: true,
-            show_zoom_frame: false,
-            overlay: &tool_overlay,
-            anchor_setup: overlay,
-            overlays: None,
-            info_prefix: None,
-            window_display: &window_display,
-            actions: None,
-        };
-        outcome = Some(draw_directory_places(ui, directory, &mut options));
-    });
-    output.textures_delta.clear();
-    let outcome = outcome.expect("places drawn");
-    let (layout, expanded) = match &app.state {
-        ViewState::Directory(directory) => {
-            (directory.workspace.layout(), directory.workspace.expanded())
-        }
-        _ => panic!("not directory"),
-    };
-    app.view_geometry = outcome.active_geometry;
-    app.view_geometries = outcome.geometries;
-    app.view_geometry_layout = Some(layout);
-    app.view_geometry_expanded = expanded;
-    app.view_place_rects = outcome.rects;
-    app.pointer_map = outcome.pointer_map;
 }
 
 fn physical_scale(app: &KddvApp, place: PlaceId) -> f64 {

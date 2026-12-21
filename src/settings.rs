@@ -701,25 +701,11 @@ pub fn format_windows(levels: &WindowLevels) -> String {
     out
 }
 
-/// Load window presets from the platform config location without creating
-/// anything or rewriting a damaged file.
-pub fn load_windows() -> WindowLevels {
-    windows_config_file_path()
-        .map(|path| load_windows_from(&path))
-        .unwrap_or_default()
-}
-
 /// Load window presets from an explicit path, falling back to safe defaults.
 pub fn load_windows_from(path: &Path) -> WindowLevels {
     read_limited_utf8(path, WINDOWS_FILE_MAX_BYTES)
         .map(|text| parse_windows(&text))
         .unwrap_or_default()
-}
-
-/// Save window presets next to `scroll.conf` via the shared atomic replace.
-pub fn save_windows(levels: &WindowLevels) -> Result<(), SaveError> {
-    let path = windows_config_file_path().ok_or(SaveError::Io)?;
-    save_windows_to(&path, levels)
 }
 
 /// Save window presets to an explicit path using the same safe replacement as
