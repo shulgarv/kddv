@@ -76,6 +76,9 @@ fn load_catalog(ctx: &egui::Context, catalog: Catalog) -> KddvApp {
     let wake_ctx = ctx.clone();
     app.decode_worker = DecodeWorker::spawn(move || wake_ctx.request_repaint());
     app.apply_loaded_target(ctx, LoadedTarget::Directory(Ok(catalog)));
+    // Opening requires a worker, but these tests inject all responses by hand.
+    // Don't let a real decode of a synthetic path race the pending requests.
+    app.decode_worker = None;
     app
 }
 
