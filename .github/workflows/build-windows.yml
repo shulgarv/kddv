@@ -1,0 +1,60 @@
+name: Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'assets/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - '.cargo/**'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: rustc -Vv
+      - run: cargo -V
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Check executable and DLL imports
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target/$env:CARGO_BUILD_TARGET/release/kddv.exe" -ErrorAction Stop
+          if (!$exe.Length) { throw 'Empty executable' }
+          "Commit: $env:GITHUB_SHA; size: $($exe.Length) bytes"
+          Get-FileHash $exe.FullName -Algorithm SHA256 | Select-Object -ExpandProperty Hash
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $pattern = 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe'
+          $dumpbin = & $vswhere -latest -products '*' -find $pattern |
+            Select-Object -First 1
+          if (!$dumpbin) { throw 'Missing dumpbin' }
+          $imports = & $dumpbin /dependents $exe.FullName
+          if ($LASTEXITCODE) { throw 'DLL inspection failed' }
+          $imports
+          if ($imports -match '^\s*(vcruntime|msvcp|concrt)\d+.*\.dll') {
+            throw 'Unexpected dynamic MSVC runtime'
+          }
+          Copy-Item $exe.FullName KDDV.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kddv-windows-x64
+          path: KDDV.exe
+          if-no-files-found: error

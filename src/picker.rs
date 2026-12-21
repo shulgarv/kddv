@@ -1062,14 +1062,31 @@ mod tests {
         assert_eq!(fallback, None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_profile_and_workdir_use_separate_appdata_paths() {
+        let root = OsStr::new(r"C:\Новый профиль\AppData\Roaming");
+        assert_eq!(
+            crate::settings::windows_config_dir(Some(root)),
+            Some(Path::new(root).join("kddv-native"))
+        );
+        assert_eq!(
+            windows_working_directory_file(Some(root)),
+            Some(Path::new(root).join("kddv-native-workdir"))
+        );
+        assert_eq!(windows_working_directory_file(None), None);
+        assert_eq!(
+            crate::settings::windows_config_dir(Some(OsStr::new(""))),
+            None
+        );
+    }
+
     #[test]
     fn working_directory_file_stays_next_to_profile_not_inside_it() {
+        let xdg = std::env::temp_dir().join("xdg");
         assert_eq!(
-            linux_working_directory_file(
-                Some(OsStr::new("/tmp/xdg")),
-                Some(OsStr::new("/home/user")),
-            ),
-            Some(PathBuf::from("/tmp/xdg/kddv-native-workdir"))
+            linux_working_directory_file(Some(xdg.as_os_str()), Some(OsStr::new("/home/user"))),
+            Some(xdg.join("kddv-native-workdir"))
         );
         assert_eq!(
             linux_working_directory_file(

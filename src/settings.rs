@@ -1004,9 +1004,10 @@ mod tests {
     #[test]
     fn linux_config_dir_prefers_absolute_xdg_and_ignores_relative() {
         let home = OsStr::new("/home/user");
+        let xdg = std::env::temp_dir().join("xdg");
         assert_eq!(
-            linux_config_dir(Some(OsStr::new("/tmp/xdg")), Some(home)),
-            Some(PathBuf::from("/tmp/xdg/kddv-native"))
+            linux_config_dir(Some(xdg.as_os_str()), Some(home)),
+            Some(xdg.join("kddv-native"))
         );
         assert_eq!(
             linux_config_dir(Some(OsStr::new("relative/config")), Some(home)),

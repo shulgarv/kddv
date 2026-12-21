@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -2319,7 +2321,36 @@ fn picker_inputs_from_events(events: &[egui::Event]) -> Vec<PickerInput> {
     inputs
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn show_startup_error() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            owner: *mut std::ffi::c_void,
+            text: *const u16,
+            title: *const u16,
+            style: u32,
+        ) -> i32;
+    }
+
+    let text: Vec<u16> = "Не удалось запустить KDDV. Проверьте драйвер видеокарты.\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "KDDV\0".encode_utf16().collect();
+    // SAFETY: both UTF-16 strings are NUL-terminated and live until the dialog closes.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x10) };
+}
+
 fn main() -> eframe::Result {
+    let result = run();
+    #[cfg(all(windows, not(debug_assertions)))]
+    if result.is_err() {
+        show_startup_error();
+    }
+    result
+}
+
+fn run() -> eframe::Result {
     let start = Instant::now();
     let CliArgs {
         startup,
