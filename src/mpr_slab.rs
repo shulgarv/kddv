@@ -848,6 +848,78 @@ fn evaluate_pixel(
     accumulator.finish()
 }
 
+// A maximum of integer HU is exact in i16. Keep the accumulator in L1,
+// widen once per output pixel, and still interpolate clipped ends in f64.
+fn integer_mip(
+    stack: &SliceStack,
+    store: &HuStore,
+    lo: f64,
+    hi: f64,
+    out: &mut [f64],
+    cancel: &CancelFlag,
+) -> Result<bool, SlabError> {
+    use crate::hu_store::FrameValues::I16;
+
+    let frames = &stack.frames;
+    let first = frames.partition_point(|f| f.depth_mm < lo);
+    let end = frames.partition_point(|f| f.depth_mm <= hi);
+    if first >= end {
+        return Ok(false); // Only two fractional endpoints, no knots to reduce.
+    }
+    let start_frame = first - usize::from(frames[first].depth_mm > lo);
+    let end_frame = end + usize::from(frames[end - 1].depth_mm < hi);
+    let read = |z| match store.frame_values(z) {
+        Some(I16(src)) => Some(src),
+        _ => None,
+    };
+    if !(start_frame..end_frame).all(|z| read(z).is_some()) {
+        return Ok(false);
+    }
+    const TILE: usize = 2048;
+    for (tile, dst) in out.chunks_mut(TILE).enumerate() {
+        if cancel.is_cancelled() {
+            return Err(SlabError::Cancelled);
+        }
+        let base = tile * TILE;
+        let mut peaks = [i16::MIN; TILE];
+        for z in first..end {
+            let frame = read(z).ok_or(SlabError::UnsupportedGeometry)?;
+            for (peak, &v) in peaks.iter_mut().zip(&frame[base..base + dst.len()]) {
+                *peak = (*peak).max(v);
+            }
+        }
+        for (value, peak) in dst.iter_mut().zip(peaks.iter()) {
+            *value = f64::from(*peak);
+        }
+    }
+    for (depth, z) in [(lo, first), (hi, end)] {
+        if z == 0
+            || z == frames.len()
+            || frames[z].depth_mm == depth
+            || frames[z - 1].depth_mm == depth
+        {
+            continue;
+        }
+        let a = frames[z - 1].depth_mm;
+        let t = (depth - a) / (frames[z].depth_mm - a);
+        let left = read(z - 1).ok_or(SlabError::UnsupportedGeometry)?;
+        let right = read(z).ok_or(SlabError::UnsupportedGeometry)?;
+        for (i, dst) in out.chunks_mut(TILE).enumerate() {
+            if cancel.is_cancelled() {
+                return Err(SlabError::Cancelled);
+            }
+            for ((value, &l), &r) in dst
+                .iter_mut()
+                .zip(&left[i * TILE..])
+                .zip(&right[i * TILE..])
+            {
+                *value = value.max(f64::from(l) * (1.0 - t) + f64::from(r) * t);
+            }
+        }
+    }
+    Ok(true)
+}
+
 // When each ray follows one column of voxels, HU is piecewise linear
 // in physical depth. Traverse contiguous frames instead of solving a
 // separate cubic for every pixel and interval. No extra plane allocation.
@@ -891,6 +963,9 @@ fn aligned_slab(
         return Ok(false);
     }
     let mip = slab.projection == SlabProjection::Mip;
+    if mip && integer_mip(stack, store, lo, hi, out, cancel)? {
+        return Ok(true);
+    }
     out.fill(if mip { f64::NEG_INFINITY } else { 0.0 });
     for (z, f) in frames.iter().enumerate() {
         let d = f.depth_mm;
@@ -976,6 +1051,60 @@ pub fn sample_slab_plane(
     sample_observed(stack, store, spec, slab, budget_bytes, cancel, |_| {})
 }
 
+// A ray and its coverage bit belong to one worker. No partial image is
+// published and the order of arithmetic within each ray is unchanged.
+fn sample_ray_bands(
+    values: &mut [f64],
+    mask: &mut PlaneMask,
+    cancel: &CancelFlag,
+    sample: impl Fn(usize) -> Option<f64> + Sync,
+) -> Result<(), SlabError> {
+    const BAND: usize = 1024;
+    let workers = if values.len() < 16384 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 4))
+    };
+    mask.fill_words(|words| {
+        let bands = std::sync::Mutex::new(
+            values
+                .chunks_mut(BAND)
+                .zip(words.chunks_mut(BAND / 64))
+                .enumerate(),
+        );
+        let run = || loop {
+            let Some((band, (pixels, bits))) = bands.lock().unwrap().next() else {
+                break;
+            };
+            for (i, dst) in pixels.iter_mut().enumerate() {
+                if i % 64 == 0 && cancel.is_cancelled() {
+                    return;
+                }
+                if let Some(value) = sample(band * BAND + i) {
+                    *dst = value;
+                    bits[i / 64] |= 1 << (i % 64);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                // The caller drains any remaining work if a thread cannot start.
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, &run)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            run();
+        });
+    });
+    if cancel.is_cancelled() {
+        return Err(SlabError::Cancelled);
+    }
+    Ok(())
+}
+
 fn sample_observed(
     stack: &SliceStack,
     store: &HuStore,
@@ -1040,33 +1169,16 @@ fn sample_observed(
     // A later row may have required fallback. Do not retain partial results.
     values.fill(f64::NAN);
     let half_thickness = slab.thickness_mm * 0.5;
-    for row in 0..spec.rows {
-        if cancel.is_cancelled() {
-            return Err(SlabError::Cancelled);
+    sample_ray_bands(&mut values, &mut mask, cancel, |index| {
+        let row_f = (index / spec.columns) as f64;
+        let column_f = (index % spec.columns) as f64;
+        let mut p0 = spec.origin;
+        for axis in 0..3 {
+            p0[axis] += spec.column_dir[axis] * column_f * spec.column_step_mm
+                + spec.row_dir[axis] * row_f * spec.row_step_mm;
         }
-        let row_f = row as f64;
-        for column in 0..spec.columns {
-            if (column & 0x0FFF) == 0 && cancel.is_cancelled() {
-                return Err(SlabError::Cancelled);
-            }
-            let column_f = column as f64;
-            let mut p0 = spec.origin;
-            for axis in 0..3 {
-                p0[axis] += spec.column_dir[axis] * column_f * spec.column_step_mm
-                    + spec.row_dir[axis] * row_f * spec.row_step_mm;
-            }
-            if let Some(value) =
-                evaluate_pixel(&sampler, stack, slab.projection, half_thickness, p0, normal)
-            {
-                let index = row
-                    .checked_mul(spec.columns)
-                    .and_then(|base| base.checked_add(column))
-                    .ok_or(SlabError::Overflow)?;
-                values[index] = value;
-                mask.mark_valid(index);
-            }
-        }
-    }
+        evaluate_pixel(&sampler, stack, slab.projection, half_thickness, p0, normal)
+    })?;
     Ok(SampledPlane {
         spec: *spec,
         values,

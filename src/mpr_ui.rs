@@ -359,7 +359,7 @@ fn run_slab_request(
             return None;
         }
         let spec = plane.plane.spec();
-        let accelerated = if request.planes.len() == 1 {
+        let accelerated = if request.key.visible.iter().flatten().count() == 1 {
             gpu.ok_or("off").and_then(|gpu| {
                 gpu.lock().map_err(|_| "worker")?.sample(
                     &request.volume,
@@ -808,22 +808,16 @@ impl MprUi {
     }
 
     fn sync_slab_frames(&mut self, slab: SlabSpec) -> Result<(), MprSyncFailure> {
-        let (key, planes) = match self.planned_slab_planes(slab) {
+        let (key, mut planes) = match self.planned_slab_planes(slab) {
             Ok(planned) => planned,
             Err(message) => return Err(self.sync_failure(message)),
         };
-        let all_shown = planes.iter().all(|plane| {
-            let Some(pane) = self.panes[plane.projection.index()].as_ref() else {
-                return false;
-            };
-            pane.projection == plane.projection
-                && pane.geometry_key == Some(plane.plane.identity())
-                && pane.slab == Some(slab)
-        });
-        if all_shown {
+        // The key describes the whole display, the worker only gets missing images.
+        planes.retain(|plane| !self.slab_shown(plane.projection, plane.plane.identity(), slab));
+        if planes.is_empty() {
             self.cancel_slab_pending();
-            for plane in &planes {
-                self.plane_keys[plane.projection.index()] = Some(plane.plane.identity());
+            for (projection, geometry) in key.visible.iter().flatten() {
+                self.plane_keys[projection.index()] = Some(*geometry);
             }
             self.last_valid_view = self.view.clone();
             self.last_valid_layout = self.layout;
@@ -946,15 +940,35 @@ impl MprUi {
         Ok(())
     }
 
+    fn slab_shown(&self, projection: MprProjection, key: PlaneGeometryKey, slab: SlabSpec) -> bool {
+        self.panes[projection.index()].as_ref().is_some_and(|pane| {
+            pane.projection == projection
+                && pane.geometry_key == Some(key)
+                && pane.slab == Some(slab)
+        })
+    }
+
     fn publish_slab_panes(
         &mut self,
+        key: MprSlabRequestKey,
         responses: Vec<MprSlabPlaneResponse>,
         slab: SlabSpec,
         slot: WindowSlot,
         values: WindowValues,
     ) -> Option<MprSyncFailure> {
         let visible = self.visible_projections();
-        if responses.len() != visible.len() {
+        // Recheck retained panes before committing any changes (including after rollback).
+        let covered = visible.iter().all(|&projection| {
+            let index = projection.index();
+            let Some((_, geometry)) = key.visible[index] else {
+                return false;
+            };
+            match responses.iter().find(|r| r.projection == projection) {
+                Some(r) => r.plane.identity() == geometry,
+                None => self.slab_shown(projection, geometry, slab),
+            }
+        });
+        if !covered {
             return Some(
                 self.sync_failure("Толстый слой: не все плоскости подготовлены.".to_string()),
             );
@@ -1024,14 +1038,6 @@ impl MprUi {
                 previous_texture,
             ));
         }
-        if visible
-            .iter()
-            .any(|projection| updates[projection.index()].is_none())
-        {
-            return Some(
-                self.sync_failure("Толстый слой: не все плоскости подготовлены.".to_string()),
-            );
-        }
         let previous_view = self.last_valid_view.clone();
         let previous_layout = self.last_valid_layout;
         let previous_keys = self.plane_keys;
@@ -1040,8 +1046,10 @@ impl MprUi {
         let mut updated_keys = self.plane_keys;
         for projection in &visible {
             let index = projection.index();
-            old_panes[index] = Some(self.panes[index].take());
-            updated_keys[index] = updates[index].as_ref().and_then(|pane| pane.geometry_key);
+            if updates[index].is_some() {
+                old_panes[index] = Some(self.panes[index].take());
+            }
+            updated_keys[index] = key.visible[index].map(|(_, geometry)| geometry);
         }
         self.display_backup = Some(MprDisplayBackup {
             view: previous_view,
@@ -1102,7 +1110,9 @@ impl MprUi {
             let next = std::mem::replace(&mut self.view, pending.view);
             match response.result {
                 Ok(planes) => {
-                    if let Some(error) = self.publish_slab_panes(planes, slab, slot, values) {
+                    if let Some(error) =
+                        self.publish_slab_panes(response.key, planes, slab, slot, values)
+                    {
                         return Some(error);
                     }
                 }
@@ -1124,7 +1134,7 @@ impl MprUi {
         }
         self.slab_pending = None;
         match response.result {
-            Ok(planes) => self.publish_slab_panes(planes, slab, slot, values),
+            Ok(planes) => self.publish_slab_panes(response.key, planes, slab, slot, values),
             Err(error) => Some(self.sync_failure(slab_failure_message(error))),
         }
     }

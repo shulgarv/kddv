@@ -81,6 +81,12 @@ impl PlaneMask {
         }
     }
 
+    /// Give disjoint sampling bands access to whole words, then restore the count.
+    pub(crate) fn fill_words(&mut self, fill: impl FnOnce(&mut [u64])) {
+        fill(&mut self.bits);
+        self.recount_valid();
+    }
+
     fn recount_valid(&mut self) {
         self.valid_count = self
             .bits

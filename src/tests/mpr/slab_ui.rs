@@ -317,6 +317,8 @@ fn n17i_triptych_slab_scroll_publishes_intermediate_and_final_steps() {
         })
     );
     let point_before = app.mpr.as_ref().unwrap().view.point_patient();
+    let mut expected_builds = app.mpr.as_ref().unwrap().plane_builds;
+    expected_builds[app.mpr.as_ref().unwrap().active_projection().index()] += 2;
     let submitted_before = app.mpr.as_ref().unwrap().slab_jobs_submitted;
     let cancelled_before = app.mpr.as_ref().unwrap().slab_jobs_cancelled;
     app.mpr.as_mut().unwrap().slab_delay_ms = 40;
@@ -348,6 +350,7 @@ fn n17i_triptych_slab_scroll_publishes_intermediate_and_final_steps() {
     assert_eq!(mpr.view.point_patient(), expected_point);
     assert_eq!(mpr.slab_jobs_cancelled, cancelled_before);
     assert_eq!(mpr.slab_jobs_submitted, submitted_before + 2);
+    assert_eq!(mpr.plane_builds, expected_builds);
     assert_eq!(
         mpr.shown_slab_spec(),
         Some(SlabSpec {

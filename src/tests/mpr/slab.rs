@@ -528,6 +528,45 @@ fn n17h_oblique_mip_finds_interior_peak_of_bilinear_cell() {
 }
 
 #[test]
+fn mip_integer_tiles_match_general_rays_across_mask_and_tile_boundaries() {
+    let (w, h) = (129, 129);
+    let (stack, store) = stack_and_store([w, h, 5], [1.0; 3], &[0., 1., 2., 3., 4.], |x, y, z| {
+        let peak = (x + y) % 5;
+        if z == peak {
+            -10.0
+        } else {
+            -1000.0
+        }
+    });
+    let sample = |columns| {
+        sample_slab_plane(
+            &stack,
+            &store,
+            &axial_spec([0., 0., 2.], columns, h),
+            slab(SlabProjection::Mip, 3.0),
+            usize::MAX,
+            &CancelFlag::new(),
+        )
+        .unwrap()
+    };
+    let tiled = sample(w);
+    let general = sample(w + 1);
+    assert_eq!(general.mask.valid_count(), w * h);
+    for y in 0..h {
+        assert!(!general.is_valid(w, y));
+        for x in 0..w {
+            let expected = if matches!((x + y) % 5, 0 | 4) {
+                -505.0
+            } else {
+                -10.0
+            };
+            assert_eq!(tiled.hu_at(x, y), Some(expected));
+            assert_close(general.hu_at(x, y).unwrap(), expected, 1e-8, "band");
+        }
+    }
+}
+
+#[test]
 fn n17k2_aligned_matches_cropped_general_rays_and_negative_reference() {
     let (stack, store) = stack_and_store([3, 2, 4], [1.0; 3], &[0.0, 1.0, 4.0, 5.5], |x, y, z| {
         [-100.0, -40.0, -70.0, -10.0][z] - (x + y) as f64
