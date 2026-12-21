@@ -1190,7 +1190,10 @@ mod tests {
         let mut unwritable = PickerWorkdir::load(Some(blocker.join("workdir")));
         assert!(!unwritable.set_current(&directory));
         assert_eq!(unwritable.directory(), None);
-        assert!(!unwritable.clear());
+        // Removing a directory as a file fails on both Windows and Unix.
+        let mut not_a_file = PickerWorkdir::load(Some(directory.clone()));
+        assert!(!not_a_file.clear());
+        assert!(directory.is_dir());
     }
 
     #[test]

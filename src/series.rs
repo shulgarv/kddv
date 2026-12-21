@@ -1133,16 +1133,14 @@ mod tests {
         }
 
         let files = collect_files(&temp.0).unwrap();
-        let names: Vec<String> = files
-            .iter()
-            .map(|path| {
-                path.strip_prefix(&temp.0)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        assert_eq!(names, vec!["a.txt", "b.dcm", "nested/c.dcm"]);
+        assert_eq!(
+            files,
+            vec![
+                temp.0.join("a.txt"),
+                temp.0.join("b.dcm"),
+                sub.join("c.dcm"),
+            ]
+        );
     }
 
     #[test]
