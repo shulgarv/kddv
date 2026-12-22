@@ -474,6 +474,73 @@ fn n17k2_continuous_source_scroll_preserves_progress_and_reverses() {
 }
 
 #[test]
+fn axial_mip_drag_keeps_useful_work_across_bursts_and_partial_reversals() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([7, 6, 40]);
+    let loader = MprLoader::spawn_with_reader("mip-drag", || {}, synthetic.reader()).unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 20, loader);
+    let mut at = 10;
+    open_slab_choice(&mut app, &ctx, &mut at, egui::Key::Num3);
+    assert!(wait_for_slab_entry(&mut app, &ctx));
+    let area = app.view_geometry.unwrap().area;
+    let step = slice_drag_threshold(f64::from(area.height()), 40) as f32;
+    let pos = |offset: f32| area.center() - egui::vec2(0.0, offset * step);
+    let moved = |offset| pointer_moved(pos(offset));
+    let button = |offset, down| pointer_button(pos(offset), egui::PointerButton::Primary, down);
+    let ui = app.mpr.as_ref().unwrap();
+    let submitted = ui.slab_jobs_submitted;
+    let cancelled = ui.slab_jobs_cancelled;
+
+    // Don't poll: even a completed reply for 23 must survive the corrections.
+    app.process_early_input(&[button(0.0, true), moved(3.0)], ms(100), &ctx);
+    app.process_early_input(&[moved(8.0)], ms(101), &ctx);
+    app.process_early_input(&[moved(6.0)], ms(102), &ctx);
+    assert!(app.mpr.as_ref().unwrap().has_deferred_slab_step());
+    app.process_early_input(
+        &[moved(1.0), moved(5.0), button(5.0, false), moved(9.0)],
+        ms(103),
+        &ctx,
+    );
+    let ui = app.mpr.as_ref().unwrap();
+    assert_eq!(ui.view.active_plane_index(), 25);
+    assert_eq!(ui.active_pane().unwrap().index, 20);
+    assert_eq!(ui.slab_jobs_submitted, submitted + 1);
+    assert_eq!(ui.slab_jobs_cancelled, cancelled);
+    assert!(app.pointer_gesture.is_none());
+    wait_for_slab_update(&mut app, &ctx);
+    let ui = app.mpr.as_ref().unwrap();
+    assert_eq!(ui.active_pane().unwrap().index, 25);
+    assert_eq!(ui.slab_jobs_submitted, submitted + 2);
+    assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
+
+    // Returning exactly to the pending plane removes the deferred target.
+    // Moving past it must replace it, not display an overshooting result.
+    app.process_early_input(&[button(0.0, true), moved(-3.0)], ms(110), &ctx);
+    app.process_early_input(&[moved(-7.0)], ms(111), &ctx);
+    app.process_early_input(&[moved(-3.0)], ms(112), &ctx);
+    let ui = app.mpr.as_ref().unwrap();
+    assert!(!ui.has_deferred_slab_step());
+    assert_eq!(ui.slab_jobs_submitted, submitted + 3);
+    app.process_early_input(&[moved(-1.0), button(-1.0, false)], ms(113), &ctx);
+    wait_for_slab_update(&mut app, &ctx);
+    let ui = app.mpr.as_ref().unwrap();
+    assert_eq!(ui.slab_jobs_cancelled, cancelled + 1);
+    assert_eq!(ui.active_pane().unwrap().index, 24);
+
+    // Overshoot 39, reverse by 1.5 steps, carry half a step to the next packet.
+    app.process_early_input(
+        &[button(0.0, true), moved(18.0), moved(16.5)],
+        ms(120),
+        &ctx,
+    );
+    assert_eq!(app.mpr.as_ref().unwrap().view.active_plane_index(), 38);
+    app.process_early_input(&[moved(16.0), button(16.0, false)], ms(121), &ctx);
+    wait_for_slab_update(&mut app, &ctx);
+    assert_eq!(app.mpr.as_ref().unwrap().active_pane().unwrap().index, 37);
+    assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
+}
+
+#[test]
 fn slab_tab_cycle_keeps_inflight_steps_and_discards_reversed_targets() {
     let ctx = egui::Context::default();
     let synthetic = Synthetic::anisotropic([21, 21, 21]);

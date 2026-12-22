@@ -1205,7 +1205,9 @@ impl KddvApp {
         let mut geometry = self.active_view_geometry();
         let mut slice_changed = false;
         let was_dragging = matches!(self.pointer_gesture, Some(PointerGesture::Scroll { .. }));
-        for event in events {
+        let mut events = events;
+        while let Some((event, rest)) = events.split_first() {
+            events = rest;
             self.track_grid_click(event);
             match event {
                 egui::Event::ModifiersChanged(modifiers) => {
@@ -1896,7 +1898,13 @@ impl KddvApp {
                             });
                         }
                         PointerGesture::Scroll { last_y, remainder } => {
-                            if self.apply_slice_drag_move(pointer[1], geometry, last_y, remainder) {
+                            if self.apply_slice_drag_move(
+                                pointer[1],
+                                geometry,
+                                last_y,
+                                remainder,
+                                &mut events,
+                            ) {
                                 self.grid_click = Default::default();
                                 slice_changed = true;
                             }

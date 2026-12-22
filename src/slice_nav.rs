@@ -78,10 +78,11 @@ impl KddvApp {
     /// drag, but requested-target and boundary remainder rules stay per mode.
     pub(super) fn apply_slice_drag_move(
         &mut self,
-        pointer_y: f64,
+        mut pointer_y: f64,
         geometry: ViewGeometry,
-        last_y: f64,
-        remainder: f64,
+        mut last_y: f64,
+        mut remainder: f64,
+        remaining: &mut &[egui::Event],
     ) -> bool {
         let dy = last_y - pointer_y;
         if let Some(changed) = self.pair_slice_drag_move(pointer_y, geometry, dy, remainder) {
@@ -141,45 +142,49 @@ impl KddvApp {
             });
             return changed;
         }
-        if self.mpr.is_some() {
-            let mut steps = 0;
-            let at_first = current_slice == 0;
-            let at_last = current_slice + 1 >= slice_count;
-            let mut new_remainder = if !dy.is_finite() || slice_count <= 1 {
-                0.0
-            } else if (at_last && dy > 0.0) || (at_first && dy < 0.0) {
-                0.0
-            } else {
-                let threshold =
-                    slice_drag_threshold(f64::from(geometry.area.height()), slice_count);
-                let (computed, rest) = accumulate_slice_drag(remainder, dy, threshold);
-                steps = computed;
-                rest
-            };
-            let mut changed = false;
-            if steps != 0 {
-                let before = current_slice as i64;
-                self.mpr_scroll(steps, 1);
-                let after = self
-                    .mpr
-                    .as_ref()
-                    .map_or(before, |mpr| mpr.view.active_plane_index() as i64);
-                let moved = after - before;
-                if moved == 0 {
-                    new_remainder = 0.0;
+        if let Some(mpr) = &self.mpr {
+            // For a straight slab, fold consecutive moves in index space. Keep
+            // every threshold crossing and edge reset, but update the patient
+            // point and the worker's deferred target only once per burst.
+            let batch = mpr.view.slab_spec().is_some() && self.active_tool.is_none();
+            let threshold = slice_drag_threshold(f64::from(geometry.area.height()), slice_count);
+            let mut target = current_slice;
+            loop {
+                let dy = last_y - pointer_y;
+                if slice_count <= 1
+                    || (target == 0 && dy < 0.0)
+                    || (target + 1 >= slice_count && dy > 0.0)
+                {
+                    remainder = 0.0;
                 } else {
-                    changed = true;
-                    let at_last_after = after + 1 >= slice_count as i64;
-                    let at_first_after = after == 0;
-                    if moved != i64::from(steps) || at_last_after || at_first_after {
-                        new_remainder = 0.0;
-                    }
+                    let (steps, rest) = accumulate_slice_drag(remainder, dy, threshold);
+                    target = target
+                        .saturating_add_signed(steps as isize)
+                        .min(slice_count - 1);
+                    remainder = if steps != 0 && (target == 0 || target + 1 == slice_count) {
+                        0.0
+                    } else {
+                        rest
+                    };
                 }
+                last_y = pointer_y;
+                if !batch {
+                    break;
+                }
+                let [egui::Event::PointerMoved(pos), rest @ ..] = *remaining else {
+                    break;
+                };
+                *remaining = rest;
+                self.grid_click.moved(*pos);
+                pointer_y = f64::from(pos.y);
+                self.last_pointer_pos = Some([f64::from(pos.x), pointer_y]);
             }
-            self.pointer_gesture = Some(PointerGesture::Scroll {
-                last_y: pointer_y,
-                remainder: new_remainder,
-            });
+            let delta = target as i64 - current_slice as i64;
+            let changed = delta != 0 && self.mpr_scroll(delta as i32, 1);
+            if delta != 0 && !changed {
+                remainder = 0.0;
+            }
+            self.pointer_gesture = Some(PointerGesture::Scroll { last_y, remainder });
             return changed;
         }
         let mut steps = 0;

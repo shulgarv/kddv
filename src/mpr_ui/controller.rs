@@ -1351,25 +1351,26 @@ impl KddvApp {
         let Some(mpr) = self.mpr.as_mut() else {
             return false;
         };
-        let continuing = mpr.slab_pending.as_ref().is_some_and(|pending| {
-            let axis = mpr.view.active_projection();
+        let same_scroll = mpr.slab_pending.as_ref().is_some_and(|pending| {
             let previous = pending.ahead.as_ref().unwrap_or(&pending.view);
             mpr.layout == mpr.last_valid_layout
                 && pending.layout == mpr.layout
                 && !mpr.view.is_oblique()
                 && previous.same_display_state(&mpr.view)
-                && pending
-                    .view
-                    .plane_index(axis)
-                    .cmp(&mpr.last_valid_view.plane_index(axis))
-                    == delta.cmp(&0)
         });
         if !mpr.view.scroll_active(delta, steps) {
             return false;
         }
         if let Some(pending) = mpr.slab_pending.as_mut() {
-            if continuing {
-                pending.ahead = Some(mpr.view.clone());
+            if same_scroll {
+                // A short reversal may still leave the in-flight plane on
+                // the way to the new target. Drop only the superseded goal.
+                let axis = mpr.view.active_projection();
+                let from = mpr.last_valid_view.plane_index(axis);
+                let via = pending.view.plane_index(axis);
+                let to = mpr.view.active_plane_index();
+                pending.ahead = ((from < via && via < to) || (from > via && via > to))
+                    .then(|| mpr.view.clone());
             } else if pending.ahead.is_some() {
                 mpr.cancel_slab_pending();
             }

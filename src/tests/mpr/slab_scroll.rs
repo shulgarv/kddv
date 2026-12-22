@@ -8,7 +8,10 @@ use std::time::Instant;
 fn n17k1_large_source_slab_scroll() {
     for mode in [MprSlabMode::Average, MprSlabMode::Mip] {
         for thickness in [10, 100] {
-            scroll_route(mode, thickness);
+            scroll_route(mode, thickness, false);
+            if mode == MprSlabMode::Mip {
+                scroll_route(mode, thickness, true);
+            }
         }
     }
 }
@@ -36,7 +39,32 @@ fn settle(app: &mut KddvApp, ctx: &egui::Context, clock: Instant) {
     }
 }
 
-fn scroll_route(mode: MprSlabMode, thickness: usize) {
+// Same targets and cadence as K/J, with eight pointer updates per frame.
+// Build the input outside the timed section.
+fn drag_packets(area: egui::Rect, count: usize) -> Vec<Vec<egui::Event>> {
+    let threshold = slice_drag_threshold(f64::from(area.height()), count);
+    let pos = |n: i32| area.center() - egui::vec2(0.0, (f64::from(n) * threshold / 8.0) as f32);
+    let button = |n, down| pointer_button(pos(n), egui::PointerButton::Primary, down);
+    let mut eighths = 0;
+    let mut packets = Vec::new();
+    for step in 0..18 {
+        let mut events = Vec::new();
+        if step == 0 {
+            events.push(button(0, true));
+        }
+        for _ in 0..8 {
+            eighths += if step < 12 { 1 } else { -1 };
+            events.push(pointer_moved(pos(eighths)));
+        }
+        if step == 17 {
+            events.push(button(eighths, false));
+        }
+        packets.push(events);
+    }
+    packets
+}
+
+fn scroll_route(mode: MprSlabMode, thickness: usize, drag: bool) {
     let ctx = egui::Context::default();
     let phantom = Synthetic::large_with_slices(128);
     let loader = MprLoader::spawn_with_reader("n17k1", || {}, phantom.reader()).unwrap();
@@ -62,6 +90,11 @@ fn scroll_route(mode: MprSlabMode, thickness: usize) {
         let ui = app.mpr.as_ref().unwrap();
         let submitted = ui.slab_jobs_submitted;
         let cancelled = ui.slab_jobs_cancelled;
+        let packets = drag.then(|| {
+            let area = app.view_geometry.expect("drag viewport").area;
+            drag_packets(area, view.plane_dimension(axis))
+        });
+        let mut work = Duration::ZERO;
         let start = Instant::now();
         let mut last = start;
         let mut during = 0;
@@ -72,15 +105,20 @@ fn scroll_route(mode: MprSlabMode, thickness: usize) {
                     pump(&mut app, &ctx, clock);
                 }
             }
-            let key = if step < 12 {
-                egui::Key::K
-            } else {
-                egui::Key::J
-            };
             during = builds(&app) - initial;
             last = Instant::now();
-            app.process_early_input(&[press(key, Some(key))], clock.elapsed(), &ctx);
-            app.process_early_input(&[release_key(key)], clock.elapsed(), &ctx);
+            if let Some(packets) = &packets {
+                app.process_early_input(&packets[step], clock.elapsed(), &ctx);
+            } else {
+                let key = if step < 12 {
+                    egui::Key::K
+                } else {
+                    egui::Key::J
+                };
+                app.process_early_input(&[press(key, Some(key))], clock.elapsed(), &ctx);
+                app.process_early_input(&[release_key(key)], clock.elapsed(), &ctx);
+            }
+            work += last.elapsed();
             pump(&mut app, &ctx, clock);
         }
         settle(&mut app, &ctx, clock);
@@ -130,9 +168,15 @@ fn scroll_route(mode: MprSlabMode, thickness: usize) {
                 assert!((hu - expected).abs() < 1e-5);
             }
         }
+        let input = if drag {
+            "drag=18 events=146"
+        } else {
+            "keys=18 events=36"
+        };
+        let work_us = work.as_micros();
         println!(
         "N17K1_SCROLL dims=512x512x128 spacing=0.6/0.8/1.25 axis={axis:?} mode={mode:?} mm={thickness} \
-         keys=18 events=36 interval_ms=25 poll_ms=2 input_us={input_us} submitted={submitted} \
+         {input} interval_ms=25 poll_ms=2 input_us={input_us} work_us={work_us} submitted={submitted} \
          cancelled={cancelled} during={during} published={published} tail_us={tail_us} gpu=no"
     );
     }
