@@ -386,6 +386,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Viewing,
         section: "Окна W/C",
+        action: "Выбрать дополнительное окно W/C (добавить и назначить клавишу в F2)",
+        keys: "5, 6, 7, 8, 9, 0",
+        keywords: "окно пресет горячая клавиша хоткей ширина центр",
+    },
+    HelpEntry {
+        topic: HelpTopic::Viewing,
+        section: "Окна W/C",
         action: "Ручная коррекция W/C: зажать W и двигать мышь без кнопки",
         keys: "W + мышь",
         keywords: "мышь движение яркость контраст ширина центр window level w/c w ц зажать коррекция ручная без кнопки",
@@ -1065,7 +1072,7 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Settings,
         section: "Настройки",
-        action: "Настроить окна W/C — F2",
+        action: "Настроить окна W/C: добавить или удалить пресет, задать название, ширину и центр — F2",
         keys: "F2",
         keywords: "настроить окна w/c wc названия ширина центр пресеты f2 windows edit",
     },
@@ -1347,6 +1354,11 @@ mod tests {
         assert!(actions("F2")
             .iter()
             .any(|action| action.contains("Настроить окна")));
+        for query in ["дополнительное окно", "хоткей", "5", "0"] {
+            assert!(actions(query)
+                .iter()
+                .any(|action| action.contains("дополнительное окно")));
+        }
         assert!(actions("настроить окна")
             .iter()
             .any(|action| action.contains("Настроить окна")));

@@ -4,6 +4,71 @@ use super::common::*;
 use crate::*;
 
 #[test]
+fn extra_windows_bind_only_configured_digits_and_survive_reload() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("extra-windows");
+    let file = dir.path().join("windows.conf");
+    let mut app = directory_app_with_series(&[2]);
+    install_viewer_geometry(&mut app, 300.0, 400.0);
+    app.windows_path = Some(file.clone());
+    let f2 = [press(egui::Key::F2, None)];
+    app.process_early_input(&f2, ms(0), &ctx);
+    let dialog = app.windows_modal.as_mut().unwrap();
+    dialog.add(WindowSlot::Zero);
+    dialog.add(WindowSlot::Zero);
+    dialog.add(WindowSlot::One);
+    dialog.remove(WindowSlot::Two);
+    assert_eq!(dialog.rows.len(), 5);
+    assert_eq!(dialog.parsed().unwrap_err().slot, WindowSlot::Zero);
+    let row = dialog.rows.last_mut().unwrap();
+    row.name = "Тест".into();
+    row.width = "800".into();
+    row.center = "-120".into();
+    assert!(app.try_apply_windows());
+    app.window_levels = settings::load_windows_from(&file);
+    let events = [
+        press(egui::Key::Num2, Some(egui::Key::Num0)),
+        press(egui::Key::Num5, None),
+        key_event(egui::Key::Num1, None, true, egui::Modifiers::CTRL),
+    ];
+    app.process_early_input(&events, ms(1), &ctx);
+    assert_eq!(app.window_slot(), WindowSlot::Zero);
+    assert_eq!(app.current_window_display(), "Тест 800/-120");
+    assert_eq!(
+        shown_frame(&app).values(),
+        WindowValues::new(800, -120).unwrap()
+    );
+
+    let manual = WindowValues::new(500, 300).unwrap();
+    if let ViewState::Directory(directory) = &mut app.state {
+        let neighbor = directory
+            .workspace
+            .place_mut(PlaceId::TWO)
+            .window_choice_mut();
+        neighbor.set_preset(WindowSlot::Zero);
+        neighbor.set_manual(manual);
+    }
+    app.process_early_input(&f2, ms(2), &ctx);
+    app.windows_modal.as_mut().unwrap().remove(WindowSlot::Zero);
+    app.process_early_input(&[press(egui::Key::Escape, None)], ms(3), &ctx);
+    assert_eq!(app.window_slot(), WindowSlot::Zero);
+    app.process_early_input(&f2, ms(4), &ctx);
+    app.windows_modal.as_mut().unwrap().remove(WindowSlot::Zero);
+    assert!(app.try_apply_windows());
+    assert_eq!(app.window_slot(), WindowSlot::One);
+    assert_eq!(
+        shown_frame(&app).values(),
+        default_window_values(WindowSlot::One)
+    );
+    assert_eq!(settings::load_windows_from(&file), WindowLevels::default());
+    if let ViewState::Directory(directory) = &app.state {
+        let neighbor = directory.workspace.place(PlaceId::TWO).window_choice();
+        assert_eq!(neighbor.preset(), WindowSlot::One);
+        assert_eq!(neighbor.manual(), Some(manual));
+    }
+}
+
+#[test]
 fn windows_dialog_validates_all_cells_and_resets_draft_only() {
     let defaults = WindowLevels::default();
     let mut dialog = WindowsDialog::new(&defaults);
@@ -15,9 +80,7 @@ fn windows_dialog_validates_all_cells_and_resets_draft_only() {
         let issue = dialog.parsed().expect_err(bad);
         assert_eq!(issue.slot, WindowSlot::Two);
         assert_eq!(issue.field, WindowField::Width);
-        assert!(dialog.rows[1]
-            .cell_issue(WindowSlot::Two, WindowField::Width)
-            .is_some());
+        assert!(dialog.rows[1].cell_issue(WindowField::Width).is_some());
     }
     for good in ["1", "32000", " 400 "] {
         dialog.rows[1].width = good.into();
@@ -66,7 +129,7 @@ fn windows_dialog_validates_all_cells_and_resets_draft_only() {
         let issue = dialog.parsed().expect_err(&bad);
         assert_eq!(issue.field, WindowField::Name);
         assert_eq!(issue.slot, WindowSlot::One);
-        assert!(issue.text().contains("Строка 1"));
+        assert!(issue.text().contains("Клавиша 1"));
     }
 
     // "По умолчанию" replaces only the draft; no partial apply happens.
@@ -1541,6 +1604,10 @@ fn manual_window_survives_navigation_late_frames_and_errors_and_resets_by_rules(
 fn windows_modal_renders_in_small_window() {
     let ctx = egui::Context::default();
     let mut dialog = WindowsDialog::new(&WindowLevels::default());
+    for slot in WindowSlot::EXTRA {
+        dialog.add(slot);
+    }
+    assert_eq!(dialog.rows.len(), 10);
     let input = || egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,

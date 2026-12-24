@@ -1,6 +1,8 @@
 //! Synthetic and decoded image frames, CT window presets and geometry,
 //! independent of any GUI.
 
+use std::collections::BTreeMap;
+
 use crate::LinearWindow;
 
 /// Side length of the synthetic square frame, in pixels.
@@ -10,7 +12,7 @@ pub const FRAME_PIXELS: usize = FRAME_SIDE * FRAME_SIDE;
 /// Bits in one packed coverage-mask word.
 const COVERAGE_WORD_BITS: usize = u64::BITS as usize;
 
-/// Number of editable window slots bound to the physical digit keys 1–4.
+/// Number of built-in window slots bound to the physical digit keys 1–4.
 pub const WINDOW_SLOT_COUNT: usize = 4;
 /// Maximum name length in Unicode scalar values.
 pub const WINDOW_NAME_MAX_CHARS: usize = 40;
@@ -22,12 +24,18 @@ pub const WINDOW_CENTER_MIN: i32 = -32000;
 pub const WINDOW_CENTER_MAX: i32 = 32000;
 
 /// Identifier of a window slot, independent from its width, center and name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WindowSlot {
     One,
     Two,
     Three,
     Four,
+    Five,
+    Six,
+    Seven,
+    Eight,
+    Nine,
+    Zero,
 }
 
 impl Default for WindowSlot {
@@ -37,37 +45,38 @@ impl Default for WindowSlot {
 }
 
 impl WindowSlot {
-    pub const ALL: [Self; WINDOW_SLOT_COUNT] = [Self::One, Self::Two, Self::Three, Self::Four];
+    pub const BUILT_IN: [Self; WINDOW_SLOT_COUNT] = [Self::One, Self::Two, Self::Three, Self::Four];
+    pub const EXTRA: [Self; 6] = [
+        Self::Five,
+        Self::Six,
+        Self::Seven,
+        Self::Eight,
+        Self::Nine,
+        Self::Zero,
+    ];
+
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::BUILT_IN.into_iter().chain(Self::EXTRA)
+    }
 
     pub const fn index(self) -> usize {
-        match self {
-            Self::One => 0,
-            Self::Two => 1,
-            Self::Three => 2,
-            Self::Four => 3,
-        }
+        self as usize
     }
 
     pub const fn number(self) -> u8 {
-        self.index() as u8 + 1
+        (self.index() as u8 + 1) % 10
     }
 
     pub const fn key_label(self) -> &'static str {
-        match self {
-            Self::One => "1",
-            Self::Two => "2",
-            Self::Three => "3",
-            Self::Four => "4",
-        }
+        ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"][self.number() as usize]
     }
 
     /// Map a physical digit key to its slot.
     pub const fn for_key_number(number: u8) -> Option<Self> {
         match number {
-            1 => Some(Self::One),
-            2 => Some(Self::Two),
-            3 => Some(Self::Three),
-            4 => Some(Self::Four),
+            1..=4 => Some(Self::BUILT_IN[number as usize - 1]),
+            5..=9 => Some(Self::EXTRA[number as usize - 5]),
+            0 => Some(Self::Zero),
             _ => None,
         }
     }
@@ -240,15 +249,17 @@ impl WindowLevel {
     }
 }
 
-/// Four window rows in slot order. Values are validated on construction.
+/// Four built-in presets and optional presets keyed by physical digit. Values are validated on construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowLevels {
     levels: [WindowLevel; WINDOW_SLOT_COUNT],
+    extra: BTreeMap<WindowSlot, WindowLevel>,
 }
 
 impl Default for WindowLevels {
     fn default() -> Self {
         Self {
+            extra: BTreeMap::new(),
             levels: [
                 WindowLevel::new("Мягкие ткани", 400, 40).expect("default window is valid"),
                 WindowLevel::new("Лёгкие", 1500, -600).expect("default window is valid"),
@@ -261,13 +272,39 @@ impl Default for WindowLevels {
 
 impl WindowLevels {
     pub fn from_array(levels: [WindowLevel; WINDOW_SLOT_COUNT]) -> Self {
-        Self { levels }
+        Self {
+            levels,
+            extra: BTreeMap::new(),
+        }
     }
 
+    pub fn set(&mut self, slot: WindowSlot, level: WindowLevel) {
+        if let Some(target) = self.levels.get_mut(slot.index()) {
+            *target = level;
+        } else {
+            self.extra.insert(slot, level);
+        }
+    }
+
+    pub fn slots(&self) -> impl Iterator<Item = WindowSlot> + '_ {
+        WindowSlot::BUILT_IN
+            .into_iter()
+            .chain(self.extra.keys().copied())
+    }
+
+    pub fn contains(&self, slot: WindowSlot) -> bool {
+        slot.index() < WINDOW_SLOT_COUNT || self.extra.contains_key(&slot)
+    }
+
+    /// A stale selection after removing a shortcut renders with preset 1.
     pub fn level(&self, slot: WindowSlot) -> &WindowLevel {
-        &self.levels[slot.index()]
+        self.levels
+            .get(slot.index())
+            .or_else(|| self.extra.get(&slot))
+            .unwrap_or(&self.levels[0])
     }
 
+    /// Built-in presets in key order.
     pub fn levels(&self) -> &[WindowLevel; WINDOW_SLOT_COUNT] {
         &self.levels
     }
@@ -717,6 +754,13 @@ impl WindowChoice {
         true
     }
 
+    /// Removing a preset must not discard a neighboring place's manual W/C.
+    pub fn reconcile(&mut self, levels: &WindowLevels) {
+        if !levels.contains(self.preset) {
+            self.preset = WindowSlot::default();
+        }
+    }
+
     /// Set an explicit manual W/C override for this place.
     pub fn set_manual(&mut self, values: WindowValues) -> bool {
         if self.manual == Some(values) {
@@ -911,7 +955,7 @@ mod tests {
         let start = WindowValues::new(1, 0).expect("valid window");
         let mut frame =
             FrameState::from_image_with_window(synthetic_image(), WindowSlot::Four, start);
-        for slot in WindowSlot::ALL {
+        for slot in WindowSlot::BUILT_IN {
             let values = default_values(slot);
             assert!(frame.set_preset(slot, values), "{slot:?}");
             assert_eq!(frame.slot(), slot);
@@ -968,17 +1012,20 @@ mod tests {
         let key_one = WindowSlot::for_key_number(1).expect("slot for key 1");
         assert!(frame.set_preset(key_one, default_values(key_one)));
         assert_eq!(pixel(frame.pixels(), 266, 0), initial);
-        assert_eq!(WindowSlot::for_key_number(0), None);
-        assert_eq!(WindowSlot::for_key_number(5), None);
+        assert_eq!(WindowSlot::for_key_number(10), None);
     }
 
     #[test]
     fn slot_numbers_are_separate_from_names_and_ranges() {
-        assert_eq!(WindowSlot::ALL.map(WindowSlot::number), [1, 2, 3, 4]);
+        assert_eq!(WindowSlot::BUILT_IN.map(WindowSlot::number), [1, 2, 3, 4]);
         assert_eq!(
-            WindowSlot::ALL.map(WindowSlot::key_label),
-            ["1", "2", "3", "4"]
+            WindowSlot::EXTRA.map(WindowSlot::number),
+            [5, 6, 7, 8, 9, 0]
         );
+        for slot in WindowSlot::all() {
+            assert_eq!(WindowSlot::for_key_number(slot.number()), Some(slot));
+            assert_eq!(slot.key_label(), slot.number().to_string());
+        }
         assert_eq!(WindowSlot::for_key_number(1), Some(WindowSlot::One));
         assert_eq!(WindowSlot::for_key_number(2), Some(WindowSlot::Two));
         assert_eq!(WindowSlot::for_key_number(3), Some(WindowSlot::Three));

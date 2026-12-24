@@ -13,19 +13,28 @@ fn texture_limit_applies_to_each_side() {
 #[test]
 fn physical_num2_with_logical_num1_selects_second_slot() {
     let events = [press(egui::Key::Num1, Some(egui::Key::Num2))];
-    assert_eq!(window_slot_from_events(&events), Some(WindowSlot::Two));
+    assert_eq!(
+        window_slot_from_events(&events, &WindowLevels::default()),
+        Some(WindowSlot::Two)
+    );
 }
 
 #[test]
 fn physical_a_with_logical_num2_selects_nothing() {
     let events = [press(egui::Key::Num2, Some(egui::Key::A))];
-    assert_eq!(window_slot_from_events(&events), None);
+    assert_eq!(
+        window_slot_from_events(&events, &WindowLevels::default()),
+        None
+    );
 }
 
 #[test]
 fn missing_physical_key_falls_back_to_logical_digit() {
     let events = [press(egui::Key::Num2, None)];
-    assert_eq!(window_slot_from_events(&events), Some(WindowSlot::Two));
+    assert_eq!(
+        window_slot_from_events(&events, &WindowLevels::default()),
+        Some(WindowSlot::Two)
+    );
 }
 
 #[test]
@@ -36,7 +45,10 @@ fn release_selects_nothing() {
         false,
         egui::Modifiers::NONE,
     )];
-    assert_eq!(window_slot_from_events(&events), None);
+    assert_eq!(
+        window_slot_from_events(&events, &WindowLevels::default()),
+        None
+    );
 }
 
 #[test]
@@ -52,7 +64,10 @@ fn modifiers_on_the_event_select_nothing() {
             true,
             modifiers,
         )];
-        assert_eq!(window_slot_from_events(&events), None);
+        assert_eq!(
+            window_slot_from_events(&events, &WindowLevels::default()),
+            None
+        );
     }
 }
 
@@ -75,7 +90,10 @@ fn modifier_released_in_the_same_frame_stays_ignored() {
             egui::Modifiers::NONE,
         ),
     ];
-    assert_eq!(window_slot_from_events(&events), None);
+    assert_eq!(
+        window_slot_from_events(&events, &WindowLevels::default()),
+        None
+    );
 }
 
 #[test]
@@ -84,7 +102,10 @@ fn last_matching_press_in_frame_wins() {
         press(egui::Key::Num2, Some(egui::Key::Num2)),
         press(egui::Key::Num1, Some(egui::Key::Num1)),
     ];
-    assert_eq!(window_slot_from_events(&events), Some(WindowSlot::One));
+    assert_eq!(
+        window_slot_from_events(&events, &WindowLevels::default()),
+        Some(WindowSlot::One)
+    );
 }
 
 #[test]

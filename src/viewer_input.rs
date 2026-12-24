@@ -453,7 +453,7 @@ impl KddvApp {
                 if let Some(early) = self.open_sync_menu_early_input(events, now) {
                     return early;
                 }
-                if let Some(slot) = window_slot_from_events(events) {
+                if let Some(slot) = window_slot_from_events(events, &self.window_levels) {
                     // W/C slot changes re-render shown frames, so finish any
                     // deferred MPR target first.
                     self.flush_mpr_target();

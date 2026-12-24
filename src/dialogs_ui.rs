@@ -386,6 +386,16 @@ impl KddvApp {
             Ok(()) => {
                 self.windows_modal = None;
                 self.window_levels = levels;
+                self.single_window.reconcile(&self.window_levels);
+                if let ViewState::Directory(directory) = &mut self.state {
+                    for place in PlaceId::ALL {
+                        directory
+                            .workspace
+                            .place_mut(place)
+                            .window_choice_mut()
+                            .reconcile(&self.window_levels);
+                    }
+                }
                 self.clear_manual_window();
                 self.w_anchor = None;
                 let slot = self.window_slot();

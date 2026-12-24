@@ -7,7 +7,7 @@
 //! of failing startup.
 //!
 //! `windows.conf` lives next to it and uses the same path and atomic-replace
-//! helpers. It is a separate versioned UTF-8 file with four `name/width/center`
+//! helpers. It is a separate versioned UTF-8 file with 4–10 `name/width/center`
 //! rows; malformed, oversized or unknown-version files load defaults without
 //! being rewritten.
 
@@ -43,8 +43,9 @@ const VERSION: u32 = 7;
 const APP_DIR: &str = "kddv-native";
 const FILE_NAME: &str = "scroll.conf";
 const WINDOWS_FILE_NAME: &str = "windows.conf";
-const WINDOWS_VERSION: u32 = 1;
-/// Upper bound for `windows.conf`, enough for four 40-character UTF-8 names
+const WINDOWS_VERSION_V1: u32 = 1;
+const WINDOWS_VERSION: u32 = 2;
+/// Upper bound for `windows.conf`, enough for ten 40-character UTF-8 names
 /// plus numbers and headers while rejecting absurd files before parsing.
 pub const WINDOWS_FILE_MAX_BYTES: usize = 8192;
 
@@ -659,11 +660,26 @@ fn parse_windows_int(line: &str, key: &str) -> Option<i32> {
 fn parse_windows_checked(text: &str) -> Option<WindowLevels> {
     let mut lines = text.lines();
     let version = parse_windows_uint(lines.next()?, "version=")?;
-    if version != WINDOWS_VERSION {
-        return None;
+    let mut slots = WindowSlot::BUILT_IN.to_vec();
+    match version {
+        WINDOWS_VERSION_V1 => {}
+        WINDOWS_VERSION => {
+            let keys = lines.next()?.strip_prefix("extra=")?;
+            if keys.is_empty() {
+                return None;
+            }
+            for key in keys.chars() {
+                let slot = WindowSlot::for_key_number(key.to_digit(10)? as u8)?;
+                if slots.contains(&slot) {
+                    return None;
+                }
+                slots.push(slot);
+            }
+        }
+        _ => return None,
     }
-    let mut levels = Vec::with_capacity(WindowSlot::ALL.len());
-    for slot in WindowSlot::ALL {
+    let mut levels = WindowLevels::default();
+    for slot in slots {
         let number = slot.number();
         let name_key = format!("name{number}=");
         let width_key = format!("width{number}=");
@@ -671,14 +687,12 @@ fn parse_windows_checked(text: &str) -> Option<WindowLevels> {
         let name = lines.next()?.strip_prefix(&name_key)?;
         let width = parse_windows_uint(lines.next()?, &width_key)?;
         let center = parse_windows_int(lines.next()?, &center_key)?;
-        let level = WindowLevel::new(name, width, center)?;
-        levels.push(level);
+        levels.set(slot, WindowLevel::new(name, width, center)?);
     }
     if lines.next().is_some() {
         return None;
     }
-    let levels: [WindowLevel; 4] = levels.try_into().ok()?;
-    Some(WindowLevels::from_array(levels))
+    Some(levels)
 }
 
 /// Parse saved `windows.conf`; malformed or unknown-version data becomes defaults.
@@ -686,12 +700,21 @@ pub fn parse_windows(text: &str) -> WindowLevels {
     parse_windows_checked(text).unwrap_or_default()
 }
 
-/// Serialize four window rows in the small versioned line format. Names are
+/// Preserve the original format for profiles without extra keys. Names are
 /// single-line control-free UTF-8, so everything after `nameN=` is the name
 /// verbatim, including spaces and punctuation such as `=` or `/`.
 pub fn format_windows(levels: &WindowLevels) -> String {
-    let mut out = format!("version={WINDOWS_VERSION}\n");
-    for slot in WindowSlot::ALL {
+    let extra: String = WindowSlot::EXTRA
+        .into_iter()
+        .filter(|&slot| levels.contains(slot))
+        .map(WindowSlot::key_label)
+        .collect();
+    let mut out = if extra.is_empty() {
+        format!("version={WINDOWS_VERSION_V1}\n")
+    } else {
+        format!("version={WINDOWS_VERSION}\nextra={extra}\n")
+    };
+    for slot in levels.slots() {
         let level = levels.level(slot);
         let number = slot.number();
         out.push_str(&format!("name{number}={}\n", level.name()));
@@ -711,7 +734,7 @@ pub fn load_windows_from(path: &Path) -> WindowLevels {
 /// Save window presets to an explicit path using the same safe replacement as
 /// F12 settings. Invalid rows or an I/O failure leave any existing file intact.
 pub fn save_windows_to(path: &Path, levels: &WindowLevels) -> Result<(), SaveError> {
-    for slot in WindowSlot::ALL {
+    for slot in levels.slots() {
         let level = levels.level(slot);
         if WindowLevel::new(level.name(), level.width(), level.center()).as_ref() != Some(level) {
             return Err(SaveError::Invalid);
@@ -1115,6 +1138,28 @@ mod tests {
         // Standard CRLF line endings are accepted.
         let crlf = text.replace('\n', "\r\n");
         assert_eq!(parse_windows(&crlf), levels);
+    }
+
+    #[test]
+    fn extra_window_keys_roundtrip_and_require_unique_complete_rows() {
+        let mut levels = custom_windows();
+        levels.set(
+            WindowSlot::Zero,
+            WindowLevel::new("Свое", 900, -20).unwrap(),
+        );
+        levels.set(
+            WindowSlot::Seven,
+            WindowLevel::new("Второе", 35, 10).unwrap(),
+        );
+        let text = format_windows(&levels);
+        assert!(text.starts_with("version=2\nextra=70\n"));
+        assert_eq!(parse_windows(&text), levels);
+        for bad in ["77", "17", "75", "7", "", "7a"] {
+            let invalid = text.replace("extra=70", &format!("extra={bad}"));
+            assert!(parse_windows_checked(&invalid).is_none());
+        }
+        assert!(parse_windows_checked(&text.replace("width0=900", "width0=0")).is_none());
+        assert!(parse_windows_checked(&text.replace("center0=-20\n", "")).is_none());
     }
 
     #[test]

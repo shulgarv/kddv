@@ -463,7 +463,7 @@ struct WindowDraftIssue {
 impl WindowDraftIssue {
     fn text(self) -> String {
         format!(
-            "Строка {} — {}: {}",
+            "Клавиша {} — {}: {}",
             self.slot.number(),
             self.field.label(),
             self.field.message()
@@ -488,39 +488,44 @@ impl WindowsDialogError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WindowRowDraft {
+    slot: WindowSlot,
     name: String,
     width: String,
     center: String,
 }
 
 impl WindowRowDraft {
-    fn from_level(level: &WindowLevel) -> Self {
+    fn from_level(slot: WindowSlot, level: &WindowLevel) -> Self {
         Self {
+            slot,
             name: level.name().to_string(),
             width: level.width().to_string(),
             center: level.center().to_string(),
         }
     }
 
-    fn cell_issue(&self, slot: WindowSlot, field: WindowField) -> Option<WindowDraftIssue> {
+    fn cell_issue(&self, field: WindowField) -> Option<WindowDraftIssue> {
         let invalid = match field {
             WindowField::Name => !frame::window_name_is_valid(&self.name),
             WindowField::Width => parse_window_width(&self.width).is_none(),
             WindowField::Center => parse_window_center(&self.center).is_none(),
         };
-        invalid.then_some(WindowDraftIssue { slot, field })
+        invalid.then_some(WindowDraftIssue {
+            slot: self.slot,
+            field,
+        })
     }
 
-    fn parsed(&self, slot: WindowSlot) -> Result<WindowLevel, WindowDraftIssue> {
+    fn parsed(&self) -> Result<WindowLevel, WindowDraftIssue> {
         for field in WindowField::ALL {
-            if let Some(issue) = self.cell_issue(slot, field) {
+            if let Some(issue) = self.cell_issue(field) {
                 return Err(issue);
             }
         }
         let width = parse_window_width(&self.width).expect("validated width");
         let center = parse_window_center(&self.center).expect("validated center");
         WindowLevel::new(self.name.as_str(), width, center).ok_or(WindowDraftIssue {
-            slot,
+            slot: self.slot,
             field: WindowField::Name,
         })
     }
@@ -528,38 +533,63 @@ impl WindowRowDraft {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WindowsDialog {
-    rows: [WindowRowDraft; 4],
+    rows: Vec<WindowRowDraft>,
     error: Option<WindowsDialogError>,
 }
 
 impl WindowsDialog {
     fn new(levels: &WindowLevels) -> Self {
         Self {
-            rows: WindowSlot::ALL.map(|slot| WindowRowDraft::from_level(levels.level(slot))),
+            rows: levels
+                .slots()
+                .map(|slot| WindowRowDraft::from_level(slot, levels.level(slot)))
+                .collect(),
             error: None,
         }
     }
 
     fn reset_defaults(&mut self) {
-        let defaults = WindowLevels::default();
-        for slot in WindowSlot::ALL {
-            self.rows[slot.index()] = WindowRowDraft::from_level(defaults.level(slot));
+        *self = Self::new(&WindowLevels::default());
+    }
+
+    fn available(&self, slot: WindowSlot) -> bool {
+        WindowSlot::EXTRA.contains(&slot) && !self.rows.iter().any(|row| row.slot == slot)
+    }
+
+    fn add(&mut self, slot: WindowSlot) {
+        if self.available(slot) {
+            self.rows.push(WindowRowDraft {
+                slot,
+                name: String::new(),
+                width: String::new(),
+                center: String::new(),
+            });
+            self.rows.sort_by_key(|row| row.slot);
+            self.error = None;
         }
-        self.error = None;
+    }
+
+    fn remove(&mut self, slot: WindowSlot) {
+        if WindowSlot::EXTRA.contains(&slot) {
+            self.rows.retain(|row| row.slot != slot);
+            self.error = None;
+        }
     }
 
     #[cfg(test)]
     fn cell_issue(&self, slot: WindowSlot, field: WindowField) -> Option<WindowDraftIssue> {
-        self.rows[slot.index()].cell_issue(slot, field)
+        self.rows
+            .iter()
+            .find(|row| row.slot == slot)?
+            .cell_issue(field)
     }
 
     fn parsed(&self) -> Result<WindowLevels, WindowDraftIssue> {
-        let mut levels = Vec::with_capacity(WindowSlot::ALL.len());
-        for slot in WindowSlot::ALL {
-            levels.push(self.rows[slot.index()].parsed(slot)?);
+        let mut levels = WindowLevels::default();
+        for row in &self.rows {
+            levels.set(row.slot, row.parsed()?);
         }
-        let levels: [WindowLevel; 4] = levels.try_into().expect("four window slots");
-        Ok(WindowLevels::from_array(levels))
+        Ok(levels)
     }
 }
 
@@ -576,7 +606,7 @@ fn window_field_id(slot: WindowSlot, field: WindowField) -> egui::Id {
 
 fn release_windows_focus(ctx: &egui::Context) {
     ctx.memory_mut(|memory| {
-        for slot in WindowSlot::ALL {
+        for slot in WindowSlot::all() {
             for field in WindowField::ALL {
                 memory.surrender_focus(window_field_id(slot, field));
             }
@@ -1409,7 +1439,7 @@ impl KddvApp {
         format!("{} {}", level.name(), self.current_window_values().label())
     }
 
-    /// Apply a manual W/C correction to the shown frame only. The four saved
+    /// Apply a manual W/C correction to the shown frame only. The saved
     /// presets and both config files stay untouched; the frame is re-rendered
     /// from cached HU, and only new integer values touch the texture.
     fn apply_manual_window(&mut self, values: WindowValues) -> bool {
@@ -1450,7 +1480,7 @@ impl KddvApp {
             changed |= mpr.apply_window(slot, values);
         }
         changed |= self.pair_apply_window(slot, values);
-        let levels = self.window_levels.clone();
+        let levels = &self.window_levels;
         match &mut self.state {
             ViewState::Synthetic(view) | ViewState::Image(view) => {
                 if view.frame.set_preset(slot, values) {
@@ -1466,7 +1496,7 @@ impl KddvApp {
                         (slot, values)
                     } else {
                         let choice = directory.workspace.place(place_id).window_choice();
-                        (choice.preset(), choice.values(&levels))
+                        (choice.preset(), choice.values(levels))
                     };
                     if let Some(view) = directory.view_mut(place_id) {
                         if view.frame.set_preset(place_slot, place_values) {
@@ -1762,7 +1792,7 @@ fn draw_windows_modal(ctx: &egui::Context, dialog: &mut WindowsDialog) -> Window
                 .max_height(max_body_height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let columns = windows_columns(ui.available_width());
+                    let columns = windows_columns(ui.available_width() - 30.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.add_sized(
@@ -1783,11 +1813,12 @@ fn draw_windows_modal(ctx: &egui::Context, dialog: &mut WindowsDialog) -> Window
                         );
                     });
                     ui.separator();
-                    for slot in WindowSlot::ALL {
-                        let row = &mut dialog.rows[slot.index()];
-                        let name_issue = row.cell_issue(slot, WindowField::Name);
-                        let width_issue = row.cell_issue(slot, WindowField::Width);
-                        let center_issue = row.cell_issue(slot, WindowField::Center);
+                    let mut remove = None;
+                    for row in &mut dialog.rows {
+                        let slot = row.slot;
+                        let name_issue = row.cell_issue(WindowField::Name);
+                        let width_issue = row.cell_issue(WindowField::Width);
+                        let center_issue = row.cell_issue(WindowField::Center);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.add_sized(
@@ -1822,8 +1853,33 @@ fn draw_windows_modal(ctx: &egui::Context, dialog: &mut WindowsDialog) -> Window
                                 egui::Align2::RIGHT_CENTER,
                                 center_issue.is_some(),
                             );
+                            if WindowSlot::EXTRA.contains(&slot)
+                                && ui.small_button("×").on_hover_text("Удалить окно").clicked()
+                            {
+                                remove = Some(slot);
+                            }
                         });
                     }
+                    if let Some(slot) = remove {
+                        dialog.remove(slot);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Добавить на клавишу:");
+                        for slot in WindowSlot::EXTRA {
+                            if ui
+                                .add_enabled(
+                                    dialog.available(slot),
+                                    egui::Button::new(slot.key_label()),
+                                )
+                                .clicked()
+                            {
+                                dialog.add(slot);
+                                ui.memory_mut(|memory| {
+                                    memory.request_focus(window_field_id(slot, WindowField::Name))
+                                });
+                            }
+                        }
+                    });
                     ui.label(
                         egui::RichText::new(
                             "W: целое 1-32000, C: целое -32000…32000; название до 40 символов.",
@@ -1989,6 +2045,12 @@ fn digit_for_key(key: egui::Key) -> Option<u8> {
         egui::Key::Num2 => Some(2),
         egui::Key::Num3 => Some(3),
         egui::Key::Num4 => Some(4),
+        egui::Key::Num5 => Some(5),
+        egui::Key::Num6 => Some(6),
+        egui::Key::Num7 => Some(7),
+        egui::Key::Num8 => Some(8),
+        egui::Key::Num9 => Some(9),
+        egui::Key::Num0 => Some(0),
         _ => None,
     }
 }
@@ -2001,7 +2063,7 @@ fn digit_for_key(key: egui::Key) -> Option<u8> {
 /// frame's current input state, so a modifier released in the same frame cannot
 /// turn a modified press into a preset switch. The last matching press in the
 /// frame wins. Release events and key numbers without a slot are ignored.
-fn window_slot_from_events(events: &[egui::Event]) -> Option<WindowSlot> {
+fn window_slot_from_events(events: &[egui::Event], levels: &WindowLevels) -> Option<WindowSlot> {
     let mut selected = None;
     for event in events {
         let egui::Event::Key {
@@ -2021,6 +2083,7 @@ fn window_slot_from_events(events: &[egui::Event]) -> Option<WindowSlot> {
         if let Some(slot) = effective_key
             .and_then(digit_for_key)
             .and_then(WindowSlot::for_key_number)
+            .filter(|&slot| levels.contains(slot))
         {
             selected = Some(slot);
         }
