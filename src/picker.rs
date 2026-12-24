@@ -267,6 +267,19 @@ impl PickerModel {
         id
     }
 
+    /// Keep the current rows usable until a new snapshot arrives.
+    pub fn request_refresh(&mut self) -> Option<u64> {
+        if !self.listed || self.pending.is_some() || self.error.is_some() {
+            return None;
+        }
+        self.next_id += 1;
+        self.pending = Some(PendingRequest {
+            id: self.next_id,
+            preserve_selection: None,
+        });
+        Some(self.next_id)
+    }
+
     /// Apply a listing result only if it belongs to the newest request.
     /// Returns true when the model changed.
     pub fn apply_result(&mut self, id: u64, result: Result<Vec<Entry>, LoadError>) -> bool {
@@ -276,7 +289,15 @@ impl PickerModel {
         if pending.id != id {
             return false;
         }
-        let pending = self.pending.take().expect("pending request checked");
+        let mut pending = self.pending.take().expect("pending request checked");
+        if self.listed {
+            // A background refresh must not replace good rows on transient
+            // errors or restore a selection made before the user moved.
+            if !matches!(&result, Ok(entries) if entries != &self.entries) {
+                return false;
+            }
+            pending.preserve_selection = self.selected_entry().map(|entry| entry.path.clone());
+        }
         self.listed = true;
         match result {
             Ok(entries) => {
@@ -915,6 +936,31 @@ mod tests {
         assert!(!picker.apply_result(first, Err(LoadError::Io)));
         assert_eq!(picker.error_message(), None);
         assert_eq!(picker.entries().len(), 1);
+    }
+
+    #[test]
+    fn background_refresh_tracks_live_focus_and_yields_to_navigation() {
+        let mut picker = PickerModel::new(PathBuf::from("root"));
+        let id = picker.request(PathBuf::from("root"));
+        let a = entry("a.zip", EntryKind::File);
+        let b = entry("b.zip", EntryKind::File);
+        picker.apply_result(id, Ok(vec![a.clone(), b.clone()]));
+        let refresh = picker.request_refresh().unwrap();
+        assert!(picker.request_refresh().is_none());
+        assert!(picker.select(1));
+        assert!(picker.toggle_mark_selected());
+        assert!(picker.apply_result(refresh, Ok(vec![b.clone(), a])));
+        assert_eq!(picker.selected(), Some(0));
+        assert!(picker.is_marked(&b.path));
+
+        let refresh = picker.request_refresh().unwrap();
+        assert!(!picker.apply_result(refresh, Err(LoadError::Io)));
+        assert_eq!(picker.selected_entry(), Some(&b));
+        assert!(picker.error_message().is_none());
+        let stale = picker.request_refresh().unwrap();
+        let next = picker.request(PathBuf::from("elsewhere"));
+        assert!(!picker.apply_result(stale, Ok(vec![b])));
+        assert!(picker.is_pending(next));
     }
 
     #[test]

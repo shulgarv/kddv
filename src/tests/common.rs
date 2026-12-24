@@ -188,6 +188,7 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         }),
         picker: PickerModel::new(PathBuf::from("/tmp")),
         picker_fallback: None,
+        picker_refresh_at: None,
         workdir: PickerWorkdir::default(),
         workdir_notice_until: Duration::ZERO,
         picker_history: PickerHistory::default(),

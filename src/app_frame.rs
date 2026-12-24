@@ -39,7 +39,7 @@ impl eframe::App for KddvApp {
         // Explicit input and any new request are processed before applying
         // worker responses, so stale results can never overwrite newer
         // targets. 2D repeat still waits for the decoder.
-        self.poll_list();
+        self.update_picker_listing(&ctx, now);
         self.poll_open(&ctx);
         self.poll_decode(&ctx, now);
         let folded_repeat = self.poll_mpr_with_repeat(&ctx, now);

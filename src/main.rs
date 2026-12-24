@@ -617,6 +617,7 @@ fn release_windows_focus(ctx: &egui::Context) {
 struct KddvApp {
     state: ViewState,
     picker: PickerModel,
+    picker_refresh_at: Option<Duration>,
     picker_fallback: Option<PathBuf>,
     workdir: PickerWorkdir,
     workdir_notice_until: Duration,
@@ -744,6 +745,7 @@ impl KddvApp {
         let mut app = Self {
             state: ViewState::Picker,
             picker: PickerModel::new(start_dir.clone()),
+            picker_refresh_at: None,
             picker_fallback: fallback,
             workdir,
             workdir_notice_until: Duration::ZERO,

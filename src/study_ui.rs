@@ -258,6 +258,38 @@ impl KddvApp {
         }
     }
 
+    pub(super) fn update_picker_listing(&mut self, ctx: &egui::Context, now: Duration) {
+        // Don't move a row between pointer press and activation.
+        if self.picker.is_loading()
+            && self.picker.is_listed()
+            && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released())
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        self.poll_list();
+        if !matches!(self.state, ViewState::Picker)
+            || !self.picker.is_listed()
+            || self.picker.is_loading()
+            || self.picker.error_message().is_some()
+        {
+            self.picker_refresh_at = None;
+            return;
+        }
+        let Some(pool) = &self.list_pool else {
+            return;
+        };
+        let due = *self
+            .picker_refresh_at
+            .get_or_insert(now + Duration::from_secs(1));
+        if now < due {
+            ctx.request_repaint_after(due - now);
+        } else if let Some(id) = self.picker.request_refresh() {
+            self.picker_refresh_at = None;
+            pool.submit(id, self.picker.current_path().to_path_buf());
+        }
+    }
+
     pub(super) fn poll_list(&mut self) {
         loop {
             let received = self.list_pool.as_ref().and_then(|pool| pool.take_result());
@@ -281,9 +313,10 @@ impl KddvApp {
                     }
                 }
             }
+            let refreshing = self.picker.is_listed();
             if self.picker.apply_result(id, result) {
                 self.picker_fallback = None;
-                self.scroll_to_selection = true;
+                self.scroll_to_selection |= !refreshing;
             }
         }
     }

@@ -43,7 +43,7 @@ pub(super) fn draw_picker(
 
     let entries = picker.entries();
     if entries.is_empty() {
-        if picker.is_loading() {
+        if picker.is_loading() && !picker.is_listed() {
             ui.label("Загрузка...");
         } else if picker.error_message().is_none() {
             ui.label("Папка пуста");

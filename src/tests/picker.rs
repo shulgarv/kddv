@@ -255,6 +255,33 @@ fn picker_keyboard_route_opens_two_dates_from_marked_folder_and_zip_and_f5_retur
 }
 
 #[test]
+fn idle_picker_shows_finished_download_without_reopening_or_scrolling() {
+    let ctx = egui::Context::default();
+    let dir = TestDir::new("picker-refresh");
+    let root = dir.path();
+    let mut app = directory_app(1);
+    load_picker_listing(&mut app, root);
+    app.list_pool = ListPool::spawn(|| {});
+    app.scroll_to_selection = false;
+    app.update_picker_listing(&ctx, ms(0));
+    std::fs::write(root.join("new.part"), b"synthetic").unwrap();
+    std::fs::rename(root.join("new.part"), root.join("new.ZIP")).unwrap();
+    app.update_picker_listing(&ctx, ms(999));
+    assert!(!app.picker.is_loading());
+    app.update_picker_listing(&ctx, ms(1000));
+    assert!(app.picker.is_loading());
+    assert!(app.picker.is_listed());
+    wait_picker_listing(&mut app);
+    assert_eq!(visible_names(&app.picker), vec!["new.ZIP"]);
+    assert_eq!(app.picker.selected(), Some(0));
+    assert!(!app.scroll_to_selection);
+    app.update_picker_listing(&ctx, ms(1100));
+    app.state = ViewState::Loading;
+    app.update_picker_listing(&ctx, ms(2200));
+    assert!(!app.picker.is_loading());
+}
+
+#[test]
 fn picker_opens_damaged_zip_as_error_and_f5_returns_to_filtered_list() {
     let ctx = egui::Context::default();
     let dir = TestDir::new("n17d-damaged");
