@@ -4,6 +4,40 @@ use super::common::*;
 use crate::*;
 
 #[test]
+fn f11_toggles_the_actual_viewport_without_closing_a_dialog() {
+    let ctx = egui::Context::default();
+    let mut app = directory_app(2);
+    app.windows_modal = Some(WindowsDialog::new(&app.window_levels));
+    let f11 = egui::Key::F11;
+    for (fullscreen, event, expected) in [
+        (true, press(f11, None), Some(false)),
+        (false, press(f11, None), Some(true)),
+        (true, key_event(f11, None, true, egui::Modifiers::ALT), None),
+        (
+            true,
+            key_event(f11, None, false, egui::Modifiers::NONE),
+            None,
+        ),
+    ] {
+        let mut raw = egui::RawInput::default();
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .fullscreen = Some(fullscreen);
+        let output = ctx.run_ui(raw, |ui| {
+            app.process_early_input(std::slice::from_ref(&event), ms(0), ui.ctx());
+        });
+        let root = &output.viewport_output[&egui::ViewportId::ROOT];
+        let command = root.commands.iter().find_map(|command| match command {
+            egui::ViewportCommand::Fullscreen(value) => Some(*value),
+            _ => None,
+        });
+        assert_eq!(command, expected);
+        assert!(app.windows_modal.is_some());
+    }
+}
+
+#[test]
 fn texture_limit_applies_to_each_side() {
     assert!(fits_texture(8192, 2, 8192));
     assert!(!fits_texture(32768, 2, 8192));

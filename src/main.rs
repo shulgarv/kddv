@@ -2434,6 +2434,14 @@ fn startup_graphics(
     (backends, request_f64)
 }
 
+fn startup_viewport(windows: bool) -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title(WINDOW_TITLE)
+        .with_inner_size([900.0, 720.0])
+        .with_min_inner_size([320.0, 260.0])
+        .with_fullscreen(windows)
+}
+
 fn run() -> eframe::Result {
     let start = Instant::now();
     let CliArgs {
@@ -2448,10 +2456,7 @@ fn run() -> eframe::Result {
 
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_title(WINDOW_TITLE)
-            .with_inner_size([900.0, 720.0])
-            .with_min_inner_size([320.0, 260.0]),
+        viewport: startup_viewport(cfg!(windows)),
         centered: true,
         system_font_fallback: false,
         ..Default::default()

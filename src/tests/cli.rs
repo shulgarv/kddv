@@ -4,6 +4,14 @@ use super::common::*;
 use crate::*;
 
 #[test]
+fn only_windows_starts_fullscreen() {
+    assert_eq!(startup_viewport(true).fullscreen, Some(true));
+    let linux = startup_viewport(false);
+    assert_eq!(linux.fullscreen, Some(false));
+    assert_eq!(linux.inner_size, Some(egui::vec2(900.0, 720.0)));
+}
+
+#[test]
 fn startup_graphics_limits_windows_drivers_and_preserves_overrides() {
     use eframe::wgpu::Backends;
 
