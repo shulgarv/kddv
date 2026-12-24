@@ -562,7 +562,7 @@ impl KddvApp {
                 && self.active_tool.is_none()
                 && self.mpr.is_none()
                 && self.mpr_pending.is_none()
-                && self.pair.is_none()
+                && !self.pair_correction_active()
                 && self.pair_pending.is_none() => {}
             egui::Event::PointerButton { .. }
             | egui::Event::PointerGone

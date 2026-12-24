@@ -1533,11 +1533,13 @@ fn run_pair_slab_request(
     })
 }
 
-/// Egui wrapper owning per-date cameras, textures and equal-area drawing.
+/// Egui wrapper owning per-date cameras, textures and the pair layout.
 pub(super) struct PairMprUi {
     pub(super) view: PairMprView,
     pub(super) cameras: [Camera; 2],
     pub(super) panel_geometries: [Option<ViewGeometry>; 2],
+    /// Local to MPR; never overwrite the expansion saved for the 2D grid.
+    pub(super) expanded: bool,
     textures: [Option<egui::TextureHandle>; 2],
     crosshair_visible: bool,
     uploaded_key: [Option<FrameKey>; 2],
@@ -1588,6 +1590,7 @@ impl PairMprUi {
             view,
             cameras: [Camera::default(); 2],
             panel_geometries: [None, None],
+            expanded: false,
             textures: [None, None],
             crosshair_visible: false,
             uploaded_key: [None, None],
@@ -1813,8 +1816,11 @@ impl PairMprUi {
         let mut showed = false;
         let mut geometries = [None; 2];
         for index in 0..2 {
-            let rect = rects[index];
             let active = labels[index].active;
+            if self.expanded && !active {
+                continue;
+            }
+            let rect = if self.expanded { full } else { rects[index] };
             let mut empty = true;
             if let Some(PairPaneState::Ready(pane)) = self.view.pane_at(index) {
                 empty = false;

@@ -778,6 +778,13 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Mpr,
         section: "Парный MPR",
+        action: "Парный MPR: раскрыть активную дату на весь экран или вернуть обе панели",
+        keys: "Enter / двойной клик ЛКМ по панели",
+        keywords: "парный mpr развернуть раскрытие сравнение окно дата две даты пара возврат полный экран",
+    },
+    HelpEntry {
+        topic: HelpTopic::Mpr,
+        section: "Парный MPR",
         action: "Парный MPR: C включает или скрывает перекрестье",
         keys: "C",
         keywords: "парный mpr перекрестье c скрыть показать",
@@ -1698,6 +1705,18 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("Парный MPR") && action.contains("сло")),
+                "{query:?}"
+            );
+        }
+        for query in [
+            "парный MPR Enter",
+            "двойной клик дата",
+            "сравнение весь экран",
+        ] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("раскрыть активную дату")),
                 "{query:?}"
             );
         }

@@ -1135,13 +1135,11 @@ impl KddvApp {
                     self.flush_mpr_target();
                     self.flush_pair_target();
                     let committed = self.commit_active_tool();
-                    if !committed
-                        && self.active_tool.is_none()
-                        && self.pair.is_none()
-                        && self.pair_pending.is_none()
-                    {
+                    if !committed && self.active_tool.is_none() && self.pair_pending.is_none() {
                         if self.mpr.is_some() {
                             self.toggle_mpr_layout();
+                        } else if self.pair.is_some() {
+                            self.toggle_pair_expand();
                         } else {
                             self.toggle_view_expand(now);
                         }
@@ -1338,6 +1336,12 @@ impl KddvApp {
                             geometry = self.active_view_geometry();
                         }
                     }
+                    if *button == egui::PointerButton::Primary
+                        && modifiers.is_none()
+                        && self.pair_panel_click(*pos, *pressed, now)
+                    {
+                        break;
+                    }
                     let Some(geometry) = geometry.or_else(|| {
                         // Only the height is needed to scroll on an empty pane.
                         // Never expose the neighbour's pixels to tools or W/C.
@@ -1532,7 +1536,8 @@ impl KddvApp {
                             ) {
                                 self.pointer_gesture = None;
                                 self.tool_drag = None;
-                                if self.grid_click.release(*pos, now)
+                                if self.pair.is_none()
+                                    && self.grid_click.release(*pos, now)
                                     && self.toggle_view_expand(now)
                                 {
                                     self.reset_view_geometry();

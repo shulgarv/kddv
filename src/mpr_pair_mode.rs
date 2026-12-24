@@ -984,6 +984,46 @@ impl KddvApp {
         }
     }
 
+    /// Called after toolbar routing and focus changes. An expanded date may
+    /// be outside coverage, with no image geometry to start a scroll gesture.
+    pub(super) fn pair_panel_click(
+        &mut self,
+        pos: egui::Pos2,
+        pressed: bool,
+        now: Duration,
+    ) -> bool {
+        let Some(pair) = &self.pair else {
+            return false;
+        };
+        if pair.correction.is_some() || self.active_tool.is_some() {
+            return false;
+        }
+        if !pressed {
+            return self.grid_click.release(pos, now) && self.toggle_pair_expand();
+        }
+        let active = pair.active_place();
+        if self.pointer_gesture.is_none()
+            && (pair.ui.expanded || self.pair_date_at(pos) == Some(active))
+        {
+            self.grid_click.begin(active, pos, now);
+        }
+        false
+    }
+
+    pub(super) fn toggle_pair_expand(&mut self) -> bool {
+        let Some(pair) = self.pair.as_mut() else {
+            return false;
+        };
+        if pair.correction.is_some() || pair.slab_dialog.is_some() || self.active_tool.is_some() {
+            return false;
+        }
+        pair.ui.expanded = !pair.ui.expanded;
+        pair.ui.panel_geometries = [None; 2];
+        self.reset_view_geometry();
+        self.reset_gestures();
+        true
+    }
+
     pub(super) fn toggle_pair_correction(&mut self) {
         let result = self.pair.as_mut().map(|pair| pair.toggle_correction());
         match result {
@@ -1135,12 +1175,17 @@ impl KddvApp {
                         let _ = directory.workspace.focus_place(place);
                     }
                     self.sync_pair_active_camera();
-                    if let Some(pair) = self.pair.as_ref() {
-                        if let Some(index) = pair.ui.view.place_index(place) {
-                            if let Some(geometry) = pair.ui.panel_geometries[index] {
-                                self.view_geometry = Some(geometry);
-                            }
+                    if let Some(pair) = self.pair.as_mut() {
+                        if pair.ui.expanded {
+                            // H/L replaces the sole visible date. The old full-size
+                            // hit area must not focus it again before the next draw.
+                            pair.ui.panel_geometries = [None; 2];
                         }
+                        self.view_geometry = pair
+                            .ui
+                            .view
+                            .place_index(place)
+                            .and_then(|index| pair.ui.panel_geometries[index]);
                     }
                     self.reset_gestures();
                 }

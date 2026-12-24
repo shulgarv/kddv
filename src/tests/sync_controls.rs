@@ -1720,6 +1720,81 @@ fn drag_pointer(
 }
 
 #[test]
+fn pair_expand_by_click_and_enter_keeps_both_dates_and_the_2d_layout() {
+    let ctx = egui::Context::default();
+    let catalog = catalog();
+    let places = &[PlaceId::ONE, PlaceId::TWO][..];
+    let mut app = setup_app(&catalog, places, Layout::Pair, PlaceId::ONE, [4, 3, 0, 0]);
+    let mut now = 1u64;
+    respond_pending(&mut app, &ctx, &catalog, places, &mut now);
+    install_link(&mut app, &ctx, &catalog, places, 4.5, &mut now);
+    app.mpr_loader = Some(loader_for(&catalog, false));
+    tap(&mut app, &ctx, egui::Key::Tab, &mut now);
+    assert!(wait_for_pair(&mut app, &ctx));
+    let screen = egui::vec2(900.0, 700.0);
+    let (panes, _, _) = render_pair(&ctx, &mut app, screen);
+    let left = panes[0].unwrap().area;
+    let right = panes[1].unwrap().area;
+    let full = left.union(right);
+    let snapshot = |app: &KddvApp| {
+        let pair = app.pair.as_ref().unwrap();
+        (
+            pair.model().clone(),
+            pair.ui.cameras,
+            pair.ui.view.sample_builds,
+        )
+    };
+
+    click_pos(&mut app, &ctx, right.center(), &mut now);
+    assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::TWO);
+    assert!(!app.pair.as_ref().unwrap().ui.expanded);
+    let before = snapshot(&app);
+    click_pos(&mut app, &ctx, right.center(), &mut now);
+    assert!(app.active_view_geometry().is_none());
+    let (panes, _, _) = render_pair(&ctx, &mut app, screen);
+    assert!(panes[0].is_none());
+    assert_eq!(panes[1].unwrap().area, full);
+    assert_eq!(app.pair_date_at(left.center()), Some(PlaceId::TWO));
+    assert_eq!(snapshot(&app), before);
+    assert!(!workspace_of(&app).expanded());
+
+    tap(&mut app, &ctx, egui::Key::H, &mut now);
+    assert_eq!(app.pair_date_at(right.center()), None);
+    let (panes, _, _) = render_pair(&ctx, &mut app, screen);
+    assert_eq!(panes[0].unwrap().area, full);
+    assert!(panes[1].is_none());
+    let before = snapshot(&app);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    let (panes, _, _) = render_pair(&ctx, &mut app, screen);
+    assert_eq!(panes[0].unwrap().area, left);
+    assert_eq!(panes[1].unwrap().area, right);
+    assert_eq!(snapshot(&app), before);
+
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    let (panes, _, _) = render_pair(&ctx, &mut app, screen);
+    assert_eq!(panes[0].unwrap().area, full);
+    let center = full.center();
+    drag_pointer(
+        &mut app,
+        &ctx,
+        center,
+        center + egui::vec2(20.0, 0.0),
+        egui::PointerButton::Primary,
+        &mut now,
+    );
+    click_pos(&mut app, &ctx, center, &mut now);
+    assert!(app.pair.as_ref().unwrap().ui.expanded);
+    click_pos(&mut app, &ctx, center, &mut now);
+    assert!(!app.pair.as_ref().unwrap().ui.expanded);
+    assert_eq!(snapshot(&app), before);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    tap(&mut app, &ctx, egui::Key::V, &mut now);
+    assert!(app.pair.is_none());
+    assert!(!workspace_of(&app).expanded());
+    assert!(workspace_of(&app).has_sync());
+}
+
+#[test]
 fn n16g_pair_mouse_bursts_sample_once_per_direction() {
     let ctx = egui::Context::default();
     let catalog = catalog();
@@ -1937,6 +2012,8 @@ fn n16g_pair_entry_keyboard_mouse_correction_and_return_without_drift() {
 
     // M opens the active-date correction; H/L and click select panels.
     tap(&mut app, &ctx, egui::Key::M, &mut now);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    assert!(!app.pair.as_ref().unwrap().ui.expanded);
     assert!(app.pair_correction_active());
     assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::ONE);
     let (_, correction_geometry, showed) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
@@ -2354,10 +2431,18 @@ fn n16g_expanded_pair_out_of_coverage_return_and_mouse_2d() {
     tap(&mut app, &ctx, egui::Key::K, &mut now);
     assert!(app.pair.as_ref().unwrap().place_in_coverage(PlaceId::ONE));
     assert!(!app.pair.as_ref().unwrap().place_in_coverage(PlaceId::TWO));
-    // Date focus changes to the shorter date; the mouse 2D button returns
-    // to the expanded 1×2 with that active date and N15 coverage rules.
+    // A blank expanded date still accepts a double click, but exposes
+    // neither the hidden neighbour's image nor its hit area.
     tap(&mut app, &ctx, egui::Key::L, &mut now);
     assert_eq!(app.pair.as_ref().unwrap().active_place(), PlaceId::TWO);
+    tap(&mut app, &ctx, egui::Key::Enter, &mut now);
+    let (panes, _, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
+    assert_eq!(panes, [None; 2]);
+    for _ in 0..2 {
+        click_pos(&mut app, &ctx, egui::pos2(450.0, 350.0), &mut now);
+    }
+    assert!(!app.pair.as_ref().unwrap().ui.expanded);
+    // The mouse 2D button restores the independently expanded 1×2 grid.
     let (_, _, _) = render_pair(&ctx, &mut app, egui::vec2(900.0, 700.0));
     let return_button = action_rect(&app, PointerAction::ReturnTo2D).expect("2D button");
     click_pos(&mut app, &ctx, return_button.center(), &mut now);
@@ -2430,6 +2515,7 @@ fn n16g_pair_mpr_cobb_angle_isolated_by_date_and_projection() {
     }
     assert!(app.active_tool.is_none());
     assert_eq!(app.measurements.get(key_one).len(), 1);
+    assert!(!app.pair.as_ref().unwrap().ui.expanded);
     let measurement = match app.measurements.get(key_one)[0] {
         Measurement::CobbAngle(cobb) => cobb,
         _ => panic!("expected pair cobb"),
