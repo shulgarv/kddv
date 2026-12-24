@@ -18,3 +18,8 @@ dicom-core = "0.10.1"
 dicom-object = "0.10.1"
 flate2 = "1.1.11"
 pollster = "1.0.3"
+pure_jpegls = { version = "4.1.0", default-features = false }
+
+[dev-dependencies]
+# Tests encode synthetic JPEG-LS frames.
+pure_jpegls = { version = "4.1.0", features = ["encode"] }

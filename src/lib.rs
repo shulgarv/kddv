@@ -9,6 +9,7 @@ pub mod gesture;
 pub mod help;
 pub mod hu_store;
 pub mod jpeg_lossless;
+pub mod jpeg_ls;
 pub mod label;
 pub mod loader;
 pub mod measure;

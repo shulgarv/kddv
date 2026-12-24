@@ -13,7 +13,9 @@
   и бюджет; `zip.rs`: лимиты без распаковки на диск.
 - `dicom.rs`: формат, BitsStored/HighBit/знак, rescale один раз (эталон Image::hu
   в `frame.rs`); `jpeg_lossless.rs`: JPEG Lossless Process 14 SV1 для
-  encapsulated PixelData. `series.rs`: UID, порядок по IPP на нормаль IOP, не
+  encapsulated PixelData; `jpeg_ls.rs`: JPEG-LS Lossless (ITU-T T.87, `pure_jpegls`).
+  При VR Little Endian в мете и инкапсулированных пикселях кодек выбирается по
+  маркерам кадра. `series.rs`: UID, порядок по IPP на нормаль IOP, не
   InstanceNumber; IPP/IOP, PixelSpacing, размеры (для сдвига и переменного шага
   см. `SampledGeometry` ниже); несовместимые кадры серии отбрасываются по
   одному, остаётся самая большая совместимая группа. Даты/описания — на

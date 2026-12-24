@@ -23,6 +23,7 @@ const CT_IMAGE_STORAGE_UID: &str = "1.2.840.10008.5.1.4.1.1.2";
 const EXPLICIT_VR_LITTLE_ENDIAN_UID: &str = "1.2.840.10008.1.2.1";
 const IMPLICIT_VR_LITTLE_ENDIAN_UID: &str = "1.2.840.10008.1.2";
 const JPEG_LOSSLESS_SV1_UID: &str = "1.2.840.10008.1.2.4.70";
+const JPEG_LS_LOSSLESS_UID: &str = "1.2.840.10008.1.2.4.80";
 
 const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag(0x0008, 0x0005);
 const TAG_SOP_CLASS_UID: Tag = Tag(0x0008, 0x0016);
@@ -157,6 +158,50 @@ fn supported_transfer_syntax(uid: &str) -> bool {
     uid == EXPLICIT_VR_LITTLE_ENDIAN_UID
         || uid == IMPLICIT_VR_LITTLE_ENDIAN_UID
         || uid == JPEG_LOSSLESS_SV1_UID
+        || uid == JPEG_LS_LOSSLESS_UID
+}
+
+#[derive(Clone, Copy)]
+enum EncapsulatedCodec {
+    JpegLosslessSv1,
+    JpegLs,
+}
+
+/// Determine the enclosed codec from the JPEG markers. Needed when the file
+/// meta declares a VR Little Endian syntax but the pixel data is still
+/// encapsulated: some PACS exports leave a stale file meta group in front of
+/// the original file.
+fn sniff_encapsulated_codec(stream: &[u8]) -> Result<EncapsulatedCodec, LoadError> {
+    if stream.len() < 4 || stream[0] != 0xFF || stream[1] != 0xD8 {
+        return Err(LoadError::Corrupt);
+    }
+    let mut pos = 2usize;
+    loop {
+        if pos + 1 >= stream.len() || stream[pos] != 0xFF {
+            return Err(LoadError::Corrupt);
+        }
+        let marker = stream[pos + 1];
+        pos += 2;
+        match marker {
+            0xFF => pos -= 1,
+            0x01 | 0xD0..=0xD8 => {}
+            0xF7 => return Ok(EncapsulatedCodec::JpegLs),
+            0xC3 => return Ok(EncapsulatedCodec::JpegLosslessSv1),
+            0xC0..=0xCF | 0xDA => return Err(LoadError::Unsupported),
+            0xD9 => return Err(LoadError::Corrupt),
+            _ => {
+                let length_bytes = stream.get(pos..pos + 2).ok_or(LoadError::Corrupt)?;
+                let length = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
+                if length < 2 {
+                    return Err(LoadError::Corrupt);
+                }
+                pos = pos.checked_add(length).ok_or(LoadError::Corrupt)?;
+                if pos > stream.len() {
+                    return Err(LoadError::Corrupt);
+                }
+            }
+        }
+    }
 }
 
 fn is_long_vr(vr: [u8; 2]) -> bool {
@@ -878,14 +923,12 @@ fn validate_header_dataset(obj: &DefaultDicomObject) -> Result<HeaderMeta, LoadE
 fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
     let common = validate_common(obj)?;
     let instance_number = optional_instance_number(obj);
-    let compressed = obj.meta().transfer_syntax() == JPEG_LOSSLESS_SV1_UID;
+    let transfer_syntax = obj.meta().transfer_syntax().to_owned();
+    let declared_compressed =
+        transfer_syntax == JPEG_LOSSLESS_SV1_UID || transfer_syntax == JPEG_LS_LOSSLESS_UID;
 
     let pixel_element = obj.get(TAG_PIXEL_DATA).ok_or(LoadError::Corrupt)?;
-    let hu = if compressed {
-        let fragments = pixel_element
-            .value()
-            .fragments()
-            .ok_or(LoadError::Corrupt)?;
+    let hu = if let Some(fragments) = pixel_element.value().fragments() {
         if fragments.is_empty() {
             return Err(LoadError::Corrupt);
         }
@@ -900,14 +943,18 @@ fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
         for fragment in fragments {
             stream.extend_from_slice(fragment);
         }
+        let codec = if transfer_syntax == JPEG_LS_LOSSLESS_UID {
+            EncapsulatedCodec::JpegLs
+        } else if transfer_syntax == JPEG_LOSSLESS_SV1_UID {
+            EncapsulatedCodec::JpegLosslessSv1
+        } else {
+            sniff_encapsulated_codec(&stream)?
+        };
         let mut hu = Vec::new();
         hu.try_reserve_exact(common.pixel_count)
             .map_err(|_| LoadError::TooLarge)?;
-        crate::jpeg_lossless::decode(
-            &stream,
-            common.rows,
-            common.columns,
-            |raw: u16| -> Result<(), LoadError> {
+        {
+            let mut push = |raw: u16| -> Result<(), LoadError> {
                 let value = stored_to_hu(
                     raw,
                     common.bits_stored,
@@ -918,10 +965,21 @@ fn validate_dataset(obj: &DefaultDicomObject) -> Result<Image, LoadError> {
                 .ok_or(LoadError::Corrupt)?;
                 hu.push(value);
                 Ok(())
-            },
-        )?;
+            };
+            match codec {
+                EncapsulatedCodec::JpegLs => {
+                    crate::jpeg_ls::decode(&stream, common.rows, common.columns, &mut push)?;
+                }
+                EncapsulatedCodec::JpegLosslessSv1 => {
+                    crate::jpeg_lossless::decode(&stream, common.rows, common.columns, &mut push)?;
+                }
+            }
+        }
         hu
     } else {
+        if declared_compressed {
+            return Err(LoadError::Corrupt);
+        }
         match pixel_element.header().len.get() {
             Some(length) if length == common.expected_bytes_u32 => {}
             Some(_) => return Err(LoadError::Corrupt),
@@ -1063,6 +1121,9 @@ mod tests {
         position: String,
         orientation: String,
         frame_of_reference_uid: Option<String>,
+        /// Encapsulated codec forced by a test when the meta names an
+        /// uncompressed transfer syntax.
+        encapsulated_codec: Option<&'static str>,
     }
 
     impl TestDicom {
@@ -1100,6 +1161,7 @@ mod tests {
                 position: "0\\0\\0".to_string(),
                 orientation: "1\\0\\0\\0\\1\\0".to_string(),
                 frame_of_reference_uid: Some("1.2.826.0.1.3680043.10.543.9.2".to_string()),
+                encapsulated_codec: None,
             }
         }
 
@@ -1293,8 +1355,15 @@ mod tests {
                 elements.push(((0x0028, 0x3000), elem_long((0x0028, 0x3000), b"SQ", &[])));
             }
 
-            let pixel_element = if self.transfer_syntax == JPEG_LOSSLESS_SV1_UID {
-                encapsulated_pixel_data(&self.pixels, self.rows, self.columns)
+            let encapsulated_codec = if self.transfer_syntax == JPEG_LOSSLESS_SV1_UID {
+                Some(JPEG_LOSSLESS_SV1_UID)
+            } else if self.transfer_syntax == JPEG_LS_LOSSLESS_UID {
+                Some(JPEG_LS_LOSSLESS_UID)
+            } else {
+                self.encapsulated_codec
+            };
+            let pixel_element = if let Some(codec) = encapsulated_codec {
+                encapsulated_pixel_data(&self.pixels, self.rows, self.columns, codec)
             } else {
                 let mut pixel_bytes = Vec::with_capacity(self.pixels.len() * 2);
                 for pixel in &self.pixels {
@@ -1425,8 +1494,32 @@ mod tests {
         out
     }
 
-    fn encapsulated_pixel_data(pixels: &[u16], rows: u16, columns: u16) -> Vec<u8> {
-        let mut jpeg = encode_jpeg_lossless(pixels, rows, columns);
+    fn encode_jpeg_ls(pixels: &[u16], rows: u16, columns: u16) -> Vec<u8> {
+        let mut options = jpegls::EncodeOptions::default();
+        options.precision = Some(16);
+        let mut stream = Vec::new();
+        jpegls::encode_with_options(
+            pixels,
+            u32::from(columns),
+            u32::from(rows),
+            &options,
+            &mut stream,
+        )
+        .expect("encode JPEG-LS");
+        stream
+    }
+
+    fn encapsulated_pixel_data(
+        pixels: &[u16],
+        rows: u16,
+        columns: u16,
+        transfer_syntax: &str,
+    ) -> Vec<u8> {
+        let mut jpeg = if transfer_syntax == JPEG_LS_LOSSLESS_UID {
+            encode_jpeg_ls(pixels, rows, columns)
+        } else {
+            encode_jpeg_lossless(pixels, rows, columns)
+        };
         if jpeg.len() % 2 == 1 {
             jpeg.push(0);
         }
@@ -1494,25 +1587,27 @@ mod tests {
         let mut pos = 0usize;
         while pos < bytes.len() {
             let vr = [bytes[pos + 4], bytes[pos + 5]];
-            let (header_len, value_len) = if is_long_vr(vr) {
-                let len = u32::from_le_bytes(
+            let (header_len, value_len, implicit_len) = if is_long_vr(vr) {
+                let declared = u32::from_le_bytes(
                     bytes[pos + 8..pos + 12].try_into().expect("long VR length"),
-                ) as usize;
-                (12usize, len)
+                );
+                if declared == u32::MAX {
+                    // Encapsulated pixels are the last element and carry the
+                    // undefined length plus item sequence up to the end.
+                    (12usize, bytes.len() - (pos + 12), u32::MAX)
+                } else {
+                    (12usize, declared as usize, declared)
+                }
             } else {
-                let len = usize::from(u16::from_le_bytes(
+                let declared = u32::from(u16::from_le_bytes(
                     bytes[pos + 6..pos + 8].try_into().expect("short VR length"),
                 ));
-                (8usize, len)
+                (8usize, declared as usize, declared)
             };
             let value_start = pos + header_len;
             let value_end = value_start + value_len;
             out.extend_from_slice(&bytes[pos..pos + 4]);
-            out.extend_from_slice(
-                &u32::try_from(value_len)
-                    .expect("element length fits u32")
-                    .to_le_bytes(),
-            );
+            out.extend_from_slice(&implicit_len.to_le_bytes());
             out.extend_from_slice(&bytes[value_start..value_end]);
             pos = value_end;
         }
@@ -1702,6 +1797,47 @@ mod tests {
         let path = temp_header_path("lossless");
         std::fs::write(&path, &bytes).unwrap();
         let loaded = load_path(&path).expect("load lossless file");
+        assert_eq!(loaded.hu(), image.hu());
+    }
+
+    #[test]
+    fn decodes_encapsulated_pixels_under_uncompressed_meta() {
+        for codec in [JPEG_LS_LOSSLESS_UID, JPEG_LOSSLESS_SV1_UID] {
+            let mut dicom = TestDicom::valid();
+            dicom.transfer_syntax = IMPLICIT_VR_LITTLE_ENDIAN_UID.to_string();
+            dicom.encapsulated_codec = Some(codec);
+            dicom.bits_stored = 12;
+            dicom.high_bit = 11;
+            dicom.pixels = vec![0, 24, 1064, 4095];
+            let bytes = dicom.build();
+
+            let header = parse_header_reader(bytes.as_slice()).expect("stale meta header");
+            assert_eq!((header.rows, header.columns), (2, 2));
+
+            let image = parse_bytes(&bytes).expect("stale meta decode");
+            assert_eq!(image.hu(), &[-1024.0, -1000.0, 40.0, 3071.0]);
+        }
+    }
+
+    #[test]
+    fn decodes_jpeg_ls_lossless_encapsulated_pixels() {
+        let mut dicom = TestDicom::valid();
+        dicom.transfer_syntax = JPEG_LS_LOSSLESS_UID.to_string();
+        dicom.bits_stored = 12;
+        dicom.high_bit = 11;
+        dicom.pixels = vec![0, 24, 1064, 4095];
+        let bytes = dicom.build();
+
+        let header = parse_header_reader(bytes.as_slice()).expect("jpeg-ls header");
+        assert_eq!(header.rows, 2);
+        assert_eq!(header.columns, 2);
+
+        let image = parse_bytes(&bytes).expect("jpeg-ls decode");
+        assert_eq!(image.hu(), &[-1024.0, -1000.0, 40.0, 3071.0]);
+
+        let path = temp_header_path("jpeg-ls");
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = load_path(&path).expect("load jpeg-ls file");
         assert_eq!(loaded.hu(), image.hu());
     }
 
