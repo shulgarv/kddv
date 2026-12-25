@@ -468,7 +468,7 @@ impl KddvApp {
                         self.show_info = !self.show_info;
                     }
                     if unmodified_key_pressed_once(events, egui::Key::F3) {
-                        self.measurements_panel = !self.measurements_panel;
+                        self.toggle_measurements_panel();
                     }
                     self.handle_mpr_shortcuts(events);
                     if self.pair_pending.is_some() {
@@ -478,9 +478,32 @@ impl KddvApp {
                         return EarlyInput::none();
                     }
                     // Resolve held W/Z before wheel gestures: each owns the mouse.
-                    self.process_pointer_events(events, now);
+                    // The F3 panel overlays the image, so presses and wheel
+                    // events inside its rectangle belong to the list only.
+                    let panel_rect = self
+                        .measurements_panel
+                        .then_some(self.measurements_panel_rect)
+                        .flatten();
+                    let hover_pos = ctx.input(|input| input.pointer.hover_pos());
+                    let panel_filtered = panel_rect.map(|rect| {
+                        events
+                            .iter()
+                            .filter(|event| match event {
+                                egui::Event::PointerButton {
+                                    pos, pressed: true, ..
+                                } => !rect.contains(*pos),
+                                egui::Event::MouseWheel { .. } => {
+                                    !hover_pos.is_some_and(|pos| rect.contains(pos))
+                                }
+                                _ => true,
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    });
+                    let events_for_viewer = panel_filtered.as_deref().unwrap_or(events);
+                    self.process_pointer_events(events_for_viewer, now);
                     let viewer_events = if ctx.memory(|memory| memory.focused().is_some()) {
-                        let filtered: Vec<egui::Event> = events
+                        let filtered: Vec<egui::Event> = events_for_viewer
                             .iter()
                             .filter(|event| {
                                 !matches!(
@@ -496,7 +519,7 @@ impl KddvApp {
                             .collect();
                         parsed_viewer_events(&filtered)
                     } else {
-                        parsed_viewer_events(events)
+                        parsed_viewer_events(events_for_viewer)
                     };
                     let (changed, owner) = self.process_viewer_events(&viewer_events, now);
                     // Apply the final MPR target of this update once, before
@@ -791,6 +814,18 @@ impl KddvApp {
                     let ctrl = ctrl || self.gestures.q_held();
                     // Any other key press breaks a pending `g` prefix.
                     self.gg_prefix = None;
+                    if self.measurements_panel
+                        && matches!(key, ViewerKey::J | ViewerKey::K)
+                        && !shift
+                        && !ctrl
+                        && !blocked
+                        && !self.gestures.r_held()
+                        && !self.gestures.z_held()
+                    {
+                        let delta = if key == ViewerKey::J { 1 } else { -1 };
+                        self.step_measurement_selection(delta);
+                        continue;
+                    }
                     if self.pair.is_some()
                         && matches!(key, ViewerKey::H | ViewerKey::L)
                         && !ctrl
@@ -1133,14 +1168,25 @@ impl KddvApp {
                     self.gg_prefix = None;
                     self.flush_mpr_target();
                     self.flush_pair_target();
-                    let committed = self.commit_active_tool();
-                    if !committed && self.active_tool.is_none() && self.pair_pending.is_none() {
-                        if self.mpr.is_some() {
-                            self.toggle_mpr_layout();
-                        } else if self.pair.is_some() {
-                            self.toggle_pair_expand();
-                        } else {
-                            self.toggle_view_expand(now);
+                    let panel_selection = self.measurements_panel
+                        && self.active_tool.is_none()
+                        && self.pair_pending.is_none()
+                        && self.measurement_nav.is_some();
+                    if panel_selection {
+                        if self.open_selected_measurement(now) {
+                            changed = true;
+                            owner = None;
+                        }
+                    } else {
+                        let committed = self.commit_active_tool();
+                        if !committed && self.active_tool.is_none() && self.pair_pending.is_none() {
+                            if self.mpr.is_some() {
+                                self.toggle_mpr_layout();
+                            } else if self.pair.is_some() {
+                                self.toggle_pair_expand();
+                            } else {
+                                self.toggle_view_expand(now);
+                            }
                         }
                     }
                 }

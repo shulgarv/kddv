@@ -122,15 +122,6 @@ impl eframe::App for KddvApp {
         let camera = self.camera();
         let mpr_ref = self.mpr.as_ref();
         let pair_ref = self.pair.as_ref();
-        let measurement_rows = if self.measurements_panel
-            && matches!(
-                self.state,
-                ViewState::Synthetic(_) | ViewState::Image(_) | ViewState::Directory(_)
-            ) {
-            Some(self.measurement_panel_rows())
-        } else {
-            None
-        };
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
         let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
@@ -147,9 +138,6 @@ impl eframe::App for KddvApp {
             }
         };
 
-        if let Some(rows) = &measurement_rows {
-            draw_measurement_panel(ui, rows);
-        }
         let mut ui_actions: Vec<UiAction> = Vec::new();
         let rendered_picker = matches!(self.state, ViewState::Picker);
         let scroll_to_selection = self.scroll_to_selection;
@@ -396,6 +384,37 @@ impl eframe::App for KddvApp {
         }
         if self.pair.is_some() {
             self.sync_pair_active_camera();
+        }
+        let panel_action = if self.measurements_panel
+            && matches!(
+                self.state,
+                ViewState::Synthetic(_) | ViewState::Image(_) | ViewState::Directory(_)
+            ) {
+            let scroll_to_selected = std::mem::take(&mut self.measurement_panel_scroll);
+            let rows = self.measurement_panel_rows();
+            let output = draw_measurement_panel(&ctx, &rows, scroll_to_selected);
+            self.measurements_panel_rect = output.rect;
+            Some(output.action)
+        } else {
+            self.measurements_panel_rect = None;
+            self.measurement_panel_scroll = false;
+            None
+        };
+        if let Some(action) = panel_action {
+            if !early.blocking {
+                if let Some(nav) = action.select {
+                    self.select_measurement_entry(nav);
+                }
+                if let Some(nav) = action.open {
+                    if self.open_measurement(nav, now)
+                        && matches!(self.state, ViewState::Directory(_))
+                        && self.pair.is_none()
+                        && self.pair_pending.is_none()
+                    {
+                        self.sync_directory_targets(now, None, false);
+                    }
+                }
+            }
         }
         if rendered_picker {
             self.scroll_to_selection = false;

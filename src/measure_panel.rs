@@ -1,6 +1,12 @@
-//! Saved measurement navigation, list panel rows and bulk deletion.
+//! Saved measurement navigation, overlay list panel and bulk deletion.
 
 use super::*;
+
+const MEASUREMENT_PANEL_WIDTH: f32 = 250.0;
+const MEASUREMENT_PANEL_MARGIN: f32 = 10.0;
+const MEASUREMENT_PANEL_PADDING: f32 = 10.0;
+const MEASUREMENT_HEADER_HEIGHT: f32 = 24.0;
+const MEASUREMENT_ROW_HEIGHT: f32 = 36.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MeasurementNav {
@@ -8,7 +14,22 @@ pub(super) struct MeasurementNav {
     pub(super) index: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MeasurementPanelAction {
+    pub(super) select: Option<MeasurementNav>,
+    pub(super) open: Option<MeasurementNav>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MeasurementPanelOutput {
+    pub(super) rect: Option<egui::Rect>,
+    pub(super) action: MeasurementPanelAction,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) row_rects: Vec<(MeasurementNav, egui::Rect)>,
+}
+
 pub(super) struct MeasurementPanelRow {
+    pub(super) nav: MeasurementNav,
     pub(super) title: String,
     pub(super) location: String,
     pub(super) current_frame: bool,
@@ -20,6 +41,7 @@ impl KddvApp {
     /// is temporary and is not part of the store, so it stays untouched.
     pub(super) fn clear_all_measurements(&mut self) -> bool {
         self.measurement_nav = None;
+        self.measurement_panel_scroll = false;
         if self.measurements.is_empty() {
             return false;
         }
@@ -38,26 +60,30 @@ impl KddvApp {
         entries
     }
 
+    fn measurement_entry_is_navigable(&self, entry: MeasurementNav) -> bool {
+        match entry.key {
+            FrameKey::Series {
+                generation,
+                series,
+                slice,
+            } => {
+                generation == self.generation
+                    && matches!(&self.state, ViewState::Directory(directory)
+                        if directory
+                            .workspace
+                            .catalog()
+                            .series
+                            .get(series)
+                            .is_some_and(|series| slice < series.frames.len()))
+            }
+            _ => false,
+        }
+    }
+
     fn navigable_measurement_entries(&self) -> Vec<MeasurementNav> {
         self.measurement_entries()
             .into_iter()
-            .filter(|entry| match entry.key {
-                FrameKey::Series {
-                    generation,
-                    series,
-                    slice,
-                } => {
-                    generation == self.generation
-                        && matches!(&self.state, ViewState::Directory(directory)
-                            if directory
-                                .workspace
-                                .catalog()
-                                .series
-                                .get(series)
-                                .is_some_and(|series| slice < series.frames.len()))
-                }
-                _ => false,
-            })
+            .filter(|entry| self.measurement_entry_is_navigable(*entry))
             .collect()
     }
 
@@ -82,6 +108,91 @@ impl KddvApp {
             }
             _ => self.current_frame_key(),
         }
+    }
+
+    pub(super) fn toggle_measurements_panel(&mut self) -> bool {
+        if self.measurements_panel {
+            self.measurements_panel = false;
+            self.measurement_nav = None;
+            self.measurement_panel_scroll = false;
+            self.measurements_panel_rect = None;
+            false
+        } else {
+            self.measurements_panel = true;
+            self.measurement_nav = self.measurement_entries().first().copied();
+            self.measurement_panel_scroll = self.measurement_nav.is_some();
+            true
+        }
+    }
+
+    /// Move the panel highlight over every saved measurement without changing
+    /// the shown slice. J moves forward, K moves backward; boundaries wrap.
+    pub(super) fn step_measurement_selection(&mut self, direction: i32) -> bool {
+        if direction == 0 {
+            return false;
+        }
+        let entries = self.measurement_entries();
+        if entries.is_empty() {
+            let changed = self.measurement_nav.is_some();
+            self.measurement_nav = None;
+            return changed;
+        }
+        let next_index = match self
+            .measurement_nav
+            .and_then(|nav| entries.iter().position(|entry| *entry == nav))
+        {
+            Some(position) => {
+                let len = entries.len() as i64;
+                (position as i64 + i64::from(direction.signum())).rem_euclid(len) as usize
+            }
+            None => {
+                if direction > 0 {
+                    0
+                } else {
+                    entries.len() - 1
+                }
+            }
+        };
+        let target = entries[next_index];
+        let changed = self.measurement_nav != Some(target);
+        if changed {
+            self.measurement_nav = Some(target);
+            self.measurement_panel_scroll = true;
+        }
+        changed
+    }
+
+    pub(super) fn select_measurement_entry(&mut self, nav: MeasurementNav) -> bool {
+        if !self.measurement_entries().contains(&nav) {
+            return false;
+        }
+        let changed = self.measurement_nav != Some(nav);
+        self.measurement_nav = Some(nav);
+        changed
+    }
+
+    /// Open one saved measurement: select it and jump to its 2D series/slice.
+    /// MPR and file/synthetic rows stay in the list but are not slice targets.
+    pub(super) fn open_measurement(&mut self, nav: MeasurementNav, now: Duration) -> bool {
+        if !self.measurement_entry_is_navigable(nav) {
+            return false;
+        }
+        let cursor_changed = self.measurement_nav != Some(nav);
+        self.measurement_nav = Some(nav);
+        let frame_changed = match nav.key {
+            FrameKey::Series { series, slice, .. } => {
+                self.navigate_to_series_slice(series, slice, now)
+            }
+            _ => false,
+        };
+        cursor_changed || frame_changed
+    }
+
+    pub(super) fn open_selected_measurement(&mut self, now: Duration) -> bool {
+        let Some(nav) = self.measurement_nav else {
+            return false;
+        };
+        self.open_measurement(nav, now)
     }
 
     /// Move the saved-measurement cursor and jump to the target frame in 2D.
@@ -133,6 +244,9 @@ impl KddvApp {
         let target = entries[next_index];
         let cursor_changed = self.measurement_nav != Some(target);
         self.measurement_nav = Some(target);
+        if cursor_changed {
+            self.measurement_panel_scroll = true;
+        }
         let frame_changed = match target.key {
             FrameKey::Series { series, slice, .. } => {
                 self.navigate_to_series_slice(series, slice, now)
@@ -151,6 +265,7 @@ impl KddvApp {
             for (index, measurement) in measurements.iter().enumerate() {
                 let nav = MeasurementNav { key, index };
                 rows.push(MeasurementPanelRow {
+                    nav,
                     title: measurement_summary(measurement, spacing),
                     location: location.clone(),
                     current_frame: Some(key) == current_key,
@@ -245,62 +360,143 @@ pub(super) fn measurement_summary(measurement: &Measurement, spacing: Option<[f6
     }
 }
 
-pub(super) fn draw_measurement_panel(ui: &mut egui::Ui, rows: &[MeasurementPanelRow]) {
-    egui::Panel::right("kddv-measurements")
-        .resizable(false)
-        .default_size(250.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(LOADER_BACKGROUND)
-                .inner_margin(egui::Margin::same(10)),
+/// Draw the measurements list as a fixed-width foreground overlay over the
+/// right edge of the image. The central view keeps its full geometry; only
+/// pointer presses and wheel events inside this panel are withheld from the
+/// viewer.
+pub(super) fn draw_measurement_panel(
+    ctx: &egui::Context,
+    rows: &[MeasurementPanelRow],
+    scroll_to_selected: bool,
+) -> MeasurementPanelOutput {
+    let screen = ctx.content_rect();
+    let panel_height = (screen.height() - 2.0 * MEASUREMENT_PANEL_MARGIN).max(80.0);
+    let list_max_height =
+        (panel_height - 2.0 * MEASUREMENT_PANEL_PADDING - MEASUREMENT_HEADER_HEIGHT).max(40.0);
+    let frame = egui::Frame::new()
+        .fill(LOADER_BACKGROUND)
+        .stroke(egui::Stroke::new(1.0, primary_with_alpha(0.55)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(MEASUREMENT_PANEL_PADDING as i8));
+    let mut output = MeasurementPanelOutput::default();
+    egui::Area::new(egui::Id::unique("kddv-measurements"))
+        .order(egui::Order::Foreground)
+        .anchor(
+            egui::Align2::RIGHT_TOP,
+            egui::vec2(-MEASUREMENT_PANEL_MARGIN, MEASUREMENT_PANEL_MARGIN),
         )
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Измерения")
-                        .strong()
-                        .color(LOADER_PRIMARY),
+        .default_size(egui::vec2(MEASUREMENT_PANEL_WIDTH, 120.0))
+        .show(ctx, |ui| {
+            let content_width = MEASUREMENT_PANEL_WIDTH - 2.0 * MEASUREMENT_PANEL_PADDING;
+            let inner = frame.show(ui, |ui| {
+                ui.set_width(content_width);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let (header_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(content_width, MEASUREMENT_HEADER_HEIGHT),
+                    egui::Sense::hover(),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(rows.len().to_string()).small().weak());
-                });
+                ui.painter().text(
+                    header_rect.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    "Измерения",
+                    egui::FontId::proportional(14.0),
+                    LOADER_PRIMARY,
+                );
+                ui.painter().text(
+                    header_rect.right_center(),
+                    egui::Align2::RIGHT_CENTER,
+                    rows.len().to_string(),
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::from_gray(145),
+                );
+                if rows.is_empty() {
+                    let (empty_rect, _) = ui
+                        .allocate_exact_size(egui::vec2(content_width, 22.0), egui::Sense::hover());
+                    ui.painter().text(
+                        empty_rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        "Нет сохранённых измерений",
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::from_gray(145),
+                    );
+                    return;
+                }
+                ui.spacing_mut().scroll.floating = true;
+                egui::ScrollArea::vertical()
+                    .id_salt("kddv-measurements-list")
+                    .auto_shrink([false, true])
+                    .max_height(list_max_height)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for row in rows {
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), MEASUREMENT_ROW_HEIGHT),
+                                egui::Sense::click(),
+                            );
+                            output.row_rects.push((row.nav, response.rect));
+                            if scroll_to_selected && row.selected {
+                                ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                            }
+                            if response.double_clicked() {
+                                output.action.select = Some(row.nav);
+                                output.action.open = Some(row.nav);
+                            } else if response.clicked() {
+                                output.action.select = Some(row.nav);
+                            }
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            let bg = if row.selected {
+                                egui::Color32::from_rgb(26, 48, 41)
+                            } else if response.hovered() {
+                                egui::Color32::from_rgb(22, 34, 30)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            if bg != egui::Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, 3.0, bg);
+                            }
+                            if row.selected {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    3.0,
+                                    egui::Stroke::new(1.0, LOADER_PRIMARY),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let title_color = if row.selected {
+                                LOADER_PRIMARY
+                            } else if row.current_frame {
+                                egui::Color32::from_rgb(225, 232, 228)
+                            } else {
+                                egui::Color32::from_rgb(190, 196, 206)
+                            };
+                            let title = if row.selected {
+                                format!("▶ {}", row.title)
+                            } else {
+                                row.title.clone()
+                            };
+                            let painter = ui
+                                .painter()
+                                .with_clip_rect(rect.shrink2(egui::vec2(6.0, 2.0)));
+                            painter.text(
+                                rect.left_top() + egui::vec2(6.0, 3.0),
+                                egui::Align2::LEFT_TOP,
+                                title,
+                                egui::FontId::proportional(12.0),
+                                title_color,
+                            );
+                            painter.text(
+                                rect.left_bottom() + egui::vec2(6.0, -3.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                &row.location,
+                                egui::FontId::proportional(10.5),
+                                egui::Color32::from_gray(145),
+                            );
+                        }
+                    });
             });
-            ui.add_space(4.0);
-            if rows.is_empty() {
-                ui.label(
-                    egui::RichText::new("Нет сохранённых измерений")
-                        .small()
-                        .weak(),
-                );
-                return;
-            }
-            ui.spacing_mut().scroll.floating = true;
-            egui::ScrollArea::vertical()
-                .id_salt("kddv-measurements-list")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for row in rows {
-                        let title_color = if row.selected {
-                            LOADER_PRIMARY
-                        } else if row.current_frame {
-                            egui::Color32::from_rgb(225, 232, 228)
-                        } else {
-                            egui::Color32::from_rgb(190, 196, 206)
-                        };
-                        let title = if row.selected {
-                            format!("▶ {}", row.title)
-                        } else {
-                            row.title.clone()
-                        };
-                        let title_text = egui::RichText::new(title).small().color(title_color);
-                        ui.label(if row.selected {
-                            title_text.strong()
-                        } else {
-                            title_text
-                        });
-                        ui.label(egui::RichText::new(&row.location).small().weak());
-                    }
-                });
+            output.rect = Some(inner.response.rect);
         });
+    output
 }

@@ -270,8 +270,16 @@ fn measurement_panel_lists_series_and_im_and_delete_clears_all() {
     let f3 = [press(egui::Key::F3, Some(egui::Key::F3))];
     app.process_early_input(&f3, ms(0), &ctx);
     assert!(app.measurements_panel);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key0,
+            index: 0,
+        })
+    );
     app.process_early_input(&f3, ms(1), &ctx);
     assert!(!app.measurements_panel);
+    assert!(app.measurement_nav.is_none());
 
     app.process_early_input(&[press(egui::Key::N, Some(egui::Key::N))], ms(2), &ctx);
     let rows = app.measurement_panel_rows();
@@ -287,6 +295,213 @@ fn measurement_panel_lists_series_and_im_and_delete_clears_all() {
     assert!(app.measurements.is_empty());
     assert!(app.measurement_nav.is_none());
     assert!(app.measurement_panel_rows().is_empty());
+}
+
+#[test]
+fn measurement_panel_jk_selects_and_enter_opens_measurement_slice() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[3, 3], 64, 64, [1.0, 1.0]);
+    let key0_0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let key0_1 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 1,
+    };
+    let key1_2 = FrameKey::Series {
+        generation: 0,
+        series: 1,
+        slice: 2,
+    };
+    let line = Measurement::Line(LineMeasurement {
+        a: [1.0, 1.0],
+        b: [4.0, 1.0],
+    });
+    assert!(app.measurements.push(key0_0, line));
+    assert!(app.measurements.push(key0_1, line));
+    assert!(app.measurements.push(key1_2, line));
+
+    app.process_early_input(&[press(egui::Key::F3, Some(egui::Key::F3))], ms(0), &ctx);
+    assert!(app.measurements_panel);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key0_0,
+            index: 0,
+        })
+    );
+    let requested_before = requested_position(&app);
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(1), &ctx);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key0_1,
+            index: 0,
+        })
+    );
+    assert_eq!(requested_position(&app).series, requested_before.series);
+    assert_eq!(requested_position(&app).slice, requested_before.slice);
+    app.process_early_input(&[press(egui::Key::J, Some(egui::Key::J))], ms(2), &ctx);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key1_2,
+            index: 0,
+        })
+    );
+    app.process_early_input(&[press(egui::Key::K, Some(egui::Key::K))], ms(3), &ctx);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key0_1,
+            index: 0,
+        })
+    );
+    assert_eq!(requested_position(&app).slice, requested_before.slice);
+
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(4),
+        &ctx,
+    );
+    assert!(app.measurements_panel);
+    assert_eq!(requested_position(&app).series, 0);
+    assert_eq!(requested_position(&app).slice, 1);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key0_1,
+            index: 0,
+        })
+    );
+}
+
+#[test]
+fn measurement_panel_overlays_without_shifting_and_double_click_opens_row() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[3, 3], 64, 64, [1.0, 1.0]);
+    let key0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let key1 = FrameKey::Series {
+        generation: 0,
+        series: 1,
+        slice: 2,
+    };
+    let line = Measurement::Line(LineMeasurement {
+        a: [1.0, 1.0],
+        b: [4.0, 1.0],
+    });
+    assert!(app.measurements.push(key0, line));
+    assert!(app.measurements.push(key1, line));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+    let central_size = |ctx: &egui::Context, rows: &[MeasurementPanelRow], draw_panel: bool| {
+        let mut size = None;
+        let mut panel_output = None;
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                if draw_panel {
+                    panel_output = Some(draw_measurement_panel(ui.ctx(), rows, false));
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    size = Some(ui.available_size());
+                });
+            },
+        );
+        frame.textures_delta.clear();
+        (size.expect("central size"), panel_output)
+    };
+    let rows = app.measurement_panel_rows();
+    let (closed_size, _) = central_size(&ctx, &rows, false);
+    let (open_size, panel_output) = central_size(&ctx, &rows, true);
+    assert_eq!(open_size, closed_size);
+    let panel_output = panel_output.expect("panel output");
+    let panel = panel_output.rect.expect("panel rect");
+    let content = ctx.content_rect();
+    assert!(
+        panel.right() <= content.right(),
+        "panel={panel:?} content={content:?}"
+    );
+    assert!(
+        panel.right() > content.right() - 30.0,
+        "panel={panel:?} content={content:?}"
+    );
+
+    let click_nav = MeasurementNav {
+        key: key1,
+        index: 0,
+    };
+    let click_pos = panel_output
+        .row_rects
+        .iter()
+        .find(|(nav, _)| *nav == click_nav)
+        .map(|(_, rect)| rect.center())
+        .expect("second row rect");
+    let run_frame = |time: f64, events: Vec<egui::Event>| {
+        let mut action = MeasurementPanelAction::default();
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                action = draw_measurement_panel(ui.ctx(), &rows, false).action;
+            },
+        );
+        frame.textures_delta.clear();
+        action
+    };
+    let click = |time: f64| {
+        let _ = run_frame(time, vec![]);
+        let _ = run_frame(time + 0.01, vec![pointer_moved(click_pos)]);
+        let _ = run_frame(
+            time + 0.02,
+            vec![
+                pointer_moved(click_pos),
+                pointer_button(click_pos, egui::PointerButton::Primary, true),
+            ],
+        );
+        run_frame(
+            time + 0.03,
+            vec![
+                pointer_moved(click_pos),
+                pointer_button(click_pos, egui::PointerButton::Primary, false),
+            ],
+        )
+    };
+    let first = click(1.0);
+    assert_eq!(
+        first.select,
+        Some(MeasurementNav {
+            key: key1,
+            index: 0,
+        }),
+        "click={click_pos:?} panel={panel:?} rows={:?}",
+        panel_output.row_rects
+    );
+    assert!(first.open.is_none());
+    let second = click(1.1);
+    assert_eq!(
+        second.open,
+        Some(MeasurementNav {
+            key: key1,
+            index: 0,
+        })
+    );
+    assert!(app.open_measurement(second.open.unwrap(), ms(10)));
+    assert_eq!(requested_position(&app).series, 1);
+    assert_eq!(requested_position(&app).slice, 2);
 }
 
 #[test]
