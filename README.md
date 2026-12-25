@@ -25,8 +25,9 @@ KDDV — настольный просмотрщик КТ в формате DICO
 
 ## Windows 10/11 x64 — тестовая сборка
 
-Войдите в GitHub, откройте [Windows x64](https://github.com/shulgarv/kddv/actions/workflows/build-windows.yml)
-и выберите успешный запуск для нужного коммита. В разделе Artifacts скачайте
+Войдите в GitHub, откройте [Windows x64](https://github.com/shulgarv/kddv/actions/workflows/build-windows.yml),
+нажмите `Run workflow` для нужной ветки (сам по себе push сборку не запускает)
+и дождитесь успешного запуска. В разделе Artifacts скачайте
 `kddv-windows-x64`, распакуйте ZIP и запустите `KDDV.exe` двойным кликом.
 Приложение сразу открывается на весь экран. `F11` возвращает обычное окно
 и переключает обратно в полноэкранный режим. Для выхода нажмите `Alt+F4`.

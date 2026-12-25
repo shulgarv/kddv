@@ -24,9 +24,10 @@ fn f11_toggles_the_actual_viewport_without_closing_a_dialog() {
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
             .fullscreen = Some(fullscreen);
-        let output = ctx.run_ui(raw, |ui| {
+        let mut output = ctx.run_ui(raw, |ui| {
             app.process_early_input(std::slice::from_ref(&event), ms(0), ui.ctx());
         });
+        output.textures_delta.clear();
         let root = &output.viewport_output[&egui::ViewportId::ROOT];
         let command = root.commands.iter().find_map(|command| match command {
             egui::ViewportCommand::Fullscreen(value) => Some(*value),

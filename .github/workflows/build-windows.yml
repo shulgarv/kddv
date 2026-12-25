@@ -2,16 +2,6 @@ name: Windows x64
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - 'assets/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - '.cargo/**'
-      - '.github/workflows/build-windows.yml'
 
 permissions:
   contents: read
