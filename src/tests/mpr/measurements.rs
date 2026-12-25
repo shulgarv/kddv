@@ -767,8 +767,8 @@ fn n11l_plane_identity_rotation_return_reset_delete_and_cache() {
         assert!(app.measurements.get(current_axial_key).is_empty());
     }
 
-    // A new measurement on the oblique axial plane is accepted and Delete
-    // removes only that last annotation of the shown plane.
+    // A new measurement on the oblique axial plane is accepted; saved
+    // annotations stay keyed by their actual plane geometry.
     press_tab(&mut app, &ctx, 30);
     press_tab(&mut app, &ctx, 31);
     assert_eq!(
@@ -791,13 +791,6 @@ fn n11l_plane_identity_rotation_return_reset_delete_and_cache() {
         &ctx,
     );
     assert_eq!(app.measurements.get(oblique_axial_key).len(), 1);
-    assert_eq!(app.measurements.get(axial_key).len(), 1);
-    app.process_early_input(
-        &[press(egui::Key::Delete, Some(egui::Key::Delete))],
-        ms(34),
-        &ctx,
-    );
-    assert!(app.measurements.get(oblique_axial_key).is_empty());
     assert_eq!(app.measurements.get(axial_key).len(), 1);
 
     // Shift+R reset restores the exact base basis and base annotations only.
@@ -827,11 +820,25 @@ fn n11l_plane_identity_rotation_return_reset_delete_and_cache() {
     assert_eq!(overlays[sagittal_slot].fixed.len(), 1);
     assert_eq!(overlays[axial_slot].fixed.len(), 1);
     assert_eq!(app.measurements.get(axial_key).len(), 1);
-    assert!(app.measurements.get(oblique_axial_key).is_empty());
+    assert_eq!(app.measurements.get(oblique_axial_key).len(), 1);
     assert_eq!(app.ellipse_cache.len(), 2);
 
+    // Delete clears every saved annotation on every plane without confirmation.
+    app.process_early_input(
+        &[press(egui::Key::Delete, Some(egui::Key::Delete))],
+        ms(37),
+        &ctx,
+    );
+    assert!(app.measurements.is_empty());
+    assert!(app.ellipse_cache.is_empty());
+    assert!(app
+        .prepare_mpr_triptych_overlays()
+        .iter()
+        .all(|overlay| overlay.fixed.is_empty()));
+    assert_eq!(app.current_frame_key(), Some(sagittal_key));
+
     // Leaving MPR clears all stored annotations and cached statistics.
-    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(37), &ctx);
+    app.process_early_input(&[press(egui::Key::F5, Some(egui::Key::F5))], ms(38), &ctx);
     assert!(app.mpr.is_none());
     assert!(app.measurements.is_empty());
     assert!(app.ellipse_cache.is_empty());
