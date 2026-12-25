@@ -414,6 +414,20 @@ impl KddvApp {
                     apply_windows: false,
                 };
             }
+            if self.measurements_panel
+                && matches!(
+                    self.state,
+                    ViewState::Synthetic(_) | ViewState::Image(_) | ViewState::Directory(_)
+                )
+            {
+                self.close_measurements_panel();
+                return EarlyInput {
+                    blocking: true,
+                    close_window: false,
+                    apply_settings: false,
+                    apply_windows: false,
+                };
+            }
             return EarlyInput {
                 blocking: true,
                 close_window: false,

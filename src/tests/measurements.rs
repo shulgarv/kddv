@@ -277,11 +277,20 @@ fn measurement_panel_lists_series_and_im_and_delete_clears_all() {
             index: 0,
         })
     );
-    app.process_early_input(&f3, ms(1), &ctx);
+    app.process_early_input(
+        &[press(egui::Key::Escape, Some(egui::Key::Escape))],
+        ms(1),
+        &ctx,
+    );
+    assert!(!app.measurements_panel);
+    assert!(app.measurement_nav.is_none());
+    app.process_early_input(&f3, ms(2), &ctx);
+    assert!(app.measurements_panel);
+    app.process_early_input(&f3, ms(3), &ctx);
     assert!(!app.measurements_panel);
     assert!(app.measurement_nav.is_none());
 
-    app.process_early_input(&[press(egui::Key::N, Some(egui::Key::N))], ms(2), &ctx);
+    app.process_early_input(&[press(egui::Key::N, Some(egui::Key::N))], ms(4), &ctx);
     let rows = app.measurement_panel_rows();
     assert!(rows[1].selected);
     assert_eq!(requested_position(&app).series, 1);
@@ -289,7 +298,7 @@ fn measurement_panel_lists_series_and_im_and_delete_clears_all() {
 
     app.process_early_input(
         &[press(egui::Key::Delete, Some(egui::Key::Delete))],
-        ms(3),
+        ms(5),
         &ctx,
     );
     assert!(app.measurements.is_empty());
@@ -435,6 +444,8 @@ fn measurement_panel_overlays_without_shifting_and_double_click_opens_row() {
         panel.right() > content.right() - 30.0,
         "panel={panel:?} content={content:?}"
     );
+    assert!(panel.bottom() <= content.bottom(), "{panel:?}");
+    assert!(panel.height() >= content.height() - 22.0, "{panel:?}");
 
     let click_nav = MeasurementNav {
         key: key1,

@@ -110,12 +110,16 @@ impl KddvApp {
         }
     }
 
+    pub(super) fn close_measurements_panel(&mut self) {
+        self.measurements_panel = false;
+        self.measurement_nav = None;
+        self.measurement_panel_scroll = false;
+        self.measurements_panel_rect = None;
+    }
+
     pub(super) fn toggle_measurements_panel(&mut self) -> bool {
         if self.measurements_panel {
-            self.measurements_panel = false;
-            self.measurement_nav = None;
-            self.measurement_panel_scroll = false;
-            self.measurements_panel_rect = None;
+            self.close_measurements_panel();
             false
         } else {
             self.measurements_panel = true;
@@ -371,8 +375,9 @@ pub(super) fn draw_measurement_panel(
 ) -> MeasurementPanelOutput {
     let screen = ctx.content_rect();
     let panel_height = (screen.height() - 2.0 * MEASUREMENT_PANEL_MARGIN).max(80.0);
-    let list_max_height =
-        (panel_height - 2.0 * MEASUREMENT_PANEL_PADDING - MEASUREMENT_HEADER_HEIGHT).max(40.0);
+    let content_width = MEASUREMENT_PANEL_WIDTH - 2.0 * MEASUREMENT_PANEL_PADDING;
+    let content_height = (panel_height - 2.0 * MEASUREMENT_PANEL_PADDING - 2.0).max(40.0);
+    let list_max_height = (content_height - MEASUREMENT_HEADER_HEIGHT).max(40.0);
     let frame = egui::Frame::new()
         .fill(LOADER_BACKGROUND)
         .stroke(egui::Stroke::new(1.0, primary_with_alpha(0.55)))
@@ -385,11 +390,14 @@ pub(super) fn draw_measurement_panel(
             egui::Align2::RIGHT_TOP,
             egui::vec2(-MEASUREMENT_PANEL_MARGIN, MEASUREMENT_PANEL_MARGIN),
         )
-        .default_size(egui::vec2(MEASUREMENT_PANEL_WIDTH, 120.0))
+        .default_size(egui::vec2(
+            MEASUREMENT_PANEL_WIDTH + 2.0,
+            panel_height + 2.0,
+        ))
         .show(ctx, |ui| {
-            let content_width = MEASUREMENT_PANEL_WIDTH - 2.0 * MEASUREMENT_PANEL_PADDING;
             let inner = frame.show(ui, |ui| {
                 ui.set_width(content_width);
+                ui.set_height(content_height);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let (header_rect, _) = ui.allocate_exact_size(
                     egui::vec2(content_width, MEASUREMENT_HEADER_HEIGHT),
@@ -471,18 +479,28 @@ pub(super) fn draw_measurement_panel(
                             } else {
                                 egui::Color32::from_rgb(190, 196, 206)
                             };
-                            let title = if row.selected {
-                                format!("▶ {}", row.title)
-                            } else {
-                                row.title.clone()
-                            };
                             let painter = ui
                                 .painter()
                                 .with_clip_rect(rect.shrink2(egui::vec2(6.0, 2.0)));
+                            let title_left = if row.selected {
+                                let center = egui::pos2(rect.left() + 11.0, rect.top() + 10.0);
+                                painter.add(egui::Shape::convex_polygon(
+                                    vec![
+                                        center + egui::vec2(-3.0, -4.0),
+                                        center + egui::vec2(-3.0, 4.0),
+                                        center + egui::vec2(4.0, 0.0),
+                                    ],
+                                    title_color,
+                                    egui::Stroke::NONE,
+                                ));
+                                20.0
+                            } else {
+                                6.0
+                            };
                             painter.text(
-                                rect.left_top() + egui::vec2(6.0, 3.0),
+                                rect.left_top() + egui::vec2(title_left, 3.0),
                                 egui::Align2::LEFT_TOP,
-                                title,
+                                &row.title,
                                 egui::FontId::proportional(12.0),
                                 title_color,
                             );
