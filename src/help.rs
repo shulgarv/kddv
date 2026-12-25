@@ -624,6 +624,20 @@ pub const HELP_ENTRIES: &[HelpEntry] = &[
     HelpEntry {
         topic: HelpTopic::Mpr,
         section: "Плоскости MPR",
+        action: "MPR: перекрестье — перетаскивание ЛКМ за центр сдвигает общую точку, как Shift+H/J/K/L",
+        keys: "ЛКМ за центр перекрестья",
+        keywords: "mpr перекрестье центр перетаскивание лкм мышь протяжка сдвиг общая точка как shift+h shift+j shift+k shift+l",
+    },
+    HelpEntry {
+        topic: HelpTopic::Mpr,
+        section: "Плоскости MPR",
+        action: "MPR: перекрестье — перетаскивание ЛКМ за линию поворачивает плоскости вокруг нормали активной панели, как R+H/L",
+        keys: "ЛКМ за линию перекрестья",
+        keywords: "mpr перекрестье линия ребро край перетаскивание лкм мышь протяжка поворот вращение наклон r+h r+l",
+    },
+    HelpEntry {
+        topic: HelpTopic::Mpr,
+        section: "Плоскости MPR",
         action: "MPR: сдвинуть общую точку в плоскости активной панели (Shift+H/J/K/L)",
         keys: "Shift+H / Shift+J / Shift+K / Shift+L",
         keywords: "mpr точка сдвиг воксель плоскость активная панель shift+h shift+j shift+k shift+l удержание a",
@@ -1667,6 +1681,27 @@ mod tests {
                 actions(query)
                     .iter()
                     .any(|action| action.contains("MPR: перекрестье")),
+                "{query:?}"
+            );
+        }
+        for query in [
+            "ЛКМ за центр",
+            "центр перекрестья",
+            "перетаскивание перекрестья",
+        ] {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("за центр")),
+                "{query:?}"
+            );
+        }
+        for query in ["ЛКМ за линию", "ребро перекрестья", "линия перекрестья"]
+        {
+            assert!(
+                actions(query)
+                    .iter()
+                    .any(|action| action.contains("за линию")),
                 "{query:?}"
             );
         }

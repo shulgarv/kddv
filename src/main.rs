@@ -288,6 +288,19 @@ enum PointerGesture {
         last_y: f64,
         remainder: f64,
     },
+    /// MPR crosshair center drag: move the common point by whole pixels like
+    /// Shift+H/J/K/L, keeping the other planes on exact source grids.
+    MprCrosshairMove {
+        last_pointer: [f64; 2],
+        remainder: [f64; 2],
+        pixels_per_point: [f64; 2],
+    },
+    /// MPR crosshair line drag: rotate the planes around the active normal
+    /// like R+H/L, following the pointer angle around the common point.
+    MprCrosshairRotate {
+        center: [f64; 2],
+        last_angle_deg: f64,
+    },
     /// Held correction modifier (or menu latch): change only the active
     /// linked place's depth correction like a slice drag.
     CorrectionScroll {

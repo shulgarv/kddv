@@ -618,3 +618,200 @@ fn n11k_crosshair_line_segments_keep_rotated_direction_clip_and_gap() {
     assert!(crosshair_line_segments(clip, center, egui::vec2(0.0, 0.0), 6.0).is_none());
     assert!(crosshair_line_segments(clip, center, egui::vec2(f32::NAN, 1.0), 6.0).is_none());
 }
+
+#[test]
+fn crosshair_pointer_hit_distinguishes_center_and_line_edges() {
+    let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 80.0));
+    let center = egui::pos2(50.0, 40.0);
+    let segments = crosshair_segments(clip, center, 6.0).expect("crosshair");
+    let screen = MprCrosshairScreen { center, segments };
+    assert_eq!(
+        crosshair_pointer_hit(&screen, center),
+        Some(MprCrosshairHit::Center)
+    );
+    assert_eq!(
+        crosshair_pointer_hit(&screen, egui::pos2(55.0, 42.0)),
+        Some(MprCrosshairHit::Center)
+    );
+    assert_eq!(
+        crosshair_pointer_hit(&screen, egui::pos2(75.0, 43.0)),
+        Some(MprCrosshairHit::Edge)
+    );
+    assert_eq!(
+        crosshair_pointer_hit(&screen, egui::pos2(53.0, 70.0)),
+        Some(MprCrosshairHit::Edge)
+    );
+    assert_eq!(crosshair_pointer_hit(&screen, egui::pos2(75.0, 65.0)), None);
+    let rotated =
+        crosshair_line_segments(clip, center, egui::vec2(1.0, 1.0), 6.0).expect("diagonal");
+    let rotated_screen = MprCrosshairScreen {
+        center,
+        segments: rotated,
+    };
+    assert_eq!(
+        crosshair_pointer_hit(&rotated_screen, egui::pos2(60.0, 50.0)),
+        Some(MprCrosshairHit::Edge)
+    );
+    assert_eq!(
+        crosshair_pointer_hit(&rotated_screen, egui::pos2(60.0, 40.0)),
+        None
+    );
+    assert!((crosshair_angle_delta_degrees(170.0, -170.0) - 20.0).abs() < 1e-9);
+    assert!((crosshair_angle_delta_degrees(-170.0, 170.0) + 20.0).abs() < 1e-9);
+    assert!(crosshair_angle_delta_degrees(10.0, 370.0).abs() < 1e-9);
+}
+
+fn render_single_mpr_for_mouse(ctx: &egui::Context, app: &mut KddvApp) {
+    app.ensure_mpr_textures(ctx);
+    let overlay = app.prepare_tool_overlay();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 720.0),
+        )),
+        ..Default::default()
+    };
+    let mut drawn = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        let mpr = app.mpr.as_ref().expect("mpr");
+        drawn = Some(draw_mpr_pane(ui, mpr, &app.camera(), false, &overlay));
+    });
+    output.textures_delta.clear();
+    let drawn = drawn.expect("single pane drawn");
+    assert!(drawn.showed);
+    app.view_geometry = drawn.geometry;
+}
+
+#[test]
+fn crosshair_mouse_drag_moves_center_and_rotates_by_line() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([12, 12, 10]);
+    let loader =
+        MprLoader::spawn_with_reader("kddv-test-crosshair-mouse", || {}, synthetic.reader())
+            .unwrap();
+    let mut app = app_with_mpr_loader(&ctx, &synthetic, false, 5, loader);
+    enter_mpr(&mut app, &ctx);
+    app.process_early_input(&[press(egui::Key::C, Some(egui::Key::C))], ms(1), &ctx);
+    assert!(app.mpr.as_ref().unwrap().crosshair_visible);
+    render_single_mpr_for_mouse(&ctx, &mut app);
+
+    let geometry = app.view_geometry.unwrap();
+    let projection = app.mpr.as_ref().unwrap().active_projection();
+    let camera = app.camera();
+    let (spacing, width, height) = {
+        let pane = app.mpr.as_ref().unwrap().active_pane().unwrap();
+        let image = pane.frame.image();
+        (
+            image.pixel_spacing(),
+            image.display_width(),
+            image.display_height(),
+        )
+    };
+    let screen = mpr_crosshair_screen(app.mpr.as_ref().unwrap(), projection, &camera, geometry)
+        .expect("screen crosshair");
+    assert!(!screen.segments.is_empty());
+    let scale = camera
+        .scale(
+            geometry.viewport_width(),
+            geometry.viewport_height(),
+            width,
+            height,
+        )
+        .unwrap();
+    let center = screen.center;
+    let start_voxel = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    let end = center
+        + egui::vec2(
+            (2.2 * spacing[1] * scale) as f32,
+            (1.2 * spacing[0] * scale) as f32,
+        );
+    app.process_pointer_events(
+        &[pointer_button(center, egui::PointerButton::Primary, true)],
+        ms(2),
+    );
+    assert!(matches!(
+        app.pointer_gesture,
+        Some(PointerGesture::MprCrosshairMove { .. })
+    ));
+    app.process_pointer_events(
+        &[
+            pointer_moved(end),
+            pointer_button(end, egui::PointerButton::Primary, false),
+        ],
+        ms(2),
+    );
+    assert!(app.pointer_gesture.is_none());
+    let moved_voxel = app.mpr.as_ref().unwrap().view.nearest_voxel();
+    assert_eq!(
+        moved_voxel,
+        [start_voxel[0], start_voxel[1] + 2, start_voxel[2] - 1]
+    );
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        projection
+    );
+
+    let screen_after =
+        mpr_crosshair_screen(app.mpr.as_ref().unwrap(), projection, &camera, geometry)
+            .expect("moved crosshair");
+    let away = screen_after.center + egui::vec2(120.0, 120.0);
+    assert_eq!(crosshair_pointer_hit(&screen_after, away), None);
+    app.process_pointer_events(
+        &[pointer_button(away, egui::PointerButton::Primary, true)],
+        ms(3),
+    );
+    assert!(matches!(
+        app.pointer_gesture,
+        Some(PointerGesture::Scroll { .. })
+    ));
+    app.process_pointer_events(
+        &[pointer_button(away, egui::PointerButton::Primary, false)],
+        ms(3),
+    );
+    assert!(app.pointer_gesture.is_none());
+
+    let [a, b] = screen_after.segments[0];
+    let edge = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    assert_eq!(
+        crosshair_pointer_hit(&screen_after, edge),
+        Some(MprCrosshairHit::Edge)
+    );
+    let center_point = screen_after.center;
+    let angle = (edge.y - center_point.y).atan2(edge.x - center_point.x);
+    let radius = edge.distance(center_point);
+    let rotated = angle + std::f32::consts::FRAC_PI_2;
+    let edge_end = egui::pos2(
+        center_point.x + radius * rotated.cos(),
+        center_point.y + radius * rotated.sin(),
+    );
+    let point_before = app.mpr.as_ref().unwrap().view.point_patient();
+    let orientation_before = app.mpr.as_ref().unwrap().view.orientation().cloned();
+    let camera_before = app.camera();
+    app.process_pointer_events(
+        &[pointer_button(edge, egui::PointerButton::Primary, true)],
+        ms(4),
+    );
+    assert!(matches!(
+        app.pointer_gesture,
+        Some(PointerGesture::MprCrosshairRotate { .. })
+    ));
+    app.process_pointer_events(
+        &[
+            pointer_moved(edge_end),
+            pointer_button(edge_end, egui::PointerButton::Primary, false),
+        ],
+        ms(4),
+    );
+    assert!(app.pointer_gesture.is_none());
+    assert_eq!(app.mpr.as_ref().unwrap().view.point_patient(), point_before);
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        projection
+    );
+    assert_eq!(app.camera(), camera_before);
+    assert!(app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_ne!(
+        app.mpr.as_ref().unwrap().view.orientation(),
+        orientation_before.as_ref()
+    );
+}

@@ -1272,6 +1272,65 @@ impl KddvApp {
         (changed, owner)
     }
 
+    fn mpr_crosshair_pointer_gesture(
+        &self,
+        pos: egui::Pos2,
+        geometry: ViewGeometry,
+    ) -> Option<PointerGesture> {
+        if self.pair.is_some() {
+            return None;
+        }
+        let mpr = self.mpr.as_ref()?;
+        let projection = mpr.active_projection();
+        let camera = if mpr.layout.is_triptych() {
+            mpr.cameras[projection.index()]
+        } else {
+            self.camera()
+        };
+        let screen = mpr_crosshair_screen(mpr, projection, &camera, geometry)?;
+        let hit = crosshair_pointer_hit(&screen, pos)?;
+        match hit {
+            MprCrosshairHit::Center => {
+                let pane = mpr.pane_for(projection)?;
+                let image = pane.frame.image();
+                let spacing = image.pixel_spacing();
+                if !spacing[0].is_finite()
+                    || spacing[0] <= 0.0
+                    || !spacing[1].is_finite()
+                    || spacing[1] <= 0.0
+                {
+                    return None;
+                }
+                let scale = camera.scale(
+                    geometry.viewport_width(),
+                    geometry.viewport_height(),
+                    image.display_width(),
+                    image.display_height(),
+                )?;
+                let pixels_per_point = [1.0 / (scale * spacing[1]), 1.0 / (scale * spacing[0])];
+                if !pixels_per_point.iter().all(|value| value.is_finite()) {
+                    return None;
+                }
+                Some(PointerGesture::MprCrosshairMove {
+                    last_pointer: [f64::from(pos.x), f64::from(pos.y)],
+                    remainder: [0.0, 0.0],
+                    pixels_per_point,
+                })
+            }
+            MprCrosshairHit::Edge => {
+                let dx = f64::from(pos.x - screen.center.x);
+                let dy = f64::from(pos.y - screen.center.y);
+                if dx.hypot(dy) <= 0.0 {
+                    return None;
+                }
+                Some(PointerGesture::MprCrosshairRotate {
+                    center: [f64::from(screen.center.x), f64::from(screen.center.y)],
+                    last_angle_deg: dy.atan2(dx).to_degrees(),
+                })
+            }
+        }
+    }
+
     pub(super) fn process_pointer_events(&mut self, events: &[egui::Event], now: Duration) {
         let mut has_image = self.has_viewer_image();
         let mut geometry = self.active_view_geometry();
@@ -1569,6 +1628,13 @@ impl KddvApp {
                                 && geometry.area.contains(*pos)
                                 && (self.slice_drag_context().is_some() || self.pair.is_some())
                             {
+                                if let Some(gesture) =
+                                    self.mpr_crosshair_pointer_gesture(*pos, geometry)
+                                {
+                                    self.pointer_gesture = Some(gesture);
+                                    self.grid_click = Default::default();
+                                    continue;
+                                }
                                 if self.mpr.is_none()
                                     && self.mpr_pending.is_none()
                                     && self.pair.is_none()
@@ -1611,6 +1677,13 @@ impl KddvApp {
                                     self.reset_view_geometry();
                                     break;
                                 }
+                            } else if matches!(
+                                self.pointer_gesture,
+                                Some(PointerGesture::MprCrosshairMove { .. })
+                                    | Some(PointerGesture::MprCrosshairRotate { .. })
+                            ) {
+                                self.pointer_gesture = None;
+                                self.tool_drag = None;
                             }
                             self.mpr_clear_pointer_panel();
                             self.clear_pair_pointer_panel();
@@ -1987,6 +2060,62 @@ impl KddvApp {
                                 self.grid_click = Default::default();
                                 slice_changed = true;
                             }
+                        }
+                        PointerGesture::MprCrosshairMove {
+                            last_pointer,
+                            remainder,
+                            pixels_per_point,
+                        } => {
+                            let dx = pointer[0] - last_pointer[0];
+                            let dy = pointer[1] - last_pointer[1];
+                            let total_x = remainder[0] + dx * pixels_per_point[0];
+                            let total_y = remainder[1] + dy * pixels_per_point[1];
+                            let step_x = if total_x.is_finite() {
+                                total_x.trunc()
+                            } else {
+                                0.0
+                            };
+                            let step_y = if total_y.is_finite() {
+                                total_y.trunc()
+                            } else {
+                                0.0
+                            };
+                            let mut new_remainder = [total_x - step_x, total_y - step_y];
+                            if !new_remainder.iter().all(|value| value.is_finite()) {
+                                new_remainder = [0.0, 0.0];
+                            }
+                            let steps_x = step_x as i32;
+                            let steps_y = step_y as i32;
+                            if (steps_x != 0 || steps_y != 0)
+                                && !self.mpr_move_plane(steps_x, steps_y, 1)
+                            {
+                                new_remainder = [0.0, 0.0];
+                            }
+                            self.pointer_gesture = Some(PointerGesture::MprCrosshairMove {
+                                last_pointer: pointer,
+                                remainder: new_remainder,
+                                pixels_per_point,
+                            });
+                            self.grid_click = Default::default();
+                        }
+                        PointerGesture::MprCrosshairRotate {
+                            center,
+                            last_angle_deg,
+                        } => {
+                            let dx = pointer[0] - center[0];
+                            let dy = pointer[1] - center[1];
+                            if dx.hypot(dy) > 0.5 {
+                                let angle = dy.atan2(dx).to_degrees();
+                                let delta = crosshair_angle_delta_degrees(last_angle_deg, angle);
+                                if delta != 0.0 {
+                                    let _ = self.mpr_rotate_degrees(delta);
+                                }
+                                self.pointer_gesture = Some(PointerGesture::MprCrosshairRotate {
+                                    center,
+                                    last_angle_deg: angle,
+                                });
+                            }
+                            self.grid_click = Default::default();
                         }
                         PointerGesture::CorrectionScroll {
                             place,

@@ -88,7 +88,7 @@
    `mpr_pair_correction.rs`. `mpr_pair_mode.rs`: вход 1×2, отказ в 2×2 без смены
    сетки/связи, `Esc`/`F5`, ввод/мышь, камера/сдвиг/сброс/W-C и возврат через
    `rebase_targets` с дробными опорами.
-   `mpr_ui.rs`: состояние MPR; `mpr_ui/controller.rs`: переходы, `mpr_ui/draw.rs`: панели. `Tab`/`M` запоминают
+   `mpr_ui.rs`: состояние MPR; `mpr_ui/controller.rs`: переходы, `mpr_ui/draw.rs`: панели и hit-test перекрестья. `Tab`/`M` запоминают
    место/раскладку/раскрытие (`Enter` раскрывает панель MPR), `V` возвращает контекст, смена серии — владельцу.
    Заявка и контекст возврата вместе в `MprPending`/`MprUi` и
    `PairMprPending`/`PairMprController`; отмена/отказ/поздний ответ не меняют сетку,

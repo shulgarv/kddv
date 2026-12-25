@@ -564,6 +564,121 @@ pub(crate) fn crosshair_line_segments(
     Some(segments)
 }
 
+pub(crate) const MPR_CROSSHAIR_CENTER_HIT_RADIUS: f32 = 8.0;
+pub(crate) const MPR_CROSSHAIR_EDGE_HIT_TOLERANCE: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MprCrosshairHit {
+    Center,
+    Edge,
+}
+
+/// Screen-space crosshair geometry for mouse hit testing: the drawn common
+/// point and the clipped line segments, matching `draw_frame_image_in_area`.
+pub(crate) struct MprCrosshairScreen {
+    pub(crate) center: egui::Pos2,
+    pub(crate) segments: Vec<[egui::Pos2; 2]>,
+}
+
+pub(crate) fn mpr_crosshair_screen(
+    mpr: &MprUi,
+    projection: MprProjection,
+    camera: &Camera,
+    geometry: ViewGeometry,
+) -> Option<MprCrosshairScreen> {
+    if !mpr.crosshair_visible {
+        return None;
+    }
+    let pane = mpr.pane_for(projection)?;
+    let overlay = mpr_crosshair_overlay(mpr, pane, projection)?;
+    let image = pane.frame.image();
+    let spacing = image.pixel_spacing();
+    let width = image.display_width();
+    let height = image.display_height();
+    let area = geometry.area;
+    let viewport_width = f64::from(area.width());
+    let viewport_height = f64::from(area.height());
+    let scale = camera.scale(viewport_width, viewport_height, width, height)?;
+    let screen = camera.screen_rect(viewport_width, viewport_height, width, height)?;
+    let draw_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            area.min.x + screen.min[0] as f32,
+            area.min.y + screen.min[1] as f32,
+        ),
+        egui::pos2(
+            area.min.x + screen.max[0] as f32,
+            area.min.y + screen.max[1] as f32,
+        ),
+    );
+    let clip = area.intersect(draw_rect);
+    if !clip.is_positive() {
+        return None;
+    }
+    let physical = measure::pixel_to_physical(overlay.center, spacing);
+    let local =
+        camera.viewport_point_of(physical, viewport_width, viewport_height, width, height)?;
+    let center = egui::pos2(area.min.x + local[0] as f32, area.min.y + local[1] as f32);
+    if !clip.contains(center) {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for direction in overlay.directions {
+        let screen_direction = egui::vec2(
+            (direction[0] * spacing[1] * scale) as f32,
+            (direction[1] * spacing[0] * scale) as f32,
+        );
+        if let Some(parts) = crosshair_line_segments(clip, center, screen_direction, 6.0) {
+            segments.extend(parts);
+        }
+    }
+    Some(MprCrosshairScreen { center, segments })
+}
+
+pub(crate) fn crosshair_pointer_hit(
+    screen: &MprCrosshairScreen,
+    pos: egui::Pos2,
+) -> Option<MprCrosshairHit> {
+    if !pos.x.is_finite() || !pos.y.is_finite() {
+        return None;
+    }
+    if pos.distance(screen.center) <= MPR_CROSSHAIR_CENTER_HIT_RADIUS {
+        return Some(MprCrosshairHit::Center);
+    }
+    let edge = screen
+        .segments
+        .iter()
+        .any(|[a, b]| distance_to_segment(pos, *a, *b) <= MPR_CROSSHAIR_EDGE_HIT_TOLERANCE);
+    edge.then_some(MprCrosshairHit::Edge)
+}
+
+fn distance_to_segment(point: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let length_sq = ab.x * ab.x + ab.y * ab.y;
+    if !length_sq.is_finite() || length_sq <= f32::EPSILON {
+        return point.distance(a);
+    }
+    let ap = point - a;
+    let t = ((ap.x * ab.x + ap.y * ab.y) / length_sq).clamp(0.0, 1.0);
+    point.distance(a + ab * t)
+}
+
+/// Signed angle change in degrees from `from_deg` to `to_deg`, wrapped to
+/// (-180, 180]. Screen angles grow clockwise because screen Y points down,
+/// matching positive `MprView::rotate_active`.
+pub(crate) fn crosshair_angle_delta_degrees(from_deg: f64, to_deg: f64) -> f64 {
+    if !from_deg.is_finite() || !to_deg.is_finite() {
+        return 0.0;
+    }
+    let mut delta = (to_deg - from_deg) % 360.0;
+    if delta > 180.0 {
+        delta -= 360.0;
+    }
+    if delta <= -180.0 {
+        delta += 360.0;
+    }
+    delta
+}
+
 /// Screen segments for the orthogonal MPR crosshair: two thin axis-aligned
 /// lines through `center` with a small gap around it, clipped to `clip`.
 /// Returns `None` when the common point is outside the visible panel.

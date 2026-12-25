@@ -1318,11 +1318,20 @@ impl KddvApp {
         if direction == 0 || steps == 0 {
             return false;
         }
+        let angle = f64::from(direction) * f64::from(steps);
+        self.mpr_rotate_degrees(angle)
+    }
+
+    /// Rotate the active plane by a continuous pointer angle; zero and
+    /// non-finite input is ignored.
+    pub(crate) fn mpr_rotate_degrees(&mut self, angle_deg: f64) -> bool {
+        if !angle_deg.is_finite() || angle_deg == 0.0 {
+            return false;
+        }
         let Some(mpr) = self.mpr.as_mut() else {
             return false;
         };
-        let angle = f64::from(direction) * f64::from(steps);
-        mpr.view.rotate_active(angle)
+        mpr.view.rotate_active(angle_deg)
     }
 
     /// Reset the orientation to the exact series basis (snapping the common
