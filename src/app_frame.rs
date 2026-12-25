@@ -122,6 +122,15 @@ impl eframe::App for KddvApp {
         let camera = self.camera();
         let mpr_ref = self.mpr.as_ref();
         let pair_ref = self.pair.as_ref();
+        let measurement_rows = if self.measurements_panel
+            && matches!(
+                self.state,
+                ViewState::Synthetic(_) | ViewState::Image(_) | ViewState::Directory(_)
+            ) {
+            Some(self.measurement_panel_rows())
+        } else {
+            None
+        };
         let mut loader = active_loader(&self.state, &mut self.loader_visual);
         let mut loader_animating = false;
         let mut draw_pending = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
@@ -138,6 +147,9 @@ impl eframe::App for KddvApp {
             }
         };
 
+        if let Some(rows) = &measurement_rows {
+            draw_measurement_panel(ui, rows);
+        }
         let mut ui_actions: Vec<UiAction> = Vec::new();
         let rendered_picker = matches!(self.state, ViewState::Picker);
         let scroll_to_selection = self.scroll_to_selection;

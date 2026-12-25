@@ -443,9 +443,17 @@ fn n17k_pair_slab_keys_mouse_help_and_return_to_2d() {
     wait_pair_slab(&mut app, &ctx);
     assert_app_pair_slab(&app, SlabProjection::Mip, 20.5);
 
-    // N returns to ordinary slices and restores the ordinary keys; then a
-    // fresh slab is active while V returns to the linked 2D grid.
-    tap(&mut app, &ctx, Key::N, &mut now);
+    // Shift+R returns to ordinary slices and restores the ordinary keys;
+    // then a fresh slab is active while V returns to the linked 2D grid.
+    app.process_early_input(
+        &[
+            key_event(Key::R, Some(Key::R), true, egui::Modifiers::SHIFT),
+            release_key(Key::R),
+        ],
+        ms(now),
+        &ctx,
+    );
+    now += 1;
     app.ensure_pair_textures(&ctx);
     assert_eq!(app.pair.as_ref().unwrap().slab_mode(), MprSlabMode::Normal);
     assert_eq!(

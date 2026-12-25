@@ -810,7 +810,7 @@ impl KddvApp {
             kddv_native::mpr_slab::SlabProjection::Mip => MprSlabMode::Mip,
         };
         Some(format!(
-            "Измерения недоступны на слое {} ({}); вернитесь к обычному срезу (N).",
+            "Измерения недоступны на слое {} ({}); вернитесь к обычному срезу (Shift+R).",
             slab_spec_label(slab),
             mode.ray_value_name()
         ))

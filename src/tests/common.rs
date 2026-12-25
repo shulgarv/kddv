@@ -221,6 +221,8 @@ pub(super) fn directory_app_with_series(series_frames: &[usize]) -> KddvApp {
         pointer_map: PointerMap::default(),
         view_route: ViewRoute::default(),
         measurements: MeasurementStore::default(),
+        measurement_nav: None,
+        measurements_panel: false,
         active_tool: None,
         tool_drag: None,
         preserve_cross_scroll: false,

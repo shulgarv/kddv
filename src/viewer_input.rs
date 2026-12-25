@@ -155,10 +155,6 @@ impl KddvApp {
             {
                 return false;
             }
-            if plain_key_pressed_once(events, egui::Key::N) {
-                let _ = self.set_pair_slab_mode(MprSlabMode::Normal);
-                return true;
-            }
             if plain_key_pressed_once(events, egui::Key::Comma) {
                 let _ = self.step_pair_slab_thickness_preset(-1);
                 return true;
@@ -177,10 +173,6 @@ impl KddvApp {
                 .is_some_and(|mpr| mpr.slab_dialog.is_some())
         {
             return false;
-        }
-        if plain_key_pressed_once(events, egui::Key::N) {
-            let _ = self.set_mpr_slab_mode(MprSlabMode::Normal);
-            return true;
         }
         if plain_key_pressed_once(events, egui::Key::Comma) {
             let _ = self.step_mpr_slab_thickness_preset(-1);
@@ -474,6 +466,9 @@ impl KddvApp {
                         if modifiers.is_none() && physical_key.unwrap_or(*key) == egui::Key::I
                     )) {
                         self.show_info = !self.show_info;
+                    }
+                    if unmodified_key_pressed_once(events, egui::Key::F3) {
+                        self.measurements_panel = !self.measurements_panel;
                     }
                     self.handle_mpr_shortcuts(events);
                     if self.pair_pending.is_some() {
@@ -986,12 +981,16 @@ impl KddvApp {
                 ViewerEvent::ResetMprOrientation => {
                     self.gg_prefix = None;
                     if self.mpr.is_some() || self.pair.is_some() {
-                        let reset = if self.mpr.is_some() {
-                            self.mpr_reset_orientation()
-                        } else {
-                            self.reset_pair_correction_rotation()
-                        };
                         let was_slice = self.gestures.is_slice_active();
+                        let reset = if self.mpr.is_some() {
+                            let orientation = self.mpr_reset_orientation();
+                            let slab = self.set_mpr_slab_mode(MprSlabMode::Normal);
+                            orientation || slab
+                        } else {
+                            let orientation = self.reset_pair_correction_rotation();
+                            let slab = self.set_pair_slab_mode(MprSlabMode::Normal);
+                            orientation || slab
+                        };
                         self.reset_gestures();
                         if was_slice {
                             self.scroll_trace.end_hold(now, false);
@@ -1145,11 +1144,20 @@ impl KddvApp {
                         }
                     }
                 }
-                ViewerEvent::DeleteLast => {
+                ViewerEvent::ClearMeasurements => {
                     self.gg_prefix = None;
                     self.flush_mpr_target();
                     self.flush_pair_target();
-                    self.delete_last_measurement();
+                    self.clear_all_measurements();
+                }
+                ViewerEvent::MeasurementStep(direction) => {
+                    self.gg_prefix = None;
+                    self.flush_mpr_target();
+                    self.flush_pair_target();
+                    if self.navigate_measurement(direction, now) {
+                        changed = true;
+                        owner = None;
+                    }
                 }
                 ViewerEvent::BreakGg => {
                     self.gg_prefix = None;

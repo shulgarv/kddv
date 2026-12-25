@@ -1493,16 +1493,6 @@ impl KddvApp {
         true
     }
 
-    pub(super) fn delete_last_measurement(&mut self) -> bool {
-        if self.active_tool.is_some() {
-            return false;
-        }
-        let Some(key) = self.current_frame_key() else {
-            return false;
-        };
-        self.measurements.pop(key).is_some()
-    }
-
     fn apply_cobb_key_move(&mut self, dx: f64, dy: f64, steps: u32) -> bool {
         if !self.active_tool_on_shown_frame() {
             return false;

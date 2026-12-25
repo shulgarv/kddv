@@ -5,7 +5,7 @@
 //! the same centre is `[(x + 0.5) * column_spacing, (y + 0.5) * row_spacing]`.
 //! `PixelSpacing` is `[row_spacing, column_spacing]` as in DICOM.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::frame::Image;
 use crate::mpr_orientation::PlaneGeometryKey;
@@ -16,7 +16,7 @@ pub type PixelPoint = [f64; 2];
 
 /// Identity of the frame a measurement belongs to. Bound to the open study
 /// generation, series and frame position, never to a file name or `Im`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FrameKey {
     Synthetic,
     File(u64),
@@ -1019,7 +1019,7 @@ pub fn physical_to_pixel(point: [f64; 2], spacing: [f64; 2]) -> PixelPoint {
 /// Measurements kept in memory for the open study, grouped by frame identity.
 #[derive(Clone, Debug, Default)]
 pub struct MeasurementStore {
-    frames: HashMap<FrameKey, Vec<Measurement>>,
+    frames: BTreeMap<FrameKey, Vec<Measurement>>,
 }
 
 impl MeasurementStore {
@@ -1046,6 +1046,14 @@ impl MeasurementStore {
 
     pub fn clear(&mut self) {
         self.frames.clear();
+    }
+
+    /// Ordered snapshot of saved frames and their measurements. `FrameKey`
+    /// order groups by series/frame and keeps panel and navigation stable.
+    pub fn frames(&self) -> impl Iterator<Item = (FrameKey, &[Measurement])> + '_ {
+        self.frames
+            .iter()
+            .map(|(key, measurements)| (*key, measurements.as_slice()))
     }
 
     pub fn is_empty(&self) -> bool {

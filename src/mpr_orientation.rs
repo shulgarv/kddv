@@ -214,7 +214,7 @@ pub enum PlanePath {
 /// directions to 1e-9. Identical constructed planes yield identical keys;
 /// any change larger than half a quantum yields a different key. The key
 /// includes the projection kind and whether values are interpolated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PlaneGeometryKey {
     kind: PlaneKind,
     columns: usize,
@@ -242,6 +242,15 @@ impl PlaneGeometryKey {
 
     pub fn is_interpolated(&self) -> bool {
         self.interpolated
+    }
+
+    /// Physical pixel spacing `[row_spacing, column_spacing]` in millimetres,
+    /// matching DICOM `PixelSpacing` order used by measurements.
+    pub fn pixel_spacing_mm(&self) -> [f64; 2] {
+        [
+            self.row_step_q as f64 / 1_000_000.0,
+            self.column_step_q as f64 / 1_000_000.0,
+        ]
     }
 
     pub fn from_plane(plane: &ObliquePlane) -> Self {

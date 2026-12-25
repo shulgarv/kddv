@@ -76,7 +76,10 @@ fn n17l_workspace() {
                     run.scroll_pair(mode, input);
                 }
             }
-            run.key(Key::N);
+            run.send(&[
+                key_event(Key::R, Some(Key::R), true, egui::Modifiers::SHIFT),
+                release_key(Key::R),
+            ]);
             run.ready_pair();
             assert_eq!(run.app.current_frame_key(), Some(key));
             assert_eq!(

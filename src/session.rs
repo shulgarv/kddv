@@ -456,6 +456,29 @@ impl Session {
         }
     }
 
+    /// Jump to an exact series/slice (saved measurement navigation). A
+    /// pending grid replacement is cancelled so the target is not rolled back.
+    pub fn navigate_to_position(&mut self, series: usize, slice: usize) -> bool {
+        let Some(entry) = self.catalog.series.get(series) else {
+            return false;
+        };
+        if entry.frames.is_empty() {
+            return false;
+        }
+        let position = Position {
+            series,
+            slice: slice.min(entry.frames.len() - 1),
+        };
+        if self.requested == Some(position) && !self.out_of_coverage && self.error.is_none() {
+            return false;
+        }
+        self.assignment_rollback = None;
+        self.assignment_error = None;
+        self.error = None;
+        self.set_requested(position);
+        true
+    }
+
     /// Move the requested slice within the requested series. Returns true
     /// only when the target actually changed.
     pub fn navigate_slice(&mut self, delta: i32) -> bool {

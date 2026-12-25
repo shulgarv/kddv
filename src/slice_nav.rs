@@ -245,6 +245,53 @@ impl KddvApp {
         }
     }
 
+    /// Jump to one exact series/slice of the active 2D place. Linked grid
+    /// members are disconnected by the caller path because this is a
+    /// per-window measurement target, not a common scroll step.
+    pub(super) fn navigate_to_series_slice(
+        &mut self,
+        series: usize,
+        slice: usize,
+        now: Duration,
+    ) -> bool {
+        if self.mpr.is_some()
+            || self.pair.is_some()
+            || self.pair_pending.is_some()
+            || self.sync_setup.is_some()
+        {
+            return false;
+        }
+        let was_slice = self.gestures.is_slice_active();
+        self.gestures.cancel_holds();
+        self.pointer_gesture = None;
+        self.last_middle_click = None;
+        if was_slice {
+            self.scroll_trace.end_hold(now, true);
+        }
+        let (changed, was_member) = if let ViewState::Directory(directory) = &mut self.state {
+            let active = directory.workspace.active();
+            let was_member =
+                directory.workspace.has_sync() && directory.workspace.sync_is_member(active);
+            let changed = directory
+                .workspace
+                .place_mut(active)
+                .session_mut()
+                .navigate_to_position(series, slice);
+            if changed && was_member {
+                directory.workspace.disconnect_sync();
+            }
+            (changed, was_member)
+        } else {
+            (false, false)
+        };
+        if changed && was_member {
+            self.sync_route.reset();
+            self.sync_alt_held = false;
+            self.sync_alt_active = false;
+        }
+        changed
+    }
+
     pub(super) fn navigate_series_requested(&mut self, delta: i32) -> bool {
         if self.pair.is_some() || self.pair_pending.is_some() {
             return false;

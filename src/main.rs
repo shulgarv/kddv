@@ -53,6 +53,8 @@ mod study_ui;
 
 mod measure_ui;
 use measure_ui::*;
+mod measure_panel;
+use measure_panel::*;
 
 mod place_ui;
 use place_ui::*;
@@ -651,6 +653,8 @@ struct KddvApp {
     pointer_map: PointerMap,
     view_route: ViewRoute,
     measurements: MeasurementStore,
+    measurement_nav: Option<MeasurementNav>,
+    measurements_panel: bool,
     active_tool: Option<ActiveTool>,
     tool_drag: Option<ToolDragState>,
     preserve_cross_scroll: bool,
@@ -779,6 +783,8 @@ impl KddvApp {
             pointer_map: PointerMap::default(),
             view_route: ViewRoute::default(),
             measurements: MeasurementStore::default(),
+            measurement_nav: None,
+            measurements_panel: false,
             active_tool: None,
             tool_drag: None,
             preserve_cross_scroll: false,
@@ -2122,7 +2128,8 @@ enum ViewerEvent {
     ResetFrame,
     ToolSpace,
     CommitTool,
-    DeleteLast,
+    ClearMeasurements,
+    MeasurementStep(i32),
     BreakGg,
 }
 
@@ -2270,7 +2277,15 @@ fn parsed_viewer_events(events: &[egui::Event]) -> Vec<ViewerEvent> {
                             continue;
                         }
                         if effective_key == Some(egui::Key::Delete) {
-                            parsed.push(ViewerEvent::DeleteLast);
+                            parsed.push(ViewerEvent::ClearMeasurements);
+                            continue;
+                        }
+                        if effective_key == Some(egui::Key::N) {
+                            parsed.push(ViewerEvent::MeasurementStep(1));
+                            continue;
+                        }
+                        if effective_key == Some(egui::Key::P) {
+                            parsed.push(ViewerEvent::MeasurementStep(-1));
                             continue;
                         }
                     }

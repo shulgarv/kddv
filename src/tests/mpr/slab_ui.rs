@@ -35,6 +35,14 @@ fn press_key(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, at: u64) {
     }
 }
 
+fn press_shift_key(app: &mut KddvApp, ctx: &egui::Context, key: egui::Key, at: u64) {
+    app.process_early_input(
+        &[key_event(key, Some(key), true, egui::Modifiers::SHIFT)],
+        ms(at),
+        ctx,
+    );
+}
+
 fn open_slab_mode(app: &mut KddvApp, ctx: &egui::Context, at: &mut u64, mode: egui::Key) {
     assert!(app.open_layer_menu(ms(*at)));
     *at += 1;
@@ -166,9 +174,13 @@ fn n17i_three_modes_labels_measurements_return_and_scroll_step() {
         .is_some_and(|info| info.contains("MIP · 20 мм")));
     assert_same_hu(app.current_image_ref().unwrap(), &expected_slab_image(&app));
 
-    // N returns to the ordinary slice in one action and restores only its
-    // own stored measurement without touching the camera/W/C/center.
+    // N navigates measurements, not slab mode; Shift+R returns to the
+    // ordinary slice and restores only its own stored measurement without
+    // touching the camera/W/C/center.
     press_key(&mut app, &ctx, egui::Key::N, at);
+    at += 1;
+    assert_eq!(app.mpr.as_ref().unwrap().view.slab_mode(), MprSlabMode::Mip);
+    press_shift_key(&mut app, &ctx, egui::Key::R, at);
     at += 1;
     app.ensure_mpr_textures(&ctx);
     assert_eq!(

@@ -114,7 +114,7 @@ fn n09a_repeat_and_esc_cancel_without_closing_or_double_action() {
 }
 
 #[test]
-fn n09a_two_commits_and_delete_last_one_per_press() {
+fn n09a_two_commits_and_delete_clears_all_without_confirmation() {
     let ctx = egui::Context::default();
     let mut app = measurement_app(64, 64, [0.8, 0.6]);
     let key = FrameKey::Series {
@@ -144,11 +144,149 @@ fn n09a_two_commits_and_delete_last_one_per_press() {
 
     let delete = [press(egui::Key::Delete, Some(egui::Key::Delete))];
     app.process_early_input(&delete, ms(8), &ctx);
-    assert_eq!(app.measurements.get(key).len(), 1);
+    assert!(app.measurements.is_empty());
     app.process_early_input(&delete, ms(9), &ctx);
-    assert_eq!(app.measurements.get(key).len(), 0);
-    app.process_early_input(&delete, ms(10), &ctx);
-    assert!(app.measurements.get(key).is_empty());
+    assert!(app.measurements.is_empty());
+}
+
+#[test]
+fn measurement_navigation_steps_across_frames_and_wraps() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[3, 3], 64, 64, [1.0, 1.0]);
+    let key0_0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let key0_1 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 1,
+    };
+    let key1_2 = FrameKey::Series {
+        generation: 0,
+        series: 1,
+        slice: 2,
+    };
+    let line = Measurement::Line(LineMeasurement {
+        a: [1.0, 1.0],
+        b: [4.0, 1.0],
+    });
+    assert!(app.measurements.push(key0_0, line));
+    assert!(app.measurements.push(key0_1, line));
+    assert!(app.measurements.push(key0_1, line));
+    assert!(app.measurements.push(key1_2, line));
+
+    let next = [press(egui::Key::N, Some(egui::Key::N))];
+    let previous = [press(egui::Key::P, Some(egui::Key::P))];
+    app.process_early_input(&next, ms(0), &ctx);
+    assert_eq!(requested_position(&app).series, 0);
+    assert_eq!(requested_position(&app).slice, 1);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key0_1,
+            index: 0,
+        })
+    );
+    app.process_early_input(&next, ms(1), &ctx);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key0_1,
+            index: 1,
+        })
+    );
+    assert_eq!(requested_position(&app).slice, 1);
+    app.process_early_input(&next, ms(2), &ctx);
+    assert_eq!(requested_position(&app).series, 1);
+    assert_eq!(requested_position(&app).slice, 2);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key1_2,
+            index: 0,
+        })
+    );
+    app.process_early_input(&next, ms(3), &ctx);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key0_0,
+            index: 0,
+        })
+    );
+    assert_eq!(requested_position(&app).series, 0);
+    assert_eq!(requested_position(&app).slice, 0);
+    app.process_early_input(&previous, ms(4), &ctx);
+    assert_eq!(
+        app.measurement_nav,
+        Some(MeasurementNav {
+            key: key1_2,
+            index: 0,
+        })
+    );
+    assert_eq!(requested_position(&app).series, 1);
+    assert_eq!(requested_position(&app).slice, 2);
+}
+
+#[test]
+fn measurement_panel_lists_series_and_im_and_delete_clears_all() {
+    let ctx = egui::Context::default();
+    let mut app = measurement_app_series(&[2, 2], 64, 64, [0.8, 0.6]);
+    let key0 = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 0,
+    };
+    let key1 = FrameKey::Series {
+        generation: 0,
+        series: 1,
+        slice: 1,
+    };
+    assert!(app.measurements.push(
+        key0,
+        Measurement::Line(LineMeasurement {
+            a: [0.0, 0.0],
+            b: [10.0, 0.0],
+        })
+    ));
+    assert!(app.measurements.push(
+        key1,
+        Measurement::Ellipse(EllipseMeasurement::new([10.0, 10.0], [2.0, 3.0]).unwrap())
+    ));
+    let rows = app.measurement_panel_rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].current_frame);
+    assert!(!rows[0].selected);
+    assert_eq!(rows[0].location, "Серия 1 · Im —");
+    assert!(rows[0].title.starts_with("Отрезок"));
+    assert!(rows[0].title.ends_with("мм"));
+    assert_eq!(rows[1].location, "Серия 2 · Im —");
+    assert!(rows[1].title.starts_with("Эллипс"));
+    assert!(rows[1].title.ends_with("мм²"));
+
+    assert!(!app.measurements_panel);
+    let f3 = [press(egui::Key::F3, Some(egui::Key::F3))];
+    app.process_early_input(&f3, ms(0), &ctx);
+    assert!(app.measurements_panel);
+    app.process_early_input(&f3, ms(1), &ctx);
+    assert!(!app.measurements_panel);
+
+    app.process_early_input(&[press(egui::Key::N, Some(egui::Key::N))], ms(2), &ctx);
+    let rows = app.measurement_panel_rows();
+    assert!(rows[1].selected);
+    assert_eq!(requested_position(&app).series, 1);
+    assert_eq!(requested_position(&app).slice, 1);
+
+    app.process_early_input(
+        &[press(egui::Key::Delete, Some(egui::Key::Delete))],
+        ms(3),
+        &ctx,
+    );
+    assert!(app.measurements.is_empty());
+    assert!(app.measurement_nav.is_none());
+    assert!(app.measurement_panel_rows().is_empty());
 }
 
 #[test]
@@ -821,7 +959,8 @@ fn n09b_stats_cache_is_stable_across_repaints_and_wc_and_updates_on_geometry() {
     let overlay5 = app.prepare_tool_overlay();
     assert_eq!(app.ellipse_cache.len(), before_new);
     assert_eq!(overlay5.draft.as_ref().unwrap().ellipse_stats, draft_stats);
-    // Mixed measurements are stored in one list; Delete removes the last.
+    // Mixed measurements are stored in one list; Delete clears every saved
+    // measurement on every frame without confirmation.
     app.process_early_input(
         &[press(egui::Key::Enter, Some(egui::Key::Enter))],
         ms(7),
@@ -845,11 +984,7 @@ fn n09b_stats_cache_is_stable_across_repaints_and_wc_and_updates_on_geometry() {
     assert_eq!(app.measurements.get(key).len(), 3);
     let delete = [press(egui::Key::Delete, Some(egui::Key::Delete))];
     app.process_early_input(&delete, ms(10), &ctx);
-    assert_eq!(app.measurements.get(key).len(), 2);
-    assert!(matches!(
-        app.measurements.get(key)[1],
-        Measurement::Ellipse(_)
-    ));
+    assert!(app.measurements.is_empty());
 }
 
 #[test]

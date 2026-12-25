@@ -28,6 +28,7 @@ impl KddvApp {
         self.reset_mpr();
         self.reset_scroll_abort(now);
         self.measurements.clear();
+        self.measurement_nav = None;
         self.ellipse_cache.clear();
         let preset = self.window_slot();
         self.single_window = WindowChoice::new(preset);
@@ -67,6 +68,7 @@ impl KddvApp {
         self.reset_mpr();
         self.reset_scroll_abort(now);
         self.measurements.clear();
+        self.measurement_nav = None;
         self.ellipse_cache.clear();
         let preset = self.window_slot();
         self.single_window = WindowChoice::new(preset);
@@ -341,6 +343,7 @@ impl KddvApp {
         self.reset_thumbnails(self.generation);
         self.reset_mpr();
         self.measurements.clear();
+        self.measurement_nav = None;
         self.active_tool = None;
         self.tool_drag = None;
         self.ellipse_cache.clear();

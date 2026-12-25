@@ -122,7 +122,7 @@ fn dominant_patient_axis(axis: [f64; 3]) -> Option<usize> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PlaneKind {
     /// Original 2D plane: exact source slice order and dimensions.
     Axial,
