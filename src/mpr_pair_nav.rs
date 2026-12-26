@@ -1226,10 +1226,6 @@ impl PairMprController {
             return Ok(false);
         };
         self.flush()?;
-        if self.slab_mode().is_slab() {
-            self.set_slab_mode(MprSlabMode::Normal)?;
-            self.flush()?;
-        }
         if self.correction.is_some() {
             let Some(correction) = self.correction.as_mut() else {
                 return Ok(false);
@@ -1238,9 +1234,6 @@ impl PairMprController {
                 || correction.ui.view.key.series != series
             {
                 return Ok(false);
-            }
-            if correction.ui.view.slab_mode().is_slab() {
-                correction.ui.view.set_slab_mode(MprSlabMode::Normal);
             }
             let changed = correction.ui.view.jump_to_plane_key(geometry, exact);
             if !changed {

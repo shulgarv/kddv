@@ -1344,8 +1344,8 @@ impl KddvApp {
     }
 
     /// Return the active MPR view to the physical plane of a saved
-    /// measurement. A thick-slab mode first returns to the ordinary slice,
-    /// because measurements are hidden and refused on slab results.
+    /// measurement without changing the slab mode: `N`/`P` navigate
+    /// measurements, while Shift+R owns the return from a thick slab.
     pub(crate) fn mpr_jump_to_measurement(&mut self, key: FrameKey) -> bool {
         let FrameKey::Mpr {
             generation,
@@ -1362,8 +1362,6 @@ impl KddvApp {
             return false;
         }
         let exact = self.measurements.mpr_plane_frames(key);
-        let slab_active = mpr.view.slab_mode().is_slab();
-        let slab_changed = slab_active && self.set_mpr_slab_mode(MprSlabMode::Normal);
         self.flush_mpr_target();
         let old_camera = self.camera();
         let Some(mpr) = self.mpr.as_mut() else {
@@ -1372,7 +1370,7 @@ impl KddvApp {
         let old = mpr.view.active_projection();
         mpr.cameras[old.index()] = old_camera;
         let view_changed = mpr.view.jump_to_plane_key(geometry, exact);
-        if !view_changed && !slab_changed {
+        if !view_changed {
             return false;
         }
         let new = mpr.view.active_projection();

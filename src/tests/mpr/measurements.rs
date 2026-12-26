@@ -1116,7 +1116,6 @@ fn mpr_navigation_steps_planes_panel_and_returns_to_series_slice() {
         &ctx,
     );
     assert!(app.mpr.is_none());
-    assert_eq!(app.current_frame_key(), Some(series_key));
     assert_eq!(requested_position(&app).series, 0);
     assert_eq!(requested_position(&app).slice, 1);
     for key in &saved {
