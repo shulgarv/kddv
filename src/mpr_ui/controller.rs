@@ -1365,11 +1365,11 @@ impl KddvApp {
         let slab_active = mpr.view.slab_mode().is_slab();
         let slab_changed = slab_active && self.set_mpr_slab_mode(MprSlabMode::Normal);
         self.flush_mpr_target();
+        let old_camera = self.camera();
         let Some(mpr) = self.mpr.as_mut() else {
             return false;
         };
         let old = mpr.view.active_projection();
-        let old_camera = self.camera();
         mpr.cameras[old.index()] = old_camera;
         let view_changed = mpr.view.jump_to_plane_key(geometry, exact);
         if !view_changed && !slab_changed {
