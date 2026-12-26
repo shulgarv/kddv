@@ -87,6 +87,50 @@ impl KddvApp {
             .collect()
     }
 
+    fn measurement_entry_targets_active_mpr(&self, entry: MeasurementNav) -> bool {
+        match entry.key {
+            FrameKey::Mpr { .. } => {
+                if let Some(mpr) = self.mpr.as_ref() {
+                    return matches!(
+                        entry.key,
+                        FrameKey::Mpr { generation, series, .. }
+                            if generation == mpr.view.key.generation
+                                && series == mpr.view.key.series
+                    );
+                }
+                self.pair
+                    .as_ref()
+                    .is_some_and(|pair| pair.owns_measurement_key(entry.key))
+            }
+            _ => false,
+        }
+    }
+
+    fn open_overlay_measurement_key(&mut self, key: FrameKey) -> bool {
+        if self.mpr.is_some() {
+            self.mpr_jump_to_measurement(key)
+        } else if self.pair.is_some() {
+            self.pair_jump_to_measurement(key)
+        } else {
+            false
+        }
+    }
+
+    fn mpr_measurement_entries(&self) -> Vec<MeasurementNav> {
+        self.measurement_entries()
+            .into_iter()
+            .filter(|entry| self.measurement_entry_targets_active_mpr(*entry))
+            .collect()
+    }
+
+    fn measurement_entry_is_openable(&self, entry: MeasurementNav) -> bool {
+        match entry.key {
+            FrameKey::Series { .. } => self.measurement_entry_is_navigable(entry),
+            FrameKey::Mpr { .. } => self.measurement_entry_targets_active_mpr(entry),
+            _ => false,
+        }
+    }
+
     fn measurement_navigation_key(&self) -> Option<FrameKey> {
         if let Some(key) = self.mpr_frame_key() {
             return Some(key);
@@ -175,18 +219,23 @@ impl KddvApp {
         changed
     }
 
-    /// Open one saved measurement: select it and jump to its 2D series/slice.
-    /// MPR and file/synthetic rows stay in the list but are not slice targets.
+    /// Open one saved measurement: select it and jump to its 2D series/slice
+    /// or to its physical MPR plane. File/synthetic rows stay in the list but
+    /// are not navigation targets.
     pub(super) fn open_measurement(&mut self, nav: MeasurementNav, now: Duration) -> bool {
-        if !self.measurement_entry_is_navigable(nav) {
+        if !self.measurement_entry_is_openable(nav) {
             return false;
         }
         let cursor_changed = self.measurement_nav != Some(nav);
         self.measurement_nav = Some(nav);
         let frame_changed = match nav.key {
             FrameKey::Series { series, slice, .. } => {
+                if !self.leave_mpr_or_pair_for_measurement() {
+                    return cursor_changed;
+                }
                 self.navigate_to_series_slice(series, slice, now)
             }
+            FrameKey::Mpr { .. } => self.open_overlay_measurement_key(nav.key),
             _ => false,
         };
         cursor_changed || frame_changed
@@ -199,17 +248,63 @@ impl KddvApp {
         self.open_measurement(nav, now)
     }
 
-    /// Move the saved-measurement cursor and jump to the target frame in 2D.
-    /// MPR and file/synthetic measurements stay visible in the panel but are
-    /// not navigation targets because their plane identity is not a slice.
-    pub(super) fn navigate_measurement(&mut self, direction: i32, now: Duration) -> bool {
-        if direction == 0
-            || self.mpr.is_some()
-            || self.pair.is_some()
-            || self.pair_pending.is_some()
-            || self.sync_setup.is_some()
-        {
+    fn navigate_mpr_measurement(&mut self, direction: i32) -> bool {
+        let entries = self.mpr_measurement_entries();
+        if entries.is_empty() {
+            self.measurement_nav = None;
             return false;
+        }
+        let current_key = self.measurement_navigation_key();
+        let selected = self
+            .measurement_nav
+            .filter(|nav| Some(nav.key) == current_key && entries.iter().any(|entry| entry == nav));
+        let next_index = match selected {
+            Some(nav) => {
+                let Some(position) = entries.iter().position(|entry| *entry == nav) else {
+                    return false;
+                };
+                let len = entries.len() as i64;
+                (position as i64 + i64::from(direction.signum())).rem_euclid(len) as usize
+            }
+            None => {
+                let Some(key) = current_key else {
+                    return false;
+                };
+                if direction > 0 {
+                    entries
+                        .iter()
+                        .position(|entry| entry.key > key)
+                        .unwrap_or(0)
+                } else {
+                    entries
+                        .iter()
+                        .rposition(|entry| entry.key < key)
+                        .unwrap_or(entries.len() - 1)
+                }
+            }
+        };
+        let target = entries[next_index];
+        let cursor_changed = self.measurement_nav != Some(target);
+        self.measurement_nav = Some(target);
+        if cursor_changed {
+            self.measurement_panel_scroll = true;
+        }
+        let frame_changed = match target.key {
+            FrameKey::Mpr { .. } => self.open_overlay_measurement_key(target.key),
+            _ => false,
+        };
+        cursor_changed || frame_changed
+    }
+
+    /// Move the saved-measurement cursor and jump to the target frame in 2D,
+    /// or between saved planes of the current MPR volume/pair. File/synthetic
+    /// measurements stay visible in the panel but are not navigation targets.
+    pub(super) fn navigate_measurement(&mut self, direction: i32, now: Duration) -> bool {
+        if direction == 0 || self.pair_pending.is_some() || self.sync_setup.is_some() {
+            return false;
+        }
+        if self.mpr.is_some() || self.pair.is_some() {
+            return self.navigate_mpr_measurement(direction);
         }
         let entries = self.navigable_measurement_entries();
         if entries.is_empty() {

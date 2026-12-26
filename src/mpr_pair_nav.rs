@@ -10,7 +10,8 @@
 //! `flush`.
 
 use super::*;
-use kddv_native::mpr_orientation::MprOrientation;
+use kddv_native::mpr::PlaneKind;
+use kddv_native::mpr_orientation::{MprOrientation, PlaneAxes};
 use kddv_native::mpr_pair::{PairError, PairMpr};
 use kddv_native::mpr_view::{adjacent_projection, MprProjection, MprSlabMode, MprView};
 use kddv_native::sync::SyncError;
@@ -1149,6 +1150,159 @@ impl PairMprController {
         }
         let place = self.ui.view.active_place();
         self.ui.view.shown_plane_key(place)
+    }
+
+    fn orientation_frames(orientation: &MprOrientation) -> [PlaneAxes; 3] {
+        [
+            orientation.frame(PlaneKind::Axial),
+            orientation.frame(PlaneKind::Sagittal),
+            orientation.frame(PlaneKind::Coronal),
+        ]
+    }
+
+    /// Exact frames and plane reference position of the shown active plane,
+    /// stored beside a new MPR measurement for lossless return.
+    pub(super) fn active_plane_geometry(&self) -> Option<([PlaneAxes; 3], [f64; 3])> {
+        if let Some(correction) = &self.correction {
+            let orientation = correction.ui.view.orientation()?;
+            let frames = Self::orientation_frames(orientation);
+            let projection = correction.ui.active_projection();
+            let position = correction
+                .ui
+                .active_pane()
+                .and_then(|pane| pane.plane.as_ref())
+                .map(|plane| plane.position)
+                .or_else(|| {
+                    correction
+                        .ui
+                        .view
+                        .oblique_plane(projection)
+                        .ok()
+                        .map(|plane| plane.position)
+                })?;
+            return Some((frames, position));
+        }
+        let place = self.ui.view.active_place();
+        let view = self.ui.view.view_for(place)?;
+        let orientation = view.orientation()?;
+        let frames = Self::orientation_frames(orientation);
+        let projection = view.active_projection();
+        let position = view.oblique_plane(projection).ok()?.position;
+        Some((frames, position))
+    }
+
+    pub(super) fn owns_measurement_key(&self, key: FrameKey) -> bool {
+        let FrameKey::Mpr {
+            generation, series, ..
+        } = key
+        else {
+            return false;
+        };
+        if let Some(correction) = &self.correction {
+            return correction.ui.view.key.generation == generation
+                && correction.ui.view.key.series == series;
+        }
+        self.model.places().into_iter().any(|place| {
+            self.ui
+                .view
+                .view_for(place)
+                .is_some_and(|view| view.key.generation == generation && view.key.series == series)
+        })
+    }
+
+    /// Jump the pair (or its active-date correction triptych) to a saved MPR
+    /// measurement plane. The other date keeps its own point and basis.
+    pub(super) fn jump_to_measurement(
+        &mut self,
+        key: FrameKey,
+        exact: Option<([PlaneAxes; 3], [f64; 3])>,
+    ) -> Result<bool, PairViewError> {
+        let FrameKey::Mpr {
+            generation,
+            series,
+            geometry,
+        } = key
+        else {
+            return Ok(false);
+        };
+        self.flush()?;
+        if self.slab_mode().is_slab() {
+            self.set_slab_mode(MprSlabMode::Normal)?;
+            self.flush()?;
+        }
+        if self.correction.is_some() {
+            let Some(correction) = self.correction.as_mut() else {
+                return Ok(false);
+            };
+            if correction.ui.view.key.generation != generation
+                || correction.ui.view.key.series != series
+            {
+                return Ok(false);
+            }
+            if correction.ui.view.slab_mode().is_slab() {
+                correction.ui.view.set_slab_mode(MprSlabMode::Normal);
+            }
+            let changed = correction.ui.view.jump_to_plane_key(geometry, exact);
+            if !changed {
+                return Ok(false);
+            }
+            let projection = correction.ui.active_projection();
+            correction.ui.pointer_panel = Some(projection);
+            return self.sync_correction();
+        }
+        let active_place = self.ui.view.active_place();
+        let mut target_place = None;
+        for place in self.model.places() {
+            if place == active_place {
+                continue;
+            }
+            if self
+                .ui
+                .view
+                .view_for(place)
+                .is_some_and(|view| view.key.generation == generation && view.key.series == series)
+            {
+                target_place = Some(place);
+                break;
+            }
+        }
+        let active_matches = self
+            .ui
+            .view
+            .view_for(active_place)
+            .is_some_and(|view| view.key.generation == generation && view.key.series == series);
+        let Some(place) = active_matches.then_some(active_place).or(target_place) else {
+            return Ok(false);
+        };
+        let mut probe = self
+            .ui
+            .view
+            .view_for(place)
+            .ok_or(PairViewError::UnknownPlace(place))?
+            .clone();
+        let changed_view = probe.jump_to_plane_key(geometry, exact);
+        if !changed_view {
+            let active_changed = self.ui.view.set_active_place(place);
+            return Ok(active_changed);
+        }
+        let frames = probe
+            .orientation()
+            .map(Self::orientation_frames)
+            .ok_or(PairViewError::InvalidBasis(place))?;
+        let projection = probe.active_projection();
+        let point = probe.point_patient();
+        let mut candidate = self.model.clone();
+        candidate.set_projection(projection);
+        candidate
+            .set_frames(place, frames)
+            .map_err(PairViewError::Model)?;
+        candidate
+            .set_point_patient(place, point)
+            .map_err(PairViewError::Model)?;
+        candidate.set_leader(place).map_err(PairViewError::Model)?;
+        let model_changed = self.commit_candidate(candidate)?;
+        let active_changed = self.ui.view.set_active_place(place);
+        Ok(model_changed || active_changed)
     }
 
     pub(super) fn active_image(&self) -> Option<&frame::Image> {

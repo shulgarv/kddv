@@ -1491,6 +1491,43 @@ impl KddvApp {
         }
     }
 
+    pub(super) fn pair_jump_to_measurement(&mut self, key: FrameKey) -> bool {
+        let exact = self.measurements.mpr_plane_frames(key);
+        let result = self
+            .pair
+            .as_mut()
+            .map(|pair| pair.jump_to_measurement(key, exact));
+        match result {
+            Some(Ok(changed)) => {
+                if changed {
+                    self.pair_notice = None;
+                    self.sync_pair_active_camera();
+                    if let Some(pair) = self.pair.as_ref() {
+                        if let Some(correction) = pair.correction.as_ref() {
+                            let active = correction.ui.active_projection();
+                            if let Some(geometry) = correction
+                                .ui
+                                .panel_geometries
+                                .get(active.index())
+                                .copied()
+                                .flatten()
+                            {
+                                self.view_geometry = Some(geometry);
+                            }
+                        }
+                    }
+                    self.reset_gestures();
+                }
+                changed
+            }
+            Some(Err(error)) => {
+                self.pair_notice = Some(error.message());
+                false
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn pair_rotate(&mut self, direction: i32, steps: u32) -> bool {
         let result = self
             .pair

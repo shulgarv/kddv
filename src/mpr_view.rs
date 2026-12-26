@@ -20,6 +20,14 @@ fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale3(a: [f64; 3], factor: f64) -> [f64; 3] {
+    [a[0] * factor, a[1] * factor, a[2] * factor]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MprProjection {
     Axial,
@@ -852,6 +860,148 @@ impl MprView {
             }
         }
         changed_orientation || changed_point
+    }
+
+    fn base_plane_matching_key(
+        &self,
+        key: &crate::mpr_orientation::PlaneGeometryKey,
+        frame: &crate::mpr_orientation::PlaneAxes,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let kind = key.kind();
+        let dimension = self.volume.plane_dimension(kind);
+        if dimension == 0 {
+            return None;
+        }
+        let position = key.position();
+        let nearest = self
+            .volume
+            .plane_index_for_patient(kind, position)
+            .unwrap_or(0)
+            .min(dimension - 1);
+        let mut candidates = [None; 5];
+        candidates[0] = Some(nearest);
+        for offset in 1..=2usize {
+            if let Some(index) = nearest.checked_sub(offset) {
+                candidates[offset * 2 - 1] = Some(index);
+            }
+            if nearest + offset < dimension {
+                candidates[offset * 2] = Some(nearest + offset);
+            }
+        }
+        let target_offset = dot3(frame.normal, position);
+        for index in candidates.into_iter().flatten() {
+            let Some(geometry) = self.volume.plane_geometry(kind, index) else {
+                continue;
+            };
+            if geometry.columns != key.columns()
+                || geometry.rows != key.rows()
+                || (geometry.column_spacing_mm - key.column_spacing_mm()).abs() > 1e-4
+                || (geometry.row_spacing_mm - key.row_spacing_mm()).abs() > 1e-4
+                || geometry.interpolated != key.is_interpolated()
+            {
+                continue;
+            }
+            let Some(axes) = crate::mpr_orientation::PlaneAxes::from_geometry(&geometry) else {
+                continue;
+            };
+            let close = |left: [f64; 3], right: [f64; 3]| {
+                (0..3).all(|axis| (left[axis] - right[axis]).abs() <= 1e-4)
+            };
+            if !close(axes.column, frame.column) || !close(axes.row, frame.row) {
+                continue;
+            }
+            let geometry_offset = dot3(axes.normal, geometry.position);
+            if !geometry_offset.is_finite() || (geometry_offset - target_offset).abs() > 1e-3 {
+                continue;
+            }
+            return Some((axes.normal, geometry.position));
+        }
+        None
+    }
+
+    /// Return to the physical plane identified by a saved measurement key.
+    /// Direct base planes restore the exact series basis; sampled/oblique
+    /// planes reuse the saved exact frames when available and otherwise
+    /// reconstruct the triad from the saved plane frame. The common point
+    /// keeps its in-plane position when that point stays in coverage,
+    /// otherwise it moves to the centre of the saved plane grid.
+    pub fn jump_to_plane_key(
+        &mut self,
+        key: crate::mpr_orientation::PlaneGeometryKey,
+        exact: Option<([PlaneAxes; 3], [f64; 3])>,
+    ) -> bool {
+        let kind = key.kind();
+        let exact = exact.and_then(|(frames, position)| {
+            let orientation = MprOrientation::from_frames(&self.volume, frames)?;
+            let frame = orientation.frame(kind);
+            let offset = dot3(frame.normal, position);
+            Some((orientation, frame, offset))
+        });
+        let frame = match &exact {
+            Some((_, frame, _)) => *frame,
+            None => match key.plane_frame() {
+                Some(frame) => frame,
+                None => return false,
+            },
+        };
+        let projection: MprProjection = kind.into();
+        let base_plane = if key.is_interpolated() || exact.is_some() {
+            None
+        } else {
+            self.base_plane_matching_key(&key, &frame)
+        };
+        let (orientation, target_normal, target_offset) = if let Some((_, position)) = base_plane {
+            let Some(orientation) = MprOrientation::from_volume(&self.volume) else {
+                return false;
+            };
+            let normal = orientation.frame(kind).normal;
+            (orientation, normal, dot3(normal, position))
+        } else if let Some((orientation, frame, offset)) = exact {
+            (orientation, frame.normal, offset)
+        } else {
+            let Some(orientation) = MprOrientation::from_plane_frame(&self.volume, kind, frame)
+            else {
+                return false;
+            };
+            let normal = orientation.frame(kind).normal;
+            (orientation, normal, dot3(normal, key.position()))
+        };
+        let current = self.point_patient;
+        let delta = target_offset - dot3(current, target_normal);
+        let projected = add3(current, scale3(target_normal, delta));
+        let keep_in_plane = delta.is_finite()
+            && MprOrientation::movement_range(&self.volume, current, target_normal)
+                .is_some_and(|(lower, upper)| delta >= lower - 1e-9 && delta <= upper + 1e-9);
+        let new_point = if keep_in_plane {
+            projected
+        } else {
+            let column_offset =
+                (key.columns().saturating_sub(1) as f64 * 0.5) * key.column_spacing_mm();
+            let row_offset = (key.rows().saturating_sub(1) as f64 * 0.5) * key.row_spacing_mm();
+            let center = add3(
+                key.position(),
+                add3(
+                    scale3(frame.column, column_offset),
+                    scale3(frame.row, row_offset),
+                ),
+            );
+            add3(
+                center,
+                scale3(target_normal, target_offset - dot3(center, target_normal)),
+            )
+        };
+        if !new_point.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        let changed = self.active != projection
+            || self.orientation.as_ref() != Some(&orientation)
+            || self.point_patient != new_point;
+        if changed {
+            self.active = projection;
+            self.orientation = Some(orientation);
+            self.point_patient = new_point;
+        }
+        changed
     }
 
     /// Physical plane through the common point for one projection, with

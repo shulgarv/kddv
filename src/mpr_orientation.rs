@@ -244,6 +244,49 @@ impl PlaneGeometryKey {
         self.interpolated
     }
 
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn column_spacing_mm(&self) -> f64 {
+        self.column_step_q as f64 / 1_000_000.0
+    }
+
+    pub fn row_spacing_mm(&self) -> f64 {
+        self.row_step_q as f64 / 1_000_000.0
+    }
+
+    pub fn position(&self) -> [f64; 3] {
+        self.position_q.map(|value| value as f64 / 1_000_000.0)
+    }
+
+    pub fn column_dir(&self) -> [f64; 3] {
+        self.column_dir_q
+            .map(|value| value as f64 / 1_000_000_000.0)
+    }
+
+    pub fn row_dir(&self) -> [f64; 3] {
+        self.row_dir_q.map(|value| value as f64 / 1_000_000_000.0)
+    }
+
+    /// Orthonormal plane frame reconstructed from the quantized directions.
+    pub fn plane_frame(&self) -> Option<PlaneAxes> {
+        let column = normalize(self.column_dir())?;
+        let raw_row = normalize(self.row_dir())?;
+        let row = project_perpendicular(raw_row, column)?;
+        let normal = cross_normalized(column, row)?;
+        let frame = PlaneAxes {
+            column,
+            row,
+            normal,
+        };
+        frame.is_orthonormal().then_some(frame)
+    }
+
     /// Physical pixel spacing `[row_spacing, column_spacing]` in millimetres,
     /// matching DICOM `PixelSpacing` order used by measurements.
     pub fn pixel_spacing_mm(&self) -> [f64; 2] {
@@ -417,6 +460,50 @@ impl MprOrientation {
         Some(Self {
             base,
             current: base,
+        })
+    }
+
+    /// Build an orientation that places `kind` exactly at `frame`, keeping
+    /// the volume's real series basis for reset. A saved measurement stores
+    /// one plane frame, which determines the rotation of the whole triad.
+    pub fn from_plane_frame(volume: &MprVolume, kind: PlaneKind, frame: PlaneAxes) -> Option<Self> {
+        if !frame.is_orthonormal() {
+            return None;
+        }
+        let base = Self::from_volume(volume)?;
+        let reference = base.frame(kind);
+        let transform = |vector: [f64; 3]| -> [f64; 3] {
+            let along = [
+                dot(vector, reference.column),
+                dot(vector, reference.row),
+                dot(vector, reference.normal),
+            ];
+            add(
+                add(scale(frame.column, along[0]), scale(frame.row, along[1])),
+                scale(frame.normal, along[2]),
+            )
+        };
+        let mut current = base.current;
+        for (slot, base_frame) in base.current.iter().enumerate() {
+            let column = normalize(transform(base_frame.column))?;
+            let row = normalize(transform(base_frame.row))?;
+            let normal = normalize(transform(base_frame.normal))?;
+            let axes = PlaneAxes {
+                column,
+                row,
+                normal,
+            };
+            if !axes.is_orthonormal() || (slot == kind_index(kind) && !axes.matches(&frame)) {
+                return None;
+            }
+            current[slot] = axes;
+        }
+        // The requested frame is the one whose key is being restored; keep
+        // its reconstructed directions instead of a rounded copy.
+        current[kind_index(kind)] = frame;
+        Some(Self {
+            base: base.base,
+            current,
         })
     }
 

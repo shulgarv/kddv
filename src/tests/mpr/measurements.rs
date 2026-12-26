@@ -997,3 +997,186 @@ fn n17b_cobb_single_oblique_and_2d_return() {
     assert_eq!(app.measurements.get(sagittal_key).len(), 1);
     assert_eq!(app.measurements.get(oblique_key).len(), 1);
 }
+
+fn save_mpr_ellipse(app: &mut KddvApp, ctx: &egui::Context, at: &mut u64) -> FrameKey {
+    app.process_early_input(&[press(egui::Key::E, Some(egui::Key::E))], ms(*at), ctx);
+    *at += 1;
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(*at),
+        ctx,
+    );
+    *at += 1;
+    app.current_frame_key().expect("mpr measurement key")
+}
+
+#[test]
+fn mpr_navigation_steps_planes_panel_and_returns_to_series_slice() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([8, 8, 6]);
+    let mut app = mpr_app(&ctx, "kddv-test-mpr-measure-nav", &synthetic, 2, false);
+    let mut at = 0u64;
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Sagittal
+    );
+    let mut saved = Vec::new();
+    saved.push(save_mpr_ellipse(&mut app, &ctx, &mut at));
+    press_tab(&mut app, &ctx, at);
+    at += 1;
+    saved.push(save_mpr_ellipse(&mut app, &ctx, &mut at));
+    press_tab(&mut app, &ctx, at);
+    at += 1;
+    saved.push(save_mpr_ellipse(&mut app, &ctx, &mut at));
+    assert!(app.mpr_scroll(1, 1));
+    app.flush_mpr_target();
+    saved.push(save_mpr_ellipse(&mut app, &ctx, &mut at));
+    assert!(app.mpr_scroll(1, 1));
+    app.flush_mpr_target();
+    assert!(saved
+        .iter()
+        .all(|key| *key != app.current_frame_key().unwrap()));
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+
+    app.process_early_input(&[press(egui::Key::N, Some(egui::Key::N))], ms(at), &ctx);
+    at += 1;
+    let first = app.current_frame_key().expect("first measurement plane");
+    assert!(saved.contains(&first));
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    let mut cycle = vec![first];
+    for _ in 1..saved.len() {
+        app.process_early_input(&[press(egui::Key::N, Some(egui::Key::N))], ms(at), &ctx);
+        at += 1;
+        let next = app.current_frame_key().expect("next measurement plane");
+        assert!(saved.contains(&next));
+        assert!(!cycle.contains(&next));
+        assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+        cycle.push(next);
+    }
+    app.process_early_input(&[press(egui::Key::N, Some(egui::Key::N))], ms(at), &ctx);
+    at += 1;
+    assert_eq!(app.current_frame_key(), Some(first));
+    app.process_early_input(&[press(egui::Key::P, Some(egui::Key::P))], ms(at), &ctx);
+    at += 1;
+    assert_eq!(app.current_frame_key(), Some(cycle[cycle.len() - 1]));
+
+    let target = saved
+        .iter()
+        .copied()
+        .find(|key| Some(*key) != app.current_frame_key())
+        .expect("other plane");
+    app.process_early_input(&[press(egui::Key::F3, Some(egui::Key::F3))], ms(at), &ctx);
+    at += 1;
+    assert!(app.measurements_panel);
+    app.select_measurement_entry(MeasurementNav {
+        key: target,
+        index: 0,
+    });
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(at),
+        &ctx,
+    );
+    at += 1;
+    assert_eq!(app.current_frame_key(), Some(target));
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+    let other = saved
+        .iter()
+        .copied()
+        .find(|key| *key != target)
+        .expect("second plane");
+    assert!(app.open_measurement(
+        MeasurementNav {
+            key: other,
+            index: 0,
+        },
+        ms(at),
+    ));
+    at += 1;
+    assert_eq!(app.current_frame_key(), Some(other));
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+
+    let series_key = FrameKey::Series {
+        generation: 0,
+        series: 0,
+        slice: 1,
+    };
+    let line = Measurement::Line(LineMeasurement {
+        a: [1.0, 1.0],
+        b: [4.0, 1.0],
+    });
+    assert!(app.measurements.push(series_key, line));
+    app.select_measurement_entry(MeasurementNav {
+        key: series_key,
+        index: 0,
+    });
+    app.process_early_input(
+        &[press(egui::Key::Enter, Some(egui::Key::Enter))],
+        ms(at),
+        &ctx,
+    );
+    assert!(app.mpr.is_none());
+    assert_eq!(app.current_frame_key(), Some(series_key));
+    assert_eq!(requested_position(&app).series, 0);
+    assert_eq!(requested_position(&app).slice, 1);
+    for key in &saved {
+        assert_eq!(app.measurements.get(*key).len(), 1);
+    }
+}
+
+#[test]
+fn mpr_navigation_restores_saved_oblique_plane() {
+    let ctx = egui::Context::default();
+    let synthetic = Synthetic::anisotropic([8, 6, 6]);
+    let mut app = mpr_app(&ctx, "kddv-test-mpr-oblique-nav", &synthetic, 2, false);
+    let mut at = 0u64;
+    app.process_early_input(
+        &[
+            press(egui::Key::R, Some(egui::Key::R)),
+            press(egui::Key::L, Some(egui::Key::L)),
+        ],
+        ms(at),
+        &ctx,
+    );
+    at += 1;
+    app.process_early_input(
+        &[release_key(egui::Key::L), release_key(egui::Key::R)],
+        ms(at),
+        &ctx,
+    );
+    at += 1;
+    app.flush_mpr_target();
+    assert!(app.mpr.as_ref().unwrap().view.is_oblique());
+    press_tab(&mut app, &ctx, at);
+    at += 1;
+    press_tab(&mut app, &ctx, at);
+    at += 1;
+    app.flush_mpr_target();
+    assert_eq!(
+        app.mpr.as_ref().unwrap().view.active_projection(),
+        MprProjection::Axial
+    );
+    n17b_render_single_mpr(&ctx, &mut app);
+    let oblique_key = save_mpr_ellipse(&mut app, &ctx, &mut at);
+    assert!(oblique_key.is_interpolated());
+    assert_eq!(app.measurements.get(oblique_key).len(), 1);
+
+    let reset = [key_event(
+        egui::Key::R,
+        Some(egui::Key::R),
+        true,
+        egui::Modifiers::SHIFT,
+    )];
+    app.process_early_input(&reset, ms(at), &ctx);
+    at += 1;
+    app.flush_mpr_target();
+    assert!(!app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_ne!(app.current_frame_key(), Some(oblique_key));
+    assert!(app.prepare_tool_overlay().fixed.is_empty());
+
+    app.process_early_input(&[press(egui::Key::N, Some(egui::Key::N))], ms(at), &ctx);
+    assert_eq!(app.current_frame_key(), Some(oblique_key));
+    assert!(app.mpr.as_ref().unwrap().view.is_oblique());
+    assert_eq!(app.measurements.get(oblique_key).len(), 1);
+    assert_eq!(app.prepare_tool_overlay().fixed.len(), 1);
+}

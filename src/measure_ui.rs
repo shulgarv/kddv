@@ -1489,6 +1489,39 @@ impl KddvApp {
         };
         let key = tool.key;
         self.measurements.push(key, measurement);
+        if let FrameKey::Mpr { geometry, .. } = key {
+            let exact = self
+                .mpr
+                .as_ref()
+                .and_then(|mpr| {
+                    let orientation = mpr.view.orientation()?;
+                    let frames = [
+                        orientation.frame(kddv_native::mpr::PlaneKind::Axial),
+                        orientation.frame(kddv_native::mpr::PlaneKind::Sagittal),
+                        orientation.frame(kddv_native::mpr::PlaneKind::Coronal),
+                    ];
+                    let projection: MprProjection = geometry.kind().into();
+                    let position = mpr
+                        .active_pane()
+                        .and_then(|pane| pane.plane.as_ref())
+                        .map(|plane| plane.position)
+                        .or_else(|| {
+                            mpr.view
+                                .oblique_plane(projection)
+                                .ok()
+                                .map(|plane| plane.position)
+                        })?;
+                    Some((frames, position))
+                })
+                .or_else(|| {
+                    self.pair
+                        .as_ref()
+                        .and_then(|pair| pair.active_plane_geometry())
+                });
+            if let Some((frames, position)) = exact {
+                self.measurements.remember_mpr_plane(key, frames, position);
+            }
+        }
         self.reset_gestures();
         true
     }

@@ -1343,6 +1343,82 @@ impl KddvApp {
         mpr.view.reset_orientation()
     }
 
+    /// Return the active MPR view to the physical plane of a saved
+    /// measurement. A thick-slab mode first returns to the ordinary slice,
+    /// because measurements are hidden and refused on slab results.
+    pub(crate) fn mpr_jump_to_measurement(&mut self, key: FrameKey) -> bool {
+        let FrameKey::Mpr {
+            generation,
+            series,
+            geometry,
+        } = key
+        else {
+            return false;
+        };
+        let Some(mpr) = self.mpr.as_ref() else {
+            return false;
+        };
+        if mpr.view.key.generation != generation || mpr.view.key.series != series {
+            return false;
+        }
+        let exact = self.measurements.mpr_plane_frames(key);
+        let slab_active = mpr.view.slab_mode().is_slab();
+        let slab_changed = slab_active && self.set_mpr_slab_mode(MprSlabMode::Normal);
+        self.flush_mpr_target();
+        let Some(mpr) = self.mpr.as_mut() else {
+            return false;
+        };
+        let old = mpr.view.active_projection();
+        let old_camera = self.camera();
+        mpr.cameras[old.index()] = old_camera;
+        let view_changed = mpr.view.jump_to_plane_key(geometry, exact);
+        if !view_changed && !slab_changed {
+            return false;
+        }
+        let new = mpr.view.active_projection();
+        let camera = mpr.cameras[new.index()];
+        let panel_geometry = mpr.panel_geometries[new.index()];
+        if mpr.layout.is_triptych() {
+            mpr.pointer_panel = Some(new);
+        }
+        self.set_camera(camera);
+        if let Some(panel_geometry) = panel_geometry {
+            self.view_geometry = Some(panel_geometry);
+        }
+        self.reset_gestures();
+        self.mpr_notice = None;
+        self.flush_mpr_target();
+        true
+    }
+
+    /// Leave MPR or pair MPR for a 2D measurement target without clearing
+    /// the saved measurements. Returns false when the active view cannot
+    /// restore a consistent 2D directory view.
+    pub(crate) fn leave_mpr_or_pair_for_measurement(&mut self) -> bool {
+        if self.pair_pending.is_some() || self.mpr_pending.is_some() {
+            return false;
+        }
+        if self.pair.is_some() && !self.return_from_pair_to_grid() {
+            return false;
+        }
+        if self.mpr.is_none() {
+            return true;
+        }
+        if self.mpr.as_ref().and_then(|mpr| mpr.origin).is_some() {
+            return self.return_from_mpr_to_grid();
+        }
+        self.flush_mpr_target();
+        let restored = self.restore_2d_from_mpr();
+        self.leave_mpr();
+        self.reset_view_geometry();
+        self.reset_gestures();
+        if !restored {
+            let now = self.animation_clock.elapsed();
+            self.sync_directory_now(now, None);
+        }
+        true
+    }
+
     pub(crate) fn mpr_move_plane(&mut self, column_delta: i32, row_delta: i32, steps: u32) -> bool {
         let Some(mpr) = self.mpr.as_mut() else {
             return false;

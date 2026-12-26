@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::frame::Image;
-use crate::mpr_orientation::PlaneGeometryKey;
+use crate::mpr_orientation::{PlaneAxes, PlaneGeometryKey};
 use crate::mpr_slab::SlabProjection;
 
 /// Continuous position in image pixel-centre coordinates.
@@ -1020,6 +1020,10 @@ pub fn physical_to_pixel(point: [f64; 2], spacing: [f64; 2]) -> PixelPoint {
 #[derive(Clone, Debug, Default)]
 pub struct MeasurementStore {
     frames: BTreeMap<FrameKey, Vec<Measurement>>,
+    /// Exact unquantized MPR frames and plane reference position for saved
+    /// measurements. The quantized key identifies the plane; restoring the
+    /// exact geometry keeps returning to the same plane identity.
+    mpr_plane_frames: BTreeMap<FrameKey, ([PlaneAxes; 3], [f64; 3])>,
 }
 
 impl MeasurementStore {
@@ -1035,17 +1039,34 @@ impl MeasurementStore {
         true
     }
 
+    pub fn remember_mpr_plane(
+        &mut self,
+        key: FrameKey,
+        frames: [PlaneAxes; 3],
+        plane_position: [f64; 3],
+    ) {
+        if matches!(key, FrameKey::Mpr { .. }) {
+            self.mpr_plane_frames.insert(key, (frames, plane_position));
+        }
+    }
+
+    pub fn mpr_plane_frames(&self, key: FrameKey) -> Option<([PlaneAxes; 3], [f64; 3])> {
+        self.mpr_plane_frames.get(&key).copied()
+    }
+
     pub fn pop(&mut self, key: FrameKey) -> Option<Measurement> {
         let frame = self.frames.get_mut(&key)?;
         let removed = frame.pop();
         if frame.is_empty() {
             self.frames.remove(&key);
+            self.mpr_plane_frames.remove(&key);
         }
         removed
     }
 
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.mpr_plane_frames.clear();
     }
 
     /// Ordered snapshot of saved frames and their measurements. `FrameKey`
